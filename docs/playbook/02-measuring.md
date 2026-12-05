@@ -46,3 +46,5 @@
 | A kernel timed on one weight repeated | the GPU's cache served it: 2.08 TB/s, above the memory's speed. Cycle several weights | 137 |
 | A kernel timed alone against the same kernel in a step | the host capped the card's power: the step ran at the cap with a lower clock, the kernel alone did not | 138 |
 | `nsys profile` of a `go test` binary | no kernels in the trace: the test's exit flushes no CUDA activity. `nsys launch`, then `start` and `stop` while the test sleeps | 137 |
+| CPU sampling on a rented host | `perf_event_paranoid` is 4 in a vast container: `nsys --sample` and `perf` record nothing. Attribute a GPU idle gap from the trace itself: the CUDA call the host is in during the gap, else the GPU events before and after it and its place in the request (finding 142) |
+| The GPU's idle time read as the cost of the calls inside it | removing nearly every `cudaFree` and most `cudaMalloc` took 10 ms of 53 off a prompt's idle time and nothing measurable off 20 prompts' wall. Measure the change, not the gap (finding 142) |
