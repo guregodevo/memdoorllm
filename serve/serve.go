@@ -666,6 +666,17 @@ func (st *sseStream) stopKeepalive() {
 	<-st.ended
 }
 
+// tagBegun is how many bytes at the end of text may be the beginning of
+// tag: the longest end of text, shorter than tag, that tag starts with.
+func tagBegun(text, tag string) int {
+	for n := min(len(text), len(tag)-1); n > 0; n-- {
+		if strings.HasSuffix(text, tag[:n]) {
+			return n
+		}
+	}
+	return 0
+}
+
 // streamChat writes server-sent events: the role, text deltas as they come
 // (held back by the length of "<tool_call>" so an opening tag is never
 // half-sent), then the tool calls, the finish and, when asked, the usage.
@@ -700,11 +711,22 @@ func (s *Server) streamChat(st *sseStream, ctx context.Context, req chatRequest,
 			inCall = true
 			return
 		}
-		safe := len(text) - len(openTag) + 1
+		// Only an end of the text that may be the tag's beginning waits for
+		// what follows. The last 10 characters used to wait whatever they
+		// were: a reply's first token, drawn when its prompt is read, reached
+		// the client with the third or fourth (in a burst of 20 on the 27B,
+		// after its group's first step, up to 1.9 s later; finding 149).
+		safe := len(text) - tagBegun(text[emitted:], openTag)
 		// The cut never splits a character: an em dash sent a byte at a time
-		// reaches the client as three U+FFFD.
-		for safe > emitted && !utf8.RuneStart(text[safe]) {
-			safe--
+		// reaches the client as three U+FFFD. A character whose bytes have
+		// not all come waits for them.
+		for n := 1; n <= utf8.UTFMax && n <= safe-emitted; n++ {
+			if utf8.RuneStart(text[safe-n]) {
+				if !utf8.FullRuneInString(text[safe-n : safe]) {
+					safe -= n
+				}
+				break
+			}
 		}
 		if safe > emitted {
 			send(chunk(map[string]any{"content": text[emitted:safe]}, nil))
