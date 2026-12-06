@@ -250,6 +250,48 @@ func TestAStreamNeverSplitsACharacter(t *testing.T) {
 	}
 }
 
+// A reply's text reaches the client as it comes: only an end that may be
+// the beginning of <tool_call> waits. The last 10 characters used to wait
+// whatever they were, so a first token came with the third or fourth.
+func TestAStreamSendsTextAsItComes(t *testing.T) {
+	installFake(t, "Qwen3-8B-4bit", 40960)
+	for _, reply := range []string{"The fox ran home.", "if a < b then <tool is no call, nor <tool_cal", "x <", "1 <t"} {
+		srv := newTestServer(t, &fakeEngine{reply: reply})
+		resp, _ := post(t, srv.URL+"/v1/chat/completions", `{"model":"Qwen3-8B-4bit","stream":true,"messages":[{"role":"user","content":"go"}]}`)
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		var chunks []string
+		for _, line := range strings.Split(string(raw), "\n") {
+			var c struct {
+				Choices []struct {
+					Delta struct {
+						Content string `json:"content"`
+					} `json:"delta"`
+				} `json:"choices"`
+			}
+			if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &c) == nil && len(c.Choices) > 0 && c.Choices[0].Delta.Content != "" {
+				chunks = append(chunks, c.Choices[0].Delta.Content)
+			}
+		}
+		if got := strings.Join(chunks, ""); got != reply {
+			t.Errorf("stream %q, want %q", got, reply)
+		}
+		// The engine's first three bytes at once, but a '<' at their end.
+		first := strings.TrimSuffix(reply[:3], "<")
+		if len(chunks) == 0 || chunks[0] != first {
+			t.Errorf("%q: the chunks are %q, want %q first", reply, chunks, first)
+		}
+	}
+}
+
+func TestTagBegun(t *testing.T) {
+	for text, want := range map[string]int{"": 0, "The": 0, "a <": 1, "a <tool": 5, "<tool_call": 10, "<tool_call>": 0, "a < b": 0, "<<t": 2, "tool_call": 0} {
+		if got := tagBegun(text, openTag); got != want {
+			t.Errorf("tagBegun(%q) = %d, want %d", text, got, want)
+		}
+	}
+}
+
 func TestAToolCallRoundTrip(t *testing.T) {
 	installFake(t, "Qwen3-8B-4bit", 40960)
 	eng := &fakeEngine{reply: "Let me look.\n<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"main.go\"}}\n</tool_call>"}
