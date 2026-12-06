@@ -800,7 +800,7 @@ func (c *LinearCache) lentStack(caches []*LinearCache) *lentRow {
 	if c == nil || c.lent == nil {
 		return nil
 	}
-	if rows := c.lent.conv.Shape()[0]; rows < len(caches) || (rows > len(caches) && engine.RowPrefix == 0) {
+	if rows := c.lent.conv.Shape()[0]; rows < len(caches) || (rows > len(caches) && engine.RowPrefix == 0 && !engine.RoomyRows) {
 		return nil
 	}
 	for j, o := range caches {

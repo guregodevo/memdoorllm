@@ -29,6 +29,10 @@ type BatchDecoder struct {
 	firstUsed []int
 	everyRows int // steps over every row since the last over fewer
 	noFirst   bool
+	// Rows is the most conversations a batch holds (the engine's slots),
+	// 0 when not known: a stack with rows to spare (engine.RoomyRows) is
+	// made of no more.
+	Rows int
 	// Last is how the last Step ran: "replay" (the recorded step run
 	// again), "record" (recorded, then run) or "plain" (computed as usual).
 	Last string
