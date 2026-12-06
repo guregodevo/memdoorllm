@@ -873,6 +873,7 @@ func (e *Engine) stepChats(rs []Reply) {
 		}
 	}
 	e.stepReplies = rs
+	e.allReleased = false
 	gens := make([]*qwen.Gen, 0, len(rs))
 	set := make([]int, 0, len(rs))
 	for _, r := range rs {
@@ -1034,6 +1035,20 @@ func (e *Engine) FinishChat(r Reply) string {
 	return text
 }
 
+// everyReplyDone reports whether the last step's replies, two at least,
+// have all ended.
+func (e *Engine) everyReplyDone() bool {
+	if len(e.stepReplies) < 2 {
+		return false
+	}
+	for _, r := range e.stepReplies {
+		if !r.Done() {
+			return false
+		}
+	}
+	return true
+}
+
 // finishSlot is FinishChat's part on the engine: the reply's tokens.
 func (e *Engine) finishSlot(c *chatGen) []int32 {
 	mlxComputeMu.Lock()
@@ -1042,7 +1057,21 @@ func (e *Engine) finishSlot(c *chatGen) []int32 {
 	if e.moveRowsOn() {
 		t := time.Now()
 		qwen.LogPipe(fmt.Sprintf("engine: finish slot %d", c.slot))
-		e.settleStep(c.slot) // the batch loses this row; the others stay stacked
+		switch {
+		case e.allReleased:
+			// Its row came back with the others'.
+		case e.everyReplyDone():
+			// Every reply of the batch ended on this step: the rows come
+			// back a few layers at a time, each layer's stack or pool
+			// freed before the next (settleSlots). One reply at a time,
+			// the 20th row was taken back beside the pools of all 20 and
+			// the 19 copies before it: 32.0 GB on a 32 GB card with the
+			// 27B, 28.2 this way (finding 147).
+			e.settleSlots()
+			e.allReleased = true
+		default:
+			e.settleStep(c.slot) // the batch loses this row; the others stay stacked
+		}
 		e.slotStats.add("settle", time.Since(t))
 	} else if !e.fixedRowsOn() {
 		t := time.Now()
@@ -1052,5 +1081,15 @@ func (e *Engine) finishSlot(c *chatGen) []int32 {
 	e.slotBusy[c.slot] = false
 	e.slotTokens[c.slot] = 0
 	e.slotPrompt[c.slot] = nil
-	return c.g.Finish()
+	toks := c.g.Finish()
+	if e.moveRowsOn() && !slices.Contains(e.slotBusy, true) {
+		// The last reply of the batch: its stacks and pools have no row
+		// left and went unfreed until the next request's first sweep. 20
+		// replies of the 27B that ended on one step left 29.3 GB held on a
+		// 32 GB card (finding 147).
+		if sw, ok := e.bk.(engine.Sweeper); ok {
+			sw.Sweep()
+		}
+	}
+	return toks
 }

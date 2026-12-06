@@ -178,7 +178,11 @@ type Engine struct {
 	slotStep       []int // the slots of the last StepChats, in its order
 	// stepReplies are the replies of the last StepChats; stepsBetween the
 	// time a prefill in slices gave to their steps (prefillSlice).
-	stepReplies  []Reply
+	stepReplies []Reply
+	// allReleased: every row of the last step's batch was taken back at
+	// once (finishSlot), so the replies finished after the first have no
+	// row to take back.
+	allReleased  bool
 	stepsBetween time.Duration
 	slotStats    *batchStats // MEMDOORLLM_BATCH_STATS=1, else nil
 	// ink2 is the loaded Inkling 2 text stack (nil for other families).
