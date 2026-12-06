@@ -421,7 +421,7 @@ func LoadGatedDeltaNet(b engine.Backend, st *safetensors.File, prefix string, cf
 	if d.NormW, err = qwen.LoadTensor(b, st, prefix+".norm.weight"); err != nil {
 		return nil, err
 	}
-	d.dtBias32, d.normW32 = b.Cast(d.DtBias, engine.F32), b.Cast(d.NormW, engine.F32)
+	d.refold(b)
 	ones := make([]float32, d.KDim)
 	for i := range ones {
 		ones[i] = 1
@@ -881,4 +881,15 @@ func (c *LinearCache) Join(b engine.Backend, sib qwen.LayerCache, j int) {
 	w.WriteRow(l.state, j, c.State)
 	c.Conv, c.State = nil, nil
 	c.lent = &lentRow{b: l.b, conv: l.conv, state: l.state, row: j}
+}
+
+// refold makes the f32 copies of DtBias and NormW (dtBias32, normW32), which
+// the decode and prompt kernels read, from the weights as they are now: at
+// load, and after an edit or a revert replaced either. The copies it
+// replaces stay pinned (a few hundred bytes a layer).
+func (d *GatedDeltaNet) refold(b engine.Backend) {
+	d.dtBias32, d.normW32 = b.Cast(d.DtBias, engine.F32), b.Cast(d.NormW, engine.F32)
+	if sw, ok := b.(engine.Sweeper); ok {
+		sw.Pin(d.dtBias32, d.normW32)
+	}
 }

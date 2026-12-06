@@ -9,6 +9,10 @@ type Param struct {
 	Name  string
 	Quant *QuantLinear
 	Plain *engine.Tensor
+	// Refold, when set, makes again what the model derived from the weight
+	// (a copy in another dtype): called once the weight is replaced, or put
+	// back by a revert.
+	Refold func(b engine.Backend)
 }
 
 // QuantParam is the Param of the quantized matrix l stored under prefix.
