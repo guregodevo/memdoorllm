@@ -24,6 +24,7 @@ type UsageReport struct {
 	Model            string  `json:"model"` // the grant's model
 	Host             string  `json:"host"`  // this host, as the grant named it
 	PromptTokens     int     `json:"prompt_tokens"`
+	CachedTokens     int     `json:"cached_tokens"` // of PromptTokens, those the caches held already
 	CompletionTokens int     `json:"completion_tokens"`
 	Finish           string  `json:"finish_reason"`
 	Started          int64   `json:"started"` // Unix seconds

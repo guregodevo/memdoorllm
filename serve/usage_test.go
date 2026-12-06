@@ -65,7 +65,9 @@ func TestAGrantedCallReportsTheUsageItsReplyCarried(t *testing.T) {
 	endpoint := httptest.NewServer(in)
 	defer endpoint.Close()
 
-	s := NewWithLoader(func(dir string) (Generator, error) { return &fakeEngine{reply: "one two three four five six"}, nil })
+	s := NewWithLoader(func(dir string) (Generator, error) {
+		return &fakeEngine{reply: "one two three four five six", reused: 1}, nil
+	})
 	s.logf = t.Logf
 	s.Grants = &Grants{Key: pub, Host: "63000001"}
 	rep, err := NewReporter(endpoint.URL, in.secret, filepath.Join(t.TempDir(), "spool.jsonl"), t.Logf)
@@ -85,6 +87,9 @@ func TestAGrantedCallReportsTheUsageItsReplyCarried(t *testing.T) {
 	r := in.reports()[0]
 	if float64(r.PromptTokens) != u["prompt_tokens"] || float64(r.CompletionTokens) != u["completion_tokens"] || r.CompletionTokens == 0 {
 		t.Fatalf("reported %d in, %d out; the reply said %v", r.PromptTokens, r.CompletionTokens, u)
+	}
+	if r.CachedTokens != 1 {
+		t.Fatalf("the report says %d cached, the prompt had 1 reused", r.CachedTokens)
 	}
 	if r.Key != "key_1" || r.Run != "r1" || r.Model != "Qwen3-8B-4bit" || r.Host != "63000001" || r.Finish != "stop" || r.ID != v["id"] {
 		t.Fatalf("the report: %+v (the reply's id %v)", r, v["id"])
