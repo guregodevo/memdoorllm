@@ -224,6 +224,11 @@ block, as the same template writes them: the turn's `reasoning_content` when
 the request sends it back, an empty block when it does not.
 `MEMDOORLLM_PAST_THINK=0` leaves the blocks out.
 
+`MEMDOORLLM_THINK_BUDGET=N` ends a reply's thinking after N tokens: the `<think>`
+block is closed and the model answers. Off by default, so a reply may spend
+all of `max_tokens` thinking and return no answer. It applies where the
+prompt opens the block (Qwen3.5).
+
 ### Many requests on one GPU
 
 memdoorllm decodes up to N requests together on a GPU, N worked out from the

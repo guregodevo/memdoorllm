@@ -534,6 +534,8 @@ func (e *Engine) sampleParams(opts Options, onDelta func(string)) (qwen.SamplePa
 		}
 	}
 
+	e.withThinkBudget(&p, opts)
+
 	if onDelta != nil || opts.OnReasoning != nil {
 		var gen []int32
 		var emitted, thought string
