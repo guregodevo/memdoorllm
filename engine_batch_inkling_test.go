@@ -184,6 +184,12 @@ func TestOnFixedRowsInklingRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.
 	if !m.PoolsRows() {
 		t.Skip("the backend does not pool rows: MEMDOORLLM_BACKEND=ggml with -tags ggml")
 	}
+	// ggml-cuda's ssm_conv asserts a channel count that is a multiple of 128
+	// (ssm-conv.cu: nr % threads == 0), and aborts the test binary; the tiny
+	// model's 32 is not (#148). Inkling 2 Mini's width is.
+	if c, ok := e.bk.(interface{ IsCUDA() bool }); ok && c.IsCUDA() {
+		t.Skip("ggml-cuda's ssm_conv wants a multiple of 128 channels; the tiny model has 32 (#148)")
+	}
 	withParallel(t, 3)
 	old := fixedRows
 	fixedRows = true
