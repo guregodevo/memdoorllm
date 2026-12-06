@@ -24,6 +24,7 @@ Every model family memdoorllm serves (`qwen`, `qwen35`, `gemma`, `inkling2`, and
 | 15 | "The same bits alone and in a batch" is claimed per backend. ggml-cuda picks kernels by batch size (below). On a GPU a test holds such paths to rounding, and says why. |
 | 16 | A greedy-token test can pass on a near tie. When a numeric change breaks one, force the new tokens with the change off before blaming the change: it may expose a bug that was there. |
 | 17 | `grep -rn MEMDOORLLM_` before naming a flag. `MEMDOORLLM_GGML_DENSE_EXPERTS` already exists (#65, undocumented: NVFP4 experts decoded to f16). |
+| 18 | Any improvement (speed, memory, quality) follows four steps, in order, and the PR shows each. **Measure** where the time or memory goes (rule 13) before changing anything: a prompt's 98 ms was the state copy, not the reading of tokens. **Test the explanation** before the fix: change the one thing it names and see the symptom go (a 16 GB pool made the slowness vanish). **Compare the old and new builds alternately** on one host, several rounds (rule 14): a shared rented host is noisy, and one run each proves nothing. **Check the cases you did not target** did not get worse: one prompt, staggered arrivals, a burst, peak memory (rule 9). A step that was not done is named in the PR. |
 
 ## ggml-cuda (b8640) facts that decide a change
 
