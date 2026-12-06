@@ -7,7 +7,7 @@ Prefill reads a prompt in a few large forwards. It sets the time to first token 
 | # | Principle | Evidence |
 |---|---|---|
 | 5.1 | Compare prefill kernels against the best server on the same card, by kernel name. On the 27B the 4-bit matmul was within 4% of vLLM's; the rest was 111 against 21 ms. Classify by name with care: vLLM's attention and delta net kernels contain `cutlass` and a matmul pattern took them. | finding 51 |
-| 5.2 | Start waiting requests before the next decode step, but bound how many a round: all at once runs out of memory beside the running replies. | finding 44 (`MEMDOORLLM_PREFILL_ALL=N`) |
+| 5.2 | Start waiting requests before the next decode step, as many as there are slots once that fits: each group that joins later is a join and a recorded step. The bound on a round was memory (finding 44) until the rows of replies that end together came back at once (finding 147). Send a reply's first token when its prompt is read, so a larger round delays no first token (finding 149). | findings 44, 147, 149, 150 (`MEMDOORLLM_PREFILL_ALL=N`) |
 | 5.3 | Order does not beat speed: the last of N first tokens is at least N prefills. | finding 45 |
 | 5.4 | A cut of a fused projection over many tokens is not contiguous: a slice copies it. Feed consumers views where the kernels take strides. | findings 52 (480 copies, 17.3 ms), `MEMDOORLLM_GGML_FEWER_COPIES=1` (49 → 21.8 ms) |
 | 5.5 | A recurrent layer's prompt scan is a sequence of dependent steps: its kernel must keep the per-token work small, or be chunked. ggml's token-serial delta net spends two 5-step shuffle reductions a column a token. | findings 53, 54 |

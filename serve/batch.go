@@ -117,8 +117,11 @@ func (s *Server) chatBatched(ctx context.Context, b Batcher, msgs []llm.Message,
 // and pools found no room for 4.2 GB on a 32 GB card; 12 at once fit.
 //
 // Unset, it is what memdoorllm resolved for the model it opened
-// (llm.DefaultPrefillAll: 6 for the Qwen3.5 family on CUDA at 6 streams and
-// more), else 1. prefillAll 0 means unset.
+// (llm.DefaultPrefillAll: 20 for the Qwen3.5 family on CUDA at 6 streams
+// and more), else 1. prefillAll 0 means unset. It was 6 while the 20th
+// prefill found no room and while a first token waited for its group's
+// first step: the rows of replies that end together now come back at once
+// and a stream sends a first token as it comes (findings 147, 149, 150).
 var prefillAll = func() int {
 	v, set := envvar.Lookup("MEMDOORLLM_PREFILL_ALL")
 	if !set {

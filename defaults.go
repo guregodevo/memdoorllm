@@ -81,7 +81,7 @@ var fastPaths = func() []fastPath {
 	out = append(out,
 		fastPath{"MEMDOORLLM_GGML_GDN_TILES", "6", deltaNet},
 		fastPath{"MEMDOORLLM_GGML_TOPK", "84", deltaNet},
-		fastPath{"MEMDOORLLM_PREFILL_ALL", "6", deltaNetFrom(6)},
+		fastPath{"MEMDOORLLM_PREFILL_ALL", "20", deltaNetFrom(6)},
 		fastPath{"MEMDOORLLM_MOVE_ROWS", "1", deltaNetFrom(2)},
 		fastPath{"MEMDOORLLM_HOST_MARKS", "1", deltaNetFrom(2)},
 		fastPath{"MEMDOORLLM_PARALLEL_SAMPLE", "1", func(a arch, cuda bool, parallel int) bool {
