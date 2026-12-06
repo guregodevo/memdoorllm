@@ -528,10 +528,10 @@ tokenizer also searches — the same place mlx-c comes from.
 
 ## Used by
 
-[Memdoor](https://memdoor.ai), the terminal coding agent, behind
-`MEMDOOR_SHOW=local`. Memdoor imports memdoorllm as a module (its `make memdoorllm`
-runs `install-lib`); to edit both at once, a `go.work` in the Memdoor
-checkout points at `../memdoorllm`.
+[Memdoor](https://memdoor.ai), the terminal coding agent, connects to a running
+`memdoorllm serve` with `memdoor connect local --base http://localhost:8090/v1`,
+as chat provider and as decision model. A Go program that imports memdoorllm as a
+library builds as described under Build above.
 
 ## License
 
