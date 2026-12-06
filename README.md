@@ -265,6 +265,40 @@ memdoorllm serve --model Inkling-2-Mini-4bit
 MEMDOORLLM_PARALLEL=12 memdoorllm serve --model Qwen3.8-27B-4bit
 ```
 
+### Metrics
+
+`GET /metrics` answers the server's counts since it started, in the
+Prometheus text format. It reads counters only, so it answers while a request
+holds the engine. Times are taken where the engine commits each token, the
+thinking included.
+
+```bash
+curl -s localhost:8090/metrics | grep -v _bucket
+```
+
+| Metric | Type | Is |
+|---|---|---|
+| `memdoorllm_info{version,model}` | gauge | 1, with the release and the loaded model |
+| `memdoorllm_start_time_seconds` | gauge | when the server started |
+| `memdoorllm_requests_waiting` | gauge | chat requests accepted whose prompt the engine has not begun |
+| `memdoorllm_requests_running` | gauge | chat requests whose prompt is being read or whose reply decodes |
+| `memdoorllm_replies_decoding` | gauge | replies in the latest batched decode step |
+| `memdoorllm_requests_total{finish_reason}` | counter | chat requests ended: `stop`, `length`, `tool_calls`, or `cancelled` and `error` for one with no reply |
+| `memdoorllm_prompt_tokens_total` | counter | prompt tokens of the requests answered |
+| `memdoorllm_generation_tokens_total` | counter | tokens generated, counted as each is committed |
+| `memdoorllm_time_to_first_token_seconds` | histogram | from a request's arrival to its first token |
+| `memdoorllm_longest_token_gap_seconds` | histogram | the longest wait between two tokens of one reply |
+| `memdoorllm_time_per_output_token_seconds` | histogram | a reply's mean time a token after its first |
+| `memdoorllm_request_seconds` | histogram | from a request's arrival to the end of its reply |
+| `memdoorllm_decode_steps_total`, `memdoorllm_decode_step_rows_total` | counter | batched decode steps and the replies they decoded; rows over steps is the mean batch |
+| `memdoorllm_decode_step_seconds` | histogram | one batched decode step |
+| `memdoorllm_decision_questions_total` | counter | questions answered by `/v1/systemone` |
+| `memdoorllm_decision_seconds` | histogram | one decision request on the engine |
+
+The box's tokens a second is `rate(memdoorllm_generation_tokens_total[1m])`. The
+last three histograms of a request hold answered requests only. GPU memory
+is not in it.
+
 ### Decisions (a local Jev)
 
 The same server answers typed questions the way a System One / Jev decision
@@ -328,7 +362,7 @@ An endpoint in front of memdoorllm (hyperscalr's `pool serve --redirect`) checks
 | The grant's `max_tokens` | caps the reply, over a request that asks for more or for none |
 | `POST /v1/systemone` | 401: it has no grant |
 | `--edit` | refused at start |
-| `GET /health`, `GET /v1/models` | open, as before |
+| `GET /health`, `GET /v1/models`, `GET /metrics` | open, as before |
 
 With these also set, memdoorllm tells the endpoint what each granted call cost:
 

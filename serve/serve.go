@@ -89,6 +89,9 @@ type Server struct {
 
 	// batch is the batch loop's queue (batch.go).
 	batch queue
+
+	// metrics is what GET /metrics answers (metrics.go).
+	metrics *metrics
 }
 
 // New makes a server with the default loader. Name preloads that installed
@@ -107,7 +110,7 @@ func New(preload string) (*Server, error) {
 
 // NewWithLoader is New with the loader injected.
 func NewWithLoader(load Loader) *Server {
-	s := &Server{load: load, logf: log.Printf, work: make(chan func())}
+	s := &Server{load: load, logf: log.Printf, work: make(chan func()), metrics: newMetrics()}
 	go s.engineThread()
 	return s
 }
@@ -189,6 +192,7 @@ func (s *Server) Handler() http.Handler {
 		}
 		writeJSON(w, http.StatusOK, health)
 	})
+	mux.HandleFunc("GET /metrics", s.handleMetrics)
 	mux.HandleFunc("POST /v1/chat/completions", s.handleChat)
 	mux.HandleFunc("POST /v1/systemone", s.needsGrant(s.handleDecide))
 	if s.Edit && s.Grants == nil { // the weight routes are for this machine's owner, never a granted client
@@ -419,6 +423,8 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "messages is empty")
 		return
 	}
+	meter := s.metrics.arrive()
+	defer func() { meter.end(r.Context().Err() != nil) }()
 	// A streamed answer opens its stream now, before the queue for the
 	// engine: the wait behind another request sends keep-alives too.
 	var st *sseStream
@@ -508,6 +514,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		// done is told the usage a finished reply was answered with: the
 		// figures posted to the endpoint are the ones the client read.
 		done := func(u usage, finish string) {
+			meter.answered(u.PromptTokens, finish)
 			if grant == nil || s.Usage == nil {
 				return
 			}
@@ -516,17 +523,23 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 				Started: started.Unix(), Seconds: time.Since(started).Seconds()})
 		}
 		budget := countTokens(&opts)
+		counted := opts.OnToken
+		opts.OnToken = func(id int32, text string) {
+			meter.token()
+			counted(id, text)
+		}
 		inTokens := 0
 		for _, m := range msgs {
 			inTokens += s.current.NumTokens(m.Content)
 		}
 		gen := s.current
 		chatFn := func(msgs []llm.Message, opts llm.Options, onDelta func(string)) (string, error) {
+			meter.begin()
 			return gen.ChatStream(msgs, opts, onDelta), nil
 		}
 		if b := s.batched(req, msgs); b != nil {
 			chatFn = func(msgs []llm.Message, opts llm.Options, onDelta func(string)) (string, error) {
-				reply, err := s.chatBatched(ctx, b, msgs, opts, onDelta)
+				reply, err := s.chatBatched(ctx, b, msgs, opts, onDelta, meter.begin)
 				if err != nil && ctx.Err() == nil {
 					s.logf("batched reply: %v", err)
 					return reply, err
@@ -1108,6 +1121,7 @@ func (s *Server) handleDecide(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, err.Error())
 			return
 		}
+		began := time.Now()
 		ds, err := s.current.DecideContext(ctx, req.State, qs)
 		if ctx.Err() != nil {
 			writeCancelled(w)
@@ -1117,6 +1131,7 @@ func (s *Server) handleDecide(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		s.metrics.decided(len(qs), time.Since(began))
 		answers := make(map[string]wireAnswer, len(ids))
 		for i, id := range ids {
 			answers[id] = toAnswer(req.Questions[id].Type, qs[i], ds[i])

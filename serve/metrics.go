@@ -1,0 +1,257 @@
+package serve
+
+import (
+	"fmt"
+	"math"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// metrics is what GET /metrics answers, in the Prometheus text format: the
+// server's counts since it started. A request's figures are the ones a
+// client measures from outside (the first token, a stream's longest gap),
+// taken where the engine commits each token. Nothing is sampled: a counter
+// is a count and a histogram holds every request.
+type metrics struct {
+	started time.Time
+
+	waiting  atomic.Int64 // requests accepted whose prompt the engine has not begun
+	running  atomic.Int64 // requests whose prompt is being read or whose reply decodes
+	decoding atomic.Int64 // replies in the batch loop's last step
+
+	promptTokens     atomic.Int64
+	generationTokens atomic.Int64
+	steps            atomic.Int64 // batched decode steps
+	stepRows         atomic.Int64 // rows of those steps: tokens they decoded
+	questions        atomic.Int64 // decision questions answered
+
+	mu       sync.Mutex
+	finished map[string]int64 // chat requests by how they ended
+
+	firstToken *histogram // from the request to its first token
+	longestGap *histogram // a reply's longest wait between two tokens
+	perToken   *histogram // a reply's mean time a token after the first
+	request    *histogram // from the request to the end of its reply
+	step       *histogram // one batched decode step
+	decision   *histogram // one decision request on the engine
+}
+
+func newMetrics() *metrics {
+	return &metrics{
+		started:    time.Now(),
+		finished:   map[string]int64{},
+		firstToken: newHistogram(0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1, 1.5, 2, 3, 5, 10, 20, 40, 80),
+		longestGap: newHistogram(0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 0.5, 0.75, 1, 2, 5, 10),
+		perToken:   newHistogram(0.005, 0.01, 0.015, 0.02, 0.03, 0.04, 0.05, 0.075, 0.1, 0.15, 0.25, 0.5, 1),
+		request:    newHistogram(0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600),
+		step:       newHistogram(0.005, 0.01, 0.015, 0.02, 0.025, 0.03, 0.04, 0.05, 0.075, 0.1, 0.25, 0.5, 1),
+		decision:   newHistogram(0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10),
+	}
+}
+
+// Finish labels of a chat request that got no finish_reason.
+const (
+	finishCancelled = "cancelled" // the client went, or the server stopped
+	finishError     = "error"
+)
+
+// histogram is a Prometheus histogram: how many observations fell at or
+// under each bound, their count and their sum.
+type histogram struct {
+	bounds []float64
+	mu     sync.Mutex
+	counts []int64 // counts[i]: observations in (bounds[i-1], bounds[i]]; the last is above every bound
+	sum    float64
+	n      int64
+}
+
+func newHistogram(bounds ...float64) *histogram {
+	return &histogram{bounds: bounds, counts: make([]int64, len(bounds)+1)}
+}
+
+func (h *histogram) observe(v float64) {
+	i := sort.SearchFloat64s(h.bounds, v)
+	h.mu.Lock()
+	h.counts[i]++
+	h.sum += v
+	h.n++
+	h.mu.Unlock()
+}
+
+// chatMeter measures one chat request. The handler makes it when the
+// request is accepted and ends it when the request is answered; the engine
+// thread tells it the prompt's start and each token.
+type chatMeter struct {
+	m       *metrics
+	arrived time.Time
+
+	mu     sync.Mutex
+	begun  bool
+	tokens int
+	first  time.Time // the first token
+	last   time.Time // the latest token
+	gap    time.Duration
+	prompt int
+	finish string
+}
+
+// arrive counts a chat request accepted.
+func (m *metrics) arrive() *chatMeter {
+	m.waiting.Add(1)
+	return &chatMeter{m: m, arrived: time.Now()}
+}
+
+// begin says the engine has started on the request's prompt. A prompt the
+// device had no room for begins again later: it is counted once.
+func (c *chatMeter) begin() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.begun {
+		return
+	}
+	c.begun = true
+	c.m.waiting.Add(-1)
+	c.m.running.Add(1)
+}
+
+// token is the engine committing one token of the reply, thinking included.
+func (c *chatMeter) token() {
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.tokens++
+	c.m.generationTokens.Add(1)
+	if c.first.IsZero() {
+		c.first = now
+		c.m.firstToken.observe(now.Sub(c.arrived).Seconds())
+	} else if d := now.Sub(c.last); d > c.gap {
+		c.gap = d
+	}
+	c.last = now
+}
+
+// answered keeps what the reply's usage said: the request ended with finish.
+func (c *chatMeter) answered(promptTokens int, finish string) {
+	c.mu.Lock()
+	c.prompt, c.finish = promptTokens, finish
+	c.mu.Unlock()
+}
+
+// end counts the request as over. cancelled is whether its context was
+// done: a request with no finish_reason ended cancelled, or in an error.
+func (c *chatMeter) end(cancelled bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.begun {
+		c.m.running.Add(-1)
+	} else {
+		c.m.waiting.Add(-1)
+	}
+	finish := c.finish
+	switch {
+	case finish != "":
+	case cancelled:
+		finish = finishCancelled
+	default:
+		finish = finishError
+	}
+	c.m.mu.Lock()
+	c.m.finished[finish]++
+	c.m.mu.Unlock()
+	if c.finish == "" {
+		return
+	}
+	c.m.promptTokens.Add(int64(c.prompt))
+	c.m.request.observe(time.Since(c.arrived).Seconds())
+	if c.tokens > 1 {
+		c.m.longestGap.observe(c.gap.Seconds())
+		c.m.perToken.observe(c.last.Sub(c.first).Seconds() / float64(c.tokens-1))
+	}
+}
+
+// stepped counts one batched decode step of rows replies.
+func (m *metrics) stepped(rows int, d time.Duration) {
+	m.steps.Add(1)
+	m.stepRows.Add(int64(rows))
+	m.step.observe(d.Seconds())
+}
+
+// decided counts one decision request of n questions answered.
+func (m *metrics) decided(n int, d time.Duration) {
+	m.questions.Add(int64(n))
+	m.decision.observe(d.Seconds())
+}
+
+// handleMetrics answers GET /metrics. It reads counters only: it answers
+// while a request holds the engine.
+func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
+	m := s.metrics
+	var b strings.Builder
+	sample := func(name, kind, help string, v float64) {
+		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s %s\n%s %s\n", name, help, name, kind, name, formatValue(v))
+	}
+	hist := func(name, help string, h *histogram) {
+		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s histogram\n", name, help, name)
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		var cum int64
+		for i, le := range h.bounds {
+			cum += h.counts[i]
+			fmt.Fprintf(&b, "%s_bucket{le=%q} %d\n", name, formatValue(le), cum)
+		}
+		fmt.Fprintf(&b, "%s_bucket{le=\"+Inf\"} %d\n%s_sum %s\n%s_count %d\n", name, h.n, name, formatValue(h.sum), name, h.n)
+	}
+
+	fmt.Fprintf(&b, "# HELP memdoorllm_info The server's release and the model it has loaded.\n# TYPE memdoorllm_info gauge\nmemdoorllm_info{version=\"%s\",model=\"%s\"} 1\n",
+		escapeLabel(s.Version), escapeLabel(s.loadedName()))
+	sample("memdoorllm_start_time_seconds", "gauge", "When the server started, in Unix seconds.", float64(m.started.Unix()))
+	sample("memdoorllm_requests_waiting", "gauge", "Chat requests accepted whose prompt the engine has not begun.", float64(m.waiting.Load()))
+	sample("memdoorllm_requests_running", "gauge", "Chat requests whose prompt is being read or whose reply decodes.", float64(m.running.Load()))
+	sample("memdoorllm_replies_decoding", "gauge", "Replies in the batch loop's latest decode step.", float64(m.decoding.Load()))
+
+	fmt.Fprintf(&b, "# HELP memdoorllm_requests_total Chat requests ended, by finish_reason; cancelled and error for one that got none.\n# TYPE memdoorllm_requests_total counter\n")
+	m.mu.Lock()
+	reasons := make([]string, 0, len(m.finished))
+	for r := range m.finished {
+		reasons = append(reasons, r)
+	}
+	sort.Strings(reasons)
+	for _, r := range reasons {
+		fmt.Fprintf(&b, "memdoorllm_requests_total{finish_reason=\"%s\"} %d\n", escapeLabel(r), m.finished[r])
+	}
+	m.mu.Unlock()
+
+	sample("memdoorllm_prompt_tokens_total", "counter", "Prompt tokens of the chat requests answered.", float64(m.promptTokens.Load()))
+	sample("memdoorllm_generation_tokens_total", "counter", "Tokens generated, thinking included, counted as each is committed.", float64(m.generationTokens.Load()))
+	hist("memdoorllm_time_to_first_token_seconds", "From a chat request's arrival to its first token.", m.firstToken)
+	hist("memdoorllm_longest_token_gap_seconds", "The longest wait between two tokens of one reply.", m.longestGap)
+	hist("memdoorllm_time_per_output_token_seconds", "A reply's mean time a token after its first.", m.perToken)
+	hist("memdoorllm_request_seconds", "From a chat request's arrival to the end of its reply.", m.request)
+	sample("memdoorllm_decode_steps_total", "counter", "Batched decode steps.", float64(m.steps.Load()))
+	sample("memdoorllm_decode_step_rows_total", "counter", "Replies decoded by those steps, one token each.", float64(m.stepRows.Load()))
+	hist("memdoorllm_decode_step_seconds", "One batched decode step, every reply's token.", m.step)
+	sample("memdoorllm_decision_questions_total", "counter", "Decision questions answered (POST /v1/systemone).", float64(m.questions.Load()))
+	hist("memdoorllm_decision_seconds", "One decision request on the engine, all its questions.", m.decision)
+
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	_, _ = w.Write([]byte(b.String()))
+}
+
+// formatValue writes a sample's value the shortest way that reads back the
+// same.
+func formatValue(v float64) string {
+	if math.IsInf(v, 1) {
+		return "+Inf"
+	}
+	return strconv.FormatFloat(v, 'f', -1, 64)
+}
+
+// escapeLabel escapes a label's value as the text format asks.
+func escapeLabel(v string) string {
+	return strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`).Replace(v)
+}

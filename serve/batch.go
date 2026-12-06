@@ -52,6 +52,8 @@ type pendingChat struct {
 	// for firstTokenLog.
 	arrived, started, begun, first time.Time
 	decodingAtStart                int
+	// began, if set, is told when the engine starts on the prompt (metrics.go).
+	began func()
 }
 
 // firstTokenLog (MEMDOORLLM_BATCH_STATS=1) prints, for each request, where the
@@ -73,8 +75,9 @@ type queue struct {
 // chatBatched is ChatStream on b: the request joins the batch loop's queue,
 // starting the loop if it is not running, and returns its reply once the
 // loop has decoded it. ctx done before the request got a slot is ctx.Err().
-func (s *Server) chatBatched(ctx context.Context, b Batcher, msgs []llm.Message, opts llm.Options, onDelta func(string)) (string, error) {
-	pc := &pendingChat{ctx: ctx, msgs: msgs, opts: opts, onDelta: onDelta, done: make(chan struct{}), arrived: time.Now()}
+// began is told when the engine starts on the prompt.
+func (s *Server) chatBatched(ctx context.Context, b Batcher, msgs []llm.Message, opts llm.Options, onDelta func(string), began func()) (string, error) {
+	pc := &pendingChat{ctx: ctx, msgs: msgs, opts: opts, onDelta: onDelta, done: make(chan struct{}), arrived: time.Now(), began: began}
 	if firstTokenLog && onDelta != nil {
 		pc.onDelta = func(d string) {
 			if pc.first.IsZero() {
@@ -146,7 +149,7 @@ func (s *Server) runBatch(b Batcher) {
 	// full is how many replies decoded when a prompt last found no room
 	// (0: none did): nothing begins until fewer than that decode.
 	full := 0
-	defer func() { s.batch.decoding = 0 }()
+	defer func() { s.batch.decoding = 0; s.metrics.decoding.Store(0) }()
 	defer func() {
 		if r := recover(); r != nil {
 			s.engineFailed(b, r, append(owners, starting))
@@ -194,7 +197,10 @@ func (s *Server) runBatch(b Batcher) {
 		if len(replies) == 0 {
 			continue
 		}
+		s.metrics.decoding.Store(int64(len(replies)))
+		stepped := time.Now()
 		b.StepChats(replies)
+		s.metrics.stepped(len(replies), time.Since(stepped))
 		for i := len(replies) - 1; i >= 0; i-- {
 			if replies[i].Done() {
 				finish(i)
@@ -283,6 +289,9 @@ func (s *Server) nextWaiting(last bool) *pendingChat {
 // one of them ends. Alone, it is answered with llm.ErrNoRoom.
 func (s *Server) start(b Batcher, pc *pendingChat, replies *[]llm.Reply, owners *[]*pendingChat) bool {
 	pc.started, pc.decodingAtStart = time.Now(), len(*replies)
+	if pc.began != nil {
+		pc.began()
+	}
 	if h, ok := b.(interface{ PromptsWaiting(int) }); ok {
 		s.batch.mu.Lock()
 		n := len(s.batch.waiting)
