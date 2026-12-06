@@ -364,7 +364,7 @@ func (e *Engine) newSlotSession() func() *qwen.Session {
 func (e *Engine) settleSlots() {
 	e.slotDecoder.Settle()
 	qwen.Release(e.bk, e.slots)
-	e.slotStep = nil
+	e.slotStep, e.rowOrder = nil, nil
 }
 
 // moveRowsOn: rows stay in the batch's stacks across a change of the batch
@@ -883,6 +883,25 @@ func (e *Engine) stepChats(rs []Reply) {
 		gens = append(gens, c.g)
 		set = append(set, c.slot)
 	}
+	if engine.RoomyRows && e.moveRowsOn() && !e.fixedRowsOn() {
+		// The rows that stay keep their place: the last ones move into the
+		// rows that left, and the new ones come after (a reply's tokens are
+		// its own, whatever its row).
+		order := rowsKept(e.rowOrder, set)
+		e.rowOrder = order
+		bySlot := make(map[int]int, len(set))
+		for i, slot := range set {
+			bySlot[slot] = i
+		}
+		// A step between two slices of a prompt decodes stepReplies in
+		// their order (repliesBetween): the rows' order, or it would not
+		// be this step replayed.
+		inRows, was := make([]Reply, len(rs)), slices.Clone(gens)
+		for i, slot := range order {
+			inRows[i], gens[i] = rs[bySlot[slot]], was[bySlot[slot]]
+		}
+		e.stepReplies, set = inRows, order
+	}
 	if !slices.Equal(set, e.slotStep) || e.fixedRowsOn() {
 		e.drainSteps() // another set of rows: the step in flight is taken in first
 	}
@@ -1024,7 +1043,7 @@ func (e *Engine) ResetSessions() {
 		e.slotFirst[i] = 0
 		e.slotPrompt[i] = nil
 	}
-	e.slotStep = nil
+	e.slotStep, e.rowOrder = nil, nil
 	if sw, ok := e.bk.(engine.Sweeper); ok {
 		sw.Sweep()
 	}
@@ -1094,4 +1113,29 @@ func (e *Engine) finishSlot(c *chatGen) []int32 {
 		}
 	}
 	return toks
+}
+
+// rowsKept is the rows' order for a step over now, after one over before
+// (slots, in their rows' order): a slot of both keeps its row, a row that
+// left is taken by the last row, and the new slots come after, so a
+// change moves as few rows as left (engine.RoomyRows).
+func rowsKept(before, now []int) []int {
+	rows := make([]int, 0, len(now))
+	for _, s := range before {
+		rows = append(rows, s)
+	}
+	for i := 0; i < len(rows); {
+		if slices.Contains(now, rows[i]) {
+			i++
+			continue
+		}
+		rows[i] = rows[len(rows)-1]
+		rows = rows[:len(rows)-1]
+	}
+	for _, s := range now {
+		if !slices.Contains(rows, s) {
+			rows = append(rows, s)
+		}
+	}
+	return rows
 }

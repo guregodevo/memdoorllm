@@ -176,6 +176,7 @@ type Engine struct {
 	poolGrows      int // times the pools were given more room (growPools)
 	slotDecoder    slotDecoder
 	slotStep       []int // the slots of the last StepChats, in its order
+	rowOrder       []int // the slots in the order of their rows in the batch's stacks (engine.RoomyRows); nil when no row is lent
 	// stepReplies are the replies of the last StepChats; stepsBetween the
 	// time a prefill in slices gave to their steps (prefillSlice).
 	stepReplies []Reply
