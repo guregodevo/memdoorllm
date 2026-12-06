@@ -559,6 +559,57 @@ func TestMovingRowsARowThatFillsItsPoolIsPooledAgain(t *testing.T) {
 	joinAndLeave(t, 600, false)
 }
 
+// MOVING ROWS, REPLIES THAT ALL END ON ONE STEP ARE THE REPLIES ALONE.
+//
+// Four replies reach their token limit on the same step: every row comes
+// back at once, layer by layer (finishSlot, everyReplyDone), not one reply
+// at a time beside the others' stacks. Each text equals the one Chat gives
+// alone, and so do the texts of a second batch on the same slots.
+func TestMovingRowsRepliesThatAllEndOnOneStepAreTheRepliesAlone(t *testing.T) {
+	moveRowsOn(t)
+	sameKernels(t)
+	e := batchEngine(t, 4)
+	batches := [][][]Message{{
+		userPrompt("Count from one to forty in words."),
+		userPrompt("List twenty animals, one a line."),
+		userPrompt("Write a long paragraph about the sea."),
+		userPrompt("Recite the alphabet twice, a letter a line."),
+	}, {
+		userPrompt("List twenty colours, one a line."),
+		userPrompt("Count from fifty down to ten in words."),
+		userPrompt("Write a long paragraph about a mountain."),
+		userPrompt("List twenty cities, one a line."),
+	}}
+	opts := Options{Temp: 0, MaxTokens: 12}
+	fresh := func() {
+		if e.slotDecoder != nil {
+			e.slotDecoder.Settle()
+		}
+		e.session, e.slots = e.q35.NewSession(), nil
+	}
+	var alone [][]string
+	for _, prompts := range batches {
+		var a []string
+		for _, p := range prompts {
+			fresh()
+			a = append(a, e.Chat(p, opts))
+		}
+		alone = append(alone, a)
+	}
+	fresh()
+	for b, prompts := range batches {
+		together := decodeTogether(t, e, prompts, opts)
+		if !e.allReleased {
+			t.Errorf("batch %d: the rows were not taken back at once", b)
+		}
+		for i := range prompts {
+			if together[i] != alone[b][i] {
+				t.Errorf("batch %d prompt %d:\n alone    %q\n together %q", b, i, alone[b][i], together[i])
+			}
+		}
+	}
+}
+
 func moveRowsOn(t *testing.T) {
 	was := engine.MoveRows
 	engine.MoveRows = true
