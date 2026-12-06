@@ -81,6 +81,7 @@ func (s *Session) Begin(b engine.Backend, newIDs []int32, nGen int, p SamplePara
 	if !ok {
 		return nil
 	}
+	s.told(p)
 	s.hintLength(len(newIDs) + nGen)
 	g := &Gen{S: s, p: p, rng: rand.New(rand.NewSource(int64(p.Seed))), newIDs: newIDs, nGen: nGen, valid: len(newIDs)}
 	g.first(floats)
@@ -105,6 +106,7 @@ func (s *Session) BeginLate(b engine.Backend, newIDs []int32, nGen int, p Sample
 	if _, ok := s.prefill(b, newIDs[:n-1], p.Cancel, false); !ok {
 		return nil
 	}
+	s.told(p)
 	s.hintLength(n + nGen)
 	if !canTruncate(s.Caches, 1) {
 		s.mark(b, n-1) // the end of the prompt but its last token, as Begin's prefill marks

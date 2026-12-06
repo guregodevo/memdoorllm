@@ -369,9 +369,31 @@ type toolCall struct {
 }
 
 type usage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
+	PromptTokens     int            `json:"prompt_tokens"`
+	CompletionTokens int            `json:"completion_tokens"`
+	TotalTokens      int            `json:"total_tokens"`
+	PromptDetails    *promptDetails `json:"prompt_tokens_details,omitempty"`
+}
+
+// promptDetails is OpenAI's prompt_tokens_details: cached_tokens is the part
+// of prompt_tokens the engine's caches held already, priced apart from new input.
+func (u usage) cached() int {
+	if u.PromptDetails == nil {
+		return 0
+	}
+	return u.PromptDetails.CachedTokens
+}
+
+type promptDetails struct {
+	CachedTokens int `json:"cached_tokens"`
+}
+
+// replyUsage is the usage of a reply: the prompt read, the reply written,
+// and how much of the prompt was cached (never more than the prompt).
+func replyUsage(prompt, completion int, b *tokenBudget) usage {
+	cached := min(int(b.reused.Load()), prompt)
+	return usage{PromptTokens: prompt, CompletionTokens: completion, TotalTokens: prompt + completion,
+		PromptDetails: &promptDetails{CachedTokens: cached}}
 }
 
 const (
@@ -490,7 +512,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			s.Usage.Report(UsageReport{ID: id, Key: grant.Key, Run: grant.Run, Model: modelName(grant.Model), Host: grant.Host,
-				PromptTokens: u.PromptTokens, CompletionTokens: u.CompletionTokens, Finish: finish,
+				PromptTokens: u.PromptTokens, CachedTokens: u.cached(), CompletionTokens: u.CompletionTokens, Finish: finish,
 				Started: started.Unix(), Seconds: time.Since(started).Seconds()})
 		}
 		budget := countTokens(&opts)
@@ -532,8 +554,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			}
 			text, calls := s.parseCalls(reply, req.Tools)
 			finish := finishReason(len(calls), budget.spent())
-			u := usage{PromptTokens: inTokens, CompletionTokens: s.current.NumTokens(reply) + s.current.NumTokens(reasoning.String())}
-			u.TotalTokens = u.PromptTokens + u.CompletionTokens
+			u := replyUsage(inTokens, s.current.NumTokens(reply)+s.current.NumTokens(reasoning.String()), budget)
 			done(u, finish)
 			msg := map[string]any{"role": "assistant", "content": text}
 			if reasoning.Len() > 0 {
@@ -703,8 +724,7 @@ func (s *Server) streamChat(st *sseStream, ctx context.Context, req chatRequest,
 		send(chunk(map[string]any{"content": full.String()[emitted:]}, nil))
 	}
 	send(chunk(map[string]any{}, finish))
-	u := usage{PromptTokens: inTokens, CompletionTokens: s.current.NumTokens(reply) + s.current.NumTokens(thought.String())}
-	u.TotalTokens = u.PromptTokens + u.CompletionTokens
+	u := replyUsage(inTokens, s.current.NumTokens(reply)+s.current.NumTokens(thought.String()), budget)
 	done(u, finish)
 	if req.StreamOptions != nil && req.StreamOptions.IncludeUsage {
 		send(map[string]any{"id": id, "object": "chat.completion.chunk", "created": created, "model": s.name, "choices": []any{}, "usage": u})
@@ -715,8 +735,9 @@ func (s *Server) streamChat(st *sseStream, ctx context.Context, req chatRequest,
 // tokenBudget counts the tokens a reply commits against its max_tokens. A
 // stop token is never committed, so a reply that reached the budget was cut.
 type tokenBudget struct {
-	max atomic.Int64
-	n   atomic.Int64
+	max    atomic.Int64
+	n      atomic.Int64
+	reused atomic.Int64 // prompt tokens the caches held already
 }
 
 // countTokens wraps opts.OnToken with the count, keeping what it did.
@@ -730,6 +751,13 @@ func countTokens(opts *llm.Options) *tokenBudget {
 		b.max.Store(int64(n))
 		if prevBudget != nil {
 			prevBudget(n)
+		}
+	}
+	prevReused := opts.OnReused
+	opts.OnReused = func(n int) {
+		b.reused.Store(int64(n))
+		if prevReused != nil {
+			prevReused(n)
 		}
 	}
 	prev := opts.OnToken

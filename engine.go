@@ -77,6 +77,10 @@ type Options struct {
 	// OnBudget, if set, is told the reply's token budget once the prompt is
 	// read: the client's max_tokens, or what ToWindow left.
 	OnBudget func(n int)
+	// OnReused, if set, is told how many of the prompt's tokens were
+	// already in the caches, once the prompt is read: the cached part of
+	// the input. A model family that keeps no such caches never calls it.
+	OnReused func(n int)
 	Seed     uint64
 	// Cancel, if set, is polled during generation; returning true stops early and
 	// returns the partial reply. Used to interrupt an in-flight chat.
@@ -498,7 +502,7 @@ func (e *Engine) sampleParams(opts Options, onDelta func(string)) (qwen.SamplePa
 		penalty = opts.RepeatPenalty
 	}
 	p := qwen.SampleParams{
-		Temp: opts.Temp, TopP: topP, TopK: opts.TopK, Seed: opts.Seed, Stop: e.stops, Cancel: opts.Cancel,
+		Temp: opts.Temp, TopP: topP, TopK: opts.TopK, Seed: opts.Seed, Stop: e.stops, Cancel: opts.Cancel, OnReused: opts.OnReused,
 		// Repetition penalty is on by default so a local model can't lock into a
 		// decode loop on free text (the classic "of of of" / echo-forever failure).
 		// Tunable via env; 1.0 disables. Skipped automatically during grammar-

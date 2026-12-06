@@ -26,6 +26,9 @@ type SampleParams struct {
 	// step; returning true stops generation early and returns the partial output.
 	// Lets a client interrupt a long prompt (prefill) or a runaway decode.
 	Cancel func() bool
+	// OnReused, if set, is told how many of the prompt's tokens the caches
+	// held already, once the prompt is read.
+	OnReused func(n int)
 	// Grammar, if set, constrains decoding: while it is Active the sampler only
 	// draws tokens it Allows, and every committed token is fed back via Advance so
 	// the grammar can track its state. nil (the default) leaves sampling untouched.

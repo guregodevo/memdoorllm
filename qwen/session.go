@@ -114,6 +114,9 @@ var prefillChunk, prefillChunkSet = func() (int, bool) {
 // only prefills the new suffix (longest-common-prefix reuse), instead of
 // re-prefilling the whole growing conversation each turn.
 type Session struct {
+	// Reused is how many tokens of the last prompt prefill took from the
+	// caches instead of reading them again.
+	Reused  int
 	NLayers int
 	Vocab   int
 	Forward ForwardFunc
@@ -409,6 +412,7 @@ func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, 
 	s.MarkAt = 0
 	suffix := newIDs[P:]
 	offset := P
+	s.Reused = P
 	clk.lap(fmt.Sprintf("setup (reuse %d of %d)", P, len(newIDs)))
 
 	// Chunked prefill. Forwarding a long prompt in one pass holds EVERY layer's
@@ -573,6 +577,7 @@ func (s *Session) Generate(b engine.Backend, newIDs []int32, nGen int, p SampleP
 	if !ok {
 		return nil
 	}
+	s.told(p)
 	offset := len(newIDs)
 	tok := sampleToken(floats, p, rng, nil)
 	if p.Stop[tok] && nGen > 0 {
@@ -692,4 +697,11 @@ func (s *Session) Generate(b engine.Backend, newIDs []int32, nGen int, p SampleP
 
 	s.IDs = append(append([]int32(nil), newIDs...), gen...)
 	return gen
+}
+
+// told reports what the last prefill reused to p.OnReused.
+func (s *Session) told(p SampleParams) {
+	if p.OnReused != nil {
+		p.OnReused(s.Reused)
+	}
 }

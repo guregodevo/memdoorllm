@@ -34,6 +34,9 @@ type fakeEngine struct {
 	// budget, when set, is the reply budget the fake engine settles on
 	// (opts.OnBudget), as a real one does once the prompt is read.
 	budget int
+	// reused, when set, is the prompt tokens the fake engine says its caches
+	// held (opts.OnReused), as a real one does once the prompt is read.
+	reused int
 }
 
 func (f *fakeEngine) ModelType() string { return "qwen3" }
@@ -48,6 +51,9 @@ func (f *fakeEngine) ChatStream(msgs []llm.Message, opts llm.Options, onDelta fu
 			time.Sleep(5 * time.Millisecond)
 		}
 		return "Half"
+	}
+	if f.reused > 0 && opts.OnReused != nil {
+		opts.OnReused(f.reused)
 	}
 	if f.budget > 0 && opts.OnBudget != nil {
 		opts.OnBudget(f.budget)
