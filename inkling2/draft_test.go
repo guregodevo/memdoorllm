@@ -10,8 +10,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // counting wraps the draft head to see what it proposed.

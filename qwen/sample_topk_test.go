@@ -16,6 +16,9 @@ func TestTopKKeepsTheKMostLikely(t *testing.T) {
 		rng := rand.New(rand.NewSource(1))
 		seen := map[int32]int{}
 		for i := 0; i < 4000; i++ {
+			// A top-k draw follows the request's seed and the position
+			// (drawUniform): 4,000 requests, one draw each.
+			p.Seed = uint64(i)
 			seen[sampleToken(logits(), p, rng, nil)]++
 		}
 		return seen

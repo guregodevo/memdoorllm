@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/guregodevo/janis/cpu"
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/cpu"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // The q_proj of Qwen3-0.6B: [2048, 1024] affine 4-bit against 13 tokens in
@@ -471,7 +471,7 @@ func TestAFlushThatFindsNoRoomOnceIsComputedAfterAReclaim(t *testing.T) {
 
 // An 8-bit weight stays 8 bits on the device: its codes as Q8_0 and one
 // offset a group, against the CPU backend's affine product. With
-// JANIS_GGML_AFFINE8=0 it is the f16 copy, as before.
+// MEMDOORLLM_GGML_AFFINE8=0 it is the f16 copy, as before.
 func TestAn8BitWeightStays8Bits(t *testing.T) {
 	const out, in, gs, bits = 2048, 1024, 64, 8
 	P, G := in*bits/32, in/gs
@@ -701,5 +701,82 @@ func TestZerosAreZerosMadeWhereTheyLive(t *testing.T) {
 				t.Fatalf("round %d: value %d is %v", i, j, v)
 			}
 		}
+	}
+}
+
+// A FLUSH THAT FINDS NO ROOM AFTER THE RECLAIM IS COMPUTED AFTER SOMETHING
+// IS GIVEN UP FOR IT.
+//
+// A layout that fails before and after the device is given back what
+// nothing holds asks OnNoRoom's function, frees the tensor it gives up, a
+// pinned one, and gives the values a flush with room gives. When the
+// function gives nothing the flush panics as it did.
+func TestAFlushWithNoRoomIsComputedAfterATensorIsGivenUp(t *testing.T) {
+	g := New()
+	defer g.Close()
+	defer func() { failAllocs = 0 }()
+	in := rnd(64, 5)
+	want := g.Floats(g.SiLU(g.FromFloats(in, 8, 8)))
+	held := g.FromFloats(rnd(4096, 6), 4096)
+	g.Pin(held)
+	asked := 0
+	g.OnNoRoom(func() []engine.Tensor {
+		asked++
+		if asked > 1 {
+			return nil
+		}
+		return []engine.Tensor{held}
+	})
+	failAllocs = 2
+	got := g.Floats(g.SiLU(g.FromFloats(in, 8, 8)))
+	if asked != 1 || !as(held).freed {
+		t.Fatalf("asked %d times, the tensor given up freed: %v; want once, freed", asked, as(held).freed)
+	}
+	diffOK(t, "SiLU after a tensor was given up", 0, got, want)
+
+	failAllocs = 2
+	func() {
+		defer func() {
+			if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "no room on the device") {
+				t.Errorf("with nothing to give up: %v, want the no-room panic", r)
+			}
+		}()
+		g.Floats(g.SiLU(g.FromFloats(in, 8, 8)))
+	}()
+	if asked != 2 {
+		t.Errorf("asked %d times in all, want 2", asked)
+	}
+	failAllocs = 0
+	if v := g.Floats(g.SiLU(g.FromFloats(in, 8, 8))); len(v) != 64 {
+		t.Errorf("after the panic the backend gives %d values", len(v))
+	}
+}
+
+// A TENSOR COPIED TO HOST MEMORY IN THE MIDDLE OF A CALL COMES BACK THE SAME.
+//
+// ToHostNow copies a computed result's bytes without a flush or a lock, for
+// the function a backend out of room asks (OnNoRoom); FromHost makes the
+// tensor again with the same values. A result not computed yet and a view
+// that is not contiguous are refused.
+func TestATensorCopiedToHostMemoryInTheMiddleOfACallComesBackTheSame(t *testing.T) {
+	g := New()
+	defer g.Close()
+	in := rnd(4096, 9)
+	x := g.SiLU(g.FromFloats(in, 64, 64))
+	want := g.Floats(x)
+	g.Pin(x)
+	h := g.ToHostNow(x)
+	if h == nil || h.Size() != 4096*4 {
+		t.Fatalf("a computed result: %v, want 16,384 bytes", h)
+	}
+	g.Free(x)
+	diffOK(t, "the result made again from host memory", 0, g.Floats(g.FromHost(h)), want)
+	if h := g.ToHostNow(g.SiLU(g.FromFloats(in, 64, 64))); h != nil {
+		t.Errorf("a result not computed yet was copied (%d bytes)", h.Size())
+	}
+	y := g.SiLU(g.FromFloats(in, 64, 64))
+	g.Floats(y)
+	if h := g.ToHostNow(g.Slice(y, 1, 0, 32)); h != nil {
+		t.Errorf("a view that is not contiguous was copied (%d bytes)", h.Size())
 	}
 }

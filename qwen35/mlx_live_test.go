@@ -3,22 +3,22 @@
 package qwen35
 
 import (
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
-	"os"
 	"path/filepath"
 	"testing"
 
-	"github.com/guregodevo/janis/hostfit"
-	"github.com/guregodevo/janis/mlxc"
-	"github.com/guregodevo/janis/qwen"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/hostfit"
+	"github.com/guregodevo/memdoorllm/mlxc"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // smallModel loads Qwen3.5-0.8B on MLX, weights pinned. Gated like the 9B
 // live test; skipped when the model is not in the cache.
 func smallModel(t *testing.T) (*mlxc.Backend, *Model) {
 	t.Helper()
-	if os.Getenv("MLX_QWEN35_E2E") != "1" {
+	if envvar.Getenv("MLX_QWEN35_E2E") != "1" {
 		t.Skip("set MLX_QWEN35_E2E=1 to run (loads Qwen3.5-0.8B-MLX-4bit)")
 	}
 	dirs, _ := filepath.Glob(filepath.Join(hostfit.CacheDir(), "models--mlx-community--Qwen3.5-0.8B-MLX-4bit/snapshots/*"))

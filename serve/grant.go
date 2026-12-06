@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// Grant is the permit an endpoint in front of janis (hyperscalr's pool,
+// Grant is the permit an endpoint in front of memdoorllm (hyperscalr's pool,
 // `pool serve --redirect`) gives a client for one call on this host: who
 // asks, for which model and run, until when, with what cap on output
 // tokens. The client carries it as `?grant=…`.
@@ -27,9 +27,9 @@ type Grant struct {
 	MaxTokens int    `json:"max_tokens,omitempty"` // cap on output tokens, 0 for none
 }
 
-// Grants makes a server answer model calls only to a valid grant: janis
+// Grants makes a server answer model calls only to a valid grant: memdoorllm
 // then faces the internet behind an endpoint that holds the keys and the
-// accounts. Each check is local; janis calls nobody.
+// accounts. Each check is local; memdoorllm calls nobody.
 type Grants struct {
 	Key  ed25519.PublicKey // the endpoint's public key
 	Host string            // this host's name at the endpoint; a grant for another is refused
@@ -93,7 +93,7 @@ func (g *Grants) verify(s string) (Grant, error) {
 }
 
 // modelName is a model as a grant and a request compare it: without the
-// mlx-community/ prefix janis also accepts.
+// mlx-community/ prefix memdoorllm also accepts.
 func modelName(s string) string { return strings.TrimPrefix(s, "mlx-community/") }
 
 // granted is the request's grant on a server that needs one, nil on a

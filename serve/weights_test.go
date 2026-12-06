@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	llm "github.com/guregodevo/janis"
+	llm "github.com/guregodevo/memdoorllm"
 )
 
 // fakeEditor is a model with one 2x2 matrix, edited in memory.

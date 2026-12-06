@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/guregodevo/janis/hostfit"
+	"github.com/guregodevo/memdoorllm/hostfit"
 )
 
 // detachServe is `serve --detach`, for a CI job or a script: the model named,
@@ -25,7 +25,7 @@ func detachServe(host string, port int, model, logPath string, edit bool) {
 	// Another server already on the port would answer for this one.
 	addr := net.JoinHostPort(host, fmt.Sprint(port))
 	if l, err := net.Listen("tcp", addr); err != nil {
-		fail(fmt.Errorf("janis serve: %s is taken: %w", addr, err))
+		fail(fmt.Errorf("memdoorllm serve: %s is taken: %w", addr, err))
 	} else {
 		l.Close()
 	}
@@ -43,7 +43,7 @@ func detachServe(host string, port int, model, logPath string, edit bool) {
 		}
 	}
 	if logPath == "" {
-		logPath = filepath.Join(os.TempDir(), fmt.Sprintf("janis-%d.log", port))
+		logPath = filepath.Join(os.TempDir(), fmt.Sprintf("memdoorllm-%d.log", port))
 	}
 	// Appended: a restart keeps the output of the server it replaced.
 	log, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
@@ -69,7 +69,7 @@ func detachServe(host string, port int, model, logPath string, edit bool) {
 	go func() { _ = cmd.Wait(); close(exited) }()
 	dead := func(what string) {
 		out, _ := os.ReadFile(logPath)
-		fmt.Fprintf(os.Stderr, "janis serve %s:\n%s", what, out)
+		fmt.Fprintf(os.Stderr, "memdoorllm serve %s:\n%s", what, out)
 		os.Exit(1)
 	}
 
@@ -111,7 +111,7 @@ func detachServe(host string, port int, model, logPath string, edit bool) {
 	if served == "" {
 		served = "the models a request names"
 	}
-	fmt.Printf("✓ janis serving %s on %s (pid %d, log %s)\n", served, base, pid, logPath)
+	fmt.Printf("✓ memdoorllm serving %s on %s (pid %d, log %s)\n", served, base, pid, logPath)
 }
 
 func fail(err error) {

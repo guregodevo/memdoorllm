@@ -2,31 +2,32 @@ package gguf
 
 import (
 	"encoding/binary"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
 	"os"
 	"path/filepath"
 	"testing"
 
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // The container tests run against a real model stored in TWO containers, so the
 // same weights can be compared across readers. That pairing is the point: a
 // reader tested only against files it wrote proves nothing.
 //
-// They skip unless JANIS_GGUF_DIR names a directory holding both files, and each
+// They skip unless MEMDOORLLM_GGUF_DIR names a directory holding both files, and each
 // is a 1.5 GB download, so they are not committed:
 //
 //	curl -L -o qwen3-0.6b-f16.gguf \
 //	  https://huggingface.co/ggml-org/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-f16.gguf
 //	curl -L -o qwen3-0.6b.safetensors \
 //	  https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/model.safetensors
-//	JANIS_GGUF_DIR=$PWD go test ./gguf/ -run Qwen3 -v
+//	MEMDOORLLM_GGUF_DIR=$PWD go test ./gguf/ -run Qwen3 -v
 func fixtures(t *testing.T) (ggufPath, sfPath string) {
 	t.Helper()
-	dir := os.Getenv("JANIS_GGUF_DIR")
+	dir := envvar.Getenv("MEMDOORLLM_GGUF_DIR")
 	if dir == "" {
-		t.Skip("set JANIS_GGUF_DIR to a directory holding qwen3-0.6b-f16.gguf " +
+		t.Skip("set MEMDOORLLM_GGUF_DIR to a directory holding qwen3-0.6b-f16.gguf " +
 			"and qwen3-0.6b.safetensors (see the comment on fixtures)")
 	}
 	ggufPath = filepath.Join(dir, "qwen3-0.6b-f16.gguf")

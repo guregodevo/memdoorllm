@@ -1,5 +1,5 @@
 name: release
-# janis as a user gets it, built by `make dist` on each runner: Linux as one
+# memdoorllm as a user gets it, built by `make dist` on each runner: Linux as one
 # file (ggml's CPU kernels and the tokenizer linked in), macOS as an archive
 # of the binary with the MLX libraries it loads. A tag v* publishes them as
 # release assets; a CI job downloads one and runs it, nothing to install
@@ -16,9 +16,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-22.04, asset: janis-linux-amd64 }
-          - { os: ubuntu-22.04-arm, asset: janis-linux-arm64 }
-          - { os: macos-15, asset: janis-darwin-arm64.tar.gz }
+          - { os: ubuntu-22.04, asset: memdoorllm-linux-amd64 }
+          - { os: ubuntu-22.04-arm, asset: memdoorllm-linux-arm64 }
+          - { os: macos-15, asset: memdoorllm-darwin-arm64.tar.gz }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -29,7 +29,7 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install mlx mlx-c
       - name: make dist
-        # A tag stamps itself as the version (janis version, GET /health).
+        # A tag stamps itself as the version (memdoorllm version, GET /health).
         run: make dist ${{ startsWith(github.ref, 'refs/tags/v') && format('VERSION={0}', github.ref_name) || '' }}
       - name: make dist-check (Qwen3-0.6B-4bit, one answer)
         run: make dist-check
@@ -42,13 +42,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "janis for Linux and macOS (Apple silicon): curl -fsSL https://github.com/guregodevo/janis/releases/latest/download/install.sh | sh" || true
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "memdoorllm for Linux and macOS (Apple silicon): curl -fsSL https://github.com/guregodevo/memdoorllm/releases/latest/download/install.sh | sh" || true
           files="dist/${{ matrix.asset }} dist/${{ matrix.asset }}.sha256"
+          # The old janis-* names, for one release: installs and scripts pinned to them keep working.
+          legacy=$(echo "${{ matrix.asset }}" | sed 's/^memdoorllm-/janis-/')
+          cp "dist/${{ matrix.asset }}" "dist/$legacy"
+          cp "dist/${{ matrix.asset }}.sha256" "dist/$legacy.sha256"
+          files="$files dist/$legacy dist/$legacy.sha256"
           # install.sh once: two jobs uploading it race (422, already exists).
-          [ "${{ matrix.asset }}" = janis-linux-amd64 ] && files="$files install.sh"
+          [ "${{ matrix.asset }}" = memdoorllm-linux-amd64 ] && files="$files install.sh"
           gh release upload "$GITHUB_REF_NAME" $files --clobber
 
-  # janis for an NVIDIA GPU: the binary with ggml's shared libraries, the
+  # memdoorllm for an NVIDIA GPU: the binary with ggml's shared libraries, the
   # CUDA kernels among them, built in the image hyperscalr rents boxes with.
   # The ggml build (every kernel once per GPU architecture) is cached on the
   # script that makes it and the architectures asked for.
@@ -59,7 +64,7 @@ jobs:
       GGML_CUDA_ARCH: "80;86;89;90;120"
     steps:
       - name: Build tools
-        run: apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq install -y git cmake build-essential curl ca-certificates patchelf
+        run: apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq install -y git cmake build-essential curl ca-certificates patchelf python3
       - uses: actions/checkout@v5
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: actions/setup-go@v5
@@ -89,10 +94,10 @@ jobs:
         run: LD_LIBRARY_PATH=/usr/local/cuda/compat make dist-check-cuda
       - uses: actions/upload-artifact@v4
         with:
-          name: janis-linux-amd64-cuda.tar.gz
+          name: memdoorllm-linux-amd64-cuda.tar.gz
           path: |
-            dist/janis-linux-amd64-cuda.tar.gz
-            dist/janis-linux-amd64-cuda.tar.gz.sha256
+            dist/memdoorllm-linux-amd64-cuda.tar.gz
+            dist/memdoorllm-linux-amd64-cuda.tar.gz.sha256
 
   # The image has no gh: the archive is attached from a plain runner.
   release-cuda:
@@ -102,12 +107,15 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: janis-linux-amd64-cuda.tar.gz
+          name: memdoorllm-linux-amd64-cuda.tar.gz
       - name: Release asset
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release upload "$GITHUB_REF_NAME" janis-linux-amd64-cuda.tar.gz janis-linux-amd64-cuda.tar.gz.sha256 --clobber
+        run: |
+          cp memdoorllm-linux-amd64-cuda.tar.gz janis-linux-amd64-cuda.tar.gz
+          cp memdoorllm-linux-amd64-cuda.tar.gz.sha256 janis-linux-amd64-cuda.tar.gz.sha256
+          gh release upload "$GITHUB_REF_NAME" memdoorllm-linux-amd64-cuda.tar.gz memdoorllm-linux-amd64-cuda.tar.gz.sha256 janis-linux-amd64-cuda.tar.gz janis-linux-amd64-cuda.tar.gz.sha256 --clobber
 
   # The CUDA build as install.sh places it, in the CUDA runtime image (no
   # toolkit) on a runner with no GPU: it starts, and answers from the CPU.
@@ -119,11 +127,11 @@ jobs:
       - name: What a rented box has
         run: apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq install -y curl ca-certificates libgomp1
       - uses: actions/checkout@v5
-      - name: JANIS_CUDA=1 install.sh, serve --detach, one answer
+      - name: MEMDOORLLM_CUDA=1 install.sh, serve --detach, one answer
         run: |
-          curl -fsSL "https://github.com/guregodevo/janis/releases/download/$GITHUB_REF_NAME/install.sh" | JANIS_CUDA=1 JANIS_VERSION="$GITHUB_REF_NAME" sh
-          ls "$HOME/.local/lib/janis"
-          LD_LIBRARY_PATH=/usr/local/cuda/compat JANIS_GGML_DEVICE=gpu bash scripts/smoke.sh "$HOME/.local/bin/janis"
+          curl -fsSL "https://github.com/guregodevo/memdoorllm/releases/download/$GITHUB_REF_NAME/install.sh" | MEMDOORLLM_CUDA=1 MEMDOORLLM_VERSION="$GITHUB_REF_NAME" sh
+          ls "$HOME/.local/lib/memdoorllm"
+          LD_LIBRARY_PATH=/usr/local/cuda/compat MEMDOORLLM_GGML_DEVICE=gpu bash scripts/smoke.sh "$HOME/.local/bin/memdoorllm"
 
   # The release as a user gets it, on each OS: install.sh from the release
   # just made, then one answer.
@@ -139,5 +147,5 @@ jobs:
       - uses: actions/checkout@v5
       - name: install.sh, serve --detach, one answer
         run: |
-          curl -fsSL "https://github.com/guregodevo/janis/releases/download/$GITHUB_REF_NAME/install.sh" | JANIS_VERSION="$GITHUB_REF_NAME" sh
-          bash scripts/smoke.sh "$HOME/.local/bin/janis"
+          curl -fsSL "https://github.com/guregodevo/memdoorllm/releases/download/$GITHUB_REF_NAME/install.sh" | MEMDOORLLM_VERSION="$GITHUB_REF_NAME" sh
+          bash scripts/smoke.sh "$HOME/.local/bin/memdoorllm"

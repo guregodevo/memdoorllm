@@ -7,21 +7,21 @@ stored tail and the prompt's inputs, read by their row stride in the fused proje
 otherwise joined the tail and the inputs (a concat), cut and cast them, and ran ~10 small ops a layer: 15.4 ms of
 copies and 14.6 of elementwise kernels a 1,113-token prompt on an RTX 5090, where vLLM ran none (r69).
 
-Changed from vLLM's: f32 in and out (janis's activations and conv tails are f32); the conv summed oldest first and
-SiLU exact, as ggml's ssm_conv does; q and k RMS-normalized and scaled by op_params[6] (janis's formula, the same as
+Changed from vLLM's: f32 in and out (memdoorllm's activations and conv tails are f32); the conv summed oldest first and
+SiLU exact, as ggml's ssm_conv does; q and k RMS-normalized and scaled by op_params[6] (memdoorllm's formula, the same as
 an L2 norm up to eps), then written once for each value head they serve (ggml's gated_delta_net maps a value head to
-a key head by modulo, janis's model by blocks); the new tail written into a buffer of its own, the stored one read.
+a key head by modulo, memdoorllm's model by blocks); the new tail written into a buffer of its own, the stored one read.
 
 src0 the stored tail [C, K-1] (K = 4), src1 the conv weight [K, C], src2 the prompt's rows of the fused projection
 [>= C, S] (the conv's input from element 0, the decay's input at op_params[2], the write's at op_params[3]), src3
 dt_bias [Hv], src4 -exp(A_log) [Hv], src5 a buffer of its own [3, C] the new tail is written into (the last 3
 inputs). op_params[4] Hk, [5] Hv, [6] the q and k scale, [7] eps; D = 128. dst, f32, S*(3*Hv*D + 2*Hv): q, k, v
-[S, Hv, D] each, then the log decay and the write [S, Hv] each. janis_gdn_prompt_v1, exported, tells janis the patch
+[S, Hv, D] each, then the log decay and the write [S, Hv] each. memdoorllm_gdn_prompt_v1, exported, tells memdoorllm the patch
 is in. Idempotent."""
 import pathlib, sys
 
 root = pathlib.Path(sys.argv[1]) / "ggml/src/ggml-cuda"
-MARK = "// janis: gdn-prompt"
+MARK = "// memdoorllm: gdn-prompt"
 
 
 def patch(name, edits):
@@ -49,7 +49,7 @@ KERNEL = MARK + r'''
 
 // From vLLM's gdn_prefill_conv (csrc/mamba/gdn_prefill_conv.cu, Apache-2.0, copyright contributors to the vLLM
 // project), in f32. One warp a (chunk of tokens, head), heads 0..2Hk-1 q then k, 2Hk..2Hk+Hv-1 v; 4 channels a lane.
-namespace janis_gdn_prompt {
+namespace memdoorllm_gdn_prompt {
 
 struct Ptrs {
     const float * x; long stride_x;          // the prompt's rows, the conv's input from element 0
@@ -156,16 +156,16 @@ static void launch(const Ptrs & p, cudaStream_t stream) {
     kernel<CHUNK><<<(2 * p.H + p.HV) * chunks, 32, 0, stream>>>(p);
 }
 
-} // namespace janis_gdn_prompt
+} // namespace memdoorllm_gdn_prompt
 
-static void janis_gdn_prompt_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+static void memdoorllm_gdn_prompt_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * tail = dst->src[0];
     const ggml_tensor * w    = dst->src[1];
     const ggml_tensor * x    = dst->src[2];
     const ggml_tensor * bias = dst->src[3];
     const ggml_tensor * nega = dst->src[4];
     const ggml_tensor * tout = dst->src[5];
-    janis_gdn_prompt::Ptrs p{};
+    memdoorllm_gdn_prompt::Ptrs p{};
     p.C  = (int) w->ne[1];
     p.S  = (int) x->ne[1];
     p.H  = ggml_get_op_params_i32(dst, 4);
@@ -197,15 +197,15 @@ static void janis_gdn_prompt_run(ggml_backend_cuda_context & ctx, ggml_tensor * 
     p.tail_out = (float *) tout->data;
     cudaStream_t stream = ctx.stream();
     if (p.S <= 512) {
-        janis_gdn_prompt::launch<16>(p, stream);
+        memdoorllm_gdn_prompt::launch<16>(p, stream);
     } else if (p.S <= 2048) {
-        janis_gdn_prompt::launch<32>(p, stream);
+        memdoorllm_gdn_prompt::launch<32>(p, stream);
     } else {
-        janis_gdn_prompt::launch<64>(p, stream);
+        memdoorllm_gdn_prompt::launch<64>(p, stream);
     }
 }
 
-extern "C" __attribute__((visibility("default"))) int janis_gdn_prompt_v1(void) {
+extern "C" __attribute__((visibility("default"))) int memdoorllm_gdn_prompt_v1(void) {
     return 1;
 }
 
@@ -215,7 +215,7 @@ patch("ssm-conv.cu", [
     ("void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * silu_dst) {\n",
      KERNEL + "void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * silu_dst) {\n"
      "    if (ggml_get_op_params_i32(dst, 0) == JANIS_GDN_PROMPT) {\n"
-     "        janis_gdn_prompt_run(ctx, dst);\n"
+     "        memdoorllm_gdn_prompt_run(ctx, dst);\n"
      "        return;\n"
      "    }\n"),
 ])

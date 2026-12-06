@@ -5,7 +5,7 @@ package ggml
 import (
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // takeRowsBack slices every row of a computed, pinned stack and pins each
@@ -31,10 +31,10 @@ func takeRowsBack(t *testing.T, direct bool, rows, cols int) (g *Backend, stack 
 	return g, stack, got, int(g.lastBatch.bytes), g.lastBatch.held
 }
 
-// Rows taken back with JANIS_MOVE_ROWS=1 are the stack's bits, and the
+// Rows taken back with MEMDOORLLM_MOVE_ROWS=1 are the stack's bits, and the
 // batch that copied them holds none: each row was written straight into its
 // own buffer. Without it the batch holds every row until the last one has
-// been copied out of it again (janis#95: the rows three times at once).
+// been copied out of it again (memdoorllm#95: the rows three times at once).
 func TestRowsTakenBackGoStraightToTheirOwnBuffers(t *testing.T) {
 	const rows, cols = 14, 4096
 	for _, direct := range []bool{false, true} {
@@ -119,7 +119,7 @@ func recordCarriedStack(t *testing.T, move bool) (same bool, after [][]float32) 
 	return moved[0] == stack, after
 }
 
-// With JANIS_MOVE_ROWS=1 a recorded batched step carries a stack that owns
+// With MEMDOORLLM_MOVE_ROWS=1 a recorded batched step carries a stack that owns
 // its buffer as it is, and replaces it in place run after run: the states
 // are the ones a copied carry gives.
 func TestARecordedBatchedStepCarriesAStackAsItIs(t *testing.T) {

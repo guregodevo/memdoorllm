@@ -5,7 +5,7 @@ package ggml
 /*
 #include "ggml.h"
 #include "ggml-backend.h"
-static struct ggml_tensor * janis_new4(struct ggml_context * c, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3) {
+static struct ggml_tensor * memdoorllm_new4(struct ggml_context * c, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3) {
 	return ggml_new_tensor_4d(c, GGML_TYPE_F32, ne0, ne1, ne2, ne3);
 }
 */
@@ -13,9 +13,9 @@ import "C"
 
 import (
 	"fmt"
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
-	"os"
 	"strconv"
 	"strings"
 )
@@ -311,7 +311,7 @@ func (b *Backend) RelAttend(q, k, v, rel, relProj, sinks engine.Tensor, pos, win
 		C.ggml_backend_view_init(kk)
 		vT := C.ggml_view_4d(ctx, vb, cn, cD, cG, 1, vb.nb[1], vb.nb[2], vb.nb[3], C.size_t(slot)*C.size_t(vb.nb[0]))
 		C.ggml_backend_view_init(vT)
-		if os.Getenv("JANIS_GGML_REL_F32") == "1" {
+		if envvar.Getenv("MEMDOORLLM_GGML_REL_F32") == "1" {
 			// For tests: the CPU's f16 matmul rounds the query to f16 too,
 			// which a tiny model of random weights turns into another reply.
 			kk = C.ggml_cast(ctx, C.ggml_cont(ctx, kk), C.GGML_TYPE_F32)
@@ -435,7 +435,7 @@ func (b *Backend) relAttendRows(tq, tk, tv, tr, tp, proj, tsk *tensor, pos, wind
 	if window > 0 {
 		piece = min(piece, relSlidingPiece)
 	}
-	if v, err := strconv.Atoi(os.Getenv("JANIS_GGML_REL_PIECE")); err == nil && v > 0 {
+	if v, err := strconv.Atoi(envvar.Getenv("MEMDOORLLM_GGML_REL_PIECE")); err == nil && v > 0 {
 		piece = v // for measuring, and for tests
 	}
 	type part struct {
@@ -456,7 +456,7 @@ func (b *Backend) relAttendRows(tq, tk, tv, tr, tp, proj, tsk *tensor, pos, wind
 		parts = append(parts, pt)
 		inputs = append(inputs, pt.idx, pt.hidden)
 	}
-	f32read := os.Getenv("JANIS_GGML_REL_F32") == "1"
+	f32read := envvar.Getenv("MEMDOORLLM_GGML_REL_F32") == "1"
 	zero := b.zeroSinks(H)
 	inputs = append(inputs, zero)
 	return b.op(engine.F32, []int{1, H, L, D}, inputs, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
@@ -634,7 +634,7 @@ func (b *Backend) ConvTaps(window, taps engine.Tensor) engine.Tensor {
 	})
 }
 
-// flatConv (JANIS_GGML_FLATCONV=1) shifts and sums the convolution
+// flatConv (MEMDOORLLM_GGML_FLATCONV=1) shifts and sums the convolution
 // windows of a batch's rows with element-wise operations. The windows keep
 // their K taps innermost, and ggml-cuda gives a concat or a sum over 4
 // elements a row a block of threads a row: at 32 rows of Inkling 2 Mini on
@@ -642,7 +642,7 @@ func (b *Backend) ConvTaps(window, taps engine.Tensor) engine.Tensor {
 // (2026-11-29, nsys), a fifth of the step's kernel time. The shift is the
 // concat with the channels innermost and a copy back; the sum adds the products in the order ggml-cuda's
 // row sum does, so a GPU gives the bits it gave. Opt-in until measured.
-func flatConv() bool { return os.Getenv("JANIS_GGML_FLATCONV") == "1" }
+func flatConv() bool { return envvar.Getenv("MEMDOORLLM_GGML_FLATCONV") == "1" }
 
 // warpSums is whether the rows' convolutions sum their taps by warpSum:
 // with flatConv, on a GPU. The CPU backend's row sum adds in double
@@ -687,7 +687,7 @@ func warpSum(ctx *C.struct_ggml_context, x *C.struct_ggml_tensor) *C.struct_ggml
 	return lanes[0]
 }
 
-// shortDots (JANIS_GGML_SHORTDOTS=1) makes the dots over a few states,
+// shortDots (MEMDOORLLM_GGML_SHORTDOTS=1) makes the dots over a few states,
 // DepthMix's product with the weights and WeightedSum's, element-wise
 // products and adds (laneDot) instead of a transposed copy and a batched
 // matmul. ggml-cuda gives each token and output element of that matmul a
@@ -696,7 +696,7 @@ func warpSum(ctx *C.struct_ggml_context, x *C.struct_ggml_tensor) *C.struct_ggml
 // for the 151 MB of a 2,048-token chunk (2026-11-29, nsys). Not the same
 // bits: the matmul fuses a lane's second product into its add. Opt-in until
 // measured.
-func shortDots() bool { return os.Getenv("JANIS_GGML_SHORTDOTS") == "1" }
+func shortDots() bool { return envvar.Getenv("MEMDOORLLM_GGML_SHORTDOTS") == "1" }
 
 // laneDot is x ne (D, S, L) times w ne (1, S, L) summed over S, ne (D, 1, L),
 // in the order of ggml-cuda's mul_mat_vec_f for f32: lane t adds the
@@ -984,7 +984,7 @@ func (b *Backend) GateMixRows(h, messages engine.Tensor, downT, forgetT, admitT 
 		}
 		var hh *C.struct_ggml_tensor
 		if shared {
-			hh = C.ggml_repeat(ctx, C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, th)), cD, 1, cL, 1), C.janis_new4(ctx, cD, 1, cL, cn))
+			hh = C.ggml_repeat(ctx, C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, th)), cD, 1, cL, 1), C.memdoorllm_new4(ctx, cD, 1, cL, cn))
 		} else {
 			hh = rows(contig(ctx, f32(ctx, th)))
 		}

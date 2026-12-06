@@ -3,8 +3,8 @@
 package qwen35
 
 import (
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -12,27 +12,27 @@ import (
 	"testing"
 	"time"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/ggml"
-	"github.com/guregodevo/janis/hostfit"
-	"github.com/guregodevo/janis/qwen"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/ggml"
+	"github.com/guregodevo/memdoorllm/hostfit"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
-// ggmlModel loads JANIS_BATCH_MODEL (default Qwen3.5-0.8B-MLX-4bit) on the
-// ggml backend: the GPU with JANIS_GGML_DEVICE=gpu.
+// ggmlModel loads MEMDOORLLM_BATCH_MODEL (default Qwen3.5-0.8B-MLX-4bit) on the
+// ggml backend: the GPU with MEMDOORLLM_GGML_DEVICE=gpu.
 //
-//	JANIS_GGML_DEVICE=gpu JANIS_BATCH_E2E=1 JANIS_BATCH_MODEL=Qwen3.8-27B-4bit go test -tags ggml ./qwen35 -run Batch -v
+//	MEMDOORLLM_GGML_DEVICE=gpu MEMDOORLLM_BATCH_E2E=1 MEMDOORLLM_BATCH_MODEL=Qwen3.8-27B-4bit go test -tags ggml ./qwen35 -run Batch -v
 func ggmlModel(t *testing.T) (*ggml.Backend, *Model) {
 	t.Helper()
-	if os.Getenv("JANIS_BATCH_E2E") != "1" {
-		t.Skip("set JANIS_BATCH_E2E=1 to run")
+	if envvar.Getenv("MEMDOORLLM_BATCH_E2E") != "1" {
+		t.Skip("set MEMDOORLLM_BATCH_E2E=1 to run")
 	}
 	// The device is set on the thread that opens it, as the server's engine
 	// thread does: a cgo call from another thread failed cudaSetDevice.
 	runtime.LockOSThread()
 	t.Cleanup(runtime.UnlockOSThread)
-	name := os.Getenv("JANIS_BATCH_MODEL")
+	name := envvar.Getenv("MEMDOORLLM_BATCH_MODEL")
 	if name == "" {
 		name = "Qwen3.5-0.8B-MLX-4bit"
 	}
@@ -120,11 +120,11 @@ func TestABatchedStepIsEachConversationsOwnStepOnGGML(t *testing.T) {
 }
 
 // Not a check: tokens per second of a batched decode step, B conversations
-// (JANIS_BATCH_SIZES, default 1,4,8,16,32) at a short prompt.
+// (MEMDOORLLM_BATCH_SIZES, default 1,4,8,16,32) at a short prompt.
 func TestBatchedDecodeSpeedOnGGML(t *testing.T) {
 	b, m := ggmlModel(t)
 	sizes := []int{1, 4, 8, 16, 32}
-	if v := os.Getenv("JANIS_BATCH_SIZES"); v != "" {
+	if v := envvar.Getenv("MEMDOORLLM_BATCH_SIZES"); v != "" {
 		sizes = nil
 		for _, f := range strings.Split(v, ",") {
 			if n, err := strconv.Atoi(f); err == nil {
@@ -165,24 +165,24 @@ func TestBatchedDecodeSpeedOnGGML(t *testing.T) {
 // replay on: the first step stacks the recurrent states, the second is
 // recorded, the rest replay it. Each step's logits are compared with each
 // conversation decoded on its own, reading the caches padded as a
-// recorded step does (JANIS_GGML_PADDECODE).
+// recorded step does (MEMDOORLLM_GGML_PADDECODE).
 func TestARecordedBatchedStepIsEachConversationsOwnStepOnGGML(t *testing.T) {
-	t.Setenv("JANIS_GGML_REPLAY", "1")
-	t.Setenv("JANIS_GGML_PADDECODE", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "1")
+	t.Setenv("MEMDOORLLM_GGML_PADDECODE", "1")
 	b, m := ggmlModel(t)
 	recordedBatchedSteps(t, b, m, nil)
 }
 
 // CONVERSATIONS JOINED AHEAD DECODE ON ONE STACK, on ggml.
 //
-// With JANIS_MOVE_ROWS=1 the conversations' states are stacked and their
+// With MEMDOORLLM_MOVE_ROWS=1 the conversations' states are stacked and their
 // keys and values pooled before the first batched step (joinAhead). The
 // first step runs plain and writes the new states over the stacks, the
 // second is recorded carrying them as they are: every step decodes on the
 // same stack, and each step is still each conversation's own.
 func TestConversationsJoinedAheadDecodeOnOneStackOnGGML(t *testing.T) {
-	t.Setenv("JANIS_GGML_REPLAY", "cpu")
-	t.Setenv("JANIS_GGML_PADDECODE", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
+	t.Setenv("MEMDOORLLM_GGML_PADDECODE", "1")
 	was := engine.MoveRows
 	engine.MoveRows = true
 	t.Cleanup(func() { engine.MoveRows = was })
@@ -279,10 +279,10 @@ func recordedBatchedSteps(t *testing.T, b *ggml.Backend, m *Model, after func([]
 
 // Not a check: tokens per second of BatchDecoder steps with replay on.
 func TestRecordedBatchedDecodeSpeedOnGGML(t *testing.T) {
-	t.Setenv("JANIS_GGML_REPLAY", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "1")
 	b, m := ggmlModel(t)
 	sizes := []int{1, 4, 8, 16, 32}
-	if v := os.Getenv("JANIS_BATCH_SIZES"); v != "" {
+	if v := envvar.Getenv("MEMDOORLLM_BATCH_SIZES"); v != "" {
 		sizes = nil
 		for _, f := range strings.Split(v, ",") {
 			if n, err := strconv.Atoi(f); err == nil {
@@ -327,10 +327,10 @@ func TestRecordedBatchedDecodeSpeedOnGGML(t *testing.T) {
 // token at a time, and together through a BatchDecoder; at step 12 the
 // second leaves the batch (its caches taken back, Settle first), and the
 // other two go on as a batch of two. Both read the caches padded and
-// masked the same way (JANIS_GGML_PADDECODE), so the tokens must agree.
-// JANIS_GGML_REPLAY is the caller's: run it with 0 and 1.
+// masked the same way (MEMDOORLLM_GGML_PADDECODE), so the tokens must agree.
+// MEMDOORLLM_GGML_REPLAY is the caller's: run it with 0 and 1.
 func TestGreedyRepliesDecodedTogetherAreTheRepliesAloneOnGGML(t *testing.T) {
-	t.Setenv("JANIS_GGML_PADDECODE", "1")
+	t.Setenv("MEMDOORLLM_GGML_PADDECODE", "1")
 	b, m := ggmlModel(t)
 	prompts := [][]int32{{785, 6722, 315, 9625, 374}, {9707, 11, 1879}, {40, 1079, 264, 2632, 315, 279, 1879, 13}}
 	const steps, leaveAt = 32, 12
@@ -419,7 +419,7 @@ func TestGreedyRepliesDecodedTogetherAreTheRepliesAloneOnGGML(t *testing.T) {
 
 // FUSED PROJECTIONS GIVE THE LOGITS OF THE PARTS, on ggml.
 //
-// With JANIS_FUSE_PROJ=1 a layer's projections of one input are loaded as one
+// With MEMDOORLLM_FUSE_PROJ=1 a layer's projections of one input are loaded as one
 // layer and read in one matmul; the logits of a prompt and of the next token
 // are the ones the separate projections give.
 func TestFusedProjectionsGiveTheLogitsOfTheParts(t *testing.T) {

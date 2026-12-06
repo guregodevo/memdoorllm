@@ -5,18 +5,18 @@ package llm
 import (
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/ggml"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/ggml"
 )
 
 // SAMPLED REPLIES ARE THE SAME FROM EACH ROW'S CANDIDATES.
 //
 // Three prompts sampled together (temperature 1, top-k 20, top-p 0.95, a
 // seed, the engine's repetition penalty), once reading every logit and once
-// each row's 128 most likely tokens (JANIS_GGML_TOPK=128) on the replayed
+// each row's 128 most likely tokens (MEMDOORLLM_GGML_TOPK=128) on the replayed
 // steps: the texts are the same.
 func TestSampledRepliesAreTheSameFromEachRowsCandidates(t *testing.T) {
-	t.Setenv("JANIS_GGML_REPLAY", "cpu")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
 	e := batchEngine(t, 3)
 	prompts := [][]Message{
 		userPrompt("Name three prime numbers."),
@@ -51,13 +51,14 @@ func TestSampledRepliesAreTheSameFromEachRowsCandidates(t *testing.T) {
 // gates, in four slots so that one is held throughout: once reading every
 // logit, once each row's 128 most likely tokens on the replayed steps
 // (qwen35.BatchDecoder.StepRowsCandidates), and that again over the slots
-// in use (JANIS_ROW_PREFIX=1). The texts are the same.
+// in use (MEMDOORLLM_ROW_PREFIX=1). The texts are the same.
 func TestOnFixedRowsSampledRepliesAreTheSameFromEachRowsCandidates(t *testing.T) {
-	t.Setenv("JANIS_GGML_REPLAY", "cpu")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
 	fixed, gate, first := fixedRows, engine.HoldByGate, engine.RowPrefix
 	fixedRows, engine.HoldByGate = true, true
 	t.Cleanup(func() { fixedRows, engine.HoldByGate, engine.RowPrefix = fixed, gate, first })
 	e := batchEngine(t, 4)
+	sameKernels(t)
 	prompts := [][]Message{
 		userPrompt("Name three prime numbers."),
 		userPrompt("Write one sentence about the sea, and nothing else."),

@@ -18,9 +18,9 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/qwen"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // Config holds the XLM-RoBERTa dimensions.

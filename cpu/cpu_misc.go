@@ -3,7 +3,7 @@ package cpu
 import (
 	"math"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // Floats forces evaluation (no-op here, already eager) and returns a copy.

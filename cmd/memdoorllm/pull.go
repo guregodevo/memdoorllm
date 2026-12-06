@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"io"
 	"net/http"
 	"os"
@@ -10,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/guregodevo/janis/hostfit"
+	"github.com/guregodevo/memdoorllm/hostfit"
 )
 
 // pull downloads an mlx-community model into the HuggingFace cache layout
@@ -43,7 +44,7 @@ func pull(args []string) error {
 	}
 	if !force {
 		if installed(name) {
-			fmt.Printf("✓ %s is installed · janis serve --model %s (pull --force fetches it again)\n", name, name)
+			fmt.Printf("✓ %s is installed · memdoorllm serve --model %s (pull --force fetches it again)\n", name, name)
 			return nil
 		}
 	}
@@ -74,7 +75,7 @@ func pull(args []string) error {
 			return fmt.Errorf("%s: %w", f.Name, err)
 		}
 	}
-	fmt.Printf("✓ %s installed · janis serve --model %s\n", name, name)
+	fmt.Printf("✓ %s installed · memdoorllm serve --model %s\n", name, name)
 	return nil
 }
 
@@ -204,10 +205,10 @@ func repoFiles(client *http.Client, repo string) (repoMeta, error) {
 }
 
 func hfAuth(req *http.Request) {
-	if tok := strings.TrimSpace(os.Getenv("HF_TOKEN")); tok != "" {
+	if tok := strings.TrimSpace(envvar.Getenv("HF_TOKEN")); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
-	req.Header.Set("User-Agent", "janis")
+	req.Header.Set("User-Agent", "memdoorllm")
 }
 
 // progressOut is where download draws its line; a test reads it.

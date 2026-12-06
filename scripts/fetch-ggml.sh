@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/fetch-ggml.sh — the ggml libraries janis's ggml backend links, at
+# scripts/fetch-ggml.sh — the ggml libraries memdoorllm's ggml backend links, at
 # llama.cpp's pinned tag: on a Mac the prebuilt ones from its release plus the
 # matching headers from the source tarball. Into ggml/third_party/<platform>/
 # (gitignored); idempotent.
@@ -12,9 +12,9 @@
 # included; not -march=native, so a cached build runs on the next machine).
 # --cuda (Linux with an NVIDIA GPU) adds the CUDA kernels with the toolkit on
 # the machine (a Deep Learning VM has both); the backend loads
-# libggml-cuda.so at run time (JANIS_GGML_DEVICE=gpu).
+# libggml-cuda.so at run time (MEMDOORLLM_GGML_DEVICE=gpu).
 # --static builds the CPU kernels as static archives, ggml's own thread pool
-# in place of OpenMP: janis links them in and ships as one file (the
+# in place of OpenMP: memdoorllm links them in and ships as one file (the
 # release; a CI job downloads it and runs it, nothing beside it).
 set -euo pipefail
 TAG=${GGML_TAG:-b8640}
@@ -25,11 +25,12 @@ if [ "$(uname -s)" = Linux ]; then
 	command -v cmake >/dev/null || { echo "cmake is needed to build ggml on Linux" >&2; exit 1; }
 	[ -z "$cuda" ] || command -v nvcc >/dev/null || { echo "nvcc (the CUDA toolkit) is needed" >&2; exit 1; }
 	DEST="$ROOT/ggml/third_party/ubuntu-$(uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/')"
-	# A CUDA build carries janis's patches to ggml-cuda (scripts/ggml-patches/,
+	# A CUDA build carries memdoorllm's patches to ggml-cuda (scripts/ggml-patches/,
 	# each a script editing the source; the tag names them, so a change
 	# rebuilds): gdn-inplace, the gated delta net's state written in place.
 	patches=(); [ -n "$cuda" ] && patches=("$ROOT"/scripts/ggml-patches/*.py)
-	flavor=cpu; [ -n "$cuda" ] && flavor=cuda-$(cat "${patches[@]}" | cksum | cut -d' ' -f1); [ -n "$static" ] && flavor=cpu-static
+	# The flavor hashes the scripts and the files they copy in (ggml-patches/<name>/), so a change to either rebuilds.
+	flavor=cpu; [ -n "$cuda" ] && flavor=cuda-$(cat "${patches[@]}" $(find "$ROOT"/scripts/ggml-patches -mindepth 2 -type f | sort) | cksum | cut -d' ' -f1); [ -n "$static" ] && flavor=cpu-static
 	if [ -f "$DEST/.tag" ] && [ "$(cat "$DEST/.tag")" = "$TAG-$flavor" ]; then
 		exit 0
 	fi
@@ -53,7 +54,7 @@ if [ "$(uname -s)" = Linux ]; then
 	# Not -march=native, so a build runs on the next machine: AVX2 on x86 (the
 	# default without it); on ARM the dot-product extension (Graviton2 and
 	# newer, a Raspberry Pi 5, GitHub's ARM runners), which the Q4_K kernels
-	# need: the baseline build has none and janis falls back to Q4_1.
+	# need: the baseline build has none and memdoorllm falls back to Q4_1.
 	arm=(); [ "$(uname -m)" = aarch64 ] && arm=(-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod)
 	if [ -n "$cuda" ]; then
 		gpu=(-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="${GGML_CUDA_ARCH:-$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1 | tr -d '.')}")

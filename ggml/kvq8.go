@@ -10,13 +10,13 @@ import "C"
 
 import (
 	"fmt"
-	"os"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"strings"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
-// JANIS_KV=q8_0 keeps the key and value caches in ggml's Q8_0: 32 values
+// MEMDOORLLM_KV=q8_0 keeps the key and value caches in ggml's Q8_0: 32 values
 // a block, one f16 scale and 32 int8, 34 bytes where f16 takes 64. A
 // decode step reads every cached token of every layer, so a cache of
 // about half the bytes is about half that read, and a device holds about
@@ -38,12 +38,12 @@ import (
 // (Bytes) gets f16; a copy of it goes through f32 (contQ8, writeQ8),
 // the one conversion of a quantized tensor every ggml device has.
 
-const kvEnv = "JANIS_KV"
+const kvEnv = "MEMDOORLLM_KV"
 
-// kvSetting is whether JANIS_KV asks for Q8_0 caches. Any value other
+// kvSetting is whether MEMDOORLLM_KV asks for Q8_0 caches. Any value other
 // than f16, q8_0 or none is a mistake the backend does not start with.
 func kvSetting() bool {
-	switch v := os.Getenv(kvEnv); strings.ToLower(v) {
+	switch v := envvar.Getenv(kvEnv); strings.ToLower(v) {
 	case "", "f16":
 		return false
 	case "q8_0":
@@ -54,7 +54,7 @@ func kvSetting() bool {
 }
 
 // cacheType is the ggml type of a cache buffer of shape [B, H, T, D]: Q8_0
-// under JANIS_KV=q8_0 for a cache kept tokens outermost whose D is whole
+// under MEMDOORLLM_KV=q8_0 for a cache kept tokens outermost whose D is whole
 // blocks, else f16.
 func (b *Backend) cacheType(shape []int, vt bool) C.enum_ggml_type {
 	if b.kvQ8 && !vt && shape[len(shape)-1]%int(C.ggml_blck_size(C.GGML_TYPE_Q8_0)) == 0 {

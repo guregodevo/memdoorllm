@@ -1,4 +1,4 @@
-"""Time one prefill on a janis server: an 8,404-token prompt, one token out.
+"""Time one prefill on a memdoorllm server: an 8,404-token prompt, one token out.
 
     python3 bench/prefill.py [port] [model]
 

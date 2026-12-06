@@ -4,18 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"log"
-	"os"
 	"runtime/debug"
 	"strconv"
 	"sync"
 	"time"
 
-	llm "github.com/guregodevo/janis"
+	llm "github.com/guregodevo/memdoorllm"
 )
 
 // Batcher is a Generator that decodes several replies together
-// (llm.Engine with JANIS_PARALLEL above 1 on a Qwen3.5 text model or on
+// (llm.Engine with MEMDOORLLM_PARALLEL above 1 on a Qwen3.5 text model or on
 // Inkling 2).
 type Batcher interface {
 	Slots() int
@@ -56,11 +56,11 @@ type pendingChat struct {
 	began func()
 }
 
-// firstTokenLog (JANIS_BATCH_STATS=1) prints, for each request, where the
+// firstTokenLog (MEMDOORLLM_BATCH_STATS=1) prints, for each request, where the
 // time to its first token went: waiting in the queue, BeginChat (the
 // prompt's encode and prefill), and from there to the first token streamed
 // (the steps it waited for).
-var firstTokenLog = os.Getenv("JANIS_BATCH_STATS") == "1"
+var firstTokenLog = envvar.Getenv("MEMDOORLLM_BATCH_STATS") == "1"
 
 // queue holds the requests the batch loop has not started, and whether the
 // loop runs. decoding is the number of replies the loop holds, read and
@@ -108,7 +108,7 @@ func (s *Server) chatBatched(ctx context.Context, b Batcher, msgs []llm.Message,
 	return pc.reply, pc.err
 }
 
-// prefillAll is JANIS_PREFILL_ALL=N (runBatch), how many waiting requests
+// prefillAll is MEMDOORLLM_PREFILL_ALL=N (runBatch), how many waiting requests
 // begin in one round of the loop (1 unset). 20 requests arriving together
 // were begun one a round, a decode step between each: the batch changed 20
 // times, each change a step not replayed (273 ms at 20 rows of the 27B on
@@ -116,11 +116,11 @@ func (s *Server) chatBatched(ctx context.Context, b Batcher, msgs []llm.Message,
 // the 27B's 20th prefill beside 19 replies not yet in the batch's stacks
 // and pools found no room for 4.2 GB on a 32 GB card; 12 at once fit.
 //
-// Unset, it is what janis resolved for the model it opened
+// Unset, it is what memdoorllm resolved for the model it opened
 // (llm.DefaultPrefillAll: 6 for the Qwen3.5 family on CUDA at 6 streams and
 // more), else 1. prefillAll 0 means unset.
 var prefillAll = func() int {
-	v, set := os.LookupEnv("JANIS_PREFILL_ALL")
+	v, set := envvar.Lookup("MEMDOORLLM_PREFILL_ALL")
 	if !set {
 		return 0
 	}
@@ -176,7 +176,7 @@ func (s *Server) runBatch(b Batcher) {
 					full = len(replies)
 				}
 				starting = nil
-				// JANIS_PREFILL_ALL=N: up to N requests waiting that a
+				// MEMDOORLLM_PREFILL_ALL=N: up to N requests waiting that a
 				// slot can take start before the next step, so the batch
 				// changes once for them, not once a request.
 				for n := 1; full == 0 && n < prefillAllNow() && len(replies) < b.Slots(); n++ {
@@ -291,6 +291,12 @@ func (s *Server) start(b Batcher, pc *pendingChat, replies *[]llm.Reply, owners 
 	pc.started, pc.decodingAtStart = time.Now(), len(*replies)
 	if pc.began != nil {
 		pc.began()
+	}
+	if h, ok := b.(interface{ PromptsWaiting(int) }); ok {
+		s.batch.mu.Lock()
+		n := len(s.batch.waiting)
+		s.batch.mu.Unlock()
+		h.PromptsWaiting(n)
 	}
 	r, err := b.BeginChat(pc.msgs, pc.opts, pc.onDelta)
 	pc.begun = time.Now()

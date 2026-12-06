@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	llm "github.com/guregodevo/janis"
+	llm "github.com/guregodevo/memdoorllm"
 )
 
 // failingBatcher is a fakeBatcher whose engine calls panic, as a ggml

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 func TestDTWDiagonal(t *testing.T) {

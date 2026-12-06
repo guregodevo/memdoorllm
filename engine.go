@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,31 +15,31 @@ import (
 	"sync"
 	"time"
 
-	"github.com/guregodevo/janis/chat"
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/gemma"
-	"github.com/guregodevo/janis/grammar"
-	"github.com/guregodevo/janis/hostfit"
-	"github.com/guregodevo/janis/inkling2"
-	"github.com/guregodevo/janis/qwen"
-	"github.com/guregodevo/janis/qwen35"
-	"github.com/guregodevo/janis/safetensors"
-	"github.com/guregodevo/janis/tokenizer"
+	"github.com/guregodevo/memdoorllm/chat"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/gemma"
+	"github.com/guregodevo/memdoorllm/grammar"
+	"github.com/guregodevo/memdoorllm/hostfit"
+	"github.com/guregodevo/memdoorllm/inkling2"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/qwen35"
+	"github.com/guregodevo/memdoorllm/safetensors"
+	"github.com/guregodevo/memdoorllm/tokenizer"
 )
 
 // Repetition-penalty defaults for local decoding, tunable via env. 1.1 over the
 // last 64 tokens is the llama.cpp default — mild enough not to distort code, strong
-// enough to break a runaway repeat loop. JANIS_REPEAT_PENALTY=1 disables it.
+// enough to break a runaway repeat loop. MEMDOORLLM_REPEAT_PENALTY=1 disables it.
 var (
-	repeatPenalty = envFloat32("JANIS_REPEAT_PENALTY", 1.1)
-	repeatLastN   = envInt("JANIS_REPEAT_LAST_N", 64)
-	// repeatPenaltySet is whether JANIS_REPEAT_PENALTY was given: it then
+	repeatPenalty = envFloat32("MEMDOORLLM_REPEAT_PENALTY", 1.1)
+	repeatLastN   = envInt("MEMDOORLLM_REPEAT_LAST_N", 64)
+	// repeatPenaltySet is whether MEMDOORLLM_REPEAT_PENALTY was given: it then
 	// holds for every reply, over a request's or a model's own value.
-	repeatPenaltySet = os.Getenv("JANIS_REPEAT_PENALTY") != ""
+	repeatPenaltySet = envvar.Getenv("MEMDOORLLM_REPEAT_PENALTY") != ""
 )
 
 func envFloat32(key string, def float32) float32 {
-	if v := os.Getenv(key); v != "" {
+	if v := envvar.Getenv(key); v != "" {
 		if f, err := strconv.ParseFloat(v, 32); err == nil {
 			return float32(f)
 		}
@@ -47,7 +48,7 @@ func envFloat32(key string, def float32) float32 {
 }
 
 func envInt(key string, def int) int {
-	if v := os.Getenv(key); v != "" {
+	if v := envvar.Getenv(key); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			return n
 		}
@@ -65,7 +66,7 @@ type Options struct {
 	// TopK (>0) keeps the K most likely tokens before the top-p cut.
 	TopK int
 	// RepeatPenalty (>0) is this reply's repetition penalty, 1 for none. 0
-	// leaves the engine's own (JANIS_REPEAT_PENALTY, 1.1 by default).
+	// leaves the engine's own (MEMDOORLLM_REPEAT_PENALTY, 1.1 by default).
 	RepeatPenalty float32
 	MaxTokens     int
 	// ToWindow, with no MaxTokens, lets the reply run until the model stops
@@ -76,6 +77,10 @@ type Options struct {
 	// OnBudget, if set, is told the reply's token budget once the prompt is
 	// read: the client's max_tokens, or what ToWindow left.
 	OnBudget func(n int)
+	// OnReused, if set, is told how many of the prompt's tokens were
+	// already in the caches, once the prompt is read: the cached part of
+	// the input. A model family that keeps no such caches never calls it.
+	OnReused func(n int)
 	Seed     uint64
 	// Cancel, if set, is polled during generation; returning true stops early and
 	// returns the partial reply. Used to interrupt an in-flight chat.
@@ -139,19 +144,47 @@ type Engine struct {
 	// slots are the sessions BeginChat decodes on together (engine_batch.go),
 	// made on the first BeginChat: slotBusy marks a slot holding a reply,
 	// slotUsed when its reply began (slotClock's count), for least recently used.
-	slots       []*qwen.Session
-	slotBusy    []bool
-	slotUsed    []int
-	slotClock   int
-	slotPacks   int // replies moved to a free slot before them (packSlots)
-	poolGrows   int // times the pools were given more room (growPools)
-	slotDecoder slotDecoder
-	slotStep    []int // the slots of the last StepChats, in its order
+	slots    []*qwen.Session
+	slotBusy []bool
+	slotUsed []int
+	// slotTokens is what each busy slot holds against tokenBudget: its
+	// prompt and the most its reply may add.
+	slotTokens []int
+	// slotFirst is the length of the prompt that began the conversation each
+	// slot holds, 0 for none: a prompt that shares less with the slot is
+	// another conversation (pickSlot).
+	slotFirst []int
+	slotClock int
+	// beginning is the slot BeginChat reads a prompt on, -1 for none: it is
+	// not busy yet, and not given up for room (giveUpWaiting).
+	beginning int
+	// startsFrom is the conversation the prompt being read started from
+	// (startFromShared), nil for none: what that prompt has recorded reads
+	// its keys and values until it is computed, so it is not given up for
+	// room meanwhile (giveUpWaiting).
+	startsFrom *qwen.Session
+	// forked counts the conversations started from another's shared prefix
+	// (startFromShared).
+	forked int
+	// slotPrompt is the prompt each busy slot's reply answers: until the
+	// reply ends its session's IDs are still the turn before.
+	slotPrompt [][]int32
+	// promptsWaiting is how many prompts wait behind the one being begun
+	// (PromptsWaiting): with any, a prompt is read in one piece.
+	promptsWaiting int
+	slotPacks      int // replies moved to a free slot before them (packSlots)
+	poolGrows      int // times the pools were given more room (growPools)
+	slotDecoder    slotDecoder
+	slotStep       []int // the slots of the last StepChats, in its order
 	// stepReplies are the replies of the last StepChats; stepsBetween the
 	// time a prefill in slices gave to their steps (prefillSlice).
-	stepReplies  []Reply
+	stepReplies []Reply
+	// allReleased: every row of the last step's batch was taken back at
+	// once (finishSlot), so the replies finished after the first have no
+	// row to take back.
+	allReleased  bool
 	stepsBetween time.Duration
-	slotStats    *batchStats // JANIS_BATCH_STATS=1, else nil
+	slotStats    *batchStats // MEMDOORLLM_BATCH_STATS=1, else nil
 	// ink2 is the loaded Inkling 2 text stack (nil for other families).
 	ink2 *inkling2.Model
 	// vision is set for a model with a vision tower (nil otherwise).
@@ -182,7 +215,15 @@ func Open(modelDir string) (*Engine, error) {
 	}
 	e := &Engine{bk: newBackend(), mtype: cfg.ModelType, stops: map[int32]bool{}, vocab: cfg.Vocab, modelDir: modelDir, window: ContextLength(modelDir)}
 	b := e.bk
-	resolveFastPaths(b, cfg.ModelType)
+	a := archOf(cfg, inkling2.Handles(cfg.ModelType))
+	resolveStreams(b, a, modelDir)
+	resolveTokenBudget(b, a, cfg, modelDir)
+	resolveFastPaths(b, a, cfg.ModelType)
+	if qwen35.HostMarks() {
+		if p, ok := b.(interface{ PrepareHostCopies() }); ok {
+			p.PrepareHostCopies() // pinned memory for the marks' copies, before any request (finding 117)
+		}
+	}
 
 	st, err := safetensors.OpenModel(modelDir)
 	if err != nil {
@@ -219,18 +260,18 @@ func Open(modelDir string) (*Engine, error) {
 		}
 		// The draft head is used when asked for: its checkpoint is 0.64 GB
 		// more in memory.
-		if os.Getenv("JANIS_DRAFT") == "1" {
+		if envvar.Getenv("MEMDOORLLM_DRAFT") == "1" {
 			dcfg, ok, err := inkling2.LoadDraftConfig(modelDir, ink)
 			if err != nil {
 				return nil, err
 			}
 			if !ok {
-				return nil, fmt.Errorf("JANIS_DRAFT=1: %s has no %s or no mtp_config", modelDir, inkling2.DraftFile)
+				return nil, fmt.Errorf("MEMDOORLLM_DRAFT=1: %s has no %s or no mtp_config", modelDir, inkling2.DraftFile)
 			}
 			if err := m.LoadDraft(modelDir, dcfg); err != nil {
 				return nil, fmt.Errorf("the draft head: %w", err)
 			}
-			m.SetDraftCount(envInt("JANIS_DRAFT_TOKENS", 3))
+			m.SetDraftCount(envInt("MEMDOORLLM_DRAFT_TOKENS", 3))
 		}
 		sm = m
 		e.ink2 = m
@@ -344,9 +385,9 @@ func (d *tailDecoder) add(tok int32) string {
 	return d.text
 }
 
-// inkTail streams Inkling 2's replies by inklingTail. JANIS_INKLING_TAIL=0
+// inkTail streams Inkling 2's replies by inklingTail. MEMDOORLLM_INKLING_TAIL=0
 // reads the whole reply at every token, as before.
-var inkTail = os.Getenv("JANIS_INKLING_TAIL") != "0"
+var inkTail = envvar.Getenv("MEMDOORLLM_INKLING_TAIL") != "0"
 
 // inklingTail is chat.InklingReply of a reply's tokens as they come. The
 // messages up to the last token that opens or ends one are read when it
@@ -465,7 +506,7 @@ func (e *Engine) sampleParams(opts Options, onDelta func(string)) (qwen.SamplePa
 		penalty = opts.RepeatPenalty
 	}
 	p := qwen.SampleParams{
-		Temp: opts.Temp, TopP: topP, TopK: opts.TopK, Seed: opts.Seed, Stop: e.stops, Cancel: opts.Cancel,
+		Temp: opts.Temp, TopP: topP, TopK: opts.TopK, Seed: opts.Seed, Stop: e.stops, Cancel: opts.Cancel, OnReused: opts.OnReused,
 		// Repetition penalty is on by default so a local model can't lock into a
 		// decode loop on free text (the classic "of of of" / echo-forever failure).
 		// Tunable via env; 1.0 disables. Skipped automatically during grammar-
@@ -622,6 +663,7 @@ func (e *Engine) chat(msgs []Message, opts Options, onDelta func(string), sess *
 func (e *Engine) generate(sess *qwen.Session, ids []int32, images [][]byte, maxTok int, p qwen.SampleParams) []int32 {
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
+	e.drainSteps()
 	if e.fixedRowsOn() && e.slots != nil && sess == e.session {
 		e.settleSlots() // slot 0 decodes alone: every row back from the batch
 	}
@@ -660,6 +702,7 @@ func (e *Engine) NumTokens(text string) int { return len(e.tok.Encode(text)) }
 func (e *Engine) SaveMainSession(path string) (int, error) {
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
+	e.drainSteps()
 	n := len(e.session.IDs)
 	if err := e.session.Save(e.bk, path, e.modelID()); err != nil {
 		return 0, err
@@ -677,6 +720,7 @@ func (e *Engine) SaveMainSession(path string) (int, error) {
 func (e *Engine) LoadMainSession(path string) (int, error) {
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
+	e.drainSteps()
 	return e.session.Restore(e.bk, path, e.modelID())
 }
 
@@ -704,13 +748,13 @@ func (e *Engine) Close() {
 // would take more than 60% of the host's memory, which leaves too little
 // for the rest of the model, its caches and the system (the 15.8 GB of
 // Inkling 2 Mini on a 16 GB Mac swapped 10 GB and answered nothing in nine
-// minutes). JANIS_MOE_RESIDENT=1 keeps them on the device, JANIS_MOE_STREAM=1
+// minutes). MEMDOORLLM_MOE_RESIDENT=1 keeps them on the device, MEMDOORLLM_MOE_STREAM=1
 // on disk, whatever the host.
 func streamExperts(expertBytes int64) bool {
 	switch {
-	case os.Getenv("JANIS_MOE_RESIDENT") == "1":
+	case envvar.Getenv("MEMDOORLLM_MOE_RESIDENT") == "1":
 		return false
-	case os.Getenv("JANIS_MOE_STREAM") == "1":
+	case envvar.Getenv("MEMDOORLLM_MOE_STREAM") == "1":
 		return true
 	}
 	host, err := hostfit.Detect()
@@ -721,14 +765,14 @@ func streamExperts(expertBytes int64) bool {
 }
 
 // expertCacheBytes bounds the streamed experts kept on the device
-// (JANIS_MOE_CACHE_MB, as for the Qwen3 MoE store): three eighths of the
+// (MEMDOORLLM_MOE_CACHE_MB, as for the Qwen3 MoE store): three eighths of the
 // host's memory by default. The cache and the file cache share that
 // memory, and a miss is cheap only from the file cache. Measured on
 // Inkling-2-Mini-4bit, a 16 GB Mac, one 71-step request: 30 s with no
 // cache, 20 s at 1.5 GB, 26 s at 4 GB, 19 s at 6 GB, 17 s at 8 GB with
 // 1 GB more swap.
 func expertCacheBytes() int64 {
-	if mb, _ := strconv.Atoi(os.Getenv("JANIS_MOE_CACHE_MB")); mb > 0 {
+	if mb, _ := strconv.Atoi(envvar.Getenv("MEMDOORLLM_MOE_CACHE_MB")); mb > 0 {
 		return int64(mb) << 20
 	}
 	host, err := hostfit.Detect()
@@ -760,6 +804,7 @@ func (e *Engine) CheckImages(msgs []Message) error {
 			// A tower that does not load is said here, not found out as a
 			// reply that has seen no picture.
 			mlxComputeMu.Lock()
+			e.drainSteps()
 			err := e.loadTower()
 			mlxComputeMu.Unlock()
 			if err != nil {

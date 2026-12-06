@@ -3,7 +3,7 @@ package cpu
 import (
 	"math"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // RoPE applies rotary position embedding to the last `dims` features of x,

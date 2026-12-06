@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/qwen"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // The audio encoder of whisper-large-v3-turbo on engine.Backend: two

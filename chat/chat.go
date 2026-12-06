@@ -3,7 +3,7 @@
 package chat
 
 import (
-	"os"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"strings"
 )
 
@@ -12,7 +12,7 @@ import (
 // ~370-token <think> block at long-context decode rates costs ~30s and doesn't
 // improve answers already present in the retrieved context). Re-enable with
 // MLX_ENABLE_THINKING=1.
-func thinkingEnabled() bool { return os.Getenv("MLX_ENABLE_THINKING") == "1" }
+func thinkingEnabled() bool { return envvar.Getenv("MLX_ENABLE_THINKING") == "1" }
 
 // qwenThinks reports whether a Qwen3 turn thinks: as the request's
 // reasoning_effort says ("none" off, any level on), else as
@@ -34,9 +34,9 @@ const ThinkOpen = "<think>\n"
 // OpensThinking reports whether a turn's prompt ends with ThinkOpen, as the
 // family's chat_template.jinja writes it (Qwen3.5, a turn that thinks).
 // Left to the model, the 4B skipped the block in about half its replies.
-// JANIS_OPEN_THINK=0 leaves it to the model.
+// MEMDOORLLM_OPEN_THINK=0 leaves it to the model.
 func OpensThinking(modelType, effort string) bool {
-	return modelType == "qwen3_5" && qwenThinks(effort) && os.Getenv("JANIS_OPEN_THINK") != "0"
+	return modelType == "qwen3_5" && qwenThinks(effort) && envvar.Getenv("MEMDOORLLM_OPEN_THINK") != "0"
 }
 
 // PastTurnsThink reports whether the assistant turns after the last user
@@ -47,9 +47,9 @@ func OpensThinking(modelType, effort string) bool {
 // opens a think block. Qwen3.8-27B-4bit on an RTX 5090, one agent request of
 // 16 messages sent with 6 seeds, max_tokens 5000 (2026-12-01): 1 of 6
 // replies ended in a tool call without the blocks and 3 of 6 with them; the
-// other replies were all thinking. JANIS_PAST_THINK=0 leaves them out.
+// other replies were all thinking. MEMDOORLLM_PAST_THINK=0 leaves them out.
 func PastTurnsThink(modelType, effort string) bool {
-	return modelType == "qwen3_5" && qwenThinks(effort) && os.Getenv("JANIS_PAST_THINK") != "0"
+	return modelType == "qwen3_5" && qwenThinks(effort) && envvar.Getenv("MEMDOORLLM_PAST_THINK") != "0"
 }
 
 // SplitOpenedThinking is SplitThinking for a reply to a prompt that ended

@@ -6,10 +6,10 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/guregodevo/janis/chat"
+	"github.com/guregodevo/memdoorllm/chat"
 )
 
-// The prompt janis writes for a Qwen3.5-family model is the one the model's
+// The prompt memdoorllm writes for a Qwen3.5-family model is the one the model's
 // own chat template writes, byte for byte: a conversation with tools, calls
 // and results; a plain request; a system prompt with no tools. The .txt
 // files are the template's output (testdata/qwen3_5/render.py).
@@ -35,7 +35,7 @@ func TestTheQwen35PromptIsItsTemplates(t *testing.T) {
 					i++
 				}
 				lo := max(i-80, 0)
-				t.Fatalf("differs from the template at byte %d\njanis:    %q\ntemplate: %q", i, got[lo:min(i+80, len(got))], string(want)[lo:min(i+80, len(want))])
+				t.Fatalf("differs from the template at byte %d\nmemdoorllm:    %q\ntemplate: %q", i, got[lo:min(i+80, len(got))], string(want)[lo:min(i+80, len(want))])
 			}
 		})
 	}

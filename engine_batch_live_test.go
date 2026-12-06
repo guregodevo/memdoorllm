@@ -1,7 +1,7 @@
 package llm
 
 import (
-	"os"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -10,20 +10,22 @@ import (
 	"testing"
 	"time"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/hostfit"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/hostfit"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/qwen35"
 )
 
-// batchEngine opens JANIS_BATCH_MODEL (Qwen3.5-0.8B-MLX-4bit by default)
+// batchEngine opens MEMDOORLLM_BATCH_MODEL (Qwen3.5-0.8B-MLX-4bit by default)
 // with n slots, on the test's own OS thread, as the server's engine thread.
 func batchEngine(t *testing.T, n int) *Engine {
 	t.Helper()
-	if os.Getenv("JANIS_BATCH_E2E") != "1" {
-		t.Skip("set JANIS_BATCH_E2E=1 to run")
+	if envvar.Getenv("MEMDOORLLM_BATCH_E2E") != "1" {
+		t.Skip("set MEMDOORLLM_BATCH_E2E=1 to run")
 	}
 	runtime.LockOSThread()
 	t.Cleanup(runtime.UnlockOSThread)
-	name := os.Getenv("JANIS_BATCH_MODEL")
+	name := envvar.Getenv("MEMDOORLLM_BATCH_MODEL")
 	if name == "" {
 		name = "Qwen3.5-0.8B-MLX-4bit"
 	}
@@ -34,6 +36,9 @@ func batchEngine(t *testing.T, n int) *Engine {
 	old := parallel
 	parallel = n
 	t.Cleanup(func() { parallel = old })
+	// Open works the streams out from the device when MEMDOORLLM_PARALLEL is
+	// not set (resolveStreams, #162): set, it keeps n.
+	t.Setenv("MEMDOORLLM_PARALLEL", strconv.Itoa(n))
 	e, err := Open(dirs[0])
 	if err != nil {
 		t.Fatal(err)
@@ -137,12 +142,12 @@ func TestSlotsAreReusedAfterTheirBatchEnded(t *testing.T) {
 	}
 }
 
-// BATCHED REPLY SPEED: n replies of JANIS_BATCH_TOKENS tokens (128) decoded
-// together, for each n in JANIS_BATCH_SIZES ("1,4,8,16,32"). Logs the total
+// BATCHED REPLY SPEED: n replies of MEMDOORLLM_BATCH_TOKENS tokens (128) decoded
+// together, for each n in MEMDOORLLM_BATCH_SIZES ("1,4,8,16,32"). Logs the total
 // decode rate; asserts nothing.
 func TestBatchedReplySpeed(t *testing.T) {
 	sizes := []int{1, 4, 8, 16, 32}
-	if v := os.Getenv("JANIS_BATCH_SIZES"); v != "" {
+	if v := envvar.Getenv("MEMDOORLLM_BATCH_SIZES"); v != "" {
 		sizes = nil
 		for _, f := range strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ' ' }) {
 			if n, err := strconv.Atoi(f); err == nil {
@@ -151,7 +156,7 @@ func TestBatchedReplySpeed(t *testing.T) {
 		}
 	}
 	tokens := 128
-	if v, err := strconv.Atoi(os.Getenv("JANIS_BATCH_TOKENS")); err == nil && v > 0 {
+	if v, err := strconv.Atoi(envvar.Getenv("MEMDOORLLM_BATCH_TOKENS")); err == nil && v > 0 {
 		tokens = v
 	}
 	max := 0
@@ -199,7 +204,7 @@ func maxInt(a, b int) int {
 
 // ON FIXED ROWS, REPLIES THAT JOIN AND LEAVE ARE THE REPLIES DECODED ALONE.
 //
-// JANIS_FIXED_ROWS: a reply joins the batch mid-way, another ends and its
+// MEMDOORLLM_FIXED_ROWS: a reply joins the batch mid-way, another ends and its
 // row is held, then a follow-up of the ended conversation joins on its
 // slot, reading the state the held row kept. Greedy, each text equals the
 // one Chat gives alone (the follow-up on the session that read the first
@@ -211,7 +216,7 @@ func TestOnFixedRowsRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.T) {
 
 // ON FIXED ROWS, A ROW HELD BY ITS GATES IS THE REPLY DECODED ALONE.
 //
-// JANIS_FIXED_ROWS with JANIS_HOLD_BY_GATE=1: a held row's recurrent state
+// MEMDOORLLM_FIXED_ROWS with MEMDOORLLM_HOLD_BY_GATE=1: a held row's recurrent state
 // is kept by a decay of 1 and a write of 0 in the scan, not by a blend of
 // the old and new states after it. The fixed-row scenario: the follow-up
 // of the ended conversation reads the state its held row kept, and each
@@ -225,7 +230,7 @@ func TestOnFixedRowsARowHeldByItsGatesIsTheReplyAlone(t *testing.T) {
 
 // ON FIXED ROWS, STEPS OVER THE FIRST ROWS GIVE THE REPLIES DECODED ALONE.
 //
-// JANIS_FIXED_ROWS with JANIS_HOLD_BY_GATE=1 and JANIS_ROW_PREFIX=1: a
+// MEMDOORLLM_FIXED_ROWS with MEMDOORLLM_HOLD_BY_GATE=1 and MEMDOORLLM_ROW_PREFIX=1: a
 // step computes the slots up to the last one with a reply, on a recorded
 // step of its own over the batch's stacks and pools. The fixed-row
 // scenario: replies join and leave, the rows computed change from step to
@@ -238,14 +243,14 @@ func TestOnFixedRowsStepsOverTheFirstRowsGiveTheRepliesAlone(t *testing.T) {
 	engine.HoldByGate, engine.RowPrefix = true, 1
 	t.Cleanup(func() { engine.HoldByGate, engine.RowPrefix = gate, first })
 	kinds := joinAndLeave(t, 24, true)
-	if os.Getenv("JANIS_BACKEND") == "ggml" && kinds["record"] < 2 {
+	if envvar.Getenv("MEMDOORLLM_BACKEND") == "ggml" && kinds["record"] < 2 {
 		t.Errorf("steps %v: no step recorded over the first rows", kinds)
 	}
 }
 
 // ON FIXED ROWS, A REPLY MOVED TO A FREE SLOT BEFORE IT IS THE REPLY ALONE.
 //
-// JANIS_ROW_PREFIX=1: b's short reply begins on slot 0, a's joins on slot
+// MEMDOORLLM_ROW_PREFIX=1: b's short reply begins on slot 0, a's joins on slot
 // 1. When b's ends and is finished, a's rows move to slot 0 and b's
 // conversation to slot 1, so the steps compute a's row and one held row,
 // not three. a's reply goes on to its end; then b's follow-up joins on
@@ -256,6 +261,7 @@ func TestOnFixedRowsAReplyMovedToAFreeSlotBeforeItIsTheReplyAlone(t *testing.T) 
 	engine.HoldByGate, engine.RowPrefix, fixedRows = true, 1, true
 	t.Cleanup(func() { engine.HoldByGate, engine.RowPrefix, fixedRows = gate, first, fixed })
 	e := batchEngine(t, 3)
+	sameKernels(t)
 	short, long := Options{Temp: 0, MaxTokens: 8}, Options{Temp: 0, MaxTokens: 40}
 	a := userPrompt("Name three prime numbers.")
 	b := userPrompt("Write one sentence about the sea, and nothing else.")
@@ -323,7 +329,7 @@ func TestOnFixedRowsAReplyMovedToAFreeSlotBeforeItIsTheReplyAlone(t *testing.T) 
 // ON FIXED ROWS, A PROMPT READ IN SLICES WITH STEPS BETWEEN THEM GIVES THE
 // REPLIES DECODED ALONE.
 //
-// JANIS_PREFILL_SLICE=4 on fixed rows, held rows by their gates: a's reply
+// MEMDOORLLM_PREFILL_SLICE=4 on fixed rows, held rows by their gates: a's reply
 // decodes while b's prompt is read four tokens at a time, a step of a's
 // reply between two slices; then a's follow-up is read the same way while
 // b decodes. Each text equals the one Chat gives alone, and a's reply
@@ -336,7 +342,7 @@ func TestOnFixedRowsAPromptReadInSlicesWithStepsBetweenGivesTheRepliesAlone(t *t
 	t.Logf("steps %v", kinds)
 }
 
-// The same with JANIS_ROW_PREFIX=1: the steps between two slices compute
+// The same with MEMDOORLLM_ROW_PREFIX=1: the steps between two slices compute
 // the slots in use.
 func TestOnFixedRowsAPromptReadInSlicesOverTheSlotsInUseGivesTheRepliesAlone(t *testing.T) {
 	gate, slice, first := engine.HoldByGate, prefillSlice, engine.RowPrefix
@@ -357,7 +363,7 @@ func TestOnFixedRowsStepsOverTheFirstRowsOutlastAPoolMadeAgain(t *testing.T) {
 	gate, first := engine.HoldByGate, engine.RowPrefix
 	engine.HoldByGate, engine.RowPrefix = true, 1
 	t.Cleanup(func() { engine.HoldByGate, engine.RowPrefix = gate, first })
-	t.Setenv("JANIS_POOL_SPARE", "256")
+	t.Setenv("MEMDOORLLM_POOL_SPARE", "256")
 	joinAndLeave(t, 600, true)
 }
 
@@ -365,7 +371,7 @@ func TestOnFixedRowsStepsOverTheFirstRowsOutlastAPoolMadeAgain(t *testing.T) {
 // LEFT IN THEIR STACKS.
 //
 // Replies 600 tokens long in pools with 256 tokens of room past the
-// longest row (JANIS_POOL_SPARE=256). A pool is made for the replies known
+// longest row (MEMDOORLLM_POOL_SPARE=256). A pool is made for the replies known
 // then; a's follow-up, on a longer prompt, reaches past it. On a backend
 // whose pools grow (ggml) the keys and values are copied to pools with
 // room and the rows are not stacked again: one plain step, the first.
@@ -374,17 +380,17 @@ func TestOnFixedRowsStepsOverTheFirstRowsOutlastAPoolMadeAgain(t *testing.T) {
 // past a few hundred tokens a near tie flips on the rounding of another
 // batch size, on fixed rows and off them alike (2026-11-23).
 func TestOnFixedRowsARowThatReachesPastItsPoolIsGivenRoom(t *testing.T) {
-	t.Setenv("JANIS_POOL_SPARE", "256")
+	t.Setenv("MEMDOORLLM_POOL_SPARE", "256")
 	kinds := joinAndLeave(t, 600, true)
 	t.Logf("steps %v", kinds)
-	if os.Getenv("JANIS_BACKEND") == "ggml" && kinds["plain"] != 1 {
+	if envvar.Getenv("MEMDOORLLM_BACKEND") == "ggml" && kinds["plain"] != 1 {
 		t.Errorf("steps %v: the rows were stacked again; want the pools given room", kinds)
 	}
 }
 
 // MOVING ROWS, REPLIES THAT JOIN AND LEAVE ARE THE REPLIES DECODED ALONE.
 //
-// JANIS_MOVE_ROWS=1: the rows stay in the batch's stacks while another
+// MEMDOORLLM_MOVE_ROWS=1: the rows stay in the batch's stacks while another
 // slot is prefilled and when the batch changes; the next step builds its
 // stacks from the old ones, and a reply that ends takes only its own row
 // back. The fixed-row scenario, on stacks made again at every change:
@@ -394,15 +400,214 @@ func TestMovingRowsRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.T) {
 	joinAndLeave(t, 24, false)
 }
 
+// MOVING ROWS, THE FIRST STEP AFTER A JOIN IS RECORDED.
+//
+// The join-and-leave scenario: the rows that join are stacked and pooled
+// before their first step (joinAhead), and that step is recorded. No step
+// runs plain, and each text equals the one Chat gives alone.
+func TestMovingRowsTheFirstStepAfterAJoinIsRecorded(t *testing.T) {
+	moveRowsOn(t)
+	kinds := joinAndLeave(t, 24, false)
+	t.Logf("steps %v", kinds)
+	if envvar.Getenv("MEMDOORLLM_BACKEND") == "ggml" && kinds["plain"] != 0 {
+		t.Errorf("steps %v: a step ran plain; want the first step after each join recorded", kinds)
+	}
+}
+
+// MOVING ROWS, A PROMPT READ IN SLICES WITH STEPS BETWEEN GIVES THE REPLIES
+// ALONE.
+//
+// MEMDOORLLM_PREFILL_SLICE on moving rows: a prompt is read 4 tokens at a time
+// and the reply decoding takes a step between two slices, on the batch's
+// recorded step, kept while the other slot reads. The join-and-leave
+// scenario: each text equals the one Chat gives alone, its prompt read in
+// the same slices.
+func TestMovingRowsAPromptReadInSlicesWithStepsBetweenGivesTheRepliesAlone(t *testing.T) {
+	moveRowsOn(t)
+	slice := prefillSlice
+	prefillSlice = 4
+	t.Cleanup(func() { prefillSlice = slice })
+	joinAndLeave(t, 24, false)
+}
+
+// MOVING ROWS, A PROMPT THAT COMES BEFORE THE BATCH'S STEP IS RECORDED IS
+// STILL READ IN SLICES.
+//
+// A reply has decoded one step, run plain, when a second prompt comes: the
+// batch has no recorded step yet. Its next steps run first, until it is
+// recorded, then the prompt is read 4 tokens at a time with steps between.
+// Each text equals the one Chat gives alone, and the first reply got its
+// tokens while the second prompt was read.
+func TestMovingRowsAPromptBeforeTheStepIsRecordedIsReadInSlicesAfterItIs(t *testing.T) {
+	moveRowsOn(t)
+	// The first step after a join run plain, as with
+	// MEMDOORLLM_RECORD_AT_JOIN=0: recorded at once, the batch has its step
+	// when the second prompt comes.
+	atJoin := qwen35.SetRecordAtJoin(false)
+	t.Cleanup(func() { qwen35.SetRecordAtJoin(atJoin) })
+	slice := prefillSlice
+	prefillSlice = 4
+	t.Cleanup(func() { prefillSlice = slice })
+	e := batchEngine(t, 3)
+	sameKernels(t)
+	opts := Options{Temp: 0, MaxTokens: 24}
+	a := userPrompt("Name three prime numbers.")
+	b := userPrompt("Write one sentence about the sea, and nothing else.")
+	fresh := func() {
+		if e.slotDecoder != nil {
+			e.slotDecoder.Settle()
+		}
+		e.session, e.slots = e.q35.NewSession(), nil
+		e.session.PrefillChunk = prefillSlice
+	}
+	fresh()
+	aloneA := e.Chat(a, opts)
+	fresh()
+	aloneB := e.Chat(b, opts)
+	fresh()
+	ra, err := e.BeginChat(a, opts, nil)
+	if err != nil || ra == nil {
+		t.Fatalf("BeginChat a: %v %v", ra, err)
+	}
+	e.StepChats([]Reply{ra}) // one step, plain: nothing recorded
+	before := ra.(*chatGen).g.Len()
+	rb, err := e.BeginChat(b, opts, nil)
+	if err != nil || rb == nil {
+		t.Fatalf("BeginChat b: %v %v", rb, err)
+	}
+	if got := ra.(*chatGen).g.Len() - before; got < 4 {
+		t.Errorf("the first reply got %d tokens while the second prompt was read, want the steps before and between its slices", got)
+	}
+	live := []Reply{ra, rb}
+	out := map[Reply]string{}
+	for len(live) > 0 {
+		e.StepChats(live)
+		for j := len(live) - 1; j >= 0; j-- {
+			if live[j].Done() {
+				out[live[j]] = e.FinishChat(live[j])
+				live = slices.Delete(live, j, j+1)
+			}
+		}
+	}
+	if out[ra] != aloneA || out[rb] != aloneB {
+		t.Errorf("a %q, alone %q\nb %q, alone %q", out[ra], aloneA, out[rb], aloneB)
+	}
+}
+
+// MOVING ROWS, A REPLY THAT ENDS WHILE A PROMPT IS READ IN SLICES IS
+// FINISHED AFTER IT.
+//
+// A reply of 8 tokens decodes; a second prompt is read 4 tokens at a time,
+// and the steps between its slices end the first reply. The first reply's
+// row stays in the batch's stacks until the server finishes it, so no step
+// runs for the rest of the prompt. Both texts are the ones Chat gives alone.
+func TestMovingRowsAReplyThatEndsWhileAPromptIsReadInSlicesIsFinishedAfterIt(t *testing.T) {
+	moveRowsOn(t)
+	slice := prefillSlice
+	prefillSlice = 4
+	t.Cleanup(func() { prefillSlice = slice })
+	e := batchEngine(t, 3)
+	sameKernels(t)
+	short, long := Options{Temp: 0, MaxTokens: 8}, Options{Temp: 0, MaxTokens: 12}
+	a := userPrompt("Name three prime numbers.")
+	b := userPrompt("Write one sentence about the sea, and nothing else. Keep it under twenty words, and do not use the word blue.")
+	fresh := func() {
+		if e.slotDecoder != nil {
+			e.slotDecoder.Settle()
+		}
+		e.session, e.slots = e.q35.NewSession(), nil
+		e.session.PrefillChunk = prefillSlice
+	}
+	fresh()
+	aloneA := e.Chat(a, short)
+	fresh()
+	aloneB := e.Chat(b, long)
+	fresh()
+	ra, err := e.BeginChat(a, short, nil)
+	if err != nil || ra == nil {
+		t.Fatalf("BeginChat a: %v %v", ra, err)
+	}
+	for i := 0; i < 3; i++ { // plain, recorded, replayed: the steps between slices replay it
+		e.StepChats([]Reply{ra})
+	}
+	rb, err := e.BeginChat(b, long, nil) // its slices' steps end a
+	if err != nil || rb == nil {
+		t.Fatalf("BeginChat b: %v %v", rb, err)
+	}
+	if !ra.Done() {
+		t.Fatalf("the first reply did not end while the second prompt was read: the test wants a longer prompt")
+	}
+	togetherA := e.FinishChat(ra)
+	live := []Reply{rb}
+	for !rb.Done() {
+		e.StepChats(live)
+	}
+	togetherB := e.FinishChat(rb)
+	if togetherA != aloneA || togetherB != aloneB {
+		t.Errorf("a %q, alone %q\nb %q, alone %q", togetherA, aloneA, togetherB, aloneB)
+	}
+}
+
 // MOVING ROWS, A ROW THAT FILLS ITS POOL IS POOLED AGAIN.
 //
-// JANIS_MOVE_ROWS=1, replies 600 tokens long in pools with 256 tokens of
+// MEMDOORLLM_MOVE_ROWS=1, replies 600 tokens long in pools with 256 tokens of
 // room past the longest row: the rows fill their pool and are pooled again
 // from the old pool while they stay lent to it. Every reply has its text.
 func TestMovingRowsARowThatFillsItsPoolIsPooledAgain(t *testing.T) {
 	moveRowsOn(t)
-	t.Setenv("JANIS_POOL_SPARE", "256")
+	t.Setenv("MEMDOORLLM_POOL_SPARE", "256")
 	joinAndLeave(t, 600, false)
+}
+
+// MOVING ROWS, REPLIES THAT ALL END ON ONE STEP ARE THE REPLIES ALONE.
+//
+// Four replies reach their token limit on the same step: every row comes
+// back at once, layer by layer (finishSlot, everyReplyDone), not one reply
+// at a time beside the others' stacks. Each text equals the one Chat gives
+// alone, and so do the texts of a second batch on the same slots.
+func TestMovingRowsRepliesThatAllEndOnOneStepAreTheRepliesAlone(t *testing.T) {
+	moveRowsOn(t)
+	sameKernels(t)
+	e := batchEngine(t, 4)
+	batches := [][][]Message{{
+		userPrompt("Count from one to forty in words."),
+		userPrompt("List twenty animals, one a line."),
+		userPrompt("Write a long paragraph about the sea."),
+		userPrompt("Recite the alphabet twice, a letter a line."),
+	}, {
+		userPrompt("List twenty colours, one a line."),
+		userPrompt("Count from fifty down to ten in words."),
+		userPrompt("Write a long paragraph about a mountain."),
+		userPrompt("List twenty cities, one a line."),
+	}}
+	opts := Options{Temp: 0, MaxTokens: 12}
+	fresh := func() {
+		if e.slotDecoder != nil {
+			e.slotDecoder.Settle()
+		}
+		e.session, e.slots = e.q35.NewSession(), nil
+	}
+	var alone [][]string
+	for _, prompts := range batches {
+		var a []string
+		for _, p := range prompts {
+			fresh()
+			a = append(a, e.Chat(p, opts))
+		}
+		alone = append(alone, a)
+	}
+	fresh()
+	for b, prompts := range batches {
+		together := decodeTogether(t, e, prompts, opts)
+		if !e.allReleased {
+			t.Errorf("batch %d: the rows were not taken back at once", b)
+		}
+		for i := range prompts {
+			if together[i] != alone[b][i] {
+				t.Errorf("batch %d prompt %d:\n alone    %q\n together %q", b, i, alone[b][i], together[i])
+			}
+		}
+	}
 }
 
 func moveRowsOn(t *testing.T) {
@@ -414,11 +619,32 @@ func moveRowsOn(t *testing.T) {
 // joinAndLeave decodes the replies of the fixed-row and moving-row tests
 // (fixed: on fixed rows) and returns how its steps ran; the texts must be
 // the replies alone when maxTokens is short enough for no near tie to flip.
+// sameKernels keeps ggml-cuda's quantized matmul one kernel family whatever
+// the rows: the few-row MMQ (memdoorllm#169, 4 to 24 rows) off. These tests
+// compare a reply decoded alone, one row on MMVQ, with the same reply
+// decoded among others, token for token; the few-row kernel sums in
+// another order, so a greedy reply parts from the one alone after a few
+// tokens (5 tests on an RTX 5090 since #169, none with it off). A no-op on
+// another backend.
+func sameKernels(t *testing.T) {
+	t.Helper()
+	if ggmlFastPath == nil {
+		return
+	}
+	ggmlFastPath("MEMDOORLLM_MMQ_FEW", false, 0)
+	t.Cleanup(func() {
+		if v, set := envvar.Lookup("MEMDOORLLM_MMQ_FEW"); !set || v == "1" {
+			ggmlFastPath("MEMDOORLLM_MMQ_FEW", true, 1)
+		}
+	})
+}
+
 func joinAndLeave(t *testing.T, maxTokens int, fixed bool) map[string]int {
 	old := fixedRows
 	fixedRows = fixed
 	t.Cleanup(func() { fixedRows = old })
 	e := batchEngine(t, 3)
+	sameKernels(t)
 	opts := Options{Temp: 0, MaxTokens: maxTokens}
 	a := userPrompt("Name three prime numbers.")
 	b := userPrompt("Write one sentence about the sea, and nothing else.")
@@ -434,7 +660,7 @@ func joinAndLeave(t *testing.T, maxTokens int, fixed bool) map[string]int {
 		// A prompt read in slices is compared with the same slices read
 		// alone: on a GPU the slices' sums round otherwise than the whole
 		// prompt's, and a near tie flips (RTX 5090, 2026-12-02).
-		e.session.PrefillChunk = prefillSlice
+		e.session.PrefillChunk = max(prefillSlice, 0)
 	}
 	followUp := func(reply string) []Message {
 		return append(append([]Message{}, a...), Message{Role: "assistant", Content: reply}, Message{Role: "user", Content: "Now name three more."})
@@ -506,4 +732,267 @@ func joinAndLeave(t *testing.T, maxTokens int, fixed bool) map[string]int {
 		}
 	}
 	return kinds
+}
+
+// A CONVERSATION MOVED OFF THE DEVICE FOR ROOM LEAVES THE REPLIES DECODING
+// AS THEY WERE, AND GOES ON AS IF IT HAD STAYED.
+//
+// A conversation waits on its slot for its next call. A reply decodes and a
+// second prompt is read beside it; the second time, the backend's layouts
+// fail as on a full device while that prompt is read. The backend is given
+// the waiting conversation, the least recently used, and goes on: both
+// replies are the replies of the first time. On a backend that copies to
+// host memory the conversation is there, its slot still its own, and its
+// next turn is the turn it gives when it never left the device. With no host
+// memory to take (MEMDOORLLM_PARK_MB=0) it is dropped, its slot empty, and
+// its next turn is read from its first token and is the same turn.
+func TestAConversationGivenUpForRoomLeavesTheRepliesDecodingAsTheyWere(t *testing.T) {
+	e := batchEngine(t, 4)
+	fail, ok := e.bk.(interface{ FailAllocs(int) })
+	if !ok {
+		t.Skip("the backend's layouts cannot be failed")
+	}
+	if _, ok := e.bk.(engine.RoomMaker); !ok {
+		t.Skip("the backend asks nobody for room")
+	}
+	_, parks := e.bk.(engine.HostNower)
+	opts := Options{Temp: 0, MaxTokens: 24}
+	waiting := userPrompt("Name three colours of the rainbow, in one line.")
+	a := userPrompt("Count from 1 to 30, one number per line.")
+	b := userPrompt("List the days of the week, one per line.")
+	// run returns the waiting conversation's reply, the two replies decoded
+	// beside it, its next turn, and how many conversations were on the
+	// device and in host memory when the two replies ended.
+	run := func(failing bool) (w, ra, rb, next string, onDevice, inHost int) {
+		e.ResetSessions()
+		w = decodeTogether(t, e, [][]Message{waiting}, opts)[0]
+		ga, err := e.BeginChat(a, opts, nil)
+		if err != nil || ga == nil {
+			t.Fatalf("BeginChat a: %v %v", ga, err)
+		}
+		for i := 0; i < 3; i++ {
+			e.StepChats([]Reply{ga})
+		}
+		if failing {
+			fail.FailAllocs(2) // the layout, and the layout after the reclaim
+		}
+		gb, err := e.BeginChat(b, opts, nil)
+		fail.FailAllocs(0)
+		if err != nil || gb == nil {
+			t.Fatalf("BeginChat b (failing: %v): %v %v", failing, gb, err)
+		}
+		live := []Reply{ga, gb}
+		out := map[Reply]string{}
+		for len(live) > 0 {
+			e.StepChats(live)
+			for j := len(live) - 1; j >= 0; j-- {
+				if live[j].Done() {
+					out[live[j]] = e.FinishChat(live[j])
+					live = slices.Delete(live, j, j+1)
+				}
+			}
+		}
+		for _, s := range e.slots {
+			switch {
+			case s == nil || s.Caches == nil:
+			case s.Parked():
+				inHost++
+			default:
+				onDevice++
+			}
+		}
+		turn := append(append([]Message{}, waiting...), Message{Role: "assistant", Content: w}, Message{Role: "user", Content: "Now name three more, in one line."})
+		next = decodeTogether(t, e, [][]Message{turn}, opts)[0]
+		return w, out[ga], out[gb], next, onDevice, inHost
+	}
+	w0, a0, b0, next0, onDevice, inHost := run(false)
+	if onDevice != 3 || inHost != 0 {
+		t.Fatalf("with room: %d conversations on the device, %d in host memory, want 3 and 0", onDevice, inHost)
+	}
+	same := func(name string, w, ra, rb, next string) {
+		t.Helper()
+		if w != w0 || ra != a0 || rb != b0 {
+			t.Errorf("%s, the replies:\n waiting %q / %q\n a %q / %q\n b %q / %q", name, w0, w, a0, ra, b0, rb)
+		}
+		if next != next0 {
+			t.Errorf("%s, the waiting conversation's next turn: %q, want %q", name, next, next0)
+		}
+	}
+	if parks && parkBudget > 0 {
+		w, ra, rb, next, onDevice, inHost := run(true)
+		if onDevice != 2 || inHost != 1 {
+			t.Errorf("moved to host memory: %d conversations on the device, %d in host memory, want 2 and 1", onDevice, inHost)
+		}
+		same("moved to host memory", w, ra, rb, next)
+	}
+	was := parkBudget
+	parkBudget = 0
+	defer func() { parkBudget = was }()
+	w, ra, rb, next, onDevice, inHost := run(true)
+	if onDevice != 2 || inHost != 0 {
+		t.Errorf("dropped: %d conversations on the device, %d in host memory, want 2 and 0", onDevice, inHost)
+	}
+	same("dropped", w, ra, rb, next)
+}
+
+// THE CONVERSATION A PROMPT STARTED FROM STAYS ON THE DEVICE WHILE THAT
+// PROMPT IS READ.
+//
+// Three conversations share a system prompt. The first two read it, the
+// first takes another turn, so the second, marked where the two part, is
+// the least recently used. The third starts from the second's mark, its
+// keys and values slices of the second's, and the backend's layouts fail as
+// on a full device while its prompt is read. The backend was given the
+// second, the least recently used waiting conversation, and freed what the
+// third's prompt had recorded and not computed: on an RTX 5090, 8 agents of
+// the 27B, "CUDA error: an illegal memory access" and the server gone
+// (2026-12-05). It is given the first instead: the second is still on the
+// device, and the third's reply is the one it gives with room.
+func TestTheConversationAPromptStartedFromStaysOnTheDeviceWhileThePromptIsRead(t *testing.T) {
+	e := batchEngine(t, 4)
+	fail, ok := e.bk.(interface{ FailAllocs(int) })
+	if !ok {
+		t.Skip("the backend's layouts cannot be failed")
+	}
+	if _, ok := e.bk.(engine.RoomMaker); !ok {
+		t.Skip("the backend asks nobody for room")
+	}
+	if _, ok := e.bk.(engine.HostKeeper); !ok {
+		t.Skip("the backend keeps no mark in host memory")
+	}
+	system := strings.Repeat("You are a careful assistant. Answer briefly, in one short line, and never explain. ", 30)
+	conv := func(user string) []Message {
+		return []Message{{Role: "system", Content: system}, {Role: "user", Content: user}}
+	}
+	opts := Options{Temp: 0, MaxTokens: 16}
+	was := forkPrefix
+	forkPrefix = true
+	t.Cleanup(func() { forkPrefix = was })
+	run := func(failing bool) (third string, forked int, second *qwen.Session) {
+		e.ResetSessions()
+		e.forked = 0
+		first := conv("Name three prime numbers.")
+		a := decodeTogether(t, e, [][]Message{first}, opts)[0]
+		held := map[*qwen.Session]bool{}
+		for _, s := range e.slots {
+			held[s] = s != nil && s.Caches != nil
+		}
+		decodeTogether(t, e, [][]Message{conv("Name three colours of the rainbow.")}, opts)
+		for _, s := range e.slots {
+			if s != nil && s.Caches != nil && !held[s] {
+				second = s
+			}
+		}
+		decodeTogether(t, e, [][]Message{append(first, Message{Role: "assistant", Content: a}, Message{Role: "user", Content: "Name three more."})}, opts)
+		if failing {
+			fail.FailAllocs(2) // the layout, and the layout after the reclaim
+		}
+		r, err := e.BeginChat(conv("Name three days of the week."), opts, nil)
+		fail.FailAllocs(0)
+		if err != nil || r == nil {
+			t.Fatalf("BeginChat of the third (failing: %v): %v %v", failing, r, err)
+		}
+		live := []Reply{r}
+		for !r.Done() {
+			e.StepChats(live)
+		}
+		return e.FinishChat(r), e.forked, second
+	}
+	want, forked, _ := run(false)
+	if forked != 1 {
+		t.Fatalf("with room: %d conversations started from another, want 1 (the third, from the second)", forked)
+	}
+	got, forked, second := run(true)
+	if forked != 1 {
+		t.Fatalf("with no room: %d conversations started from another, want 1", forked)
+	}
+	if second == nil || second.Caches == nil || second.Parked() {
+		t.Errorf("the conversation the third started from was given up while the third's prompt was read")
+	}
+	if got != want {
+		t.Errorf("the third's reply with no room: %q, want %q", got, want)
+	}
+}
+
+// A CONVERSATION THAT BEGINS WITH THE SYSTEM PROMPT ANOTHER READ STARTS
+// FROM IT.
+//
+// Three conversations share a system prompt of a few hundred tokens. The
+// first reads it. The second reads it too, and is marked where it parts from
+// the first. The third starts from the second's mark, its keys and values
+// copied, and reads only what follows: its reply and its next turn are the
+// ones it gives when it reads the whole prompt itself (MEMDOORLLM_FORK_PREFIX=0),
+// and so are the others'. Once with each conversation waiting on its slot
+// when the next begins, once with the second still decoding in its batch
+// when the third starts from it.
+func TestAConversationStartsFromTheSystemPromptAnotherConversationRead(t *testing.T) {
+	e := batchEngine(t, 4)
+	if _, ok := e.bk.(engine.HostKeeper); !ok {
+		t.Skip("the backend keeps no mark in host memory")
+	}
+	system := strings.Repeat("You are a careful assistant. Answer briefly, in one short line, and never explain. ", 30)
+	conv := func(user string) []Message {
+		return []Message{{Role: "system", Content: system}, {Role: "user", Content: user}}
+	}
+	users := []string{"Name three prime numbers.", "Name three colours of the rainbow.", "Name three days of the week."}
+	opts := Options{Temp: 0, MaxTokens: 16}
+	run := func(fork, together bool) (out []string, forked int) {
+		was := forkPrefix
+		forkPrefix = fork
+		defer func() { forkPrefix = was }()
+		e.ResetSessions()
+		e.forked = 0
+		if together {
+			var live []Reply
+			replies := map[Reply]int{}
+			out = make([]string, len(users))
+			for i, u := range users {
+				r, err := e.BeginChat(conv(u), opts, nil)
+				if err != nil || r == nil {
+					t.Fatalf("BeginChat %d: %v %v", i, r, err)
+				}
+				replies[r] = i
+				live = append(live, r)
+				e.StepChats(live) // the ones begun decode a step before the next begins
+			}
+			for len(live) > 0 {
+				for j := len(live) - 1; j >= 0; j-- {
+					if live[j].Done() {
+						out[replies[live[j]]] = e.FinishChat(live[j])
+						live = slices.Delete(live, j, j+1)
+					}
+				}
+				if len(live) > 0 {
+					e.StepChats(live)
+				}
+			}
+		} else {
+			for _, u := range users {
+				out = append(out, decodeTogether(t, e, [][]Message{conv(u)}, opts)[0])
+			}
+		}
+		next := append(conv(users[2]), Message{Role: "assistant", Content: out[2]}, Message{Role: "user", Content: "Name three more."})
+		out = append(out, decodeTogether(t, e, [][]Message{next}, opts)[0])
+		return out, e.forked
+	}
+	for _, together := range []bool{false, true} {
+		name := "one after another"
+		if together {
+			name = "the second still decoding"
+		}
+		want, n := run(false, together)
+		if n != 0 {
+			t.Fatalf("%s, turned off: %d conversations started from another", name, n)
+		}
+		got, n := run(true, together)
+		if n != 1 {
+			t.Errorf("%s: %d conversations started from another's system prompt, want 1 (the third, from the second)", name, n)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Errorf("%s, reply %d: %q, want %q", name, i, got[i], want[i])
+			}
+		}
+		t.Logf("%s: %q", name, got)
+	}
 }

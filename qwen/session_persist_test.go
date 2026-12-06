@@ -4,8 +4,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/guregodevo/janis/cpu"
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/cpu"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // TestSessionSaveRestoreRoundtrip verifies that a session's KV prefix survives

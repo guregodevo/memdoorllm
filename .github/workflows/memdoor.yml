@@ -1,5 +1,5 @@
 # Memdoor reviews and triages a pull request on a model inside the job:
-# Qwen3-8B on the runner's CPU, through janis. No key. Both are advisory:
+# Qwen3-8B on the runner's CPU, through memdoorllm. No key. Both are advisory:
 # pr-triage's verdict and, on a local model, pr-review's P0s are in the job
 # summary, never a failed check. Run by hand (Actions, "Run workflow", on
 # the pull request's branch): on every pull request the two jobs were up to

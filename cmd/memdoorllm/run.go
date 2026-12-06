@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"io"
 	"log"
 	"net"
@@ -19,11 +20,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/guregodevo/janis/serve"
+	"github.com/guregodevo/memdoorllm/serve"
 )
 
-// A server's lifecycle (janis#18): every `janis serve`, in the foreground or
-// detached, writes ~/.janis/run/PORT.json with its pid and flags, and
+// A server's lifecycle (memdoorllm#18): every `memdoorllm serve`, in the foreground or
+// detached, writes ~/.memdoorllm/run/PORT.json with its pid and flags, and
 // removes it when it stops. start, stop, restart and status read it.
 
 const (
@@ -31,7 +32,7 @@ const (
 	defaultHost = "127.0.0.1"
 	// logEnv carries --log from `serve --detach` to the server it starts,
 	// so the state file names the log.
-	logEnv = "JANIS_LOG"
+	logEnv = "MEMDOORLLM_LOG"
 	// stopWait is how long stop waits after SIGTERM before SIGKILL. The
 	// server's own shutdown ends within it (shutdownGrace + cancelGrace +
 	// engineGrace).
@@ -99,14 +100,14 @@ func removeState(port, pid int) {
 	}
 }
 
-// running reports whether pid is a live janis process. A pid the system
+// running reports whether pid is a live memdoorllm process. A pid the system
 // gave to another program since is not.
 func running(pid int) bool {
 	if pid <= 0 || syscall.Kill(pid, 0) != nil {
 		return false
 	}
 	out, err := exec.Command("ps", "-o", "command=", "-p", fmt.Sprint(pid)).Output()
-	return err == nil && strings.Contains(string(out), "janis")
+	return err == nil && (strings.Contains(string(out), "memdoorllm") || strings.Contains(string(out), "janis"))
 }
 
 // serveFlags are the flags serve, start and restart share.
@@ -126,23 +127,23 @@ func newServeFlagSet(name string, handling flag.ErrorHandling) serveFlags {
 		port:  fs.Int("port", defaultPort, "the port to listen on"),
 		host:  fs.String("host", defaultHost, "the address to bind (0.0.0.0 for the network)"),
 		model: fs.String("model", "", "the installed model to load now (default: the first a request names; in the background, the model that fits this machine)"),
-		log:   fs.String("log", "", "in the background, the server's output (default: janis-PORT.log in the temp directory)"),
+		log:   fs.String("log", "", "in the background, the server's output (default: memdoorllm-PORT.log in the temp directory)"),
 		edit:  fs.Bool("edit", false, "serve GET and POST /v1/weights, to read and replace the loaded model's weights (loopback hosts only)"),
 	}
 }
 
 func (f serveFlags) modelName() string { return strings.TrimPrefix(*f.model, "mlx-community/") }
 
-// serveForeground is `janis serve`: it serves until SIGTERM, Ctrl-C or its
+// serveForeground is `memdoorllm serve`: it serves until SIGTERM, Ctrl-C or its
 // terminal closing (SIGHUP), then shuts down gracefully (shutdown).
 func serveForeground(f serveFlags) {
 	if *f.edit && !loopback(*f.host) {
-		fail(fmt.Errorf("janis serve --edit: %s is not a loopback address; the weight endpoints serve this machine only", *f.host))
+		fail(fmt.Errorf("memdoorllm serve --edit: %s is not a loopback address; the weight endpoints serve this machine only", *f.host))
 	}
 	addr := net.JoinHostPort(*f.host, fmt.Sprint(*f.port))
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
-		fail(fmt.Errorf("janis serve: %s is taken: %w", addr, err))
+		fail(fmt.Errorf("memdoorllm serve: %s is taken: %w", addr, err))
 	}
 	srv, err := serve.New(*f.model)
 	if err != nil {
@@ -160,11 +161,11 @@ func serveForeground(f serveFlags) {
 	}
 	if srv.Grants != nil && *f.edit {
 		l.Close()
-		fail(fmt.Errorf("janis serve --edit: not with %s; the weight endpoints are not for granted clients", grantKeyEnv))
+		fail(fmt.Errorf("memdoorllm serve --edit: not with %s; the weight endpoints are not for granted clients", grantKeyEnv))
 	}
-	st := runState{PID: os.Getpid(), Host: *f.host, Port: *f.port, Model: f.modelName(), Log: os.Getenv(logEnv), Edit: *f.edit, Started: time.Now().UTC()}
+	st := runState{PID: os.Getpid(), Host: *f.host, Port: *f.port, Model: f.modelName(), Log: envvar.Getenv(logEnv), Edit: *f.edit, Started: time.Now().UTC()}
 	if err := st.write(); err != nil {
-		fmt.Fprintf(os.Stderr, "janis serve: no state file, janis stop will not find this server: %v\n", err)
+		fmt.Fprintf(os.Stderr, "memdoorllm serve: no state file, memdoorllm stop will not find this server: %v\n", err)
 	}
 
 	signals, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
@@ -173,9 +174,9 @@ func serveForeground(f serveFlags) {
 	hs := &http.Server{Handler: srv.Handler(), BaseContext: func(net.Listener) context.Context { return inFlight }}
 	served := make(chan error, 1)
 	go func() { served <- hs.Serve(l) }()
-	fmt.Printf("janis serving on http://%s/v1 — GET /v1/models, POST /v1/chat/completions, POST /v1/systemone (pid %d)\n", addr, st.PID)
+	fmt.Printf("memdoorllm serving on http://%s/v1 — GET /v1/models, POST /v1/chat/completions, POST /v1/systemone (pid %d)\n", addr, st.PID)
 	if st.Edit {
-		fmt.Printf("janis: weight edits on — GET and POST /v1/weights\n")
+		fmt.Printf("memdoorllm: weight edits on — GET and POST /v1/weights\n")
 	}
 
 	select {
@@ -186,23 +187,23 @@ func serveForeground(f serveFlags) {
 	case <-signals.Done():
 	}
 	stopSignals() // a second Ctrl-C ends the process at once
-	fmt.Printf("janis stopping: in-flight requests have %s to finish\n", shutdownGrace)
+	fmt.Printf("memdoorllm stopping: in-flight requests have %s to finish\n", shutdownGrace)
 	shutdown(hs, srv, cancelInFlight)
 	removeState(st.Port, st.PID)
-	fmt.Println("janis stopped")
+	fmt.Println("memdoorllm stopped")
 }
 
 // shutdown stops a server gracefully: no new connection is taken, and the
 // requests in flight get shutdownGrace to finish. Those still running are
 // then cancelled: a decision stops before its next question, a generation
 // at its next token, a request waiting for the engine leaves the queue
-// (janis#19). The engine is closed last, its memory freed.
+// (memdoorllm#19). The engine is closed last, its memory freed.
 func shutdown(hs *http.Server, srv *serve.Server, cancelInFlight context.CancelFunc) {
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 	err := hs.Shutdown(ctx)
 	cancel()
 	if err != nil {
-		fmt.Println("janis stopping: cancelling the requests still running")
+		fmt.Println("memdoorllm stopping: cancelling the requests still running")
 		cancelInFlight()
 		ctx, cancel = context.WithTimeout(context.Background(), cancelGrace)
 		if hs.Shutdown(ctx) != nil {
@@ -216,12 +217,12 @@ func shutdown(hs *http.Server, srv *serve.Server, cancelInFlight context.CancelF
 	select {
 	case <-closed:
 	case <-time.After(engineGrace):
-		fmt.Println("janis stopping: the engine did not close in time; exiting")
+		fmt.Println("memdoorllm stopping: the engine did not close in time; exiting")
 	}
 }
 
-// serveProcess finds a `janis serve` on port by its command line, for a
-// server with no state file: one started by janis v0.1.15 or older, before
+// serveProcess finds a `memdoorllm serve` on port by its command line, for a
+// server with no state file: one started by memdoorllm v0.1.15 or older, before
 // the file. Its host and model are read from its flags. ps, not lsof: Cloud
 // Shell and slim Linux images have no lsof.
 func serveProcess(port int) (runState, bool) {
@@ -231,7 +232,7 @@ func serveProcess(port int) (runState, bool) {
 	}
 	for _, line := range strings.Split(string(out), "\n") {
 		f := strings.Fields(line)
-		if len(f) < 3 || filepath.Base(f[1]) != "janis" || f[2] != "serve" {
+		if len(f) < 3 || !isOurBinary(filepath.Base(f[1])) || f[2] != "serve" {
 			continue
 		}
 		pid, err := strconv.Atoi(f[0])
@@ -248,7 +249,7 @@ func serveProcess(port int) (runState, bool) {
 	return runState{}, false
 }
 
-// parseServeArgs reads a `janis serve` command line's flags. ok is false for
+// parseServeArgs reads a `memdoorllm serve` command line's flags. ok is false for
 // `serve --detach`, which returns once its server answers, and for flags it
 // cannot read.
 func parseServeArgs(args []string) (runState, bool) {
@@ -261,12 +262,12 @@ func parseServeArgs(args []string) (runState, bool) {
 	return runState{Host: *f.host, Port: *f.port, Model: f.modelName(), Log: *f.log, Edit: *f.edit}, true
 }
 
-// startCmd is `janis start`: `janis serve --detach`.
+// startCmd is `memdoorllm start`: `memdoorllm serve --detach`.
 func startCmd(args []string) {
 	f := newServeFlags("start")
 	_ = f.fs.Parse(args)
 	if st, err := liveState(*f.port); err == nil {
-		fail(fmt.Errorf("janis is serving on port %d already (pid %d): janis restart replaces it", *f.port, st.PID))
+		fail(fmt.Errorf("memdoorllm is serving on port %d already (pid %d): memdoorllm restart replaces it", *f.port, st.PID))
 	}
 	detachServe(*f.host, *f.port, f.modelName(), *f.log, *f.edit)
 }
@@ -278,7 +279,7 @@ func portFlag(name string, args []string) int {
 	return *port
 }
 
-// stopCmd is `janis stop`: SIGTERM, up to stopWait for the graceful
+// stopCmd is `memdoorllm stop`: SIGTERM, up to stopWait for the graceful
 // shutdown, then SIGKILL.
 func stopCmd(args []string) {
 	port := portFlag("stop", args)
@@ -290,7 +291,7 @@ func stopCmd(args []string) {
 }
 
 // liveState is port's state when its server runs: its state file, else a
-// `janis serve` found on the port (serveProcess). An error in words
+// `memdoorllm serve` found on the port (serveProcess). An error in words
 // otherwise. A state file left by a server that died is removed.
 func liveState(port int) (runState, error) {
 	st, err := readState(port)
@@ -308,17 +309,17 @@ func liveState(port int) (runState, error) {
 		if old, ok := serveProcess(port); ok {
 			return old, nil
 		}
-		return st, fmt.Errorf("janis on port %d (pid %d) had stopped already, without janis stop", port, st.PID)
+		return st, fmt.Errorf("memdoorllm on port %d (pid %d) had stopped already, without memdoorllm stop", port, st.PID)
 	}
 	return st, nil
 }
 
-// notStarted says no janis serves port, and whether another program does.
+// notStarted says no memdoorllm serves port, and whether another program does.
 func notStarted(port int) error {
 	if !portServed(port) {
-		return fmt.Errorf("no janis server on port %d", port)
+		return fmt.Errorf("no memdoorllm server on port %d", port)
 	}
-	return fmt.Errorf("port %d is served by a program that is not janis", port)
+	return fmt.Errorf("port %d is served by a program that is not memdoorllm", port)
 }
 
 // portServed reports whether something answers on port on this machine.
@@ -333,7 +334,7 @@ func portServed(port int) bool {
 
 func stopServer(st runState) {
 	if err := syscall.Kill(st.PID, syscall.SIGTERM); err != nil {
-		fail(fmt.Errorf("janis on port %d (pid %d): %w", st.Port, st.PID, err))
+		fail(fmt.Errorf("memdoorllm on port %d (pid %d): %w", st.Port, st.PID, err))
 	}
 	deadline := time.Now().Add(stopWait)
 	for running(st.PID) && time.Now().Before(deadline) {
@@ -345,17 +346,17 @@ func stopServer(st runState) {
 			time.Sleep(100 * time.Millisecond)
 		}
 		removeState(st.Port, st.PID)
-		fmt.Printf("janis on port %d did not stop in %s: killed (pid %d)\n", st.Port, stopWait, st.PID)
+		fmt.Printf("memdoorllm on port %d did not stop in %s: killed (pid %d)\n", st.Port, stopWait, st.PID)
 		return
 	}
 	removeState(st.Port, st.PID)
-	fmt.Printf("✓ janis on port %d stopped (pid %d)\n", st.Port, st.PID)
+	fmt.Printf("✓ memdoorllm on port %d stopped (pid %d)\n", st.Port, st.PID)
 }
 
-// restartCmd is `janis restart`: stop, then start on the saved flags, or
-// on those of a `janis serve` found on the port with no state file (an older
-// janis); a flag on the command line replaces them. With no janis on the
-// port it starts one, as `janis start` does (systemctl's restart).
+// restartCmd is `memdoorllm restart`: stop, then start on the saved flags, or
+// on those of a `memdoorllm serve` found on the port with no state file (an older
+// memdoorllm); a flag on the command line replaces them. With no memdoorllm on the
+// port it starts one, as `memdoorllm start` does (systemctl's restart).
 func restartCmd(args []string) {
 	f := newServeFlags("restart")
 	_ = f.fs.Parse(args)
@@ -412,7 +413,7 @@ func loopback(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// statusCmd is `janis status`: the pid, the version the server reports, the
+// statusCmd is `memdoorllm status`: the pid, the version the server reports, the
 // model, the uptime, and whether GET /health answers within healthWait.
 // Exits 1 unless it does.
 func statusCmd(args []string) {
@@ -426,7 +427,7 @@ func statusCmd(args []string) {
 		model = "the first a request names"
 	}
 	base := "http://" + net.JoinHostPort(dialHost(st.Host), fmt.Sprint(port))
-	up := "unknown: started without a state file (janis v0.1.15 or older)"
+	up := "unknown: started without a state file (memdoorllm v0.1.15 or older)"
 	if !st.Started.IsZero() {
 		up = uptime(time.Since(st.Started))
 	}
@@ -442,9 +443,9 @@ func statusCmd(args []string) {
 	}
 	ver := health.Version
 	if ver == "" {
-		ver = "unknown: the server does not say (janis v0.1.19 or older)"
+		ver = "unknown: the server does not say (memdoorllm v0.1.19 or older)"
 	}
-	fmt.Printf("janis on %s/v1\n  pid     %d\n  version %s\n  model   %s\n  up      %s\n", base, st.PID, ver, model, up)
+	fmt.Printf("memdoorllm on %s/v1\n  pid     %d\n  version %s\n  model   %s\n  up      %s\n", base, st.PID, ver, model, up)
 	if st.Log != "" {
 		fmt.Printf("  log     %s\n", st.Log)
 	}
@@ -485,12 +486,12 @@ func uptime(d time.Duration) string {
 // signed for this host (serve/grant.go). Set in the environment, so a
 // server started in the background or restarted keeps them.
 const (
-	grantKeyEnv  = "JANIS_GRANT_KEY"  // the key, or a file that holds it
-	grantHostEnv = "JANIS_GRANT_HOST" // this host's name at the endpoint
+	grantKeyEnv  = "MEMDOORLLM_GRANT_KEY"  // the key, or a file that holds it
+	grantHostEnv = "MEMDOORLLM_GRANT_HOST" // this host's name at the endpoint
 )
 
 func grantsFromEnv() (*serve.Grants, error) {
-	v, host := os.Getenv(grantKeyEnv), os.Getenv(grantHostEnv)
+	v, host := envvar.Getenv(grantKeyEnv), envvar.Getenv(grantHostEnv)
 	if v == "" {
 		if host != "" {
 			return nil, fmt.Errorf("%s is set and %s is not", grantHostEnv, grantKeyEnv)
@@ -514,13 +515,13 @@ func grantsFromEnv() (*serve.Grants, error) {
 // the reply's token counts to the endpoint, signed with this host's usage
 // key, and keeps a report on disk until the endpoint accepts it.
 const (
-	usageURLEnv   = "JANIS_USAGE_URL"   // the endpoint's intake, https://endpoint/v1/usage
-	usageKeyEnv   = "JANIS_USAGE_KEY"   // this host's usage key, or a file that holds it
-	usageSpoolEnv = "JANIS_USAGE_SPOOL" // where waiting reports are kept (default: janis/usage-PORT.jsonl in the user's cache folder)
+	usageURLEnv   = "MEMDOORLLM_USAGE_URL"   // the endpoint's intake, https://endpoint/v1/usage
+	usageKeyEnv   = "MEMDOORLLM_USAGE_KEY"   // this host's usage key, or a file that holds it
+	usageSpoolEnv = "MEMDOORLLM_USAGE_SPOOL" // where waiting reports are kept (default: memdoorllm/usage-PORT.jsonl in the user's cache folder)
 )
 
 func usageFromEnv(grants bool, port int) (*serve.Reporter, error) {
-	url, key := os.Getenv(usageURLEnv), os.Getenv(usageKeyEnv)
+	url, key := envvar.Getenv(usageURLEnv), envvar.Getenv(usageKeyEnv)
 	if url == "" && key == "" {
 		return nil, nil
 	}
@@ -533,7 +534,7 @@ func usageFromEnv(grants bool, port int) (*serve.Reporter, error) {
 	if b, err := os.ReadFile(key); err == nil {
 		key = string(b)
 	}
-	spool := os.Getenv(usageSpoolEnv)
+	spool := envvar.Getenv(usageSpoolEnv)
 	if spool == "" {
 		dir, err := os.UserCacheDir()
 		if err != nil {
@@ -542,4 +543,10 @@ func usageFromEnv(grants bool, port int) (*serve.Reporter, error) {
 		spool = filepath.Join(dir, "janis", fmt.Sprintf("usage-%d.jsonl", port))
 	}
 	return serve.NewReporter(url, []byte(strings.TrimSpace(key)), spool, log.Printf)
+}
+
+// isOurBinary: the binary's name. janis is the name before the rename, so a
+// server an older build started is still ours.
+func isOurBinary(name string) bool {
+	return name == "memdoorllm" || name == "janis"
 }

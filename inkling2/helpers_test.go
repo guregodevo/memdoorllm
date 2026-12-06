@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // loadTiny loads one of the models testdata/gen_fixture.py made with the

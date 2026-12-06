@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"net/http"
 
-	llm "github.com/guregodevo/janis"
+	llm "github.com/guregodevo/memdoorllm"
 )
 
 // HiddenReader is a Generator whose residual stream a request may read
@@ -35,7 +35,7 @@ type hiddenAnswer struct {
 }
 
 // handleHidden answers the residual stream after the asked layers at the
-// prompt's last tokens (janis serve --edit).
+// prompt's last tokens (memdoorllm serve --edit).
 func (s *Server) handleHidden(w http.ResponseWriter, r *http.Request) {
 	var req hiddenRequest
 	if !decodeBody(w, r, 64<<20, &req) {

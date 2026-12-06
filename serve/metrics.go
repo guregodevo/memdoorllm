@@ -207,14 +207,14 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintf(&b, "%s_bucket{le=\"+Inf\"} %d\n%s_sum %s\n%s_count %d\n", name, h.n, name, formatValue(h.sum), name, h.n)
 	}
 
-	fmt.Fprintf(&b, "# HELP janis_info The server's release and the model it has loaded.\n# TYPE janis_info gauge\njanis_info{version=\"%s\",model=\"%s\"} 1\n",
+	fmt.Fprintf(&b, "# HELP memdoorllm_info The server's release and the model it has loaded.\n# TYPE memdoorllm_info gauge\nmemdoorllm_info{version=\"%s\",model=\"%s\"} 1\n",
 		escapeLabel(s.Version), escapeLabel(s.loadedName()))
-	sample("janis_start_time_seconds", "gauge", "When the server started, in Unix seconds.", float64(m.started.Unix()))
-	sample("janis_requests_waiting", "gauge", "Chat requests accepted whose prompt the engine has not begun.", float64(m.waiting.Load()))
-	sample("janis_requests_running", "gauge", "Chat requests whose prompt is being read or whose reply decodes.", float64(m.running.Load()))
-	sample("janis_replies_decoding", "gauge", "Replies in the batch loop's latest decode step.", float64(m.decoding.Load()))
+	sample("memdoorllm_start_time_seconds", "gauge", "When the server started, in Unix seconds.", float64(m.started.Unix()))
+	sample("memdoorllm_requests_waiting", "gauge", "Chat requests accepted whose prompt the engine has not begun.", float64(m.waiting.Load()))
+	sample("memdoorllm_requests_running", "gauge", "Chat requests whose prompt is being read or whose reply decodes.", float64(m.running.Load()))
+	sample("memdoorllm_replies_decoding", "gauge", "Replies in the batch loop's latest decode step.", float64(m.decoding.Load()))
 
-	fmt.Fprintf(&b, "# HELP janis_requests_total Chat requests ended, by finish_reason; cancelled and error for one that got none.\n# TYPE janis_requests_total counter\n")
+	fmt.Fprintf(&b, "# HELP memdoorllm_requests_total Chat requests ended, by finish_reason; cancelled and error for one that got none.\n# TYPE memdoorllm_requests_total counter\n")
 	m.mu.Lock()
 	reasons := make([]string, 0, len(m.finished))
 	for r := range m.finished {
@@ -222,21 +222,21 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	}
 	sort.Strings(reasons)
 	for _, r := range reasons {
-		fmt.Fprintf(&b, "janis_requests_total{finish_reason=\"%s\"} %d\n", escapeLabel(r), m.finished[r])
+		fmt.Fprintf(&b, "memdoorllm_requests_total{finish_reason=\"%s\"} %d\n", escapeLabel(r), m.finished[r])
 	}
 	m.mu.Unlock()
 
-	sample("janis_prompt_tokens_total", "counter", "Prompt tokens of the chat requests answered.", float64(m.promptTokens.Load()))
-	sample("janis_generation_tokens_total", "counter", "Tokens generated, thinking included, counted as each is committed.", float64(m.generationTokens.Load()))
-	hist("janis_time_to_first_token_seconds", "From a chat request's arrival to its first token.", m.firstToken)
-	hist("janis_longest_token_gap_seconds", "The longest wait between two tokens of one reply.", m.longestGap)
-	hist("janis_time_per_output_token_seconds", "A reply's mean time a token after its first.", m.perToken)
-	hist("janis_request_seconds", "From a chat request's arrival to the end of its reply.", m.request)
-	sample("janis_decode_steps_total", "counter", "Batched decode steps.", float64(m.steps.Load()))
-	sample("janis_decode_step_rows_total", "counter", "Replies decoded by those steps, one token each.", float64(m.stepRows.Load()))
-	hist("janis_decode_step_seconds", "One batched decode step, every reply's token.", m.step)
-	sample("janis_decision_questions_total", "counter", "Decision questions answered (POST /v1/systemone).", float64(m.questions.Load()))
-	hist("janis_decision_seconds", "One decision request on the engine, all its questions.", m.decision)
+	sample("memdoorllm_prompt_tokens_total", "counter", "Prompt tokens of the chat requests answered.", float64(m.promptTokens.Load()))
+	sample("memdoorllm_generation_tokens_total", "counter", "Tokens generated, thinking included, counted as each is committed.", float64(m.generationTokens.Load()))
+	hist("memdoorllm_time_to_first_token_seconds", "From a chat request's arrival to its first token.", m.firstToken)
+	hist("memdoorllm_longest_token_gap_seconds", "The longest wait between two tokens of one reply.", m.longestGap)
+	hist("memdoorllm_time_per_output_token_seconds", "A reply's mean time a token after its first.", m.perToken)
+	hist("memdoorllm_request_seconds", "From a chat request's arrival to the end of its reply.", m.request)
+	sample("memdoorllm_decode_steps_total", "counter", "Batched decode steps.", float64(m.steps.Load()))
+	sample("memdoorllm_decode_step_rows_total", "counter", "Replies decoded by those steps, one token each.", float64(m.stepRows.Load()))
+	hist("memdoorllm_decode_step_seconds", "One batched decode step, every reply's token.", m.step)
+	sample("memdoorllm_decision_questions_total", "counter", "Decision questions answered (POST /v1/systemone).", float64(m.questions.Load()))
+	hist("memdoorllm_decision_seconds", "One decision request on the engine, all its questions.", m.decision)
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	_, _ = w.Write([]byte(b.String()))

@@ -6,12 +6,12 @@ import (
 	"math"
 	"testing"
 
-	"github.com/guregodevo/janis/ggml"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/ggml"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // A PROMPT THROUGH VLLM'S PREFILL CONV GIVES THE NEXT TOKEN, THE TAILS AND THE
-// STATES OF THE SEPARATE OPS (JANIS_GGML_GDN_PROMPT=1, scripts/ggml-patches/
+// STATES OF THE SEPARATE OPS (MEMDOORLLM_GGML_GDN_PROMPT=1, scripts/ggml-patches/
 // gdn-prompt.py), on ggml.
 //
 // Prompts of 300 to 1,100 tokens, each in a new session, read whole and in
@@ -22,7 +22,7 @@ import (
 // inputs moved by the rounding of the layers before. The op on its own is
 // ggml's TestThePromptOpIsTheConvSiLUGatesAndScanOfTheSeparateOps.
 //
-//	JANIS_BATCH_E2E=1 JANIS_GGML_DEVICE=gpu go test -tags ggml ./qwen35 -run PrefillConv -v
+//	MEMDOORLLM_BATCH_E2E=1 MEMDOORLLM_GGML_DEVICE=gpu go test -tags ggml ./qwen35 -run PrefillConv -v
 func TestAPromptThroughVLLMsPrefillConvGivesTheSeparateOpsNextTokenTailsAndStates(t *testing.T) {
 	fused := qwen.FuseProjections
 	qwen.FuseProjections = true // the op reads the layer's fused projection

@@ -11,7 +11,7 @@ import (
 func TestADeviceLibraryBesideTheBinaryWinsOverTheSourceTree(t *testing.T) {
 	root := t.TempDir()
 	bin := filepath.Join(root, "bin")
-	lib := filepath.Join(root, "lib", "janis")
+	lib := filepath.Join(root, "lib", "memdoorllm")
 	src := filepath.Join(root, "src")
 	for _, d := range []string{bin, lib, src} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -36,7 +36,7 @@ func TestADeviceLibraryBesideTheBinaryWinsOverTheSourceTree(t *testing.T) {
 	}
 	inLib := put(lib)
 	if got := find(); filepath.Clean(got) != inLib {
-		t.Fatalf("../lib/janis has it: got %q, want %q", got, inLib)
+		t.Fatalf("../lib/memdoorllm has it: got %q, want %q", got, inLib)
 	}
 	beside := put(bin)
 	if got := find(); got != beside {

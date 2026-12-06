@@ -5,7 +5,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 func approx(a, b float32) bool { return math.Abs(float64(a-b)) < 1e-4 }

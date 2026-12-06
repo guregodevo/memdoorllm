@@ -3,6 +3,7 @@
 package qwen35
 
 import (
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
 	"os"
 	"path/filepath"
@@ -10,38 +11,38 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guregodevo/janis/ggml"
-	"github.com/guregodevo/janis/hostfit"
-	"github.com/guregodevo/janis/tokenizer"
+	"github.com/guregodevo/memdoorllm/ggml"
+	"github.com/guregodevo/memdoorllm/hostfit"
+	"github.com/guregodevo/memdoorllm/tokenizer"
 )
 
-// gdnPair is the two layouts JANIS_GDN_CMP names ("0,6" by default): the
+// gdnPair is the two layouts MEMDOORLLM_GDN_CMP names ("0,6" by default): the
 // kernel against layout 6, or two other orders against each other for the
 // model's noise floor.
 func gdnPair(t *testing.T) (int, int) {
-	parts := strings.Split(os.Getenv("JANIS_GDN_CMP"), ",")
+	parts := strings.Split(envvar.Getenv("MEMDOORLLM_GDN_CMP"), ",")
 	if len(parts) != 2 {
 		return 0, 6
 	}
 	a, err1 := strconv.Atoi(parts[0])
 	c, err2 := strconv.Atoi(parts[1])
 	if err1 != nil || err2 != nil {
-		t.Fatalf("JANIS_GDN_CMP=%q: want two layouts, as 6,7", os.Getenv("JANIS_GDN_CMP"))
+		t.Fatalf("MEMDOORLLM_GDN_CMP=%q: want two layouts, as 6,7", envvar.Getenv("MEMDOORLLM_GDN_CMP"))
 	}
 	return a, c
 }
 
 // A PROMPT READ WITH THE TILED GATED DELTA NET GIVES THE KERNEL'S NEXT TOKENS
-// (JANIS_GGML_GDN_TILES=6), on ggml.
+// (MEMDOORLLM_GGML_GDN_TILES=6), on ggml.
 //
 // Three prompts of 300, 700 and 1,100 tokens are prefilled, then 16 tokens
 // decoded greedily, with the kernel as it was; then again with layout 6, fed
 // the same tokens. Layout 6 sums in another order, so its logits differ by
 // rounding: the next-token distributions must stay within a mean KL of 1e-3
 // nats and pick the same top token at all but one step a prompt.
-// JANIS_BATCH_MODEL names the model (default Qwen3.5-0.8B-MLX-4bit).
+// MEMDOORLLM_BATCH_MODEL names the model (default Qwen3.5-0.8B-MLX-4bit).
 //
-//	JANIS_BATCH_E2E=1 JANIS_GGML_DEVICE=gpu go test -tags ggml ./qwen35 -run TiledGatedDeltaNet -v
+//	MEMDOORLLM_BATCH_E2E=1 MEMDOORLLM_GGML_DEVICE=gpu go test -tags ggml ./qwen35 -run TiledGatedDeltaNet -v
 func TestAPromptReadWithTheTiledGatedDeltaNetGivesTheKernelsNextTokens(t *testing.T) {
 	b, m := ggmlModel(t)
 	defer b.Close()
@@ -124,27 +125,27 @@ func TestAPromptReadWithTheTiledGatedDeltaNetGivesTheKernelsNextTokens(t *testin
 	}
 }
 
-// THE PERPLEXITY OF TEXT AFTER A PROMPT READ WITH EACH LAYOUT (JANIS_GDN_PPL=1).
+// THE PERPLEXITY OF TEXT AFTER A PROMPT READ WITH EACH LAYOUT (MEMDOORLLM_GDN_PPL=1).
 //
-// Text is tokenized (the repository's README, or the files JANIS_GDN_TEXT
+// Text is tokenized (the repository's README, or the files MEMDOORLLM_GDN_TEXT
 // lists, comma-separated) and cut into windows of 1,024 + 256 tokens, at most
-// JANIS_GDN_WINDOWS of them (1 by default). In each window the first 1,024
+// MEMDOORLLM_GDN_WINDOWS of them (1 by default). In each window the first 1,024
 // tokens are prefilled with a layout of the gated delta net, the next 256 are
 // read one at a time (every layout decodes with the same kernel) and scored.
 // A layout that reads a prompt worse gives the text after it a higher
 // perplexity. Each layout's mean NLL is printed, and its difference from the
 // first layout's, window by window: the mean and its standard error. It
-// checks nothing: a measurement. JANIS_GDN_LAYOUTS lists the layouts ("0,6,7").
+// checks nothing: a measurement. MEMDOORLLM_GDN_LAYOUTS lists the layouts ("0,6,7").
 //
-//	JANIS_GDN_PPL=1 JANIS_BATCH_E2E=1 JANIS_GGML_DEVICE=gpu go test -tags ggml ./qwen35 -run Perplexity -v
+//	MEMDOORLLM_GDN_PPL=1 MEMDOORLLM_BATCH_E2E=1 MEMDOORLLM_GGML_DEVICE=gpu go test -tags ggml ./qwen35 -run Perplexity -v
 func TestThePerplexityOfTextAfterAPromptReadWithEachLayout(t *testing.T) {
-	if os.Getenv("JANIS_GDN_PPL") != "1" {
-		t.Skip("set JANIS_GDN_PPL=1 to run")
+	if envvar.Getenv("MEMDOORLLM_GDN_PPL") != "1" {
+		t.Skip("set MEMDOORLLM_GDN_PPL=1 to run")
 	}
 	b, m := ggmlModel(t)
 	defer b.Close()
 	defer ggml.SetGDNTiles(ggml.SetGDNTiles(0))
-	name := os.Getenv("JANIS_BATCH_MODEL")
+	name := envvar.Getenv("MEMDOORLLM_BATCH_MODEL")
 	if name == "" {
 		name = "Qwen3.5-0.8B-MLX-4bit"
 	}
@@ -155,7 +156,7 @@ func TestThePerplexityOfTextAfterAPromptReadWithEachLayout(t *testing.T) {
 	}
 	defer tk.Close()
 	files := []string{"../README.md"}
-	if f := os.Getenv("JANIS_GDN_TEXT"); f != "" {
+	if f := envvar.Getenv("MEMDOORLLM_GDN_TEXT"); f != "" {
 		files = strings.Split(f, ",")
 	}
 	var ids []int32
@@ -168,7 +169,7 @@ func TestThePerplexityOfTextAfterAPromptReadWithEachLayout(t *testing.T) {
 	}
 	const prefix, scored = 1024, 256
 	windows := 1
-	if n, err := strconv.Atoi(os.Getenv("JANIS_GDN_WINDOWS")); err == nil && n > 0 {
+	if n, err := strconv.Atoi(envvar.Getenv("MEMDOORLLM_GDN_WINDOWS")); err == nil && n > 0 {
 		windows = n
 	}
 	windows = min(windows, len(ids)/(prefix+scored))
@@ -176,7 +177,7 @@ func TestThePerplexityOfTextAfterAPromptReadWithEachLayout(t *testing.T) {
 		t.Skipf("the text is %d tokens, %d wanted", len(ids), prefix+scored)
 	}
 	layouts := []int{0, 6, 7}
-	if l := os.Getenv("JANIS_GDN_LAYOUTS"); l != "" {
+	if l := envvar.Getenv("MEMDOORLLM_GDN_LAYOUTS"); l != "" {
 		layouts = nil
 		for _, f := range strings.Split(l, ",") {
 			n, _ := strconv.Atoi(f)

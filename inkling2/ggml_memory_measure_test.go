@@ -4,22 +4,22 @@ package inkling2
 
 import (
 	"fmt"
-	"os"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"runtime"
 	"sort"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/guregodevo/janis/ggml"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/ggml"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // WHAT THE DEVICE HOLDS, LOADED AND PER STREAM.
 //
-// For measuring, with JANIS_MEASURE_MEMORY=1: the tiny model loaded and
+// For measuring, with MEMDOORLLM_MEASURE_MEMORY=1: the tiny model loaded and
 // warmed up (its weights are repacked at their first use), then B
-// conversations on pooled rows (JANIS_INKLING_ROWS=1) that read their
+// conversations on pooled rows (MEMDOORLLM_INKLING_ROWS=1) that read their
 // prompts one at a time and decode together, as a server's slots do,
 // replies of 40 to 80 tokens: each one that ends takes the rows back and
 // pools the others again. The backend's buffers are read by what they
@@ -29,11 +29,11 @@ import (
 // stream: f16 keys and values of every visit, a sliding one up to its
 // window.
 func TestGGMLMeasureMemory(t *testing.T) {
-	if os.Getenv("JANIS_MEASURE_MEMORY") != "1" {
-		t.Skip("JANIS_MEASURE_MEMORY=1 measures")
+	if envvar.Getenv("MEMDOORLLM_MEASURE_MEMORY") != "1" {
+		t.Skip("MEMDOORLLM_MEASURE_MEMORY=1 measures")
 	}
-	t.Setenv("JANIS_INKLING_ROWS", "1")
-	t.Setenv("JANIS_GGML_REL_F32", "")
+	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "")
 	gen := func(j int) int { return 40 + (j*7)%41 }
 	const midStep = 20
 	kib := func(v int64) string { return fmt.Sprintf("%.1f", float64(v)/1024) }

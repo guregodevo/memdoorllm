@@ -7,10 +7,10 @@ package ggml
 #include <dlfcn.h>
 #include <stddef.h>
 
-// janis_cuda_profiler calls the CUDA runtime's cudaProfilerStart (on) or
+// memdoorllm_cuda_profiler calls the CUDA runtime's cudaProfilerStart (on) or
 // cudaProfilerStop in the copy ggml's CUDA backend loaded: -1 when no CUDA
 // runtime is loaded.
-static int janis_cuda_profiler(int on) {
+static int memdoorllm_cuda_profiler(int on) {
 	void *h = dlopen("libcudart.so.12", RTLD_NOW | RTLD_NOLOAD);
 	if (h == NULL) h = dlopen("libcudart.so.13", RTLD_NOW | RTLD_NOLOAD);
 	if (h == NULL) h = dlopen("libcudart.so", RTLD_NOW | RTLD_NOLOAD);
@@ -33,7 +33,7 @@ func (b *Backend) CUDAProfile(on bool) error {
 	if on {
 		flag = 1
 	}
-	if r := C.janis_cuda_profiler(flag); r != 0 {
+	if r := C.memdoorllm_cuda_profiler(flag); r != 0 {
 		return fmt.Errorf("ggml: cudaProfiler(%v): %d", on, int(r))
 	}
 	return nil

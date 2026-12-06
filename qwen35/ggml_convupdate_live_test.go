@@ -6,13 +6,13 @@ import (
 	"math"
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/ggml"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/ggml"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // BATCHED STEPS WITH THE CONV UPDATE ARE THE STEPS WITHOUT IT, BIT FOR BIT
-// (JANIS_GGML_CONV_UPDATE=1, scripts/ggml-patches/conv-update.py).
+// (MEMDOORLLM_GGML_CONV_UPDATE=1, scripts/ggml-patches/conv-update.py).
 //
 // Four conversations of different lengths decode eight tokens through a
 // BatchDecoder with moving rows and replay on: a plain step, a recorded one,
@@ -21,10 +21,10 @@ import (
 // first recurrent layer's tails afterwards must be the same bits. Skipped
 // where ggml has no patch.
 //
-//	JANIS_BATCH_E2E=1 JANIS_GGML_DEVICE=gpu go test -tags ggml ./qwen35 -run ConvUpdate -v
+//	MEMDOORLLM_BATCH_E2E=1 MEMDOORLLM_GGML_DEVICE=gpu go test -tags ggml ./qwen35 -run ConvUpdate -v
 func TestBatchedStepsWithTheConvUpdateAreTheStepsWithoutIt(t *testing.T) {
-	t.Setenv("JANIS_GGML_REPLAY", "1")
-	t.Setenv("JANIS_GGML_PADDECODE", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "1")
+	t.Setenv("MEMDOORLLM_GGML_PADDECODE", "1")
 	was := engine.MoveRows
 	engine.MoveRows = true
 	t.Cleanup(func() { engine.MoveRows = was })

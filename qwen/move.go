@@ -1,6 +1,6 @@
 package qwen
 
-import "github.com/guregodevo/janis/engine"
+import "github.com/guregodevo/memdoorllm/engine"
 
 // MoveChunk is how many elements of a batch's rows are moved (stacked,
 // pooled or taken back) before their copies run and what they were copied
@@ -26,7 +26,17 @@ func NewMover(sw engine.Sweeper) *Mover { return &Mover{sw: sw} }
 func (m *Mover) Moved(old, kept []engine.Tensor) {
 	m.sw.Pin(kept...)
 	m.old, m.kept = append(m.old, old...), append(m.kept, kept...)
+	// Only what was copied counts toward MoveChunk, once: the rows of a
+	// layer each name the layer's one stack, and their marks, which stay.
+	counted := make(map[engine.Tensor]bool, len(old)+len(kept))
+	for _, t := range old {
+		counted[t] = true
+	}
 	for _, t := range kept {
+		if counted[t] {
+			continue
+		}
+		counted[t] = true
 		n := 1
 		for _, d := range t.Shape() {
 			n *= d
@@ -54,7 +64,7 @@ func (m *Mover) Done() {
 // its own copy, before the next layers are copied. All at once, every row
 // was held twice, in the stacks and pools and in its own buffers: 16
 // conversations of the 27B ran out of memory on a 32 GB card there, when
-// the first reply ended (janis#95).
+// the first reply ended (memdoorllm#95).
 func releaseByLayers(sw engine.Sweeper, sessions []*Session) {
 	m := NewMover(sw)
 	layers := 0

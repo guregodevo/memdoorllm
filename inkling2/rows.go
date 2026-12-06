@@ -2,12 +2,12 @@ package inkling2
 
 import (
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
-	"os"
 	"strconv"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // A batched step on a backend that pools rows (engine.RelRows) reads the B
@@ -21,11 +21,11 @@ import (
 // graph does not depend on B but through its shapes, which lets it be
 // recorded once and run again (BatchDecoder).
 
-// rowsOn is JANIS_INKLING_ROWS=1, read at the load: a batched step on
+// rowsOn is MEMDOORLLM_INKLING_ROWS=1, read at the load: a batched step on
 // pooled rows, recorded where the backend records. Off, the default until
 // it is measured on a GPU, a batched step reads each conversation's own
 // caches and is computed as usual, as before.
-func rowsOn() bool { return os.Getenv("JANIS_INKLING_ROWS") == "1" }
+func rowsOn() bool { return envvar.Getenv("MEMDOORLLM_INKLING_ROWS") == "1" }
 
 // rowBucket is the slot multiple a batched step reads a pool to, the
 // slots past its rows' masked: the step's graph is the same until its rows
@@ -40,10 +40,10 @@ const rowBucket = 256
 const ringPad = 32
 
 // rowSpare is the room a pool has past its longest row, in slots
-// (JANIS_POOL_SPARE, 512 unset, as Qwen3.5's pools): a batch whose rows
+// (MEMDOORLLM_POOL_SPARE, 512 unset, as Qwen3.5's pools): a batch whose rows
 // fill it is pooled again.
 func rowSpare() int {
-	if n, err := strconv.Atoi(os.Getenv("JANIS_POOL_SPARE")); err == nil && n > 0 {
+	if n, err := strconv.Atoi(envvar.Getenv("MEMDOORLLM_POOL_SPARE")); err == nil && n > 0 {
 		return n
 	}
 	return 512

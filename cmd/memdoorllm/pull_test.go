@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guregodevo/janis/hostfit"
+	"github.com/guregodevo/memdoorllm/hostfit"
 )
 
 // pull writes the Hub's files into the cache layout hostfit reads, through a

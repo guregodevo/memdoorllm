@@ -38,8 +38,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/guregodevo/janis"
-	"github.com/guregodevo/janis/hostfit"
+	"github.com/guregodevo/memdoorllm"
+	"github.com/guregodevo/memdoorllm/hostfit"
 )
 
 type turnStat struct {
@@ -151,7 +151,7 @@ func buildTurns(system, seed, chunk string, turn int) []llm.Message {
 func runMemdoor(modelSub, system, seed, chunk string, turns, gen int, outDir string) ([]turnStat, error) {
 	dirs, _ := filepath.Glob(filepath.Join(hostfit.CacheDir(), "models--mlx-community--"+modelSub+"*/snapshots/*"))
 	if len(dirs) == 0 {
-		return nil, fmt.Errorf("model %q not cached (janis pull %s)", modelSub, modelSub)
+		return nil, fmt.Errorf("model %q not cached (memdoorllm pull %s)", modelSub, modelSub)
 	}
 	eng, err := llm.Open(dirs[0])
 	if err != nil {

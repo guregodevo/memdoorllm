@@ -4,6 +4,7 @@ package ggml
 
 import (
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"os"
 	"runtime"
 	"sort"
@@ -11,12 +12,12 @@ import (
 	"time"
 )
 
-// prof (JANIS_GGML_PROF=1) computes every result as a graph of its own,
+// prof (MEMDOORLLM_GGML_PROF=1) computes every result as a graph of its own,
 // waits for the device and adds its time to the backend method that
 // recorded it; each sweep prints the methods by time. For finding where a
 // forward pass goes: a pass is several times slower this way, and a decode
 // step is not recorded.
-var prof = os.Getenv("JANIS_GGML_PROF") == "1"
+var prof = envvar.Getenv("MEMDOORLLM_GGML_PROF") == "1"
 
 type profEntry struct {
 	n     int

@@ -5,8 +5,8 @@ package qwen
 import (
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/mlxc"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/mlxc"
 )
 
 // THE IN-PLACE KV CACHE HOLDS WHAT CONCATENATION WOULD.

@@ -69,7 +69,7 @@ func TestOnlyAValidGrantReachesTheModel(t *testing.T) {
 	if code != 200 || v["choices"].([]any)[0].(map[string]any)["finish_reason"] != "stop" {
 		t.Fatalf("a valid grant: %d %v", code, v)
 	}
-	// The same grant names its model with the hub prefix janis also accepts.
+	// The same grant names its model with the hub prefix memdoorllm also accepts.
 	if code, _ := chat(with(func(g *Grant) { g.Model = "mlx-community/Qwen3-8B-4bit" }), body); code != 200 {
 		t.Fatalf("the model with its hub prefix: %d", code)
 	}

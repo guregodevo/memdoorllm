@@ -13,8 +13,8 @@ An edit of this kind removes or adds a direction in the residual stream. None ha
 
 | Piece | State |
 |---|---|
-| Read hidden states | `POST /v1/hidden` on `janis serve --edit` (janis #111): the state after chosen blocks at a prompt's last tokens; checked on the Mac 4B, not on CUDA |
-| Project a weight | `POST /v1/weights/{name}/project` (janis #70) |
+| Read hidden states | `POST /v1/hidden` on `memdoorllm serve --edit` (memdoorllm #111): the state after chosen blocks at a prompt's last tokens; checked on the Mac 4B, not on CUDA |
+| Project a weight | `POST /v1/weights/{name}/project` (memdoorllm #70) |
 | A direction | not computed yet |
 
 ## Plan, in order

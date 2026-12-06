@@ -3,8 +3,8 @@ package qwen
 import (
 	"testing"
 
-	"github.com/guregodevo/janis/cpu"
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/cpu"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // pinSpy is a CPU backend that records pins like the MLX one does: flags, not

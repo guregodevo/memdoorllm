@@ -3,7 +3,7 @@ package qwen
 import (
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // pinTensor and pinBackend are just enough of a backend to watch settle

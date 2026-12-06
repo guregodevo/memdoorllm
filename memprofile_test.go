@@ -5,6 +5,7 @@
 package llm
 
 import (
+	"github.com/guregodevo/memdoorllm/envvar"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,7 +13,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guregodevo/janis/mlxc"
+	"github.com/guregodevo/memdoorllm/mlxc"
 )
 
 // TestGatewayMemoryProfile reproduces the gateway's exact MLX workload in
@@ -22,7 +23,7 @@ import (
 //
 //	MLX_PROFILE=1 MLX_MODEL_DIR=<chat-snapshot> go test ./llm/ -run TestGatewayMemoryProfile -v
 func TestGatewayMemoryProfile(t *testing.T) {
-	if os.Getenv("MLX_PROFILE") != "1" {
+	if envvar.Getenv("MLX_PROFILE") != "1" {
 		t.Skip("set MLX_PROFILE=1 to run")
 	}
 	step := func(label string) {
@@ -32,7 +33,7 @@ func TestGatewayMemoryProfile(t *testing.T) {
 	}
 
 	step("start")
-	chatDir := os.Getenv("MLX_MODEL_DIR")
+	chatDir := envvar.Getenv("MLX_MODEL_DIR")
 	if chatDir == "" {
 		t.Skip("set MLX_MODEL_DIR to a chat snapshot")
 	}

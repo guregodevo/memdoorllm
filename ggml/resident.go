@@ -6,7 +6,7 @@ package ggml
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 
-static int64_t janis_dev_total(ggml_backend_t be) {
+static int64_t memdoorllm_dev_total(ggml_backend_t be) {
 	ggml_backend_dev_t dev = ggml_backend_get_device(be);
 	if (dev == NULL) return 0;
 	size_t free = 0, total = 0;
@@ -146,7 +146,7 @@ func (b *Backend) Resident() Resident {
 		r.Held += v
 	}
 	if !b.cpu {
-		r.DeviceUsed = int64(C.janis_dev_total(b.be)) - b.devFree()
+		r.DeviceUsed = int64(C.memdoorllm_dev_total(b.be)) - b.devFree()
 	}
 	return r
 }
@@ -163,20 +163,20 @@ func (r Resident) String() string {
 	}
 	s := fmt.Sprintf("held %.1f MiB: %s", float64(r.Held)/(1<<20), strings.Join(parts, ", "))
 	if r.DeviceUsed > 0 {
-		s += fmt.Sprintf("; device used %.1f MiB, %.1f of it outside janis's buffers", float64(r.DeviceUsed)/(1<<20), float64(r.DeviceUsed-r.Held)/(1<<20))
+		s += fmt.Sprintf("; device used %.1f MiB, %.1f of it outside memdoorllm's buffers", float64(r.DeviceUsed)/(1<<20), float64(r.DeviceUsed-r.Held)/(1<<20))
 	}
 	return s
 }
 
 // residentTimer prints what is held two seconds after the last flush, with
-// JANIS_GGML_MEMLOG=1: once after the load, once after a burst of
+// MEMDOORLLM_GGML_MEMLOG=1: once after the load, once after a burst of
 // requests, when the device's memory in use is what stays.
 var residentTimer struct {
 	sync.Mutex
 	t *time.Timer
 }
 
-// LogResident prints what is held now, after what, with JANIS_GGML_MEMLOG=1
+// LogResident prints what is held now, after what, with MEMDOORLLM_GGML_MEMLOG=1
 // (a slot's prefill and join on fixed rows: where a batch's memory grows).
 func (b *Backend) LogResident(after string) {
 	if memLog {

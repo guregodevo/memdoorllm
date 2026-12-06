@@ -5,15 +5,15 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/guregodevo/janis/chat"
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/inkling2"
-	"github.com/guregodevo/janis/qwen"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/chat"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/inkling2"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // inklingEngine is an Engine on the tiny Inkling 2 model of inkling2's
-// tests, on this build's backend (JANIS_BACKEND=ggml with -tags ggml for
+// tests, on this build's backend (MEMDOORLLM_BACKEND=ggml with -tags ggml for
 // ggml on a Mac), with no tokenizer: the slots are driven by their sessions.
 func inklingEngine(t *testing.T) (*Engine, *inkling2.Model) {
 	t.Helper()
@@ -46,24 +46,24 @@ func withParallel(t *testing.T, n int) {
 
 // INKLING 2 DECODES ITS SLOTS TOGETHER.
 //
-// JANIS_PARALLEL unset, Inkling 2 decodes one reply at a time, as before.
+// MEMDOORLLM_PARALLEL unset, Inkling 2 decodes one reply at a time, as before.
 // At 3 it has three slots and its own batch decoder; slot 0 is the main
 // session, unless that session reads pictures. Three replies begun on the
 // slots and stepped by StepChats, each dropped from the batch when done as
 // the server's loop drops it, are the replies of sessions decoding alone.
-// JANIS_FIXED_ROWS=1 holds no row on Inkling 2's per-conversation batch:
+// MEMDOORLLM_FIXED_ROWS=1 holds no row on Inkling 2's per-conversation batch:
 // the slots decode as without it unless the rows are pooled
 // (TestOnFixedRowsInklingRepliesThatJoinAndLeaveAreTheRepliesAlone). The
-// same with JANIS_INKLING_ROWS=1, the rows pooled on a
+// same with MEMDOORLLM_INKLING_ROWS=1, the rows pooled on a
 // backend that pools them (ggml): each change of the replies takes them
 // back from the batch (Engine.settleSlots); and with the steps recorded
-// as well (JANIS_GGML_REPLAY=cpu), where the backend records them: each
+// as well (MEMDOORLLM_GGML_REPLAY=cpu), where the backend records them: each
 // set of replies records its step and runs it again.
 func TestInklingDecodesItsSlotsTogether(t *testing.T) {
 	for _, tc := range []struct{ rows, replay string }{{"", ""}, {"1", ""}, {"1", "cpu"}} {
-		t.Run("JANIS_INKLING_ROWS="+tc.rows+",JANIS_GGML_REPLAY="+tc.replay, func(t *testing.T) {
-			t.Setenv("JANIS_INKLING_ROWS", tc.rows)
-			t.Setenv("JANIS_GGML_REPLAY", tc.replay)
+		t.Run("MEMDOORLLM_INKLING_ROWS="+tc.rows+",MEMDOORLLM_GGML_REPLAY="+tc.replay, func(t *testing.T) {
+			t.Setenv("MEMDOORLLM_INKLING_ROWS", tc.rows)
+			t.Setenv("MEMDOORLLM_GGML_REPLAY", tc.replay)
 			inklingSlotsTogether(t, tc.replay != "")
 		})
 	}
@@ -74,16 +74,16 @@ func TestInklingDecodesItsSlotsTogether(t *testing.T) {
 func inklingSlotsTogether(t *testing.T, replay bool) {
 	e, m := inklingEngine(t)
 	if got := e.Slots(); got != 1 {
-		t.Fatalf("JANIS_PARALLEL unset: %d slots, want 1", got)
+		t.Fatalf("MEMDOORLLM_PARALLEL unset: %d slots, want 1", got)
 	}
 	withParallel(t, 3)
 	if got := e.Slots(); got != 3 {
-		t.Fatalf("JANIS_PARALLEL=3: %d slots, want 3", got)
+		t.Fatalf("MEMDOORLLM_PARALLEL=3: %d slots, want 3", got)
 	}
 	old := fixedRows
 	fixedRows = true
 	if got := e.fixedRowsOn(); got != m.PoolsRows() {
-		t.Errorf("JANIS_FIXED_ROWS=1: fixed rows on %v for Inkling 2, its rows pooled %v", got, m.PoolsRows())
+		t.Errorf("MEMDOORLLM_FIXED_ROWS=1: fixed rows on %v for Inkling 2, its rows pooled %v", got, m.PoolsRows())
 	}
 	fixedRows = old
 	e.slotSessions()
@@ -165,9 +165,9 @@ func (noDrafts) Propose(engine.Backend, int32, []qwen.LayerCache) []int32 { retu
 // ON FIXED ROWS, INKLING 2'S REPLIES THAT JOIN AND LEAVE ARE THE REPLIES
 // ALONE.
 //
-// JANIS_FIXED_ROWS=1 with JANIS_INKLING_ROWS=1 on a backend that pools
-// rows (ggml: JANIS_BACKEND=ggml with -tags ggml on a Mac), the step
-// recorded (JANIS_GGML_REPLAY=cpu): three slots, four replies begun one a
+// MEMDOORLLM_FIXED_ROWS=1 with MEMDOORLLM_INKLING_ROWS=1 on a backend that pools
+// rows (ggml: MEMDOORLLM_BACKEND=ggml with -tags ggml on a Mac), the step
+// recorded (MEMDOORLLM_GGML_REPLAY=cpu): three slots, four replies begun one a
 // step as the server begins them, of 3 to 14 tokens of prompt, past the
 // tiny model's window of 8 and inside it; the first ends while the others
 // decode and its slot takes the fourth. The rows are pooled once: each
@@ -177,12 +177,12 @@ func (noDrafts) Propose(engine.Backend, int32, []qwen.LayerCache) []int32 { retu
 // recorded one run again. Each reply is the one a session generates alone,
 // the attention read in f32.
 func TestOnFixedRowsInklingRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.T) {
-	t.Setenv("JANIS_INKLING_ROWS", "1")
-	t.Setenv("JANIS_GGML_REPLAY", "cpu")
-	t.Setenv("JANIS_GGML_REL_F32", "1")
+	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
 	e, m := inklingEngine(t)
 	if !m.PoolsRows() {
-		t.Skip("the backend does not pool rows: JANIS_BACKEND=ggml with -tags ggml")
+		t.Skip("the backend does not pool rows: MEMDOORLLM_BACKEND=ggml with -tags ggml")
 	}
 	withParallel(t, 3)
 	old := fixedRows

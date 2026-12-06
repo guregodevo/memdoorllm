@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // Not a check: tokens per second of a batched decode step at a few batch sizes.

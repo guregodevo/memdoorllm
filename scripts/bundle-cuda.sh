@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/bundle-cuda.sh <out.tar.gz> — janis for Linux with an NVIDIA GPU as
+# scripts/bundle-cuda.sh <out.tar.gz> — memdoorllm for Linux with an NVIDIA GPU as
 # one archive, so a rented box downloads it instead of building ggml's CUDA
 # kernels (about 20 minutes on four cores).
 #
@@ -7,12 +7,12 @@
 # the release ships the binary with the four ggml libraries. The binary
 # looks for them, in this order:
 #   1. beside itself      the archive as extracted
-#   2. ../lib/janis       where install.sh puts them (~/.local/lib/janis)
+#   2. ../lib/memdoorllm       where install.sh puts them (~/.local/lib/memdoorllm)
 # Each library finds the others beside itself (patchelf: cmake leaves the
 # build directory in them).
 # The host brings the CUDA 12 runtime (libcudart, libcublas: any nvidia/cuda
 # runtime or devel image), the driver's libcuda and libgomp: without them the
-# binary does not start. With them and no GPU, janis runs on the CPU.
+# binary does not start. With them and no GPU, memdoorllm runs on the CPU.
 #
 # GGML_CUDA_ARCH names the GPU architectures compiled in (default below:
 # A100, RTX 30 and A6000, RTX 40 and Ada and L40S, H100, RTX 50). Each one
@@ -37,8 +37,8 @@ bash "$root/scripts/fetch-ggml.sh" --cuda
 work=$(mktemp -d)
 trap 'rm -rf "$work"; [ -d "$libs.aside" ] && mv "$libs.aside" "$libs"' EXIT
 (cd "$root" && go build -tags ggml -trimpath \
-	-ldflags "-s -w -X main.version=${VERSION:-dev} -extldflags '-Wl,-rpath,\$ORIGIN -Wl,-rpath,\$ORIGIN/../lib/janis -Wl,-rpath-link,/usr/local/cuda/compat'" \
-	-o "$work/janis" ./cmd/janis)
+	-ldflags "-s -w -X main.version=${VERSION:-dev} -extldflags '-Wl,-rpath,\$ORIGIN -Wl,-rpath,\$ORIGIN/../lib/memdoorllm -Wl,-rpath-link,/usr/local/cuda/compat'" \
+	-o "$work/memdoorllm" ./cmd/memdoorllm)
 cp -a "$libs"/libggml*.so* "$work/"
 for f in "$work"/libggml*.so*; do
 	[ -L "$f" ] || patchelf --set-rpath '$ORIGIN' "$f"
@@ -49,8 +49,8 @@ done
 mv "$libs" "$libs.aside"
 # Without a driver the compat libcuda stands in, as at the link.
 compat=; ldconfig -p | grep 'libcuda\.so\.1' >/dev/null || compat=/usr/local/cuda/compat
-(cd "$work" && LD_LIBRARY_PATH=$compat ./janis version)
+(cd "$work" && LD_LIBRARY_PATH=$compat ./memdoorllm version)
 mv "$libs.aside" "$libs"
 
-(cd "$work" && tar -czf "$out" janis libggml*.so*)
-echo "✓ $out: janis and $(cd "$work" && ls libggml*.so* | tr '\n' ' ')(CUDA architectures $GGML_CUDA_ARCH, $(du -h "$out" | cut -f1))"
+(cd "$work" && tar -czf "$out" memdoorllm libggml*.so*)
+echo "✓ $out: memdoorllm and $(cd "$work" && ls libggml*.so* | tr '\n' ' ')(CUDA architectures $GGML_CUDA_ARCH, $(du -h "$out" | cut -f1))"

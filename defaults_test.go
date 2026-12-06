@@ -1,18 +1,26 @@
 package llm
 
 import (
+	"path/filepath"
 	"reflect"
 	"testing"
+
+	"github.com/guregodevo/memdoorllm/hostfit"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // THE FAST PATHS ARE ON BY DEFAULT ONLY WHERE THEY WERE MEASURED BETTER
 // (docs/flags.md): the Qwen3.5 family on CUDA; rows kept stacked from 2
 // streams and their marks in host memory with them, the prefill of up to 6 waiting
-// requests from 6. Nothing on Metal, on the CPU, or for another family.
+// requests from 6. Inkling 2 on CUDA: the flat conv, short dots and Q8_0
+// experts; its rows pooled and fixed, their marks in host memory and the
+// rows sampled in parallel from 2 streams. Nothing on Metal, on the CPU, or
+// for another family.
 func TestTheFastPathsAreOnByDefaultOnlyWhereTheyWereMeasuredBetter(t *testing.T) {
 	base := map[string]string{
-		"JANIS_PARALLEL_SAMPLE": "1", "JANIS_GGML_GQA_ROWS": "1", "JANIS_FUSE_PROJ": "1", "JANIS_GGML_GDN_INPLACE": "1",
-		"JANIS_GGML_FEWER_COPIES": "1", "JANIS_GGML_CONV_UPDATE": "1", "JANIS_GGML_GDN_FUSE": "1", "JANIS_GGML_GDN_PROMPT": "1", "JANIS_GGML_FLASH_PROMPT": "1", "JANIS_GGML_GDN_MMA": "1", "JANIS_PASS_MARK": "1", "JANIS_GGML_GDN_TILES": "6", "JANIS_GGML_TOPK": "84",
+		"MEMDOORLLM_PARALLEL_SAMPLE": "1", "MEMDOORLLM_GGML_GQA_ROWS": "1", "MEMDOORLLM_FUSE_PROJ": "1", "MEMDOORLLM_GGML_GDN_INPLACE": "1",
+		"MEMDOORLLM_GGML_FEWER_COPIES": "1", "MEMDOORLLM_GGML_CONV_UPDATE": "1", "MEMDOORLLM_GGML_GDN_FUSE": "1", "MEMDOORLLM_GGML_GDN_PROMPT": "1", "MEMDOORLLM_GGML_FLASH_PROMPT": "1", "MEMDOORLLM_GGML_GDN_MMA": "1", "MEMDOORLLM_PASS_MARK": "1", "MEMDOORLLM_GGML_EMBED_ROWS": "1", "MEMDOORLLM_GGML_GDN_TILES": "6", "MEMDOORLLM_GGML_TOPK": "84",
+		"MEMDOORLLM_MMQ_FEW": "1", "MEMDOORLLM_GGML_GPU_SAMPLE": "1", "MEMDOORLLM_GPU_PIPE": "1",
 	}
 	with := func(extra map[string]string) map[string]string {
 		m := map[string]string{}
@@ -24,38 +32,116 @@ func TestTheFastPathsAreOnByDefaultOnlyWhereTheyWereMeasuredBetter(t *testing.T)
 		}
 		return m
 	}
+	deltaNet, inkling, dense := arch{deltaNet: true}, arch{relAttn: true}, arch{}
 	for _, c := range []struct {
 		cuda     bool
-		model    string
+		model    arch
 		parallel int
 		want     map[string]string
 	}{
-		{true, "qwen3_5", 1, with(nil)},
-		{true, "qwen3_5", 2, with(map[string]string{"JANIS_MOVE_ROWS": "1", "JANIS_HOST_MARKS": "1"})},
-		{true, "qwen3_5", 12, with(map[string]string{"JANIS_PREFILL_ALL": "6", "JANIS_MOVE_ROWS": "1", "JANIS_HOST_MARKS": "1"})},
-		{true, "qwen3_5", 20, with(map[string]string{"JANIS_PREFILL_ALL": "6", "JANIS_MOVE_ROWS": "1", "JANIS_HOST_MARKS": "1"})},
-		{false, "qwen3_5", 20, map[string]string{}},
-		{true, "inkling2_loop", 40, map[string]string{}},
-		{true, "qwen3", 20, map[string]string{}},
+		{true, deltaNet, 1, with(nil)},
+		{true, deltaNet, 2, with(map[string]string{"MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_HOST_MARKS": "1"})},
+		{true, deltaNet, 12, with(map[string]string{"MEMDOORLLM_PREFILL_ALL": "6", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_HOST_MARKS": "1"})},
+		{true, deltaNet, 20, with(map[string]string{"MEMDOORLLM_PREFILL_ALL": "6", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_HOST_MARKS": "1"})},
+		{false, deltaNet, 20, map[string]string{}},
+		{true, inkling, 1, map[string]string{"MEMDOORLLM_GGML_FLATCONV": "1", "MEMDOORLLM_GGML_SHORTDOTS": "1", "MEMDOORLLM_GGML_MXFP8": "q8_0"}},
+		{true, inkling, 40, map[string]string{"MEMDOORLLM_GGML_FLATCONV": "1", "MEMDOORLLM_GGML_SHORTDOTS": "1", "MEMDOORLLM_GGML_MXFP8": "q8_0",
+			"MEMDOORLLM_INKLING_ROWS": "1", "MEMDOORLLM_FIXED_ROWS": "1", "MEMDOORLLM_INKLING_HOST_MARKS": "1", "MEMDOORLLM_PARALLEL_SAMPLE": "1"}},
+		{false, inkling, 40, map[string]string{}},
+		{true, dense, 20, map[string]string{}},
 	} {
 		if got := defaultFastPaths(c.cuda, c.model, c.parallel); !reflect.DeepEqual(got, c.want) {
-			t.Errorf("cuda %v, %s, %d streams: %v; want %v", c.cuda, c.model, c.parallel, got, c.want)
+			t.Errorf("cuda %v, %+v, %d streams: %v; want %v", c.cuda, c.model, c.parallel, got, c.want)
 		}
 	}
 }
 
-// AN ENV VAR SET DECIDES ITS FAST PATH: JANIS_GGML_TOPK=0 and
-// JANIS_PREFILL_ALL=2 set, their defaults are not applied; the others are.
+// AN ENV VAR SET DECIDES ITS FAST PATH: MEMDOORLLM_GGML_TOPK=0 and
+// MEMDOORLLM_PREFILL_ALL=2 set, their defaults are not applied; the others are.
 func TestAnEnvVarSetDecidesItsFastPath(t *testing.T) {
-	env := map[string]string{"JANIS_GGML_TOPK": "0", "JANIS_PREFILL_ALL": "2"}
+	env := map[string]string{"MEMDOORLLM_GGML_TOPK": "0", "MEMDOORLLM_PREFILL_ALL": "2"}
 	lookup := func(k string) (string, bool) { v, ok := env[k]; return v, ok }
-	got := unsetFastPaths(defaultFastPaths(true, "qwen3_5", 20), lookup)
+	got := unsetFastPaths(defaultFastPaths(true, arch{deltaNet: true}, 20), lookup)
 	for k := range env {
 		if _, ok := got[k]; ok {
 			t.Errorf("%s is set, its default was applied", k)
 		}
 	}
-	if got["JANIS_MOVE_ROWS"] != "1" || got["JANIS_GGML_CONV_UPDATE"] != "1" {
+	if got["MEMDOORLLM_MOVE_ROWS"] != "1" || got["MEMDOORLLM_GGML_CONV_UPDATE"] != "1" {
 		t.Errorf("the defaults of unset vars: %v", got)
+	}
+}
+
+// THE DEFAULTS FOLLOW THE ARCHITECTURE A MODEL'S CONFIG DESCRIBES, NOT ITS
+// NAME: every Qwen3.5 config in the cache has delta net layers, whatever its
+// size; a config with no linear attention has none.
+func TestTheArchitectureIsReadFromTheConfig(t *testing.T) {
+	if a := archOf(qwen.Config{ModelType: "qwen3", Layers: 36}, false); a != (arch{}) {
+		t.Errorf("a dense model: %+v", a)
+	}
+	if a := archOf(qwen.Config{ModelType: "inkling2_loop"}, true); a != (arch{relAttn: true}) {
+		t.Errorf("Inkling 2: %+v", a)
+	}
+	dirs, _ := filepath.Glob(filepath.Join(hostfit.CacheDir(), "models--*--Qwen3.5-*", "snapshots", "*"))
+	for _, dir := range dirs {
+		cfg, err := qwen.LoadConfig(dir)
+		if err != nil {
+			continue
+		}
+		if a := archOf(cfg, false); !a.deltaNet || a.relAttn {
+			t.Errorf("%s: %+v, want the delta net architecture", dir, a)
+		}
+		t.Logf("%s: %+v", filepath.Base(filepath.Dir(filepath.Dir(dir))), archOf(cfg, false))
+	}
+}
+
+// THE STREAMS FOLLOW THE MEMORY LEFT BESIDE THE WEIGHTS: on an RTX 5090
+// (33.7 GB as ggml reads it, give or take its last digits) the 27B decodes
+// the 20 it was measured at and Inkling 2 Mini its 40; a 48 GB card more, a
+// 24 GB card fewer, the CPU and a dense model one.
+func TestTheStreamsFollowTheMemoryLeftBesideTheWeights(t *testing.T) {
+	deltaNet, inkling := arch{deltaNet: true}, arch{relAttn: true}
+	for _, rtx5090 := range []int64{33.65e9, 33.7e9, 33.75e9} {
+		if got := defaultStreams(deltaNet, rtx5090, 16054541349); got != 20 {
+			t.Errorf("the 27B on an RTX 5090 of %d bytes: %d streams, want 20", rtx5090, got)
+		}
+		if got := defaultStreams(inkling, rtx5090, 17308326283); got != 40 {
+			t.Errorf("Inkling 2 Mini on an RTX 5090 of %d bytes: %d streams, want 40", rtx5090, got)
+		}
+	}
+	if got := defaultStreams(deltaNet, 50.9e9, 16054541349); got <= 20 {
+		t.Errorf("the 27B on 48 GB: %d streams, want more than on 32", got)
+	}
+	if got := defaultStreams(deltaNet, 25.3e9, 16054541349); got >= 20 || got < 2 {
+		t.Errorf("the 27B on 24 GB: %d streams, want fewer than on 32", got)
+	}
+	for _, c := range []struct {
+		name            string
+		a               arch
+		device, weights int64
+	}{{"the CPU", deltaNet, -1, 16e9}, {"a dense model", arch{}, 33.7e9, 8e9}, {"weights past the device", deltaNet, 25.3e9, 30e9}} {
+		if got := defaultStreams(c.a, c.device, c.weights); got != 1 {
+			t.Errorf("%s: %d streams, want 1", c.name, got)
+		}
+	}
+}
+
+// THE TOKEN BUDGET IS THE DEVICE'S ROOM FOR KEYS AND VALUES: the 27B on an
+// RTX 5090 (33.7 GB as ggml reads it, 16.05 GB of weights) holds ~69k
+// tokens, three copies of each (r92); none on the CPU, for a dense model,
+// or with no room left.
+func TestTheTokenBudgetIsTheDevicesRoomForKeysAndValues(t *testing.T) {
+	q27 := qwen.Config{Layers: 64, FullAttnInterval: 4, NKVHeads: 4, HeadDim: 256}
+	if got := defaultTokenBudget(arch{deltaNet: true}, q27, 33.7e9, 16054541349); got < 67000 || got > 72000 {
+		t.Errorf("the 27B on an RTX 5090: %d tokens, want ~69k", got)
+	}
+	for _, c := range []struct {
+		name            string
+		a               arch
+		device, weights int64
+	}{{"the CPU", arch{deltaNet: true}, -1, 16e9}, {"a dense model", arch{}, 33.7e9, 8e9}, {"no room left", arch{deltaNet: true}, 18e9, 16e9}} {
+		if got := defaultTokenBudget(c.a, q27, c.device, c.weights); got != 0 {
+			t.Errorf("%s: %d tokens, want no budget", c.name, got)
+		}
 	}
 }

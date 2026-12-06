@@ -5,7 +5,7 @@
 | Rule | Reason from a run |
 |---|---|
 | Fix the edit before any problem is scored | otherwise the dev set tunes it |
-| Judge on dev with the paired one-sided exact sign test (`janis eval compare`) | counts problems gained against lost; ignores ties |
+| Judge on dev with the paired one-sided exact sign test (`memdoorllm eval compare`) | counts problems gained against lost; ignores ties |
 | Run held-out only on a dev PASS, and let it decide | dt_bias +0.5 at 16,384 passed dev (p 0.036) and failed held-out (p 0.24) |
 | Problem i is asked with seed+i in every arm | makes the arms paired |
 | Pair arms only from one server start | the checkpoint scored 9 and 11 of 24 on two starts |

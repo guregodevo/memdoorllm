@@ -16,12 +16,12 @@ package mlxc
 import "C"
 
 import (
-	"os"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"strconv"
 	"sync"
 	"unsafe"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // tensor wraps an mlx_array handle. shape is tracked Go-side; pinned protects it
@@ -46,7 +46,7 @@ type Backend struct {
 
 // New constructs an MLX-C backend bound to the default GPU (Metal) stream.
 func New() *Backend {
-	b := &Backend{stream: C.janis_gpu_stream()}
+	b := &Backend{stream: C.memdoorllm_gpu_stream()}
 	// Bound MLX's buffer-reuse cache. By default it's UNBOUNDED: freed Metal
 	// buffers are retained for reuse keyed by size, so a workload with varying
 	// tensor sizes (different prompt / page lengths) accumulates a buffer per
@@ -56,7 +56,7 @@ func New() *Backend {
 	// set while letting the long tail of one-off sizes go back to the OS.
 	// Override with MLX_CACHE_LIMIT_MB (0 disables caching entirely).
 	limit := uint64(512) // MB
-	if v := os.Getenv("MLX_CACHE_LIMIT_MB"); v != "" {
+	if v := envvar.Getenv("MLX_CACHE_LIMIT_MB"); v != "" {
 		if n, err := strconv.ParseUint(v, 10, 64); err == nil {
 			limit = n
 		}
@@ -539,7 +539,7 @@ func (b *Backend) SDPA(q, k, v engine.Tensor, scale float32, causal bool) engine
 	mode := C.CString(modeStr)
 	defer C.free(unsafe.Pointer(mode))
 	var nullMask, nullSinks C.mlx_array
-	C.janis_sdpa(&out, tq.arr, tk.arr, tv.arr, C.float(scale), mode, nullMask, nullSinks, b.stream)
+	C.memdoorllm_sdpa(&out, tq.arr, tk.arr, tv.arr, C.float(scale), mode, nullMask, nullSinks, b.stream)
 	return b.newT(out, cloneShape(tq.shape))
 }
 
@@ -665,7 +665,7 @@ func (b *Backend) GatherQuantMatmul(x, w, scales, biases, rhsIndices engine.Tens
 	mode := C.CString("affine")
 	defer C.free(unsafe.Pointer(mode))
 	var nullArr C.mlx_array // lhs_indices = null (no left gather)
-	C.janis_gather_qmm(&out, tx.arr, tw.arr, ts.arr, tb.arr, nullArr, tr.arr,
+	C.memdoorllm_gather_qmm(&out, tx.arr, tw.arr, ts.arr, tb.arr, nullArr, tr.arr,
 		C.bool(transpose), optInt(groupSize), optInt(bits), mode, C.bool(false), b.stream)
 	// x is [..lead.., 1, 1, in] (mlx-lm's double expand_dims); the result keeps
 	// an M=1 axis -> shape = rhsIndices.shape + [1, w.out]. w is [E, out, in_p].

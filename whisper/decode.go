@@ -8,7 +8,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // Greedy decoding of one 30 s chunk with whisper's logit rules: blank and

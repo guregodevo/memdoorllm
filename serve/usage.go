@@ -24,6 +24,7 @@ type UsageReport struct {
 	Model            string  `json:"model"` // the grant's model
 	Host             string  `json:"host"`  // this host, as the grant named it
 	PromptTokens     int     `json:"prompt_tokens"`
+	CachedTokens     int     `json:"cached_tokens"` // of PromptTokens, those the caches held already
 	CompletionTokens int     `json:"completion_tokens"`
 	Finish           string  `json:"finish_reason"`
 	Started          int64   `json:"started"` // Unix seconds
@@ -32,11 +33,11 @@ type UsageReport struct {
 
 // UsageSignature is the header a report is signed in:
 // "sha256=" and the hex HMAC-SHA256 of the body with the host's usage key.
-const UsageSignature = "X-Janis-Signature"
+const UsageSignature = "X-Memdoorllm-Signature"
 
 // Reporter posts each report to the endpoint until the endpoint accepts
 // it. A report is on disk (Spool) from the moment it is made until then:
-// an endpoint that is down, or a janis that restarts, loses none.
+// an endpoint that is down, or a memdoorllm that restarts, loses none.
 type Reporter struct {
 	url    string
 	secret []byte

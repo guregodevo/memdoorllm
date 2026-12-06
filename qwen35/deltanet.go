@@ -7,12 +7,12 @@
 package qwen35
 
 import (
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
-	"os"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/qwen"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // LinearCache is a Gated DeltaNet layer's cross-step state: the causal-conv
@@ -40,6 +40,95 @@ type LinearCache struct {
 	// same order reads the stack as it is; anything else takes the row back
 	// first (own).
 	lent *lentRow
+
+	// parked holds the tail and the state in host memory while the
+	// conversation is parked (qwen.Parker); Conv and State are then nil.
+	parked *linearMark
+}
+
+// Fork is a cache at the mark at n, which it keeps too (qwen.Forker). The
+// mark is one in host memory, moved there now if it was still on the
+// device: two conversations then share its bytes, not its tensors, which a
+// decode step writes in place.
+func (c *LinearCache) Fork(b engine.Backend, n int) (qwen.LayerCache, bool) {
+	m, ok := c.marks[n]
+	hk, isKeeper := b.(engine.HostKeeper)
+	if !ok || !isKeeper {
+		return nil, false
+	}
+	if m.hstate == nil {
+		if m.conv == nil || m.state == nil {
+			return nil, false
+		}
+		hconv, hstate := hk.ToHost(m.conv), hk.ToHost(m.state)
+		if hconv == nil || hstate == nil {
+			return nil, false
+		}
+		m = linearMark{hconv: hconv, hstate: hstate}
+		c.marks[n] = m
+	}
+	conv, state := m.at(b)
+	return &LinearCache{Conv: conv, State: state, steps: n, marks: map[int]linearMark{n: m}}, true
+}
+
+// Park moves the tail and the state to host memory, and with them the marks
+// still on the device; a mark that cannot move goes (qwen.Parker).
+func (c *LinearCache) Park(keep func(engine.Tensor) engine.HostCopy) ([]engine.Tensor, bool) {
+	if c.lent != nil {
+		return nil, false
+	}
+	if c.parked != nil || c.Conv == nil || c.State == nil {
+		return nil, true
+	}
+	kept := map[engine.Tensor]engine.HostCopy{}
+	keepOnce := func(t engine.Tensor) engine.HostCopy {
+		if h, ok := kept[t]; ok {
+			return h
+		}
+		h := keep(t)
+		kept[t] = h
+		return h
+	}
+	hconv, hstate := keepOnce(c.Conv), keepOnce(c.State)
+	if hconv == nil || hstate == nil {
+		return nil, false
+	}
+	for at, m := range c.marks {
+		if m.state == nil || m.conv == nil {
+			continue // in host memory already
+		}
+		mc, ms := keepOnce(m.conv), keepOnce(m.state)
+		if mc == nil || ms == nil {
+			delete(c.marks, at)
+			continue
+		}
+		c.marks[at] = linearMark{hconv: mc, hstate: ms}
+	}
+	freed := make([]engine.Tensor, 0, len(kept))
+	for t := range kept {
+		freed = append(freed, t)
+	}
+	c.parked = &linearMark{hconv: hconv, hstate: hstate}
+	c.Conv, c.State = nil, nil
+	return freed, true
+}
+
+// Unpark makes the tail and the state on the device again (qwen.Parker).
+func (c *LinearCache) Unpark(b engine.Backend) {
+	if c.parked == nil {
+		return
+	}
+	c.Conv, c.State = c.parked.at(b)
+	c.parked = nil
+}
+
+// ParkedBytes is the host memory the parked tail and state take
+// (qwen.Parker).
+func (c *LinearCache) ParkedBytes() int {
+	if c.parked == nil {
+		return 0
+	}
+	return c.parked.hconv.Size() + c.parked.hstate.Size()
 }
 
 type lentRow struct {
@@ -67,15 +156,18 @@ type linearMark struct {
 	later bool
 }
 
-// hostMarks (JANIS_HOST_MARKS=1) keeps a recurrent layer's state at a mark
+// hostMarks (MEMDOORLLM_HOST_MARKS=1) keeps a recurrent layer's state at a mark
 // in host memory: the second copy of the state each conversation holds on
 // the device, 150 MiB for the 27B, read back only when a turn returns to
 // the mark.
-var hostMarks = os.Getenv("JANIS_HOST_MARKS") == "1"
+var hostMarks = envvar.Getenv("MEMDOORLLM_HOST_MARKS") == "1"
 
-// SetHostMarks sets JANIS_HOST_MARKS for the marks made from now on: the
-// default janis resolves at start (janis.Open).
+// SetHostMarks sets MEMDOORLLM_HOST_MARKS for the marks made from now on: the
+// default memdoorllm resolves at start (memdoorllm.Open).
 func SetHostMarks(on bool) { hostMarks = on }
+
+// HostMarks is whether marks made from now on go to host memory.
+func HostMarks() bool { return hostMarks }
 
 // at is the mark's conv tail and state on the device, made again from host
 // memory when it was kept there.
@@ -135,7 +227,7 @@ func (c *LinearCache) Forget(n int) { delete(c.marks, n) }
 func (c *LinearCache) MarkWithin(n int) { c.within = n }
 
 // MarkToHost moves the mark at the current length to host memory, with
-// JANIS_HOST_MARKS=1 (qwen.HostMarker). Its device tensors are the live
+// MEMDOORLLM_HOST_MARKS=1 (qwen.HostMarker). Its device tensors are the live
 // state's, so they are only let go of, not freed.
 func (c *LinearCache) MarkToHost(b engine.Backend) { c.MarkToHostAt(b, c.steps) }
 
@@ -158,14 +250,14 @@ func (c *LinearCache) MarkToHostAt(b engine.Backend, n int) {
 	c.marks[n] = linearMark{hconv: hconv, hstate: hstate}
 }
 
-// hostMarksLater (JANIS_HOST_MARKS_LATER=1, with JANIS_HOST_MARKS=1) leaves
+// hostMarksLater (MEMDOORLLM_HOST_MARKS_LATER=1, with MEMDOORLLM_HOST_MARKS=1) leaves
 // a prompt's marks on the device at the prompt's end and moves them to
 // host memory between the decode steps that follow, a few layers a step
 // (qwen.MarksToHost): the copy, ~20-45 ms of a 27B prompt at 20 streams on
 // an RTX 5090 (r59), is then not before the reply's first token.
-var hostMarksLater = os.Getenv("JANIS_HOST_MARKS_LATER") == "1"
+var hostMarksLater = envvar.Getenv("MEMDOORLLM_HOST_MARKS_LATER") == "1"
 
-// SetHostMarksLater sets JANIS_HOST_MARKS_LATER for the marks made from now
+// SetHostMarksLater sets MEMDOORLLM_HOST_MARKS_LATER for the marks made from now
 // on and returns the value it replaces.
 func SetHostMarksLater(on bool) bool {
 	old := hostMarksLater
@@ -358,7 +450,7 @@ func (d *GatedDeltaNet) Forward(b engine.Backend, x engine.Tensor, cache *Linear
 }
 
 // promptOutputFused reports whether a prompt's layer output takes the fused
-// op: with the prompt op (JANIS_GGML_GDN_PROMPT), on a backend that says so.
+// op: with the prompt op (MEMDOORLLM_GGML_GDN_PROMPT), on a backend that says so.
 func promptOutputFused(b engine.Backend) bool {
 	p, ok := b.(interface{ GDNPromptOn() bool })
 	return ok && p.GDNPromptOn()
@@ -375,7 +467,7 @@ func (d *GatedDeltaNet) ForwardBatch(b engine.Backend, x engine.Tensor, caches [
 		qkv, z = d.cut(b, whole, 0), b.Reshape(d.cut(b, whole, 1), 1, B, d.VHeads, d.VDim)
 	}
 	ys := d.scan(b, qkv, aProj, bProj, caches, 1, held, whole)
-	if gd, ok := b.(engine.GatedDeltaDecoder); ok && whole != nil && B > 1 && d.KDim == d.VDim {
+	if gd, ok := b.(engine.GatedDeltaDecoder); ok && whole != nil && (B > 1 || caches[0].lent != nil) && d.KDim == d.VDim {
 		// silu(z) * norm(y) in one op, z read where it lies.
 		if out := gd.GatedDeltaOutput(ys, whole, d.inRows[0], d.normW32, d.Eps, d.VHeads, d.VDim); out != nil {
 			if rr, ok := b.(engine.RawReader); ok {
@@ -388,7 +480,7 @@ func (d *GatedDeltaNet) ForwardBatch(b engine.Backend, x engine.Tensor, caches [
 }
 
 // project is the layer's input projections for S rows. With the fused
-// projection (JANIS_FUSE_PROJ=1), whole is it, a and b are cut from it, and
+// projection (MEMDOORLLM_FUSE_PROJ=1), whole is it, a and b are cut from it, and
 // qkv and z are nil: they are cut (d.cut) where a path reads them, so a path
 // that reads them where they lie makes no copy of them.
 func (d *GatedDeltaNet) project(b engine.Backend, x engine.Tensor, S int) (qkv, z, aProj, bProj, whole engine.Tensor) {
@@ -449,7 +541,12 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 	}
 	convDim := 2*d.KHeads*d.KDim + d.VHeads*d.VDim
 	keyDim := d.KHeads * d.KDim
-	if B > 1 {
+	// batched: the rows decode as a batch, their states in a stack (lent):
+	// more than one row, or the one row a batched step stacked (joinAhead),
+	// so that the step over it is recorded and replayed as any batch's. A
+	// conversation decoding on its own (no stack) and a prompt are not.
+	batched := B > 1 || (S == 1 && caches[0] != nil && caches[0].lent != nil)
+	if batched {
 		qkv = b.Reshape(qkv, B, S, convDim)
 		aProj = b.Reshape(aProj, B, S, d.VHeads)
 		bProj = b.Reshape(bProj, B, S, d.VHeads)
@@ -457,7 +554,7 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 	// The B conversations decoded the last step together, in this order:
 	// their stacked tails and states are this step's input as they are.
 	var lent *lentRow
-	if B > 1 {
+	if batched {
 		lent = caches[0].lentStack(caches)
 	}
 	for _, c := range caches {
@@ -511,7 +608,7 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 	}
 	// A held row kept where it is (engine.HoldByGate): the conv update
 	// skips it, the scan's gates leave its state.
-	gateHeld := held != nil && B > 1 && engine.HoldByGate
+	gateHeld := held != nil && batched && engine.HoldByGate
 	tailsKept := false
 	if cu, ok := b.(engine.ConvUpdater); ok && convOut == nil && lent != nil && S == 1 && ((held == nil && engine.MoveRows) || gateHeld) {
 		// One decode token a row on stacked rows: the conv reads each row's
@@ -603,7 +700,7 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 				b.Exp(logG), beta, state) // ys [B, S, Hv, Dv]
 		}
 	}
-	if held != nil && B > 1 {
+	if held != nil && batched {
 		// A held row's tail and state are the ones it came with.
 		on3, off3 := b.Reshape(held.on, B, 1, 1), b.Reshape(held.off, B, 1, 1)
 		if !tailsKept {
@@ -627,7 +724,7 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 		}
 		return b.Reshape(ys, 1, B*S, d.VHeads, d.VDim)
 	}
-	if B > 1 {
+	if batched {
 		if ow, ok := b.(engine.OverWriter); ok && lent != nil && engine.MoveRows {
 			// The stacks are replaced in place (engine.MoveRows): the new
 			// states are not held beside the ones they replace.
@@ -648,7 +745,7 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 		unstack(newTails, func(c *LinearCache, t engine.Tensor) { c.Conv = t })
 		unstack(state, func(c *LinearCache, t engine.Tensor) { c.State, c.steps = t, c.steps+S })
 	}
-	if B > 1 {
+	if batched {
 		ys = b.Reshape(ys, 1, B*S, d.VHeads, d.VDim)
 	}
 	return ys

@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/guregodevo/janis/ggml"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/ggml"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // A BATCHED STEP ON GGML GIVES EACH CONVERSATION THE LOGITS OF ITS STEP
@@ -20,7 +20,7 @@ import (
 // tokens through one quantized matmul a projection. With the attention's
 // query and caches read in f16, as on a GPU, and in f32. Held to 2e-3 of
 // the largest logit, as a chunk is held to one pass; on the CPU device the
-// two are the same to the bit (measured). With JANIS_INKLING_ROWS=1 the
+// two are the same to the bit (measured). With MEMDOORLLM_INKLING_ROWS=1 the
 // rows are pooled (rowBatch): one attention and one convolution a visit
 // for all of them, the same bits in f16, over 70 steps: a sliding visit's
 // pool is a ring of 32 slots, which the rows go round twice. In f32 the
@@ -38,9 +38,9 @@ func TestGGMLABatchedStepGivesTheLogitsOfAStepAlone(t *testing.T) {
 			if rows == "1" {
 				steps = 70
 			}
-			t.Run("JANIS_INKLING_ROWS="+rows+",JANIS_GGML_REL_F32="+f32, func(t *testing.T) {
-				t.Setenv("JANIS_INKLING_ROWS", rows)
-				t.Setenv("JANIS_GGML_REL_F32", f32)
+			t.Run("MEMDOORLLM_INKLING_ROWS="+rows+",MEMDOORLLM_GGML_REL_F32="+f32, func(t *testing.T) {
+				t.Setenv("MEMDOORLLM_INKLING_ROWS", rows)
+				t.Setenv("MEMDOORLLM_GGML_REL_F32", f32)
 				b := ggml.New()
 				defer b.Close()
 				m, want := loadTiny(t, b, "f32", false)
@@ -57,14 +57,14 @@ func TestGGMLABatchedStepGivesTheLogitsOfAStepAlone(t *testing.T) {
 // the attention read in f32: in f16 a next turn read from a mark and the
 // same turn read in one pass part by more than the logits' tolerance on the
 // tiny model's random weights, batched or not (TestGGMLStepsFollowOnePass).
-// With the rows pooled too (JANIS_INKLING_ROWS=1): a session used alone
+// With the rows pooled too (MEMDOORLLM_INKLING_ROWS=1): a session used alone
 // after the batch (the next turn's prompt) takes its rows back, and the
 // other rows with them.
 func TestGGMLRepliesDecodedTogetherAreTheRepliesDecodedAlone(t *testing.T) {
 	for _, rows := range []string{"", "1"} {
-		t.Run("JANIS_INKLING_ROWS="+rows, func(t *testing.T) {
-			t.Setenv("JANIS_INKLING_ROWS", rows)
-			t.Setenv("JANIS_GGML_REL_F32", "1")
+		t.Run("MEMDOORLLM_INKLING_ROWS="+rows, func(t *testing.T) {
+			t.Setenv("MEMDOORLLM_INKLING_ROWS", rows)
+			t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
 			b := ggml.New()
 			t.Cleanup(b.Close)
 			m, want := loadTiny(t, b, "f32", false)
@@ -149,13 +149,13 @@ func promptOf(n, seed int) []int32 {
 // ITS STEP ALONE.
 //
 // TestGGMLABatchedStepGivesTheLogitsOfAStepAlone on pooled rows
-// (JANIS_INKLING_ROWS=1) with the batched step recorded at the first step and run again for the 69 after it, the sliding visits' rings gone round twice
-// (JANIS_GGML_REPLAY=cpu), the caches read in f16 as on a GPU: the logits
+// (MEMDOORLLM_INKLING_ROWS=1) with the batched step recorded at the first step and run again for the 69 after it, the sliding visits' rings gone round twice
+// (MEMDOORLLM_GGML_REPLAY=cpu), the caches read in f16 as on a GPU: the logits
 // are those of each conversation's step alone, to the bit on the CPU
 // device (measured).
 func TestGGMLARecordedBatchedStepGivesTheLogitsOfAStepAlone(t *testing.T) {
-	t.Setenv("JANIS_INKLING_ROWS", "1")
-	t.Setenv("JANIS_GGML_REPLAY", "cpu")
+	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
 	b := ggml.New()
 	defer b.Close()
 	m, want := loadTiny(t, b, "f32", false)
@@ -172,7 +172,7 @@ func TestGGMLARecordedBatchedStepGivesTheLogitsOfAStepAlone(t *testing.T) {
 // GENERATES ALONE.
 //
 // Four conversations of different lengths decode 40 tokens together on
-// pooled rows (JANIS_INKLING_ROWS=1) with the batched step recorded once and run again (JANIS_GGML_REPLAY=cpu):
+// pooled rows (MEMDOORLLM_INKLING_ROWS=1) with the batched step recorded once and run again (MEMDOORLLM_GGML_REPLAY=cpu):
 // one inside the sliding window of 8 at first, the others past it, every
 // one past it later. The step is recorded at the first of the 39 batched
 // steps and replayed for the 38 others, and each reply is the one its
@@ -183,9 +183,9 @@ func TestGGMLARecordedBatchedStepGivesTheLogitsOfAStepAlone(t *testing.T) {
 // near tie of the tiny model's random weights that the batch's projections
 // of four rows round to the other side.
 func TestGGMLARecordedBatchedStepGivesTheTokensAlone(t *testing.T) {
-	t.Setenv("JANIS_GGML_REL_F32", "1")
-	t.Setenv("JANIS_INKLING_ROWS", "1")
-	t.Setenv("JANIS_GGML_REPLAY", "cpu")
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
 	b := ggml.New()
 	defer b.Close()
 	m, want := loadTiny(t, b, "f32", false)
@@ -205,16 +205,16 @@ func TestGGMLARecordedBatchedStepGivesTheTokensAlone(t *testing.T) {
 
 // A CHANGE OF ROWS RECORDS THE STEP AGAIN.
 //
-// On pooled rows (JANIS_INKLING_ROWS=1), the steps recorded: replies of
+// On pooled rows (MEMDOORLLM_INKLING_ROWS=1), the steps recorded: replies of
 // 6, 15 and 30 tokens begin together, one of 20 joins at the fifth step
 // and one of 12 at the eighth. Each reply that ends and each
 // that joins changes the rows: the rows go back to their caches, the new
 // ones are pooled and the step is recorded again, and every reply is the
 // one its session generates alone.
 func TestGGMLAChangeOfRowsRecordsTheStepAgain(t *testing.T) {
-	t.Setenv("JANIS_GGML_REL_F32", "1")
-	t.Setenv("JANIS_INKLING_ROWS", "1")
-	t.Setenv("JANIS_GGML_REPLAY", "cpu")
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
 	b := ggml.New()
 	defer b.Close()
 	m, want := loadTiny(t, b, "f32", false)
@@ -237,19 +237,19 @@ func TestGGMLAChangeOfRowsRecordsTheStepAgain(t *testing.T) {
 // A STEP PAST A BUCKET, OR PAST ITS POOL'S ROOM, STAYS RIGHT.
 //
 // Two conversations of 240 and 251 tokens decode 30 more together on
-// pooled rows (JANIS_INKLING_ROWS=1), the step recorded: their
+// pooled rows (MEMDOORLLM_INKLING_ROWS=1), the step recorded: their
 // next tokens pass slot 256, the end of the slots the step reads, and the
-// step is recorded again there. With JANIS_POOL_SPARE=4 the pools end at
+// step is recorded again there. With MEMDOORLLM_POOL_SPARE=4 the pools end at
 // slot 256 too, and the batch is pooled again there: the rows back to
 // their caches, then into new pools. The replies are the ones their
 // sessions generate alone.
 func TestGGMLAStepPastABucketStaysRight(t *testing.T) {
-	t.Setenv("JANIS_GGML_REL_F32", "1")
-	t.Setenv("JANIS_INKLING_ROWS", "1")
-	t.Setenv("JANIS_GGML_REPLAY", "cpu")
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
 	for _, spare := range []string{"", "4"} {
-		t.Run("JANIS_POOL_SPARE="+spare, func(t *testing.T) {
-			t.Setenv("JANIS_POOL_SPARE", spare)
+		t.Run("MEMDOORLLM_POOL_SPARE="+spare, func(t *testing.T) {
+			t.Setenv("MEMDOORLLM_POOL_SPARE", spare)
 			b := ggml.New()
 			defer b.Close()
 			m, _ := loadTiny(t, b, "f32", false)
@@ -272,7 +272,7 @@ func TestGGMLAStepPastABucketStaysRight(t *testing.T) {
 
 // A RING TAKEN BACK HOLDS THE WINDOW.
 //
-// On pooled rows (JANIS_INKLING_ROWS=1), the step recorded, two replies
+// On pooled rows (MEMDOORLLM_INKLING_ROWS=1), the step recorded, two replies
 // of 29 and 50 tokens: the first ends 28 steps after the rows were
 // pooled, when the sliding visits' rings of 32 slots have gone round once
 // and the last 7 keys of each row lie at the ring's end and its start.
@@ -280,9 +280,9 @@ func TestGGMLAStepPastABucketStaysRight(t *testing.T) {
 // second reply goes on alone: both replies are the ones their sessions
 // generate alone.
 func TestGGMLARingTakenBackHoldsTheWindow(t *testing.T) {
-	t.Setenv("JANIS_GGML_REL_F32", "1")
-	t.Setenv("JANIS_INKLING_ROWS", "1")
-	t.Setenv("JANIS_GGML_REPLAY", "cpu")
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
 	b := ggml.New()
 	defer b.Close()
 	m, _ := loadTiny(t, b, "f32", false)

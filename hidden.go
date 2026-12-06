@@ -48,6 +48,7 @@ func (e *Engine) Hidden(msgs []Message, effort, prefix string, layers []int, las
 	}
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
+	e.drainSteps()
 	defer sweep(e.bk)
 	width := e.q35.Cfg.Hidden
 	hs := HiddenStates{Tokens: len(ids), Width: width, Layers: append([]int(nil), layers...)}

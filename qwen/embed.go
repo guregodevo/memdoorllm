@@ -6,8 +6,8 @@ package qwen
 import (
 	"fmt"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // stDType maps a safetensors dtype string to an engine.DType.
@@ -76,6 +76,11 @@ func LoadQuantEmbedding(b engine.Backend, st *safetensors.File, prefix string, g
 // Forward gathers the quantized rows for ids and dequantizes them, yielding
 // [len(ids), hidden] — matching mlx-lm's QuantizedEmbedding.
 func (e *QuantEmbedding) Forward(b engine.Backend, ids engine.Tensor) engine.Tensor {
+	if er, ok := b.(engine.EmbedRower); ok {
+		if out := er.EmbedRows(e.Weight, e.Scales, e.Biases, ids, e.GroupSize, e.Bits); out != nil {
+			return out
+		}
+	}
 	w := b.TakeAxis(e.Weight, ids, 0)
 	s := b.TakeAxis(e.Scales, ids, 0)
 	bi := b.TakeAxis(e.Biases, ids, 0)

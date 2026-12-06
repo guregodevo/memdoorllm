@@ -2,6 +2,7 @@ package serve
 
 import (
 	"encoding/json"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"os"
 	"path/filepath"
 )
@@ -11,28 +12,28 @@ type sampling struct {
 	temp, topP float32
 	topK       int
 	// repeatPenalty is 1 for none; 0 leaves the engine's own
-	// (JANIS_REPEAT_PENALTY, 1.1 by default).
+	// (MEMDOORLLM_REPEAT_PENALTY, 1.1 by default).
 	repeatPenalty float32
 }
 
-// janisSampling is the sampling of a model that ships no generation config.
-var janisSampling = sampling{temp: defaultTemp, topP: defaultTopP}
+// memdoorllmSampling is the sampling of a model that ships no generation config.
+var memdoorllmSampling = sampling{temp: defaultTemp, topP: defaultTopP}
 
 // modelSampling is the sampling the model in dir was released with: its
 // generation_config.json, else the generation_config inside config.json (an
 // MLX conversion keeps a copy there). Qwen3.8-27B names temperature 1.0,
 // top_p 0.95, top_k 20 and no repetition penalty. A config that names no
-// penalty means none: 1.1 over 64 tokens is janis's guard for a model that
+// penalty means none: 1.1 over 64 tokens is memdoorllm's guard for a model that
 // says nothing. A model with no config, or one that says do_sample false,
-// keeps janis's own. JANIS_MODEL_SAMPLING=0 keeps janis's own for every model.
+// keeps memdoorllm's own. MEMDOORLLM_MODEL_SAMPLING=0 keeps memdoorllm's own for every model.
 //
 // Measured on Qwen3.8-27B-8bit, one LiveCodeBench problem (abc388_g), one
 // call (2026-11-26, A100): 1 of 4 solved at temperature 0.6, top_p 0.95,
 // penalty 1.1; the original weights in transformers solved 3 of 4 at the
 // model's own values, and greedy solved it in neither.
 func modelSampling(dir string) sampling {
-	if os.Getenv("JANIS_MODEL_SAMPLING") == "0" {
-		return janisSampling
+	if envvar.Getenv("MEMDOORLLM_MODEL_SAMPLING") == "0" {
+		return memdoorllmSampling
 	}
 	type genConfig struct {
 		DoSample          *bool    `json:"do_sample"`
@@ -59,7 +60,7 @@ func modelSampling(dir string) sampling {
 		}
 	}
 	if g == nil || (g.DoSample != nil && !*g.DoSample) || (g.Temperature == nil && g.TopP == nil && g.TopK == nil) {
-		return janisSampling
+		return memdoorllmSampling
 	}
 	s := sampling{temp: 1, topP: 1, repeatPenalty: 1} // transformers' values for what a config leaves out
 	if g.Temperature != nil && *g.Temperature > 0 {

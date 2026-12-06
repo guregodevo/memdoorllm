@@ -5,8 +5,8 @@ import (
 	"math"
 	"strings"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // The long-form loop of whisper's transcribe(): 30 s windows over the

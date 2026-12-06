@@ -6,14 +6,14 @@ import (
 	"math"
 	"testing"
 
-	"github.com/guregodevo/janis/ggml"
+	"github.com/guregodevo/memdoorllm/ggml"
 )
 
 // 8-BIT FLOAT EXPERTS AS Q8_0 TAKE HALF THE MEMORY AND KEEP THE LOGITS.
 //
 // The tiny model's last layer has mxfp8 experts, as the published model's
 // last four. ggml has no 8-bit float type: they are f16 by default, twice
-// their bytes in the file, and Q8_0 with JANIS_GGML_MXFP8=q8_0, which
+// their bytes in the file, and Q8_0 with MEMDOORLLM_GGML_MXFP8=q8_0, which
 // rounds each value to 1/127 of its group's largest. The repacked weights
 // shrink by what the stack's f16 took over Q8_0's, and a full forward's
 // logits stay within 2% of the largest of the f16 experts' (1.2%
@@ -22,7 +22,7 @@ import (
 func TestGGMLMxfp8ExpertsAsQ8_0(t *testing.T) {
 	var ref []float32
 	run := func(mode string) ([]float32, int64) {
-		t.Setenv("JANIS_GGML_MXFP8", mode)
+		t.Setenv("MEMDOORLLM_GGML_MXFP8", mode)
 		b := ggml.New()
 		defer b.Close()
 		m, want := loadTiny(t, b, "f32", false)

@@ -12,9 +12,9 @@ package gemma
 import (
 	"math"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/qwen"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // loadNorm loads a Gemma RMSNorm: its stored weight is offset by +1 so the

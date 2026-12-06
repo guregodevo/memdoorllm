@@ -1,7 +1,7 @@
 package llm
 
 import (
-	"os"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"strings"
 	"testing"
 	"time"
@@ -13,10 +13,10 @@ import (
 //
 //	MLX_LATENCY=1 MLX_MODEL_DIR=<chat> go test ./llm/ -run TestChatLatency -v
 func TestChatLatency(t *testing.T) {
-	if os.Getenv("MLX_LATENCY") != "1" {
+	if envvar.Getenv("MLX_LATENCY") != "1" {
 		t.Skip("set MLX_LATENCY=1 to run")
 	}
-	dir := os.Getenv("MLX_MODEL_DIR")
+	dir := envvar.Getenv("MLX_MODEL_DIR")
 	if dir == "" {
 		t.Skip("set MLX_MODEL_DIR")
 	}
@@ -48,7 +48,7 @@ func TestChatLatency(t *testing.T) {
 	outTok := eng.NumTokens(reply)
 	decode := total - ttft
 
-	t.Logf("chunk=%s prompt=%d tok", os.Getenv("MLX_PREFILL_CHUNK"), promptTok)
+	t.Logf("chunk=%s prompt=%d tok", envvar.Getenv("MLX_PREFILL_CHUNK"), promptTok)
 	t.Logf("  PREFILL (ttft) = %5.1fs  (%.0f tok/s)", ttft.Seconds(), float64(promptTok)/ttft.Seconds())
 	t.Logf("  DECODE         = %5.1fs  (%d tok, %.1f tok/s)", decode.Seconds(), outTok, float64(outTok)/decode.Seconds())
 	t.Logf("  TOTAL          = %5.1fs", total.Seconds())

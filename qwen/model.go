@@ -1,14 +1,14 @@
 package qwen
 
 import (
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
 	"math/rand"
-	"os"
 	"sort"
 	"strconv"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // SampleParams controls token sampling. Temp <= 0 means greedy.
@@ -26,6 +26,9 @@ type SampleParams struct {
 	// step; returning true stops generation early and returns the partial output.
 	// Lets a client interrupt a long prompt (prefill) or a runaway decode.
 	Cancel func() bool
+	// OnReused, if set, is told how many of the prompt's tokens the caches
+	// held already, once the prompt is read.
+	OnReused func(n int)
 	// Grammar, if set, constrains decoding: while it is Active the sampler only
 	// draws tokens it Allows, and every committed token is fed back via Advance so
 	// the grammar can track its state. nil (the default) leaves sampling untouched.
@@ -110,7 +113,7 @@ func sampleToken(logits []float32, p SampleParams, rng *rand.Rand, recent []int3
 	}
 
 	if p.TopK > 0 {
-		return sampleTopK(logits, p, rng, constrain)
+		return sampleTopK(logits, p, drawUniform(p.Seed, len(recent)), constrain)
 	}
 
 	if !constrain {
@@ -285,7 +288,7 @@ func argmax(logits []float32) int {
 // are the K largest logits, and top-p is a share of what those K hold, so
 // only K exponentials are taken, where the softmax over a 248k vocabulary
 // took 1.5 ms a token.
-func sampleTopK(logits []float32, p SampleParams, rng *rand.Rand, constrain bool) int32 {
+func sampleTopK(logits []float32, p SampleParams, u float64, constrain bool) int32 {
 	var idx []int
 	if constrain {
 		idx = topProbs(logits, p.TopK, func(id int) bool { return p.Grammar.Allows(int32(id)) })
@@ -295,16 +298,16 @@ func sampleTopK(logits []float32, p SampleParams, rng *rand.Rand, constrain bool
 		// full set rather than a deadlock.
 		idx = topProbs(logits, p.TopK, nil)
 	}
-	return int32(idx[drawTopK(idx, logits, p, rng)])
+	return int32(idx[drawTopK(idx, logits, p, u)])
 }
 
 // sampleCandidates is sampleToken, top-k at a temperature and no grammar,
 // over a row's most likely tokens ids and their logits vals, in no order
-// (JANIS_GGML_TOPK): the same token as from every logit when there are at
+// (MEMDOORLLM_GGML_TOPK): the same token as from every logit when there are at
 // least the top-k plus the penalty window of them (qwen.candidatesFor).
 // Ordered by id first, so ties break by the lower id, as topProbs breaks
 // them; the repetition penalty is sampleToken's.
-func sampleCandidates(ids []int32, vals []float32, p SampleParams, rng *rand.Rand, recent []int32) int32 {
+func sampleCandidates(ids []int32, vals []float32, p SampleParams, recent []int32) int32 {
 	ord := make([]int, len(ids))
 	for i := range ord {
 		ord[i] = i
@@ -337,12 +340,12 @@ func sampleCandidates(ids []int32, vals []float32, p SampleParams, rng *rand.Ran
 		}
 	}
 	idx := topProbs(v, p.TopK, nil)
-	return ids[ord[idx[drawTopK(idx, v, p, rng)]]]
+	return ids[ord[idx[drawTopK(idx, v, p, drawUniform(p.Seed, len(recent)))]]]
 }
 
 // drawTopK draws a rank among idx, the top-k of logits in candidate order:
-// top-p over their weights at the temperature, then one draw.
-func drawTopK(idx []int, logits []float32, p SampleParams, rng *rand.Rand) int {
+// top-p over their weights at the temperature, then one draw at u in [0, 1).
+func drawTopK(idx []int, logits []float32, p SampleParams, u float64) int {
 	topP := float64(p.TopP)
 	if topP <= 0 || topP > 1 {
 		topP = 1.0
@@ -363,7 +366,7 @@ func drawTopK(idx []int, logits []float32, p SampleParams, rng *rand.Rand) int {
 			break
 		}
 	}
-	r := rng.Float64() * cum
+	r := u * cum
 	var acc float64
 	for rank := 0; rank < cut; rank++ {
 		acc += w[rank]
@@ -436,9 +439,9 @@ type Model struct {
 // default (2.5 GB ≈ 16 hot experts per layer on a 48-layer 30B-A3B, mirroring
 // TurboFieldfare's validated slot count) balances two consumers of the same
 // RAM: a bigger cache raises the hit rate, but starves the OS page cache that
-// makes the remaining misses cheap. JANIS_MOE_CACHE_MB overrides for tuning.
+// makes the remaining misses cheap. MEMDOORLLM_MOE_CACHE_MB overrides for tuning.
 func moeExpertBudget() int64 {
-	if mb, _ := strconv.Atoi(os.Getenv("JANIS_MOE_CACHE_MB")); mb > 0 {
+	if mb, _ := strconv.Atoi(envvar.Getenv("MEMDOORLLM_MOE_CACHE_MB")); mb > 0 {
 		return int64(mb) << 20
 	}
 	return 2500 << 20
@@ -544,10 +547,10 @@ func (m *Model) NewSession() *Session {
 // cache unwarmed (the hybrid path deliberately never writes it), and decode
 // after a from-scratch chunked prefill measured 0.10 tok/s vs ~3. The trade
 // only pays for generate-nothing calls (KV warmup, MaxTokens=1), so warmup
-// boots may set JANIS_MOE_PREFILL_CHUNK=128 explicitly; interactive
+// boots may set MEMDOORLLM_MOE_PREFILL_CHUNK=128 explicitly; interactive
 // sessions keep 1.
 func moePrefillChunk() int {
-	if n, _ := strconv.Atoi(os.Getenv("JANIS_MOE_PREFILL_CHUNK")); n > 0 {
+	if n, _ := strconv.Atoi(envvar.Getenv("MEMDOORLLM_MOE_PREFILL_CHUNK")); n > 0 {
 		return n
 	}
 	return 1
@@ -669,6 +672,20 @@ func topPCandidates(probs []float64, topP float64, allow func(int) bool) []int {
 }
 
 // before is the candidate order: higher probability first, then lower id.
+// drawUniform is a reply's draw at position pos (the tokens it generated
+// before), in [0, 1): splitmix64 of the request's seed and the position,
+// where a generator's stream was. The same integer steps on the device give
+// the same number (the GPU sampler), so a token drawn there is the token
+// drawn here. vLLM draws its Gumbel noise from a hash of seed and position
+// the same way.
+func drawUniform(seed uint64, pos int) float64 {
+	z := seed + uint64(pos+1)*0x9E3779B97F4A7C15
+	z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+	z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+	z ^= z >> 31
+	return float64(z>>11) / (1 << 53)
+}
+
 func before[T float32 | float64](probs []T, a, b int) bool {
 	if probs[a] != probs[b] {
 		return probs[a] > probs[b]

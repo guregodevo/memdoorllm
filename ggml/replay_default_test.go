@@ -7,8 +7,8 @@ import "testing"
 // A CUDA BACKEND REPLAYS DECODE STEPS BY DEFAULT.
 //
 // Recorded steps and padded plain reads are on for CUDA unless
-// JANIS_GGML_REPLAY=0; Metal and the CPU backend keep the plain steps
-// unless asked. JANIS_GGML_PADDECODE overrides the reads either way.
+// MEMDOORLLM_GGML_REPLAY=0; Metal and the CPU backend keep the plain steps
+// unless asked. MEMDOORLLM_GGML_PADDECODE overrides the reads either way.
 func TestACUDABackendReplaysByDefault(t *testing.T) {
 	cuda, metal, cpu := &Backend{name: "CUDA0"}, &Backend{name: "MTL0"}, &Backend{name: "CPU", cpu: true}
 	for _, c := range []struct {
@@ -26,8 +26,8 @@ func TestACUDABackendReplaysByDefault(t *testing.T) {
 		{"1", "", cpu, false, false},
 		{"cpu", "", cpu, true, true},
 	} {
-		t.Setenv("JANIS_GGML_REPLAY", c.replay)
-		t.Setenv("JANIS_GGML_PADDECODE", c.pad)
+		t.Setenv("MEMDOORLLM_GGML_REPLAY", c.replay)
+		t.Setenv("MEMDOORLLM_GGML_PADDECODE", c.pad)
 		if got := c.b.replayOn(); got != c.on {
 			t.Errorf("%s, REPLAY=%q: records %v, want %v", c.b.name, c.replay, got, c.on)
 		}

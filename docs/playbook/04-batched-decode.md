@@ -6,14 +6,14 @@
 |---|---|---|
 | 4.1 | Run every token-wise operation (projections, MLP, experts, norms) once on B rows, and every sequence operation once over a pool of the B rows. A step's node count must not grow with B. | `AGENTS.md` rule 3; findings 2, 3 (6,409 nodes at 4 rows and 36,886 at 32 before pooling; ~2,990 at any B after) |
 | 4.2 | Record the batched step and replay it (a CUDA graph); record again only when a reply joins or ends. | `AGENTS.md` rule 3a: Inkling at 8 streams 48 → 196 tok/s |
-| 4.3 | Join projections that read the same input into one matmul: fewer, larger matmuls. | `JANIS_FUSE_PROJ=1` (#113): ~500 → ~260 matmuls a step |
-| 4.4 | Read each key once for the query heads that share it (grouped-query attention as matmul rows), and group one query row the same way so a conversation alone and in a batch take the same kernel. | `JANIS_GGML_GQA_ROWS=1` (#113): 20 streams 425.5 → 449.7 |
-| 4.5 | Write a recurrent state in place instead of beside the outputs and copied back. | `JANIS_GGML_GDN_INPLACE=1` (#113): 3.0 GB of copies a step removed, 376.7 → 404.3 at 20 |
+| 4.3 | Join projections that read the same input into one matmul: fewer, larger matmuls. | `MEMDOORLLM_FUSE_PROJ=1` (#113): ~500 → ~260 matmuls a step |
+| 4.4 | Read each key once for the query heads that share it (grouped-query attention as matmul rows), and group one query row the same way so a conversation alone and in a batch take the same kernel. | `MEMDOORLLM_GGML_GQA_ROWS=1` (#113): 20 streams 425.5 → 449.7 |
+| 4.5 | Write a recurrent state in place instead of beside the outputs and copied back. | `MEMDOORLLM_GGML_GDN_INPLACE=1` (#113): 3.0 GB of copies a step removed, 376.7 → 404.3 at 20 |
 | 4.6 | Sample the B rows in parallel on the host. | finding 23: 107 → 62 ms a step at 32 rows |
-| 4.7 | Keep rows where they are when a reply joins or ends. Each change that takes every row back costs ~0.5 s. | finding 24; `JANIS_MOVE_ROWS=1`, fixed rows |
+| 4.7 | Keep rows where they are when a reply joins or ends. Each change that takes every row back costs ~0.5 s. | finding 24; `MEMDOORLLM_MOVE_ROWS=1`, fixed rows |
 | 4.8 | A kernel picked by batch size can break "alone equals batched". Test it on each backend, and hold such paths to rounding with the reason. | `AGENTS.md` rule 15; finding 22 |
-| 4.9 | A decode step's lookups belong where the step runs. janis reads each token's embedding row from the device, dequantizes it on the host and writes it back: 54 reads a 20-row step, each a wait; vLLM looks it up on the GPU. | finding 60 (the cost counted; the fix not measured yet) |
-| 4.10 | Time a join's flushes, not only its kernels: build, alloc and compute each (`JANIS_GGML_TIMING=1`). A join's half second was 33–48 flushes of host work, their GPU compute 12–33 ms. | finding 67 (r36) |
+| 4.9 | A decode step's lookups belong where the step runs. memdoorllm reads each token's embedding row from the device, dequantizes it on the host and writes it back: 54 reads a 20-row step, each a wait; vLLM looks it up on the GPU. | finding 60 (the cost counted; the fix not measured yet) |
+| 4.10 | Time a join's flushes, not only its kernels: build, alloc and compute each (`MEMDOORLLM_GGML_TIMING=1`). A join's half second was 33–48 flushes of host work, their GPU compute 12–33 ms. | finding 67 (r36) |
 | 4.11 | Read a step's candidates, not its logits, and select them on the device without sorting the vocabulary: ggml's TOP_K sorted each row and cost more than the read it saved; a radix select is 8× faster and the step 0.7 ms shorter. | findings 60, 75 (r34b, r47) |
 | 4.12 | Before changing how a step is built at a join, measure the end-to-end time with the change: recording at once removed ~30 ms a join on paper and nothing in tok/s. | finding 76 (r45) |
 | 4.13 | Keep a row out of a step by its inputs, not by blending its outputs: a held row's state kept as old·off + new·on costs a second copy of every state a layer and forbids writing in place. Gates of 1 and 0, or a kernel that skips the row, cost nothing. | finding 81 (r50, r51): 29.2 → 20.0 ms a step |

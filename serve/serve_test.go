@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	llm "github.com/guregodevo/janis"
+	llm "github.com/guregodevo/memdoorllm"
 )
 
 // fakeEngine answers with a script and records the rendered prompt.
@@ -34,6 +34,9 @@ type fakeEngine struct {
 	// budget, when set, is the reply budget the fake engine settles on
 	// (opts.OnBudget), as a real one does once the prompt is read.
 	budget int
+	// reused, when set, is the prompt tokens the fake engine says its caches
+	// held (opts.OnReused), as a real one does once the prompt is read.
+	reused int
 }
 
 func (f *fakeEngine) ModelType() string { return "qwen3" }
@@ -48,6 +51,9 @@ func (f *fakeEngine) ChatStream(msgs []llm.Message, opts llm.Options, onDelta fu
 			time.Sleep(5 * time.Millisecond)
 		}
 		return "Half"
+	}
+	if f.reused > 0 && opts.OnReused != nil {
+		opts.OnReused(f.reused)
 	}
 	if f.budget > 0 && opts.OnBudget != nil {
 		opts.OnBudget(f.budget)
@@ -153,7 +159,7 @@ func TestModelsListTheInstalledOnesWithTheirWindow(t *testing.T) {
 		Data []modelCard `json:"data"`
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&v)
-	if len(v.Data) != 1 || v.Data[0].ID != "Qwen3-8B-4bit" || v.Data[0].ContextLength != 40960 || v.Data[0].OwnedBy != "janis" {
+	if len(v.Data) != 1 || v.Data[0].ID != "Qwen3-8B-4bit" || v.Data[0].ContextLength != 40960 || v.Data[0].OwnedBy != "memdoorllm" {
 		t.Fatalf("models: %+v", v.Data)
 	}
 }
@@ -444,7 +450,7 @@ func busyServer(t *testing.T, eng *fakeEngine) (url string, release func(), answ
 
 const oneDecision = `{"state":"x","questions":{"q":{"type":"noul","instructions":"Is it?"}}}`
 
-// janis#19: a client that leaves while its request waits for the engine
+// memdoorllm#19: a client that leaves while its request waits for the engine
 // costs no prefill. The request leaves the queue; the next one is answered.
 func TestADecisionWhoseClientLeftWhileQueuedIsNeverComputed(t *testing.T) {
 	installFake(t, "Qwen3-8B-4bit", 40960)
@@ -474,7 +480,7 @@ func TestADecisionWhoseClientLeftWhileQueuedIsNeverComputed(t *testing.T) {
 	}
 }
 
-// janis#19: GET /v1/models answers while a long request holds the engine.
+// memdoorllm#19: GET /v1/models answers while a long request holds the engine.
 func TestModelsAnswerWhileTheEngineIsBusy(t *testing.T) {
 	installFake(t, "Qwen3-8B-4bit", 40960)
 	url, _, _ := busyServer(t, &fakeEngine{})
@@ -508,7 +514,7 @@ func TestARequestCancelledByShutdownIsAnswered503(t *testing.T) {
 
 	go func() { time.Sleep(100 * time.Millisecond); cancel() }()
 	resp, v := post(t, srv.URL+"/v1/systemone", oneDecision)
-	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(fmt.Sprint(v), "janis is stopping") {
+	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(fmt.Sprint(v), "memdoorllm is stopping") {
 		t.Fatalf("%d %v", resp.StatusCode, v)
 	}
 	if eng.decides.Load() != 0 {
@@ -517,7 +523,7 @@ func TestARequestCancelledByShutdownIsAnswered503(t *testing.T) {
 }
 
 // stoppingServer is a test server whose request contexts stop is cancels,
-// as the stopping janis does.
+// as the stopping memdoorllm does.
 func stoppingServer(t *testing.T, eng *fakeEngine) (url string, stop func()) {
 	t.Helper()
 	s := NewWithLoader(func(dir string) (Generator, error) { return eng, nil })
@@ -539,7 +545,7 @@ func TestAChatCutShortByShutdownIsAnswered503(t *testing.T) {
 	url, stop := stoppingServer(t, eng)
 	go func() { <-eng.generating; stop() }()
 	resp, v := post(t, url+"/v1/chat/completions", `{"model":"Qwen3-8B-4bit","messages":[{"role":"user","content":"hi"}]}`)
-	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(fmt.Sprint(v), "janis is stopping") {
+	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(fmt.Sprint(v), "memdoorllm is stopping") {
 		t.Fatalf("%d %v", resp.StatusCode, v)
 	}
 }
@@ -564,7 +570,7 @@ func TestAStreamCutShortByShutdownEndsWithAnError(t *testing.T) {
 		t.Fatal("no events")
 	}
 	last := events[len(events)-1]
-	if !strings.Contains(last, `"error"`) || !strings.Contains(last, "janis is stopping") {
+	if !strings.Contains(last, `"error"`) || !strings.Contains(last, "memdoorllm is stopping") {
 		t.Fatalf("last event: %s", last)
 	}
 	for _, e := range events {

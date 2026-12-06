@@ -4,6 +4,7 @@ package inkling2
 
 import (
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
 	"os"
 	"runtime/pprof"
@@ -12,37 +13,37 @@ import (
 	"testing"
 	"time"
 
-	"github.com/guregodevo/janis/ggml"
-	"github.com/guregodevo/janis/qwen"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/ggml"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // WHAT A BATCHED STEP OF THE REAL MODEL COSTS, BY THE NUMBER OF ROWS.
 //
-// For measuring on a GPU host, with JANIS_MEASURE_INKLING=<model dir>:
-// for each B of JANIS_MEASURE_B (default 1,8,16,32), B conversations of
-// JANIS_MEASURE_PROMPT tokens (default 1,400) decode JANIS_MEASURE_STEPS
+// For measuring on a GPU host, with MEMDOORLLM_MEASURE_INKLING=<model dir>:
+// for each B of MEMDOORLLM_MEASURE_B (default 1,8,16,32), B conversations of
+// MEMDOORLLM_MEASURE_PROMPT tokens (default 1,400) decode MEMDOORLLM_MEASURE_STEPS
 // steps together (default 40, after the steps that stack the rows and
 // record), greedy. Each step's wall time, the device's (the graph calls)
 // and the rest are printed. Before the timed steps a line
-// "measure: B=<B> steps begin" goes to stderr, so JANIS_GGML_PROF=1's
-// lines can be cut at it. JANIS_MEASURE_CPUPROF=<path> writes the host's
+// "measure: B=<B> steps begin" goes to stderr, so MEMDOORLLM_GGML_PROF=1's
+// lines can be cut at it. MEMDOORLLM_MEASURE_CPUPROF=<path> writes the host's
 // profile of the timed steps to <path>-<B>.
 func TestGGMLMeasureRealBatchedSteps(t *testing.T) {
-	dir := os.Getenv("JANIS_MEASURE_INKLING")
+	dir := envvar.Getenv("MEMDOORLLM_MEASURE_INKLING")
 	if dir == "" {
-		t.Skip("JANIS_MEASURE_INKLING=<model dir> measures")
+		t.Skip("MEMDOORLLM_MEASURE_INKLING=<model dir> measures")
 	}
-	t.Setenv("JANIS_INKLING_ROWS", "1")
-	t.Setenv("JANIS_GGML_PADDECODE", "1")
+	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+	t.Setenv("MEMDOORLLM_GGML_PADDECODE", "1")
 	envInt := func(k string, d int) int {
-		if v, err := strconv.Atoi(os.Getenv(k)); err == nil && v > 0 {
+		if v, err := strconv.Atoi(envvar.Getenv(k)); err == nil && v > 0 {
 			return v
 		}
 		return d
 	}
 	Bs := []int{1, 8, 16, 32}
-	if s := os.Getenv("JANIS_MEASURE_B"); s != "" {
+	if s := envvar.Getenv("MEMDOORLLM_MEASURE_B"); s != "" {
 		Bs = nil
 		for _, f := range strings.Split(s, ",") {
 			n, err := strconv.Atoi(f)
@@ -52,14 +53,14 @@ func TestGGMLMeasureRealBatchedSteps(t *testing.T) {
 			Bs = append(Bs, n)
 		}
 	}
-	P, steps := envInt("JANIS_MEASURE_PROMPT", 1400), envInt("JANIS_MEASURE_STEPS", 40)
-	// JANIS_MEASURE_NCU=1: the CUDA profiler collects the timed steps
+	P, steps := envInt("MEMDOORLLM_MEASURE_PROMPT", 1400), envInt("MEMDOORLLM_MEASURE_STEPS", 40)
+	// MEMDOORLLM_MEASURE_NCU=1: the CUDA profiler collects the timed steps
 	// alone, for `ncu --profile-from-start off`.
-	ncu := os.Getenv("JANIS_MEASURE_NCU") == "1"
-	// JANIS_MEASURE_HASH=1: every row's logits of the timed steps hashed
+	ncu := envvar.Getenv("MEMDOORLLM_MEASURE_NCU") == "1"
+	// MEMDOORLLM_MEASURE_HASH=1: every row's logits of the timed steps hashed
 	// (on the host: 27 ms a step at 32 rows, not for timing).
-	hash := os.Getenv("JANIS_MEASURE_HASH") == "1"
-	spread := envInt("JANIS_MEASURE_SPREAD", 101) // the prompts' lengths are P to P+spread-1
+	hash := envvar.Getenv("MEMDOORLLM_MEASURE_HASH") == "1"
+	spread := envInt("MEMDOORLLM_MEASURE_SPREAD", 101) // the prompts' lengths are P to P+spread-1
 	cfg, err := LoadConfig(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -121,7 +122,7 @@ func TestGGMLMeasureRealBatchedSteps(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if path := os.Getenv("JANIS_MEASURE_CPUPROF"); path != "" {
+		if path := envvar.Getenv("MEMDOORLLM_MEASURE_CPUPROF"); path != "" {
 			f, err := os.Create(fmt.Sprintf("%s-%d", path, B))
 			if err != nil {
 				t.Fatal(err)

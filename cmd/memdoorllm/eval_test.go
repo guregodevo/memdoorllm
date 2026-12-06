@@ -11,10 +11,10 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/guregodevo/janis/evals"
+	"github.com/guregodevo/memdoorllm/evals"
 )
 
-// weightsServer stands in for janis serve --edit: two weights, edits kept
+// weightsServer stands in for memdoorllm serve --edit: two weights, edits kept
 // in memory, the path of the last save or load recorded.
 type weightsServer struct {
 	mu     sync.Mutex

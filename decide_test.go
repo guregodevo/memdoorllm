@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"errors"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
 	"os"
 	"path/filepath"
@@ -35,7 +36,7 @@ func TestQuestionConstructorsFailFast(t *testing.T) {
 	}
 }
 
-// janis#19: a done context returns before the compute lock and before any
+// memdoorllm#19: a done context returns before the compute lock and before any
 // prefill. The zero engine has no tokenizer: reaching it would panic.
 func TestADoneContextDecidesNothing(t *testing.T) {
 	q, _ := NewYesNo("Is it?")
@@ -116,10 +117,10 @@ func TestNewDecisionExpectedValue(t *testing.T) {
 //
 //	MLX_DECIDE_E2E=1 go test ./llm/ -run TestDecideLive -v
 func TestDecideLive(t *testing.T) {
-	if os.Getenv("MLX_DECIDE_E2E") != "1" {
+	if envvar.Getenv("MLX_DECIDE_E2E") != "1" {
 		t.Skip("set MLX_DECIDE_E2E=1 to run (loads a cached model)")
 	}
-	model := os.Getenv("MLX_DECIDE_MODEL")
+	model := envvar.Getenv("MLX_DECIDE_MODEL")
 	if model == "" {
 		model = "Qwen3-8B-4bit"
 	}
@@ -140,7 +141,7 @@ func TestDecideLive(t *testing.T) {
 	escalate, _ := NewYesNo("Is the customer threatening to escalate?")
 	urgency, _ := NewScore("How urgent is this ticket?", []string{"not urgent", "somewhat urgent", "very urgent"}, nil)
 
-	// janis#19: a client gone after the first question stops the rest
+	// memdoorllm#19: a client gone after the first question stops the rest
 	// (checks: before the lock, before question 1, before question 2).
 	if _, err := eng.DecideContext(&cancelAfter{Context: context.Background(), n: 3}, ticket, []Question{topic, escalate, urgency}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled after one question: %v", err)

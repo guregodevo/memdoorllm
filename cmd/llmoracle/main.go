@@ -15,12 +15,12 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/guregodevo/janis/hostfit"
-	"github.com/guregodevo/janis/qwen"
-	"github.com/guregodevo/janis/qwen35"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/hostfit"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/qwen35"
+	"github.com/guregodevo/memdoorllm/safetensors"
 
-	"github.com/guregodevo/janis/mlxc"
+	"github.com/guregodevo/memdoorllm/mlxc"
 )
 
 func main() {

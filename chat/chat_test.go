@@ -62,7 +62,7 @@ func TestChatmlHistoryAssistantTurnsMatchPriming(t *testing.T) {
 //
 // testdata/inkling2_template.json holds, for a few conversations, the output
 // of the chat_template.jinja published with the checkpoints: with
-// reasoning_effort "none" (thinking off, janis's default) and with the
+// reasoning_effort "none" (thinking off, memdoorllm's default) and with the
 // template's default effort (thinking on).
 func TestInklingPromptIsWhatItsTemplateRenders(t *testing.T) {
 	raw, err := os.ReadFile("testdata/inkling2_template.json")
@@ -188,7 +188,7 @@ func TestSplitThinkingPartsQwensReply(t *testing.T) {
 }
 
 // Qwen3.5's own template opens the think block of a turn that thinks; the
-// reply then starts inside it. Qwen3's does not, and JANIS_OPEN_THINK=0
+// reply then starts inside it. Qwen3's does not, and MEMDOORLLM_OPEN_THINK=0
 // leaves Qwen3.5's to the model.
 func TestQwen35OpensTheThinkBlock(t *testing.T) {
 	cases := []struct {
@@ -204,7 +204,7 @@ func TestQwen35OpensTheThinkBlock(t *testing.T) {
 		{"inkling2_loop", "", "high", false},
 	}
 	for _, c := range cases {
-		t.Setenv("JANIS_OPEN_THINK", c.env)
+		t.Setenv("MEMDOORLLM_OPEN_THINK", c.env)
 		if got := OpensThinking(c.mt, c.effort); got != c.opens {
 			t.Errorf("%s env=%q effort=%q: opens %v, want %v", c.mt, c.env, c.effort, got, c.opens)
 		}
@@ -227,7 +227,7 @@ func TestQwen35OpensTheThinkBlock(t *testing.T) {
 // none.
 func TestQwen35PastTurnsOfAToolLoopOpenWithTheThinkBlock(t *testing.T) {
 	t.Setenv("MLX_ENABLE_THINKING", "")
-	t.Setenv("JANIS_PAST_THINK", "")
+	t.Setenv("MEMDOORLLM_PAST_THINK", "")
 	msgs := []Message{
 		{Role: "user", Content: "first question"},
 		{Role: "assistant", Content: "first answer"},
@@ -250,11 +250,11 @@ func TestQwen35PastTurnsOfAToolLoopOpenWithTheThinkBlock(t *testing.T) {
 	}
 
 	plain := strings.ReplaceAll(strings.ReplaceAll(want, "<think>\nread the file\n</think>\n\n", ""), "<think>\n\n</think>\n\n", "")
-	t.Setenv("JANIS_PAST_THINK", "0")
+	t.Setenv("MEMDOORLLM_PAST_THINK", "0")
 	if got := ApplyTemplateEffort("qwen3_5", msgs, "high"); got != plain {
-		t.Fatalf("JANIS_PAST_THINK=0:\n got %q\nwant %q", got, plain)
+		t.Fatalf("MEMDOORLLM_PAST_THINK=0:\n got %q\nwant %q", got, plain)
 	}
-	t.Setenv("JANIS_PAST_THINK", "")
+	t.Setenv("MEMDOORLLM_PAST_THINK", "")
 	if got := ApplyTemplateEffort("qwen3", msgs, "high"); got != plain {
 		t.Fatalf("only Qwen3.5 is changed, Qwen3:\n got %q\nwant %q", got, plain)
 	}

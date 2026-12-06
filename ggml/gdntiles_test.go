@@ -8,17 +8,17 @@ import (
 	"testing"
 )
 
-// THE TILED GATED DELTA NET GIVES WHAT THE KERNEL GAVE (JANIS_GGML_GDN_TILES=1).
+// THE TILED GATED DELTA NET GIVES WHAT THE KERNEL GAVE (MEMDOORLLM_GGML_GDN_TILES=1).
 //
 // Heads of 128, as the 27B's: the scan from q, k and v, and from the conv's
-// output with and without JANIS_GGML_FEWER_COPIES, over prompts shorter and
+// output with and without MEMDOORLLM_GGML_FEWER_COPIES, over prompts shorter and
 // longer than a tile of 32 tokens, one conversation and two. The outputs and
 // the new states are the same bits for layouts 1-5, within 1e-4 of the
 // largest value for 6 and 7, which sum in another order. q and k are unit
 // rows, as the model's are. Where ggml has no patch (the CPU) both
 // runs take the same kernel and this holds trivially.
 //
-//	JANIS_GGML_DEVICE=gpu go test -tags ggml ./ggml -run Tiled -v
+//	MEMDOORLLM_GGML_DEVICE=gpu go test -tags ggml ./ggml -run Tiled -v
 func TestTheTiledGatedDeltaNetGivesWhatTheKernelGave(t *testing.T) {
 	b := New()
 	defer b.Close()

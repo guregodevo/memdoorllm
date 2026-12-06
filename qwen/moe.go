@@ -3,13 +3,13 @@ package qwen
 import (
 	"container/list"
 	"fmt"
-	"os"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // moeReadConcurrency bounds in-flight expert-row preads per store. Apple SSDs
@@ -36,7 +36,7 @@ type exEntry struct {
 // keyed per (layer, projection, expert) so a hot expert is materialized once.
 type ExpertStore struct {
 	// resident: every expert of a layer is stacked once and kept on the
-	// device (JANIS_MOE_RESIDENT=1, a GPU with room for the whole model);
+	// device (MEMDOORLLM_MOE_RESIDENT=1, a GPU with room for the whole model);
 	// the gather then indexes the full stack by global expert id. No
 	// streaming, no slot cache, no per-token uploads: llama.cpp's and
 	// mlx-lm's shape of MoE on a big device.
@@ -66,7 +66,7 @@ type ExpertStore struct {
 func NewExpertStore(b engine.Backend, st *safetensors.File, groupSize, bits int, budgetBytes int64) *ExpertStore {
 	sw, _ := b.(engine.Sweeper)
 	return &ExpertStore{
-		resident: os.Getenv("JANIS_MOE_RESIDENT") == "1",
+		resident: envvar.Getenv("MEMDOORLLM_MOE_RESIDENT") == "1",
 		full:     map[int][3]StackedProj{},
 		b:        b, sw: sw, st: st, groupSize: groupSize, bits: bits, budget: budgetBytes,
 		cache: map[exKey]*list.Element{}, lru: list.New(),

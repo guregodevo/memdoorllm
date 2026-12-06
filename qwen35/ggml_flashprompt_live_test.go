@@ -6,11 +6,11 @@ import (
 	"math"
 	"testing"
 
-	"github.com/guregodevo/janis/ggml"
+	"github.com/guregodevo/memdoorllm/ggml"
 )
 
 // A PROMPT'S ATTENTION IN THE FLASH KERNEL GIVES THE NEXT TOKEN OF THE THREE
-// OPS (JANIS_GGML_FLASH_PROMPT=1), on ggml.
+// OPS (MEMDOORLLM_GGML_FLASH_PROMPT=1), on ggml.
 //
 // Three prompts of 300 to 1,100 tokens, each in a new session, read whole and
 // in chunks of 256 (a chunk after the first attends over the cache, its
@@ -19,7 +19,7 @@ import (
 // the logits after the last token, their KL divergence, the largest
 // difference, the top token. Skipped on the CPU, which has no such path.
 //
-//	JANIS_BATCH_E2E=1 JANIS_GGML_DEVICE=gpu go test -tags ggml ./qwen35 -run FlashKernel -v
+//	MEMDOORLLM_BATCH_E2E=1 MEMDOORLLM_GGML_DEVICE=gpu go test -tags ggml ./qwen35 -run FlashKernel -v
 func TestAPromptsAttentionInTheFlashKernelGivesTheNextTokenOfTheThreeOps(t *testing.T) {
 	b, m := ggmlModel(t)
 	defer b.Close()

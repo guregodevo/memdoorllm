@@ -2,15 +2,15 @@ package llm
 
 import (
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"log"
-	"os"
 	"sort"
 	"strings"
 	"time"
 )
 
 // batchStats is where the batched replies' time goes, logged every
-// statsEvery with JANIS_BATCH_STATS=1: each phase's count and time, the
+// statsEvery with MEMDOORLLM_BATCH_STATS=1: each phase's count and time, the
 // tokens prefilled and decoded, and the steps by how they ran (replay,
 // record, plain) and by batch size. Off, nothing is timed.
 type batchStats struct {
@@ -20,6 +20,8 @@ type batchStats struct {
 	prefill int // tokens prefilled
 	decoded int // tokens decoded by steps
 	changes int // steps whose rows were not the last step's
+	dropped int // waiting conversations given up for room (Engine.giveUpWaiting)
+	parked  int // waiting conversations moved to host memory for room
 }
 
 type phaseStat struct {
@@ -29,7 +31,7 @@ type phaseStat struct {
 
 const statsEvery = 10 * time.Second
 
-var batchStatsOn = os.Getenv("JANIS_BATCH_STATS") == "1"
+var batchStatsOn = envvar.Getenv("MEMDOORLLM_BATCH_STATS") == "1"
 
 func newBatchStats() *batchStats {
 	if !batchStatsOn {
@@ -90,6 +92,12 @@ func (s *batchStats) flush() {
 	b.WriteString(" | steps by rows")
 	for _, n := range sz {
 		fmt.Fprintf(&b, " %d:%d", n, s.sizes[n])
+	}
+	if s.parked > 0 {
+		fmt.Fprintf(&b, " | waiting conversations moved to host memory %d", s.parked)
+	}
+	if s.dropped > 0 {
+		fmt.Fprintf(&b, " | waiting conversations dropped for room %d", s.dropped)
 	}
 	log.Print(b.String())
 	*s = *newBatchStats()

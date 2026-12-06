@@ -9,7 +9,7 @@ import (
 )
 
 // THE SCAN READING Q, K AND V WHERE THEY LIE GIVES WHAT THEIR COPIES GAVE
-// (JANIS_GGML_FEWER_COPIES=1).
+// (MEMDOORLLM_GGML_FEWER_COPIES=1).
 //
 // The gated delta scan from the conv's output with the copies and without:
 // one conversation's decode step, a prompt of five tokens, two conversations

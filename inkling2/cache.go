@@ -1,10 +1,10 @@
 package inkling2
 
 import (
-	"os"
+	"github.com/guregodevo/memdoorllm/envvar"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // convSlots is the number of short convolutions in a layer: the keys', the
@@ -88,10 +88,14 @@ type visitMark struct {
 // from, on the device or in host memory.
 func (m visitMark) kept() bool { return m.k != nil || m.hk != nil }
 
-// hostMarks (JANIS_INKLING_HOST_MARKS=1) keeps a sliding layer's window at
+// hostMarks (MEMDOORLLM_INKLING_HOST_MARKS=1) keeps a sliding layer's window at
 // a mark in host memory: 160 MiB a conversation on the device for Inkling
 // 2 Mini, read back only when a turn returns to the mark.
-var hostMarks = os.Getenv("JANIS_INKLING_HOST_MARKS") == "1"
+var hostMarks = envvar.Getenv("MEMDOORLLM_INKLING_HOST_MARKS") == "1"
+
+// SetHostMarks sets MEMDOORLLM_INKLING_HOST_MARKS for the marks made from now
+// on: the default memdoorllm resolves at start (memdoorllm.Open).
+func SetHostMarks(on bool) { hostMarks = on }
 
 // window is the mark's window on the device, made again from host memory
 // when it was kept there.

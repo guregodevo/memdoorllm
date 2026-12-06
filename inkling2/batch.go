@@ -3,8 +3,8 @@ package inkling2
 import (
 	"fmt"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // BatchDecoder runs decode steps of several conversations, one token each,
@@ -38,7 +38,7 @@ type BatchDecoder struct {
 }
 
 // PoolsRows reports whether a batch's rows are pooled
-// (JANIS_INKLING_ROWS=1 on a backend that pools them): its decoder then
+// (MEMDOORLLM_INKLING_ROWS=1 on a backend that pools them): its decoder then
 // keeps a batch's rows while replies come and go (StepOn, fixed rows).
 func (m *Model) PoolsRows() bool { return m.c.rows != nil }
 

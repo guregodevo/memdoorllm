@@ -7,7 +7,7 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/guregodevo/janis/mlxc"
+	"github.com/guregodevo/memdoorllm/mlxc"
 )
 
 // The test below reads the MLX allocator's active/cache numbers

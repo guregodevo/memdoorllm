@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // QuantizeAffine quantizes a row-major [rows, cols] matrix in MLX's affine

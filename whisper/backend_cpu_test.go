@@ -3,8 +3,8 @@
 package whisper
 
 import (
-	"github.com/guregodevo/janis/cpu"
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/cpu"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 func testBackend() engine.Backend { return cpu.New() }

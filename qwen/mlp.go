@@ -1,8 +1,8 @@
 package qwen
 
 import (
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // MLP is the Qwen2 SwiGLU feed-forward: down(silu(gate(x)) * up(x)). All three

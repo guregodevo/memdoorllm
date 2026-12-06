@@ -3,8 +3,8 @@
 package llm
 
 import (
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/ggml"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/ggml"
 )
 
 func init() {

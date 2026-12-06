@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// THE CHUNKED GATED DELTA NET GIVES WHAT THE KERNEL GAVE (JANIS_GGML_GDN_MMA=1).
+// THE CHUNKED GATED DELTA NET GIVES WHAT THE KERNEL GAVE (MEMDOORLLM_GGML_GDN_MMA=1).
 //
 // The 27B's shape, 16 key heads and 48 value heads of 128, and q and k with
 // one head for each value head (as the prompt op writes them): the scan over
@@ -18,7 +18,7 @@ import (
 // prompt of 63 tokens stays with the kernel, the same bits. Skipped where
 // ggml has no patch.
 //
-//	JANIS_GGML_DEVICE=gpu go test -tags ggml ./ggml -run Chunked -v
+//	MEMDOORLLM_GGML_DEVICE=gpu go test -tags ggml ./ggml -run Chunked -v
 func TestTheChunkedGatedDeltaNetGivesWhatTheKernelGave(t *testing.T) {
 	b := New()
 	defer b.Close()

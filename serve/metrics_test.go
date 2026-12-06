@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	llm "github.com/guregodevo/janis"
+	llm "github.com/guregodevo/memdoorllm"
 )
 
 // scrape reads GET /metrics: each sample by its name and labels, as written.
@@ -63,14 +63,14 @@ func TestMetricsCountAnAnsweredRequestAndItsTokens(t *testing.T) {
 
 	m := scrape(t, srv.URL)
 	want(t, m, map[string]float64{
-		`janis_requests_total{finish_reason="stop"}`:   1,
-		`janis_prompt_tokens_total`:                    u["prompt_tokens"].(float64),
-		`janis_generation_tokens_total`:                u["completion_tokens"].(float64),
-		`janis_time_to_first_token_seconds_count`:      1,
-		`janis_request_seconds_count`:                  1,
-		`janis_requests_waiting`:                       0,
-		`janis_requests_running`:                       0,
-		`janis_info{version="",model="Qwen3-8B-4bit"}`: 1,
+		`memdoorllm_requests_total{finish_reason="stop"}`:   1,
+		`memdoorllm_prompt_tokens_total`:                    u["prompt_tokens"].(float64),
+		`memdoorllm_generation_tokens_total`:                u["completion_tokens"].(float64),
+		`memdoorllm_time_to_first_token_seconds_count`:      1,
+		`memdoorllm_request_seconds_count`:                  1,
+		`memdoorllm_requests_waiting`:                       0,
+		`memdoorllm_requests_running`:                       0,
+		`memdoorllm_info{version="",model="Qwen3-8B-4bit"}`: 1,
 	})
 }
 
@@ -98,16 +98,16 @@ func TestMetricsMeasureAReplysLongestGap(t *testing.T) {
 
 	m := scrape(t, srv)
 	want(t, m, map[string]float64{
-		`janis_longest_token_gap_seconds_count`:             1,
-		`janis_longest_token_gap_seconds_bucket{le="0.02"}`: 0,
-		`janis_longest_token_gap_seconds_bucket{le="+Inf"}`: 1,
-		`janis_time_per_output_token_seconds_count`:         1,
-		`janis_generation_tokens_total`:                     3,
+		`memdoorllm_longest_token_gap_seconds_count`:             1,
+		`memdoorllm_longest_token_gap_seconds_bucket{le="0.02"}`: 0,
+		`memdoorllm_longest_token_gap_seconds_bucket{le="+Inf"}`: 1,
+		`memdoorllm_time_per_output_token_seconds_count`:         1,
+		`memdoorllm_generation_tokens_total`:                     3,
 	})
-	if gap := m[`janis_longest_token_gap_seconds_sum`]; gap < 0.04 {
+	if gap := m[`memdoorllm_longest_token_gap_seconds_sum`]; gap < 0.04 {
 		t.Errorf("longest gap %v s, want the 40 ms between the first two tokens", gap)
 	}
-	if per := m[`janis_time_per_output_token_seconds_sum`]; per < 0.02 {
+	if per := m[`memdoorllm_time_per_output_token_seconds_sum`]; per < 0.02 {
 		t.Errorf("time a token %v s, want half the 40 ms", per)
 	}
 }
@@ -128,14 +128,14 @@ func TestMetricsAnswerWhileARequestRunsAndCountItCancelled(t *testing.T) {
 		}
 	}()
 	<-eng.generating
-	want(t, scrape(t, srv.URL), map[string]float64{`janis_requests_running`: 1, `janis_requests_waiting`: 0})
+	want(t, scrape(t, srv.URL), map[string]float64{`memdoorllm_requests_running`: 1, `memdoorllm_requests_waiting`: 0})
 
 	leave()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		m := scrape(t, srv.URL)
-		if m[`janis_requests_total{finish_reason="cancelled"}`] == 1 {
-			want(t, m, map[string]float64{`janis_requests_running`: 0, `janis_request_seconds_count`: 0})
+		if m[`memdoorllm_requests_total{finish_reason="cancelled"}`] == 1 {
+			want(t, m, map[string]float64{`memdoorllm_requests_running`: 0, `memdoorllm_request_seconds_count`: 0})
 			return
 		}
 		if time.Now().After(deadline) {
@@ -151,10 +151,10 @@ func TestMetricsCountARefusedRequestAsAnError(t *testing.T) {
 	srv := newTestServer(t, &fakeEngine{reply: "x"})
 	post(t, srv.URL+"/v1/chat/completions", `{"model":"Not-Installed","messages":[{"role":"user","content":"hi"}]}`)
 	want(t, scrape(t, srv.URL), map[string]float64{
-		`janis_requests_total{finish_reason="error"}`: 1,
-		`janis_requests_waiting`:                      0,
-		`janis_requests_running`:                      0,
-		`janis_prompt_tokens_total`:                   0,
+		`memdoorllm_requests_total{finish_reason="error"}`: 1,
+		`memdoorllm_requests_waiting`:                      0,
+		`memdoorllm_requests_running`:                      0,
+		`memdoorllm_prompt_tokens_total`:                   0,
 	})
 }
 
@@ -174,15 +174,15 @@ func TestMetricsCountBatchedStepsAndTheirRows(t *testing.T) {
 	wg.Wait()
 
 	m := scrape(t, url)
-	steps, rows := m[`janis_decode_steps_total`], m[`janis_decode_step_rows_total`]
+	steps, rows := m[`memdoorllm_decode_steps_total`], m[`memdoorllm_decode_step_rows_total`]
 	if steps == 0 || rows <= steps || rows > 4*steps {
 		t.Errorf("%v steps of %v rows, want steps of 1 to 4 rows with some above 1", steps, rows)
 	}
 	want(t, m, map[string]float64{
-		`janis_decode_step_seconds_count`:            steps,
-		`janis_requests_total{finish_reason="stop"}`: 4,
-		`janis_requests_running`:                     0,
-		`janis_replies_decoding`:                     0,
+		`memdoorllm_decode_step_seconds_count`:            steps,
+		`memdoorllm_requests_total{finish_reason="stop"}`: 4,
+		`memdoorllm_requests_running`:                     0,
+		`memdoorllm_replies_decoding`:                     0,
 	})
 }
 
@@ -197,8 +197,8 @@ func TestMetricsCountDecisionQuestions(t *testing.T) {
 		t.Fatalf("status %d: %v", resp.StatusCode, v)
 	}
 	want(t, scrape(t, srv.URL), map[string]float64{
-		`janis_decision_questions_total`: 2,
-		`janis_decision_seconds_count`:   1,
+		`memdoorllm_decision_questions_total`: 2,
+		`memdoorllm_decision_seconds_count`:   1,
 	})
 }
 

@@ -15,13 +15,13 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/guregodevo/janis/evals"
+	"github.com/guregodevo/memdoorllm/evals"
 )
 
 const defaultURL = "http://127.0.0.1:8090"
 
-// evalCmd is janis eval: the problems of a file asked of a running server
-// with fixed seeds, the score written to --out. janis eval compare pairs two
+// evalCmd is memdoorllm eval: the problems of a file asked of a running server
+// with fixed seeds, the score written to --out. memdoorllm eval compare pairs two
 // scores.
 func evalCmd(args []string, out io.Writer) error {
 	if len(args) > 0 && args[0] == "compare" {
@@ -34,13 +34,13 @@ func evalCmd(args []string, out io.Writer) error {
 		return curveCmd(args[1:], out)
 	}
 	fs := flag.NewFlagSet("eval", flag.ContinueOnError)
-	u := fs.String("url", defaultURL, "the janis server")
+	u := fs.String("url", defaultURL, "the memdoorllm server")
 	model := fs.String("model", "", "the model to ask (none: the one the server has loaded)")
 	problems := fs.String("problems", "", "a JSONL file of {\"question\", \"answer\"}; the answer goes in \\boxed{}")
 	dest := fs.String("out", "", "the score file to write")
 	seed := fs.Int("seed", 1000, "problem i is asked with seed+i")
 	maxTokens := fs.Int("max-tokens", 16384, "the token cap of one reply, thinking included")
-	parallel := fs.Int("parallel", 1, "requests in flight (match JANIS_PARALLEL)")
+	parallel := fs.Int("parallel", 1, "requests in flight (match MEMDOORLLM_PARALLEL)")
 	temp := fs.Float64("temperature", 0.6, "")
 	topP := fs.Float64("top-p", 0.95, "")
 	topK := fs.Int("top-k", 20, "")
@@ -50,7 +50,7 @@ func evalCmd(args []string, out io.Writer) error {
 		return err
 	}
 	if *problems == "" || *dest == "" {
-		return errors.New("janis eval: --problems and --out are needed")
+		return errors.New("memdoorllm eval: --problems and --out are needed")
 	}
 	ps, set, err := evals.ReadProblems(*problems)
 	if err != nil {
@@ -81,7 +81,7 @@ func compareCmd(args []string, out io.Writer) error {
 		return err
 	}
 	if fs.NArg() < 2 {
-		return errors.New("janis eval compare: BASE.json [CONTROL.json...] EDITED.json")
+		return errors.New("memdoorllm eval compare: BASE.json [CONTROL.json...] EDITED.json")
 	}
 	paths := fs.Args()
 	scores := make([]evals.Score, len(paths))
@@ -123,7 +123,7 @@ func failuresCmd(args []string, out io.Writer) error {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("janis eval failures [--each 10] [--chars 600] SCORE.json")
+		return errors.New("memdoorllm eval failures [--each 10] [--chars 600] SCORE.json")
 	}
 	var s evals.Score
 	if err := readJSON(fs.Arg(0), &s); err != nil {
@@ -142,7 +142,7 @@ func curveCmd(args []string, out io.Writer) error {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("janis eval curve [--budgets 2048,4096] SCORE.json")
+		return errors.New("memdoorllm eval curve [--budgets 2048,4096] SCORE.json")
 	}
 	var s evals.Score
 	if err := readJSON(fs.Arg(0), &s); err != nil {
@@ -155,7 +155,7 @@ func curveCmd(args []string, out io.Writer) error {
 		}
 		t, err := strconv.Atoi(f)
 		if err != nil || t <= 0 || t > s.MaxTokens || (len(budgets) > 0 && t <= budgets[len(budgets)-1]) {
-			return fmt.Errorf("janis eval curve: --budgets takes rising token counts up to the score's cap, %d: %q", s.MaxTokens, f)
+			return fmt.Errorf("memdoorllm eval curve: --budgets takes rising token counts up to the score's cap, %d: %q", s.MaxTokens, f)
 		}
 		budgets = append(budgets, t)
 	}
@@ -175,14 +175,14 @@ func arm(path string, s evals.Score) string {
 	return name
 }
 
-// weightsCmd is janis weights: the weight-edit calls of a server started
+// weightsCmd is memdoorllm weights: the weight-edit calls of a server started
 // with --edit.
 func weightsCmd(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("janis weights shift|revert|save|load")
+		return errors.New("memdoorllm weights shift|revert|save|load")
 	}
 	fs := flag.NewFlagSet("weights "+args[0], flag.ContinueOnError)
-	u := fs.String("url", defaultURL, "the janis server, started with --edit")
+	u := fs.String("url", defaultURL, "the memdoorllm server, started with --edit")
 	match := fs.String("match", "", "shift: a regular expression the weights' names match")
 	by := fs.Float64("by", 0, "shift: the value added to every element")
 	if err := fs.Parse(args[1:]); err != nil {
@@ -208,7 +208,7 @@ func weightsCmd(args []string, out io.Writer) error {
 		return nil
 	case "save", "load":
 		if fs.NArg() != 1 {
-			return fmt.Errorf("janis weights %s PATH", args[0])
+			return fmt.Errorf("memdoorllm weights %s PATH", args[0])
 		}
 		// The server reads and writes the path on this host, from its own
 		// directory: it gets the path from here.
@@ -222,13 +222,13 @@ func weightsCmd(args []string, out io.Writer) error {
 		fmt.Fprintf(out, "%s %s: %d weights edited\n", args[0], p, len(answer.Edits))
 		return nil
 	}
-	return fmt.Errorf("janis weights: %q is not shift, revert, save or load", args[0])
+	return fmt.Errorf("memdoorllm weights: %q is not shift, revert, save or load", args[0])
 }
 
 // shift adds by to every element of each weight whose name matches.
 func shift(ctx context.Context, u, match string, by float64) (int, error) {
 	if match == "" {
-		return 0, errors.New("janis weights shift: --match is needed")
+		return 0, errors.New("memdoorllm weights shift: --match is needed")
 	}
 	re, err := regexp.Compile(match)
 	if err != nil {
@@ -263,7 +263,7 @@ func shift(ctx context.Context, u, match string, by float64) (int, error) {
 		n++
 	}
 	if n == 0 {
-		return 0, fmt.Errorf("janis weights shift: no weight's name matches %s", match)
+		return 0, fmt.Errorf("memdoorllm weights shift: no weight's name matches %s", match)
 	}
 	return n, nil
 }

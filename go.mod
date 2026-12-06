@@ -1,4 +1,4 @@
-module github.com/guregodevo/janis
+module github.com/guregodevo/memdoorllm
 
 go 1.27.4
 

@@ -2,21 +2,22 @@
 // from the HF cache and run one chat, no subprocess/HTTP.
 //
 // Usage: llmsmoke [model-name-substring] [prompt]
-// Defaults to Qwen2.5-3B-Instruct-4bit. Set JANIS_BACKEND=cpu (on a Mac) to
+// Defaults to Qwen2.5-3B-Instruct-4bit. Set MEMDOORLLM_BACKEND=cpu (on a Mac) to
 // run the pure-Go CPU backend instead of MLX — running it both ways on the same
 // model at temp=0 is how we verify the CPU forward matches MLX end-to-end.
 package main
 
 import (
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"os"
 	"path/filepath"
 	"runtime/pprof"
 	"strconv"
 	"time"
 
-	"github.com/guregodevo/janis"
-	"github.com/guregodevo/janis/hostfit"
+	"github.com/guregodevo/memdoorllm"
+	"github.com/guregodevo/memdoorllm/hostfit"
 )
 
 func main() {
@@ -35,7 +36,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	backend := os.Getenv("JANIS_BACKEND")
+	backend := envvar.Getenv("MEMDOORLLM_BACKEND")
 	if backend == "" {
 		backend = "mlx (default)"
 	}
@@ -48,8 +49,8 @@ func main() {
 	defer eng.Close()
 	fmt.Println("loaded:", eng.ModelType())
 
-	// JANIS_CPUPROFILE=path writes a CPU profile around the generation.
-	if p := os.Getenv("JANIS_CPUPROFILE"); p != "" {
+	// MEMDOORLLM_CPUPROFILE=path writes a CPU profile around the generation.
+	if p := envvar.Getenv("MEMDOORLLM_CPUPROFILE"); p != "" {
 		f, ferr := os.Create(p)
 		if ferr != nil {
 			panic(ferr)
@@ -59,7 +60,7 @@ func main() {
 	}
 
 	maxTok := 32
-	if v := os.Getenv("JANIS_MAXTOK"); v != "" {
+	if v := envvar.Getenv("MEMDOORLLM_MAXTOK"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			maxTok = n
 		}

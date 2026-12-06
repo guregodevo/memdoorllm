@@ -16,10 +16,10 @@ import pathlib, sys
 
 p = pathlib.Path(sys.argv[1]) / "ggml/src/ggml-cuda/gated_delta_net.cu"
 s = p.read_text()
-MARK = "// janis: gdn-tiles"
+MARK = "// memdoorllm: gdn-tiles"
 if MARK in s:
     sys.exit(0)
-if "// janis: gdn-inplace" not in s:
+if "// memdoorllm: gdn-inplace" not in s:
     sys.exit("gdn-tiles: apply gdn-inplace.py first")
 
 def edit(old, new):

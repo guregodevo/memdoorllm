@@ -1,6 +1,6 @@
 # Inference optimization playbook
 
-What janis's experiments taught about making LLM inference fast and cheap, written as principles. Every principle names the measurement it rests on: a finding in `docs/performance.md` (finding N), a fact in `AGENTS.md`, or a pull request. A principle with no measurement behind it does not go here.
+What memdoorllm's experiments taught about making LLM inference fast and cheap, written as principles. Every principle names the measurement it rests on: a finding in `docs/performance.md` (finding N), a fact in `AGENTS.md`, or a pull request. A principle with no measurement behind it does not go here.
 
 | Chapter | Question it answers |
 |---|---|

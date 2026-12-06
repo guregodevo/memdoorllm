@@ -10,12 +10,12 @@ import "C"
 import (
 	"encoding/binary"
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
-	"os"
 	"runtime"
 	"sync"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // The operations of engine.LoopOps (Inkling 2), on the nodes llama.cpp's
@@ -134,7 +134,7 @@ func e4m3(x byte) float32 {
 // ggml's NVFP4, the same numbers in another byte order (4 scale bytes then
 // 32 bytes of nibbles a block; value j of a group of 16 in the low nibble of
 // byte j for j < 8, the high nibble of byte j-8 after). mxfp8 becomes Q8_0
-// with JANIS_GGML_MXFP8=q8_0 (mxfp8AsQ8). Anything else is decoded to f16.
+// with MEMDOORLLM_GGML_MXFP8=q8_0 (mxfp8AsQ8). Anything else is decoded to f16.
 // Built once per stack and pinned; the words and the scales go.
 func (b *Backend) modeStack(tw, ts *tensor, groupSize, bits int, mode string) *tensor {
 	if tw.q4 != nil {
@@ -163,7 +163,7 @@ func (b *Backend) modeStack(tw, ts *tensor, groupSize, bits int, mode string) *t
 	var typ C.enum_ggml_type
 	var raw []byte
 	var row func(r int)
-	if mode == "nvfp4" && in%64 == 0 && os.Getenv("JANIS_GGML_DENSE_EXPERTS") != "1" {
+	if mode == "nvfp4" && in%64 == 0 && envvar.Getenv("MEMDOORLLM_GGML_DENSE_EXPERTS") != "1" {
 		typ = C.GGML_TYPE_NVFP4
 		raw = make([]byte, rows*(in/64)*36)
 		row = func(r int) {
@@ -260,14 +260,14 @@ func (b *Backend) modeStack(tw, ts *tensor, groupSize, bits int, mode string) *t
 	return q
 }
 
-// mxfp8AsQ8 is JANIS_GGML_MXFP8=q8_0: 8-bit float experts kept as Q8_0
+// mxfp8AsQ8 is MEMDOORLLM_GGML_MXFP8=q8_0: 8-bit float experts kept as Q8_0
 // (8.5 bits a weight) instead of f16 (16). ggml has no 8-bit float type,
 // and f16 is the narrowest that holds every mxfp8 value as it is: the 4
 // such layers of Inkling 2 Mini take 7,776 MiB as f16 against 3,888 in
 // the file (2026-11-28 log of an RTX 5090), 4,131 as Q8_0. Q8_0 rounds
 // each value to 1/127 of its group's largest, so a conversation's logits
 // change: off until measured on a GPU, as every change of the numbers.
-func mxfp8AsQ8() bool { return os.Getenv("JANIS_GGML_MXFP8") == "q8_0" }
+func mxfp8AsQ8() bool { return envvar.Getenv("MEMDOORLLM_GGML_MXFP8") == "q8_0" }
 
 // f16bits is v as IEEE half precision, rounded to nearest even; past the
 // largest half it is that half, as a clipped weight.

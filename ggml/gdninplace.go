@@ -8,20 +8,20 @@ package ggml
 import "C"
 
 import (
-	"os"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"strconv"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
-// gdnInPlaceWanted is JANIS_GGML_GDN_INPLACE=1: a recorded batched step's
+// gdnInPlaceWanted is MEMDOORLLM_GGML_GDN_INPLACE=1: a recorded batched step's
 // gated delta net writes its new states into the carried ones, where the
 // backend's ggml does it (scripts/ggml-patches/gdn-inplace.py), instead of
 // beside its outputs and copied back: 3.0 GB of copies a step of the 27B at
 // 20 rows, 4 ms of 41 (RTX 5090, 2026-11-30).
-var gdnInPlaceWanted = os.Getenv("JANIS_GGML_GDN_INPLACE") == "1"
+var gdnInPlaceWanted = envvar.Getenv("MEMDOORLLM_GGML_GDN_INPLACE") == "1"
 
-// gdnTiles is JANIS_GGML_GDN_TILES=N: a gated delta net over a prompt
+// gdnTiles is MEMDOORLLM_GGML_GDN_TILES=N: a gated delta net over a prompt
 // reads its tokens' q, k, v, g and beta from shared memory, a tile at a
 // time, where the backend's ggml does it (scripts/ggml-patches/gdn-tiles.py):
 // the same results. 1 is the layout used; 2-5 other block layouts, for
@@ -29,11 +29,11 @@ var gdnInPlaceWanted = os.Getenv("JANIS_GGML_GDN_INPLACE") == "1"
 // another order (results within rounding of the kernel's). ggml without
 // the patch, the CPU's among them, ignores it.
 var gdnTiles = func() int {
-	n, _ := strconv.Atoi(os.Getenv("JANIS_GGML_GDN_TILES"))
+	n, _ := strconv.Atoi(envvar.Getenv("MEMDOORLLM_GGML_GDN_TILES"))
 	return n
 }()
 
-// SetGDNTiles sets JANIS_GGML_GDN_TILES for the graphs built from now on
+// SetGDNTiles sets MEMDOORLLM_GGML_GDN_TILES for the graphs built from now on
 // and returns the value it replaces: for tests and measurements.
 func SetGDNTiles(n int) int {
 	old := gdnTiles
@@ -42,8 +42,8 @@ func SetGDNTiles(n int) int {
 }
 
 // gdnTiled asks r, a gated delta net over T tokens, for the tiled kernel,
-// with JANIS_GGML_GDN_TILES set and more than one token: a decode step's
-// single token gains nothing from a tile. With JANIS_GGML_GDN_MMA set and
+// with MEMDOORLLM_GGML_GDN_TILES set and more than one token: a decode step's
+// single token gains nothing from a tile. With MEMDOORLLM_GGML_GDN_MMA set and
 // 64 tokens or more it asks for llama.cpp's chunked kernel first.
 func gdnTiled(r *C.struct_ggml_tensor, T int) {
 	if gdnTiles > 0 && T > 1 {
@@ -54,18 +54,18 @@ func gdnTiled(r *C.struct_ggml_tensor, T int) {
 	}
 }
 
-// gdnMMAWanted is JANIS_GGML_GDN_MMA=1: a gated delta net over a prompt of
+// gdnMMAWanted is MEMDOORLLM_GGML_GDN_MMA=1: a gated delta net over a prompt of
 // 64 tokens or more runs llama.cpp's chunked kernel (bf16 tensor cores, each
 // value a high and a low term), where the backend's ggml has it
 // (scripts/ggml-patches/gdn-mma.py) and the GPU and the heads are ones the
 // kernel takes; elsewhere the op runs as before.
-var gdnMMAWanted = os.Getenv("JANIS_GGML_GDN_MMA") == "1"
+var gdnMMAWanted = envvar.Getenv("MEMDOORLLM_GGML_GDN_MMA") == "1"
 
 // gdnMMAMinTokens is the kernel's own floor: shorter prompts it leaves to
 // the op as before.
 const gdnMMAMinTokens = 64
 
-// SetGDNMMA sets JANIS_GGML_GDN_MMA for the graphs built from now on and
+// SetGDNMMA sets MEMDOORLLM_GGML_GDN_MMA for the graphs built from now on and
 // returns the value it replaces: for tests and measurements.
 func SetGDNMMA(on bool) bool {
 	old := gdnMMAWanted
@@ -74,7 +74,7 @@ func SetGDNMMA(on bool) bool {
 }
 
 // GDNMMA reports whether this backend's ggml has the chunked kernel,
-// whatever JANIS_GGML_GDN_MMA says: for tests.
+// whatever MEMDOORLLM_GGML_GDN_MMA says: for tests.
 func (b *Backend) GDNMMA() bool {
 	b.GDNFuses()
 	return b.gdnMMAPatched

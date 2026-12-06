@@ -10,7 +10,7 @@ import (
 
 // THE SHORT DOTS ADD IN THE LANES' ORDER, WITHIN ROUNDING OF THE MATMUL.
 //
-// JANIS_GGML_SHORTDOTS=1: a chunk's WeightedSum and DepthMix are products
+// MEMDOORLLM_GGML_SHORTDOTS=1: a chunk's WeightedSum and DepthMix are products
 // and adds (laneDot). Their sums are a float32 reference's that adds in
 // mul_mat_vec_f's lane order, to the bit, on every backend; they are the
 // matmul's within float rounding of the terms.
@@ -26,7 +26,7 @@ func TestTheShortDotsAddInTheLanesOrder(t *testing.T) {
 			}
 			w := rnd(L*S, int64(11+S))
 			sum := func(short string) []float32 {
-				t.Setenv("JANIS_GGML_SHORTDOTS", short)
+				t.Setenv("MEMDOORLLM_GGML_SHORTDOTS", short)
 				return g.Floats(g.WeightedSum(g.FromFloats(y, 1, L, S, D), g.FromFloats(w, 1, L, S)))
 			}
 			matmul, short := sum(""), sum("1")
@@ -91,7 +91,7 @@ func TestTheShortDotsMixTheStatesAsTheMatmul(t *testing.T) {
 			stack := rnd(c.L*S*D, int64(5+c.Q))
 			q := rnd(D*c.Q, int64(9+c.Q))
 			mix := func(short string) []float32 {
-				t.Setenv("JANIS_GGML_SHORTDOTS", short)
+				t.Setenv("MEMDOORLLM_GGML_SHORTDOTS", short)
 				return g.Floats(g.DepthMix(g.FromFloats(stack, 1, c.L, S, D), g.FromFloats(q, D, c.Q)))
 			}
 			matmul, short := mix(""), mix("1")
@@ -123,7 +123,7 @@ func TestTheShortDotsMixTheStatesAsTheMatmul(t *testing.T) {
 // matmul's columns parted a token alone from one of a chunk of 4 on the CPU,
 // at 4 queries.
 func TestTheShortDotsGiveATokenTheSameBitsAloneAndInABatch(t *testing.T) {
-	t.Setenv("JANIS_GGML_SHORTDOTS", "1")
+	t.Setenv("MEMDOORLLM_GGML_SHORTDOTS", "1")
 	const L, D = 7, 64
 	g := New()
 	defer g.Close()

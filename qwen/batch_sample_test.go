@@ -9,7 +9,7 @@ import (
 //
 // Twelve replies at temperature 1.0, each its own seed, one of them
 // reading its prompt's last token (late): eight steps of random logits give
-// every reply the same tokens with JANIS_PARALLEL_SAMPLE=1 as without.
+// every reply the same tokens with MEMDOORLLM_PARALLEL_SAMPLE=1 as without.
 func TestRowsDrawnInParallelAreTheRowsDrawnInTurn(t *testing.T) {
 	const rows, vocab, steps = 12, 4096, 8
 	run := func(parallel bool) [][]int32 {

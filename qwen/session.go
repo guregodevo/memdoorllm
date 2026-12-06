@@ -2,6 +2,7 @@ package qwen
 
 import (
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
 	"math/rand"
 	"os"
@@ -10,24 +11,42 @@ import (
 	"strings"
 	"time"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // debugPrefill logs the prefix-reuse split per generation (MLX_DEBUG_PREFILL=1)
 // so we can see how much of a prompt is re-prefilled vs reused across turns.
-var debugPrefill = os.Getenv("MLX_DEBUG_PREFILL") == "1"
+var debugPrefill = envvar.Getenv("MLX_DEBUG_PREFILL") == "1"
 
-// prefillTrace (JANIS_PREFILL_TRACE=1) logs where each prefill's time
+// prefillTrace (MEMDOORLLM_PREFILL_TRACE=1) logs where each prefill's time
 // goes: the set-up, each chunk's graph, its pins and sweep, its eval, the
 // marks, the logits read.
-var prefillTrace = os.Getenv("JANIS_PREFILL_TRACE") == "1"
+var prefillTrace = envvar.Getenv("MEMDOORLLM_PREFILL_TRACE") == "1"
 
-// passMark (JANIS_PASS_MARK=1) keeps the state one token short of a
+// markMinTokens is the shortest shared prefix a recurrent cache is marked
+// at and brought back to when prompts part (MEMDOORLLM_MARK_MIN_TOKENS,
+// default 256): a mark of the 27B's states took ~27 ms to bring back from
+// host memory where a token of prompt reads in ~0.3 ms on an RTX 5090.
+var markMinTokens = func() int {
+	if n, err := strconv.Atoi(envvar.Getenv("MEMDOORLLM_MARK_MIN_TOKENS")); err == nil && n >= 0 {
+		return n
+	}
+	return 256
+}()
+
+// SetMarkMinTokens sets markMinTokens and returns the value it replaces.
+func SetMarkMinTokens(n int) int {
+	old := markMinTokens
+	markMinTokens = n
+	return old
+}
+
+// passMark (MEMDOORLLM_PASS_MARK=1) keeps the state one token short of a
 // prompt's end from inside the prompt's last forward (PassMarker), where
 // the last token was a forward of its own.
-var passMark = os.Getenv("JANIS_PASS_MARK") == "1"
+var passMark = envvar.Getenv("MEMDOORLLM_PASS_MARK") == "1"
 
-// SetPassMark sets JANIS_PASS_MARK and returns the value it replaces.
+// SetPassMark sets MEMDOORLLM_PASS_MARK and returns the value it replaces.
 func SetPassMark(on bool) bool {
 	old := passMark
 	passMark = on
@@ -83,7 +102,7 @@ func debugLog(format string, a ...any) {
 // small while staying efficient; a backend may name its own
 // (engine.PrefillChunker); override with MLX_PREFILL_CHUNK.
 var prefillChunk, prefillChunkSet = func() (int, bool) {
-	if v := os.Getenv("MLX_PREFILL_CHUNK"); v != "" {
+	if v := envvar.Getenv("MLX_PREFILL_CHUNK"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			return n, true
 		}
@@ -95,6 +114,9 @@ var prefillChunk, prefillChunkSet = func() (int, bool) {
 // only prefills the new suffix (longest-common-prefix reuse), instead of
 // re-prefilling the whole growing conversation each turn.
 type Session struct {
+	// Reused is how many tokens of the last prompt prefill took from the
+	// caches instead of reading them again.
+	Reused  int
 	NLayers int
 	Vocab   int
 	Forward ForwardFunc
@@ -112,7 +134,7 @@ type Session struct {
 	ChunkFor func(tokens int) int
 	// BetweenChunks, when set, is called after each chunk of a prefill but
 	// the last, the caches holding the prompt so far: an engine decodes a
-	// step of the other replies there (JANIS_PREFILL_SLICE).
+	// step of the other replies there (MEMDOORLLM_PREFILL_SLICE).
 	BetweenChunks func()
 
 	// NewCache builds layer i's cache. Nil means plain KV attention on every
@@ -149,6 +171,19 @@ type Session struct {
 	// least recently returned to forgotten first.
 	marks []sessionMark
 	uses  int
+	// parked: the caches are in host memory, moved there for the room they
+	// took on the device while the conversation waits for its next call
+	// (Park); the next prompt brings them back (Unpark).
+	parked bool
+	// MarkAt is a length inside the next prompt to mark at, 0 for none:
+	// where the prompt and another conversation part, their system prompt,
+	// so that the next conversation that shares it starts from this one
+	// (ForkFrom). Set by the engine for one prefill.
+	MarkAt int
+	// MaxChunk caps the prefill window whatever chose it, 0 for no cap: an
+	// engine that decodes a step of the other replies between chunks
+	// (BetweenChunks) bounds how long they wait for one.
+	MaxChunk int
 }
 
 type sessionMark struct{ at, used int }
@@ -299,6 +334,7 @@ func canTruncate(caches []LayerCache, n int) bool {
 // a recorded decode step writes the latest state in place; the last prompt
 // token's chunk makes new ones from the marked state.
 func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, endMark bool) ([]float32, bool) {
+	s.Unpark(b)
 	clk := newPhaseClock()
 	sw, _ := b.(engine.Sweeper)
 	old := cacheTensors(s.Caches) // previous turn's caches, to be freed
@@ -339,7 +375,15 @@ func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, 
 		// the set stays small, the least used goes first.
 		if !canTruncate(s.Caches, P) {
 			want, P = P, s.markBelow(P)
-			if !canTruncate(s.Caches, P) {
+			// A prefix shorter than markMinTokens is read again: a
+			// recurrent state's mark (150 MiB for the 27B) costs more to
+			// keep and bring back than its tokens cost to read (the chat
+			// template's 3 tokens every conversation shares: a prompt
+			// 400 -> 314 ms, finding 112).
+			if want < markMinTokens {
+				want = 0
+			}
+			if P < markMinTokens || !canTruncate(s.Caches, P) {
 				P = 0
 			}
 		}
@@ -362,8 +406,13 @@ func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, 
 		old = nil
 	}
 
+	if want == 0 && s.MarkAt >= markMinTokens && s.MarkAt > P && s.MarkAt < len(newIDs)-1 {
+		want = s.MarkAt
+	}
+	s.MarkAt = 0
 	suffix := newIDs[P:]
 	offset := P
+	s.Reused = P
 	clk.lap(fmt.Sprintf("setup (reuse %d of %d)", P, len(newIDs)))
 
 	// Chunked prefill. Forwarding a long prompt in one pass holds EVERY layer's
@@ -389,13 +438,20 @@ func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, 
 	if s.PrefillChunk > 0 {
 		chunkSize = s.PrefillChunk
 	}
+	if s.MaxChunk > 0 && chunkSize > s.MaxChunk {
+		chunkSize = s.MaxChunk
+	}
 
 	if debugPrefill {
 		head := func(ids []int32) []int32 { return ids[:min(4, len(ids))] }
 		debugLog("prefill: total=%d reused=%d new=%d (chunk=%d) marks=%v had=%v got=%v", len(newIDs), P, len(suffix), chunkSize, s.Marks(), head(s.IDs), head(newIDs))
 	}
+	// No end mark below markMinTokens: neither prefill (above) nor
+	// MarkAtOrBelow returns to a mark that short, and making it copied a
+	// recurrent state nobody read (150 MiB to host memory for the 27B, 20 ms
+	// of a 10-word prompt's 76, finding 143).
 	last := 0
-	if endMark {
+	if endMark && len(newIDs)-1 >= markMinTokens {
 		last = len(newIDs) - 1
 	}
 	// within: the end mark is kept inside the forward that runs past it.
@@ -521,6 +577,7 @@ func (s *Session) Generate(b engine.Backend, newIDs []int32, nGen int, p SampleP
 	if !ok {
 		return nil
 	}
+	s.told(p)
 	offset := len(newIDs)
 	tok := sampleToken(floats, p, rng, nil)
 	if p.Stop[tok] && nGen > 0 {
@@ -640,4 +697,11 @@ func (s *Session) Generate(b engine.Backend, newIDs []int32, nGen int, p SampleP
 
 	s.IDs = append(append([]int32(nil), newIDs...), gen...)
 	return gen
+}
+
+// told reports what the last prefill reused to p.OnReused.
+func (s *Session) told(p SampleParams) {
+	if p.OnReused != nil {
+		p.OnReused(s.Reused)
+	}
 }

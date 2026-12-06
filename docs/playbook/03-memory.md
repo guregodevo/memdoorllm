@@ -7,9 +7,9 @@ The number of streams a card holds sets its throughput and its $/M. Memory is me
 | # | Principle | Evidence |
 |---|---|---|
 | 3.1 | Measure memory a stream: (used at N streams − used idle) ÷ N, and compare with the formula's cache a stream. Above twice the formula is a bug to find before claiming more streams. | `AGENTS.md` rule 11; finding 4 (Inkling 3.4× the formula) |
-| 3.2 | Read what the device holds by owner, not by allocation log. The log shows what is made, not what is given back. | `JANIS_GGML_MEMLOG=1` `ggml resident` lines; finding 46 found the 27B's second state copy this way |
-| 3.3 | A prefix cache for a recurrent layer is a full copy of its state. Count it in the formula, and keep it where it costs least: host memory, read back when a turn returns to it. | finding 46 (150 MiB a 27B conversation, `JANIS_HOST_MARKS=1`); finding 30 (Inkling's windows, 160 MiB) |
-| 3.4 | Moving rows between batches must not hold them twice. Keep rows stacked across a change; write new states over the stack. | findings 40, 41 (`JANIS_MOVE_ROWS=1`) |
+| 3.2 | Read what the device holds by owner, not by allocation log. The log shows what is made, not what is given back. | `MEMDOORLLM_GGML_MEMLOG=1` `ggml resident` lines; finding 46 found the 27B's second state copy this way |
+| 3.3 | A prefix cache for a recurrent layer is a full copy of its state. Count it in the formula, and keep it where it costs least: host memory, read back when a turn returns to it. | finding 46 (150 MiB a 27B conversation, `MEMDOORLLM_HOST_MARKS=1`); finding 30 (Inkling's windows, 160 MiB) |
+| 3.4 | Moving rows between batches must not hold them twice. Keep rows stacked across a change; write new states over the stack. | findings 40, 41 (`MEMDOORLLM_MOVE_ROWS=1`) |
 | 3.5 | Size caches to what the request needs: prompt + `max_tokens`. Spare room grown by halves fills the card. | findings 17, 29 |
 | 3.6 | The library's own pools count. ggml-cuda's pool of temporaries grew from 1.1 to 4.1 GB under load and was not given back. | finding 47 |
 | 3.7 | Near the card's limit, reclaiming before failing finds little: at 31 of 32 GB the memory is live. Fix the holders, not the failure path. | finding 48 |
@@ -21,13 +21,13 @@ The number of streams a card holds sets its throughput and its $/M. Memory is me
 
 ## Where the 27B's memory goes at 20 streams (RTX 5090, 32,607 MiB)
 
-From `JANIS_GGML_MEMLOG=1` (r17, r20) and `nvidia-smi` peaks.
+From `MEMDOORLLM_GGML_MEMLOG=1` (r17, r20) and `nvidia-smi` peaks.
 
 | Holder | MiB | Note |
 |---|---|---|
 | Weights, repacked | 15,272 | |
 | Recurrent state, live | 2,992 | 20 × 149.6 |
-| Recurrent state, prompt marks | 2,992, or 0 with `JANIS_HOST_MARKS=1` | finding 46 |
+| Recurrent state, prompt marks | 2,992, or 0 with `MEMDOORLLM_HOST_MARKS=1` | finding 46 |
 | KV pools | ~1,872 | 64 KiB a token, room for prompt + reply |
-| Outside janis's buffers (CUDA context, ggml-cuda pool) | 1,115 idle → 4,131 | finding 47 |
+| Outside memdoorllm's buffers (CUDA context, ggml-cuda pool) | 1,115 idle → 4,131 | finding 47 |
 | Peak | 31,692; 27,490 with host marks | |

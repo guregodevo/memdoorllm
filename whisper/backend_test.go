@@ -3,7 +3,7 @@ package whisper
 import (
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // newTestBackend returns the backend the whisper receipt tests run against:

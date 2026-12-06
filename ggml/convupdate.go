@@ -11,9 +11,9 @@ package ggml
 #include <stddef.h>
 #include "ggml.h"
 
-// janis_conv_update_patched reports whether the ggml-cuda this process
+// memdoorllm_conv_update_patched reports whether the ggml-cuda this process
 // loaded has scripts/ggml-patches/conv-update.py: its exported marker.
-static int janis_conv_update_marker(const char *marker) {
+static int memdoorllm_conv_update_marker(const char *marker) {
 	const char *names[] = {"libggml-cuda.so", "libggml-cuda.so.0", NULL};
 	for (int i = 0; names[i] != NULL; i++) {
 		void *h = dlopen(names[i], RTLD_NOW | RTLD_NOLOAD);
@@ -26,31 +26,31 @@ static int janis_conv_update_marker(const char *marker) {
 	return g != NULL ? g() : 0;
 }
 
-static int janis_conv_update_patched(void) { return janis_conv_update_marker("janis_conv_update_v1"); }
+static int memdoorllm_conv_update_patched(void) { return memdoorllm_conv_update_marker("memdoorllm_conv_update_v1"); }
 
-// janis_conv_update_skips reports whether the patch skips rows: a negative
+// memdoorllm_conv_update_skips reports whether the patch skips rows: a negative
 // slot, or a row off in an f32 mask.
-static int janis_conv_update_skips(void) { return janis_conv_update_marker("janis_conv_update_v2"); }
+static int memdoorllm_conv_update_skips(void) { return memdoorllm_conv_update_marker("memdoorllm_conv_update_v2"); }
 */
 import "C"
 
 import (
-	"os"
+	"github.com/guregodevo/memdoorllm/envvar"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // convUpdateOp is op_params[0] of an SSM_CONV node in update mode
-// (JANIS_CONV_UPDATE in scripts/ggml-patches/conv-update.py).
+// (MEMDOORLLM_CONV_UPDATE in scripts/ggml-patches/conv-update.py).
 const convUpdateOp = 0x4a435550
 
-// convUpdateWanted is JANIS_GGML_CONV_UPDATE=1: a decode step's
+// convUpdateWanted is MEMDOORLLM_GGML_CONV_UPDATE=1: a decode step's
 // convolution is one kernel a layer that reads each row's new input where it
 // lies and shifts the row's stored inputs in place, where the backend's ggml
 // has the patch (engine.ConvUpdater).
-var convUpdateWanted = os.Getenv("JANIS_GGML_CONV_UPDATE") == "1"
+var convUpdateWanted = envvar.Getenv("MEMDOORLLM_GGML_CONV_UPDATE") == "1"
 
-// SetConvUpdate sets JANIS_GGML_CONV_UPDATE for the graphs built from now on
+// SetConvUpdate sets MEMDOORLLM_GGML_CONV_UPDATE for the graphs built from now on
 // and returns the value it replaces: for tests and measurements.
 func SetConvUpdate(on bool) bool {
 	old := convUpdateWanted
@@ -63,14 +63,14 @@ func SetConvUpdate(on bool) bool {
 // unpatched SSM_CONV asserts on the node, so it is never built without it.
 func (b *Backend) convUpdatePatched() bool {
 	b.convOnce.Do(func() {
-		b.convPatched = !b.cpu && C.janis_conv_update_patched() == 1
-		b.convSkips = b.convPatched && C.janis_conv_update_skips() == 1
+		b.convPatched = !b.cpu && C.memdoorllm_conv_update_patched() == 1
+		b.convSkips = b.convPatched && C.memdoorllm_conv_update_skips() == 1
 	})
 	return b.convPatched
 }
 
 // ConvUpdates reports whether this backend runs ConvUpdate's op (its ggml
-// has the patch), whatever JANIS_GGML_CONV_UPDATE says: for tests.
+// has the patch), whatever MEMDOORLLM_GGML_CONV_UPDATE says: for tests.
 func (b *Backend) ConvUpdates() bool { return b.convUpdatePatched() }
 
 // ConvUpdateSkips reports whether ConvUpdate's op skips rows (a negative
@@ -85,7 +85,7 @@ func (b *Backend) ConvUpdateSkips() bool { return b.convUpdatePatched() && b.con
 // row's slot in pool (int32 [B], a negative slot a row to skip), or the rows
 // on (f32, B elements: 1 on, 0 a row to skip, row b in slot b). A skipped
 // row's result is 0 and its stored inputs stay. The result is [B, 1,
-// width], before the activation. nil when JANIS_GGML_CONV_UPDATE is off,
+// width], before the activation. nil when MEMDOORLLM_GGML_CONV_UPDATE is off,
 // the backend has no patch (or none that skips rows, for a mask), or pool
 // is not a buffer of its own to write into.
 func (b *Backend) ConvUpdate(pool, x engine.Tensor, off, width int, w, slots engine.Tensor) engine.Tensor {

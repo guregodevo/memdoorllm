@@ -3,7 +3,7 @@ package cpu
 import (
 	"math"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // MatMul is batched matrix multiply with NumPy broadcasting on the batch dims.

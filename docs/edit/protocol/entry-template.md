@@ -8,7 +8,7 @@ One entry per run in the model's case file.
 | Field | Value |
 |---|---|
 | Model, quant | |
-| Harness | janis revision, backend, host, parallel, thinking setting |
+| Harness | memdoorllm revision, backend, host, parallel, thinking setting |
 | Problems | file, count, seed, cap |
 | Arms | checkpoint, control, edit (exact command of the edit) |
 | Hypothesis | which failure kind should drop; what would refute it |

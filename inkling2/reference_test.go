@@ -9,10 +9,10 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/mlxc"
-	"github.com/guregodevo/janis/qwen"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/mlxc"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // tiny loads one of the models testdata/gen_fixture.py made with the
@@ -131,7 +131,7 @@ func TestStepsGiveTheLogitsOfOnePass(t *testing.T) {
 
 // THE SESSION GENERATES WHAT THE REFERENCE GENERATES.
 //
-// Greedy, from the first 8 tokens, through janis's own generate loop: the
+// Greedy, from the first 8 tokens, through memdoorllm's own generate loop: the
 // prefill, the sweep of each step's intermediates and the caches it pins.
 func TestTheSessionGeneratesTheReferenceTokens(t *testing.T) {
 	b, m, want := tiny(t, "f32")

@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guregodevo/janis/chat"
+	"github.com/guregodevo/memdoorllm/chat"
 )
 
 // AN INKLING REPLY STREAMED IS THE REPLY READ WHOLE.

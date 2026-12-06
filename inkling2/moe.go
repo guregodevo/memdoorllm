@@ -7,8 +7,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // nvfp4Unit is what MLX divides an nvfp4 global scale by: the largest
@@ -81,7 +81,7 @@ func (ld *loader) experts(prefix string, in int) *expertStack {
 	case berr != nil && sdt == "U8":
 		mode, ok := expertModes[[2]int{e.Bits, e.GroupSize}]
 		if !ok {
-			ld.err = fmt.Errorf("%s: %d-bit experts in groups of %d are in no format janis reads", e.name, e.Bits, e.GroupSize)
+			ld.err = fmt.Errorf("%s: %d-bit experts in groups of %d are in no format memdoorllm reads", e.name, e.Bits, e.GroupSize)
 			return nil
 		}
 		e.Mode = mode

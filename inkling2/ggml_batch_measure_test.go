@@ -4,38 +4,38 @@ package inkling2
 
 import (
 	"fmt"
-	"os"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/guregodevo/janis/ggml"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/ggml"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // WHAT A BATCHED STEP COSTS THE HOST AND THE DEVICE, BY THE NUMBER OF ROWS.
 //
-// For measuring, with JANIS_MEASURE_BATCH=1: B conversations of the tiny
+// For measuring, with MEMDOORLLM_MEASURE_BATCH=1: B conversations of the tiny
 // model at different lengths decode together, each conversation's caches
-// read on their own (#75's step) and pooled (JANIS_INKLING_ROWS=1), built
-// every step and with JANIS_GGML_REPLAY=cpu, and each step's graphs are
+// read on their own (#75's step) and pooled (MEMDOORLLM_INKLING_ROWS=1), built
+// every step and with MEMDOORLLM_GGML_REPLAY=cpu, and each step's graphs are
 // counted:
 // nodes, the largest buffer of intermediates, the results held past their
 // graph, and the host's time (the step's wall time less the device's
 // compute). B=1 is one conversation's own decode loop. The tiny model's
 // numbers are small; what they show is how each grows with B.
 func TestGGMLMeasureBatchedSteps(t *testing.T) {
-	if os.Getenv("JANIS_MEASURE_BATCH") != "1" {
-		t.Skip("JANIS_MEASURE_BATCH=1 measures")
+	if envvar.Getenv("MEMDOORLLM_MEASURE_BATCH") != "1" {
+		t.Skip("MEMDOORLLM_MEASURE_BATCH=1 measures")
 	}
-	t.Setenv("JANIS_GGML_REL_F32", "")
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "")
 	const steps = 12
 	var rows []string
 	for _, pooled := range []string{"", "1"} {
 		for _, mode := range []string{"0", "cpu"} {
 			for _, B := range []int{1, 4, 8, 16, 32} {
-				t.Setenv("JANIS_INKLING_ROWS", pooled)
-				t.Setenv("JANIS_GGML_REPLAY", mode)
+				t.Setenv("MEMDOORLLM_INKLING_ROWS", pooled)
+				t.Setenv("MEMDOORLLM_GGML_REPLAY", mode)
 				b := ggml.New()
 				m, _ := loadTiny(t, b, "f32", false)
 				b.PinAll()
@@ -99,5 +99,5 @@ func TestGGMLMeasureBatchedSteps(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("\n| rows | JANIS_GGML_REPLAY | B | ran | graphs a step | nodes a step | held a step | largest graph buffer, MiB | results a step without reuse, MiB | host ms a step |\n|---|---|---|---|---|---|---|---|---|---|\n%s", strings.Join(rows, "\n"))
+	t.Logf("\n| rows | MEMDOORLLM_GGML_REPLAY | B | ran | graphs a step | nodes a step | held a step | largest graph buffer, MiB | results a step without reuse, MiB | host ms a step |\n|---|---|---|---|---|---|---|---|---|---|\n%s", strings.Join(rows, "\n"))
 }

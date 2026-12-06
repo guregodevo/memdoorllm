@@ -9,7 +9,7 @@ import pathlib, sys
 
 p = pathlib.Path(sys.argv[1]) / "ggml/src/ggml-cuda/gated_delta_net.cu"
 s = p.read_text()
-MARK = "// janis: gdn-inplace"
+MARK = "// memdoorllm: gdn-inplace"
 if MARK in s:
     sys.exit(0)
 

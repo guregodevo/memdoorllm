@@ -3,7 +3,7 @@
 | Item | Value |
 |---|---|
 | Model | mlx-community/Qwen3.8-27B-4bit, revision b935172e4bb5 |
-| Harness | janis at 13dcaad (#114, think block opened), ggml CUDA, RTX 5090 (32 GB) |
+| Harness | memdoorllm at 13dcaad (#114, think block opened), ggml CUDA, RTX 5090 (32 GB) |
 | Sampling | temperature 0.6, top_p 0.95, top_k 20, effort high; problem i asked with seed+i |
 | Problems | `~/memdoor-coder/edit-27b`: gen2.py (chained bakery shops), gen3.py (subset sum, counting, knapsack; answers by brute force) |
 | Run folder | `~/memdoor-coder/edit-27b/out` |
@@ -25,7 +25,7 @@
 |---|---|
 | Verdict | subset sum and knapsack are the families where the 27B runs out at 16,384; arithmetic chains and counting are not |
 | Subset sum, right by budget | 6% at 2,048, 19% at 4,096 and 8,192, 44% at 12,288, 69% at 16,384 |
-| Device memory | 8 replies at a time ran out on 32 GB; 4 at a time still failed about every 6 to 18 minutes on long replies (janis #98); results kept in OUT.partial |
+| Device memory | 8 replies at a time ran out on 32 GB; 4 at a time still failed about every 6 to 18 minutes on long replies (memdoorllm #98); results kept in OUT.partial |
 | Throughput | about 137 tok/s at 4 at a time on subset sum, restarts included |
 | Cost | about $0.60; one host never came online (27 min, destroyed) |
 | Next | an edit test on subset sum needs a host with more memory or a fix of #98; not started |
@@ -34,8 +34,8 @@
 
 | Item | Value |
 |---|---|
-| Host | A100 PCIE 80 GB, $0.88/h, janis at 13dcaad, think block opened |
-| Fixed before any score | edit: dt_bias +0.5 on every linear-attention dt_bias (48 on the 27B); problems: first 100 of `search-S-dev.jsonl`; seed 7000; cap 16,384; judge: `janis eval compare` (paired one-sided sign test) |
+| Host | A100 PCIE 80 GB, $0.88/h, memdoorllm at 13dcaad, think block opened |
+| Fixed before any score | edit: dt_bias +0.5 on every linear-attention dt_bias (48 on the 27B); problems: first 100 of `search-S-dev.jsonl`; seed 7000; cap 16,384; judge: `memdoorllm eval compare` (paired one-sided sign test) |
 | Secondary reading | replies at the cap in each arm |
 | What n=100 can show | a gain of about 10 points or more; the paper's +6.6 cannot be confirmed at this size |
 
@@ -79,4 +79,4 @@ Result.
 | Server starts | checkpoint: 11 replies from a start at 20 at a time, 89 from the start at 14; edit: all 100 on that second start |
 | Size needed to settle +6.6 pts | about 670 problems an arm for 80% power when the arms are unrelated (calc): about 16M tokens, about 22 h at 200 tok/s, about $19 on this host |
 | Cost | about $4.00 (4 h 35 at $0.88/h); host destroyed |
-| Files | `~/memdoor-coder/edit-27b/out27` (o-base.json, o-edit.json, o-compare.txt, curves, go27.log, janis.log) |
+| Files | `~/memdoor-coder/edit-27b/out27` (o-base.json, o-edit.json, o-compare.txt, curves, go27.log, memdoorllm.log) |

@@ -20,7 +20,7 @@ func releaseServer(t *testing.T, latest string, asked *[]string) {
 		case r.URL.Path == "/latest":
 			http.Redirect(w, r, "/tag/"+latest, http.StatusFound)
 		case strings.HasSuffix(r.URL.Path, "/install.sh") && !strings.Contains(r.URL.Path, "v0.0.0"):
-			w.Write([]byte(`echo "$JANIS_VERSION" > "$JANIS_INSTALL_DIR/installed"` + "\n"))
+			w.Write([]byte(`echo "$MEMDOORLLM_VERSION" > "$MEMDOORLLM_INSTALL_DIR/installed"` + "\n"))
 		default:
 			http.NotFound(w, r)
 		}

@@ -1,11 +1,11 @@
 ---
 name: model-decoding
-description: How a janis model family decodes and how a change to it is proven - batched decode for any model, the tests it needs on MLX and ggml, and measuring tok/s against the card's ceiling
+description: How a memdoorllm model family decodes and how a change to it is proven - batched decode for any model, the tests it needs on MLX and ggml, and measuring tok/s against the card's ceiling
 user-invocable: true
 disable-model-invocation: false
 ---
 
-# Decoding a model in janis
+# Decoding a model in memdoorllm
 
 ## What a decode step costs
 
@@ -20,11 +20,11 @@ A step makes one token for each of the B conversations decoding together. It rea
 
 `hyperscalr speed MODEL --batch N --context C --gpu "CARD"` computes it from the model's safetensors headers and the card's offer. The engine's share is measured tok/s ÷ that ceiling.
 
-Consequences for janis:
+Consequences for memdoorllm:
 
 | Fact | So |
 |---|---|
-| One conversation reads every weight a step for one token | without batching, a box makes one stream's tok/s whatever `JANIS_PARALLEL` says |
+| One conversation reads every weight a step for one token | without batching, a box makes one stream's tok/s whatever `MEMDOORLLM_PARALLEL` says |
 | A dense model's weights are read once for all B | batching is close to B times the throughput until caches fill memory |
 | A mixture of experts touches more experts as B grows | its batching gain is smaller; count u(B) |
 | A looped layer runs once a pass | its weights are read once a pass: count passes |
@@ -52,7 +52,7 @@ A step whose node count grows with B is host-bound on a GPU: each conversation's
 | Steps give the logits of one pass | both |
 | A batched step gives each conversation the logits of its step alone: B ≥ 3, different prompts and lengths, one past any sliding window | both |
 | Replies decoded together are the replies decoded alone (greedy, several steps); marks and truncation still work | both |
-| The engine decodes the family's slots together | MLX; ggml with `JANIS_BACKEND=ggml -tags ggml` |
+| The engine decodes the family's slots together | MLX; ggml with `MEMDOORLLM_BACKEND=ggml -tags ggml` |
 
 A check that the tests catch a broken batch: read one conversation's cache for all rows, or one position for all; the tests must fail.
 
@@ -60,12 +60,12 @@ A check that the tests catch a broken batch: read one conversation's cache for a
 
 | Step | How |
 |---|---|
-| Card | one on-demand vast box, `hyperscalr up --with janis --model M --janis-ref BRANCH`, under $1, destroyed after |
-| Requests | N at once, `JANIS_PARALLEL=N`, each its own prompt, the same `max_tokens`, streamed |
+| Card | one on-demand vast box, `hyperscalr up --with memdoorllm --model M --memdoorllm-ref BRANCH`, under $1, destroyed after |
+| Requests | N at once, `MEMDOORLLM_PARALLEL=N`, each its own prompt, the same `max_tokens`, streamed |
 | Rate | each stream from its first token to its last; the box's is tokens ÷ wall time |
 | Together or queued | time to first token growing by a fixed step per request means queued |
 | Ceiling | `hyperscalr speed M --batch N --context C`, C = prompt + half the output |
-| Report | card, `JANIS_PARALLEL`, measured, ceiling, share, GPU memory used |
+| Report | card, `MEMDOORLLM_PARALLEL`, measured, ceiling, share, GPU memory used |
 
 ## Measured: why rows are pooled and the step recorded
 
@@ -88,4 +88,4 @@ Inkling 2 Mini 4-bit, one RTX 5090 ($0.62/h), ~1,400 prompt tokens and 1,024 out
 | 716 MiB (0.75 GB) a stream, (30,718 − 24,990) ÷ 8, against the formula's 0.22 GB: 12 streams did not fit (cudaMalloc of 2–4.5 MiB cache buffers failed) | 11 |
 | Q8_0 keys: more streams fit, each step slower | 12 |
 
-The RTX 5090 sweep of 2026-11-28 is the example of a queued run: on main, Inkling at `JANIS_PARALLEL` 1, 4, 8 and 16 made 78–79 tok/s every time, time to first token grew by ~13 s per request, so the requests were queued: 19% of the one-stream ceiling, 8% of the 16-stream one.
+The RTX 5090 sweep of 2026-11-28 is the example of a queued run: on main, Inkling at `MEMDOORLLM_PARALLEL` 1, 4, 8 and 16 made 78–79 tok/s every time, time to first token grew by ~13 s per request, so the requests were queued: 19% of the one-stream ceiling, 8% of the 16-stream one.

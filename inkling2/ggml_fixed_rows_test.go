@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/ggml"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/ggml"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // fixedCase is a reply of the fixed-row tests: on its slot, from the step
@@ -26,7 +26,7 @@ type fixedCase struct {
 }
 
 // decodeOnFixedRows decodes the cases greedily on fixed rows as the
-// engine does (JANIS_FIXED_ROWS=1): one row a slot through qwen.StepRows,
+// engine does (MEMDOORLLM_FIXED_ROWS=1): one row a slot through qwen.StepRows,
 // a reply begun with BeginLate after its slot's row is taken back
 // (qwen.Reclaim) and written into the row again (qwen.Relend), every row
 // taken back when it cannot be, at most one reply begun a step, as the
@@ -125,14 +125,14 @@ func decodeOnFixedRows(t *testing.T, b *ggml.Backend, m *Model, slots int, cases
 
 // ON FIXED ROWS, REPLIES THAT JOIN AND LEAVE ARE THE REPLIES ALONE.
 //
-// Four slots decode seven replies on fixed rows (JANIS_INKLING_ROWS=1,
-// the rows held as JANIS_FIXED_ROWS holds them): prompts of 3 to 21
+// Four slots decode seven replies on fixed rows (MEMDOORLLM_INKLING_ROWS=1,
+// the rows held as MEMDOORLLM_FIXED_ROWS holds them): prompts of 3 to 21
 // tokens, inside the sliding window of 8 and past it, joining at
 // different steps and ending at different steps; three slots take a
 // second reply when their first ends, one of them the next turn of its
 // conversation (its prompt, its reply, then more), the others prompts of
 // their own, one shorter than the slot's first. The rows are pooled once
-// and the step recorded once (JANIS_GGML_REPLAY=cpu): every reply after
+// and the step recorded once (MEMDOORLLM_GGML_REPLAY=cpu): every reply after
 // the first joins its row in place, every reply that ends leaves it, and
 // the 50 steps of the longest reply take the sliding visits' rings of 32
 // slots round. Without the recording, every step is computed as usual on
@@ -144,10 +144,10 @@ func decodeOnFixedRows(t *testing.T, b *ggml.Backend, m *Model, slots int, cases
 // random weights (measured).
 func TestGGMLOnFixedRowsRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.T) {
 	for _, replay := range []string{"cpu", ""} {
-		t.Run("JANIS_GGML_REPLAY="+replay, func(t *testing.T) {
-			t.Setenv("JANIS_GGML_REL_F32", "1")
-			t.Setenv("JANIS_INKLING_ROWS", "1")
-			t.Setenv("JANIS_GGML_REPLAY", replay)
+		t.Run("MEMDOORLLM_GGML_REPLAY="+replay, func(t *testing.T) {
+			t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+			t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+			t.Setenv("MEMDOORLLM_GGML_REPLAY", replay)
 			b := ggml.New()
 			defer b.Close()
 			m, want := loadTiny(t, b, "f32", false)
@@ -180,7 +180,7 @@ func TestGGMLOnFixedRowsRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.T) 
 // ON FIXED ROWS, A FULL VISIT'S RING THAT FILLS IS POOLED AGAIN.
 //
 // On fixed rows a full visit's pool is a ring of its longest row and the
-// spare. With JANIS_POOL_SPARE=4, replies of 240 and 251 tokens of prompt
+// spare. With MEMDOORLLM_POOL_SPARE=4, replies of 240 and 251 tokens of prompt
 // on two of three slots: the first pools the rows, a ring of 256 slots;
 // the second joins a step later, its keys ending at slot 240 and starting
 // before slot 0, at the ring's end. Six steps on, the ring would write
@@ -188,10 +188,10 @@ func TestGGMLOnFixedRowsRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.T) 
 // reply of 600 tokens does not fit the new ring, of 512 slots, and stacks every row again.
 // The replies are the ones fresh sessions generate alone.
 func TestGGMLOnFixedRowsAFullRingThatFillsIsPooledAgain(t *testing.T) {
-	t.Setenv("JANIS_GGML_REL_F32", "1")
-	t.Setenv("JANIS_INKLING_ROWS", "1")
-	t.Setenv("JANIS_GGML_REPLAY", "cpu")
-	t.Setenv("JANIS_POOL_SPARE", "4")
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
+	t.Setenv("MEMDOORLLM_POOL_SPARE", "4")
 	b := ggml.New()
 	defer b.Close()
 	m, _ := loadTiny(t, b, "f32", false)
@@ -212,10 +212,10 @@ func TestGGMLOnFixedRowsAFullRingThatFillsIsPooledAgain(t *testing.T) {
 // every reply to its end and are made again only for the reply that
 // does not fit.
 func TestGGMLOnFixedRowsARingHoldsTheRepliesToTheirEnd(t *testing.T) {
-	t.Setenv("JANIS_GGML_REL_F32", "1")
-	t.Setenv("JANIS_INKLING_ROWS", "1")
-	t.Setenv("JANIS_GGML_REPLAY", "cpu")
-	t.Setenv("JANIS_POOL_SPARE", "4")
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
+	t.Setenv("MEMDOORLLM_POOL_SPARE", "4")
 	b := ggml.New()
 	defer b.Close()
 	m, _ := loadTiny(t, b, "f32", false)
@@ -240,8 +240,8 @@ func TestGGMLOnFixedRowsARingHoldsTheRepliesToTheirEnd(t *testing.T) {
 // other two rows stay in the pool, and the next step is the recorded one
 // run again. Its caches are the length it had.
 func TestGGMLOnFixedRowsARowTakenBackLeavesTheOthersInPlace(t *testing.T) {
-	t.Setenv("JANIS_INKLING_ROWS", "1")
-	t.Setenv("JANIS_GGML_REPLAY", "cpu")
+	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
 	b := ggml.New()
 	defer b.Close()
 	m, want := loadTiny(t, b, "f32", false)
@@ -286,9 +286,9 @@ func TestGGMLOnFixedRowsARowTakenBackLeavesTheOthersInPlace(t *testing.T) {
 // that end are dropped, not copied out of the pool, and the replies after
 // them are still the replies alone.
 func TestGGMLOnFixedRowsARowWithNoRoomToGiveBackIsDropped(t *testing.T) {
-	t.Setenv("JANIS_GGML_REL_F32", "1")
-	t.Setenv("JANIS_INKLING_ROWS", "1")
-	t.Setenv("JANIS_GGML_REPLAY", "cpu")
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
 	old := deviceFree
 	deviceFree = func(engine.Backend) int64 { return 0 }
 	defer func() { deviceFree = old }()

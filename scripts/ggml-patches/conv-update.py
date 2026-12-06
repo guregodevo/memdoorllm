@@ -4,18 +4,18 @@ by the node's op_params[0] (JANIS_CONV_UPDATE). src0 is a pool of conv states [C
 [K, C], src2 the rows' new inputs [>= C + offset, B] (read by their row stride, op_params[1] elements in), src3,
 when set, an int32 [B]: the slot of each row (row b's slot is b without it), a negative slot a row to skip; or an
 f32 [B]: 1 for a row on, 0 for a row to skip, in slot b. A skipped row's output is 0 and its state stays, as
-vLLM's kernels leave a row with no state index (janis_conv_update_v2 tells janis the skip is in). Each row's K-1 stored inputs and its
+vLLM's kernels leave a row with no state index (memdoorllm_conv_update_v2 tells memdoorllm the skip is in). Each row's K-1 stored inputs and its
 new one are convolved, the result written to dst [C, 1, B] (with a following SiLU fused, as SSM_CONV is), and the
 state shifted in place: the oldest input dropped, the new one appended. A decode step of the 27B joined the state
 and the input, transposed them, convolved and cut the new state out again: ~5 kernels a layer, ~1.6 ms a step at
 20 rows on an RTX 5090, where vLLM's causal_conv1d_update took 0.15 ms (2026-11-30). The products are summed in the
-order ssm_conv sums them, oldest first, so the outputs are its bits. janis_conv_update_v1, exported, tells janis
+order ssm_conv sums them, oldest first, so the outputs are its bits. memdoorllm_conv_update_v1, exported, tells memdoorllm
 the patch is in: an unpatched SSM_CONV asserts on such a node. op_params[0] 0, the default, leaves the op as it
 was. Idempotent."""
 import pathlib, sys
 
 root = pathlib.Path(sys.argv[1]) / "ggml/src/ggml-cuda"
-MARK = "// janis: conv-update"
+MARK = "// memdoorllm: conv-update"
 
 
 def patch(name, edits):
@@ -43,7 +43,7 @@ KERNEL = MARK + r'''
 // ssm_conv's order, then the state shifted in place. Each thread reads and writes only its own channel of its
 // own slot.
 template <int K>
-static __global__ void janis_conv_update_f32(float * __restrict__ pool, const float * __restrict__ w,
+static __global__ void memdoorllm_conv_update_f32(float * __restrict__ pool, const float * __restrict__ w,
                                              const char * __restrict__ x, const int32_t * __restrict__ slots,
                                              const float * __restrict__ on,
                                              float * __restrict__ y, const int C, const int64_t pool_nb1,
@@ -83,7 +83,7 @@ static __global__ void janis_conv_update_f32(float * __restrict__ pool, const fl
     }
 }
 
-static void janis_conv_update(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * silu_dst) {
+static void memdoorllm_conv_update(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * silu_dst) {
     const ggml_tensor * pool  = dst->src[0];
     const ggml_tensor * w     = dst->src[1];
     const ggml_tensor * x     = dst->src[2];
@@ -115,23 +115,23 @@ static void janis_conv_update(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const bool    silu   = silu_dst != nullptr;
     switch (K) {
         case 3:
-            janis_conv_update_f32<3><<<blocks, threads, 0, stream>>>(pd, wd, xd, sd, od, yd, C, pool->nb[1], pool->nb[2],
+            memdoorllm_conv_update_f32<3><<<blocks, threads, 0, stream>>>(pd, wd, xd, sd, od, yd, C, pool->nb[1], pool->nb[2],
                                                                      w->nb[1], x->nb[1], x_off, out->nb[2], silu);
             break;
         case 4:
-            janis_conv_update_f32<4><<<blocks, threads, 0, stream>>>(pd, wd, xd, sd, od, yd, C, pool->nb[1], pool->nb[2],
+            memdoorllm_conv_update_f32<4><<<blocks, threads, 0, stream>>>(pd, wd, xd, sd, od, yd, C, pool->nb[1], pool->nb[2],
                                                                      w->nb[1], x->nb[1], x_off, out->nb[2], silu);
             break;
         default:
-            GGML_ABORT("janis conv-update: kernel size %d", K);
+            GGML_ABORT("memdoorllm conv-update: kernel size %d", K);
     }
 }
 
-extern "C" __attribute__((visibility("default"))) int janis_conv_update_v1(void) {
+extern "C" __attribute__((visibility("default"))) int memdoorllm_conv_update_v1(void) {
     return 1;
 }
 
-extern "C" __attribute__((visibility("default"))) int janis_conv_update_v2(void) {
+extern "C" __attribute__((visibility("default"))) int memdoorllm_conv_update_v2(void) {
     return 1;
 }
 
@@ -141,7 +141,7 @@ patch("ssm-conv.cu", [
     ("void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * silu_dst) {\n",
      KERNEL + "void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * silu_dst) {\n"
      "    if (ggml_get_op_params_i32(dst, 0) == JANIS_CONV_UPDATE) {\n"
-     "        janis_conv_update(ctx, dst, silu_dst);\n"
+     "        memdoorllm_conv_update(ctx, dst, silu_dst);\n"
      "        return;\n"
      "    }\n"),
 ])

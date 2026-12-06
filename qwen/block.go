@@ -3,8 +3,8 @@ package qwen
 import (
 	"fmt"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // feedForward is the per-layer FFN: a dense MLP or a sparse MoEBlock.

@@ -20,7 +20,7 @@ import (
 	"runtime"
 	"sync"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // parallelFor splits [0,n) into one contiguous chunk per CPU and runs fn on each

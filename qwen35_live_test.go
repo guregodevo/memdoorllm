@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"github.com/guregodevo/memdoorllm/envvar"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,7 +16,7 @@ import (
 //
 //	MLX_QWEN35_E2E=1 go test ./llm/ -run TestQwen35MultiTurnLive -v
 func TestQwen35MultiTurnLive(t *testing.T) {
-	if os.Getenv("MLX_QWEN35_E2E") != "1" {
+	if envvar.Getenv("MLX_QWEN35_E2E") != "1" {
 		t.Skip("set MLX_QWEN35_E2E=1 to run (loads the 9B snapshot)")
 	}
 	home, _ := os.UserHomeDir()

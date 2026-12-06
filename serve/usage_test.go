@@ -65,7 +65,9 @@ func TestAGrantedCallReportsTheUsageItsReplyCarried(t *testing.T) {
 	endpoint := httptest.NewServer(in)
 	defer endpoint.Close()
 
-	s := NewWithLoader(func(dir string) (Generator, error) { return &fakeEngine{reply: "one two three four five six"}, nil })
+	s := NewWithLoader(func(dir string) (Generator, error) {
+		return &fakeEngine{reply: "one two three four five six", reused: 1}, nil
+	})
 	s.logf = t.Logf
 	s.Grants = &Grants{Key: pub, Host: "63000001"}
 	rep, err := NewReporter(endpoint.URL, in.secret, filepath.Join(t.TempDir(), "spool.jsonl"), t.Logf)
@@ -85,6 +87,9 @@ func TestAGrantedCallReportsTheUsageItsReplyCarried(t *testing.T) {
 	r := in.reports()[0]
 	if float64(r.PromptTokens) != u["prompt_tokens"] || float64(r.CompletionTokens) != u["completion_tokens"] || r.CompletionTokens == 0 {
 		t.Fatalf("reported %d in, %d out; the reply said %v", r.PromptTokens, r.CompletionTokens, u)
+	}
+	if r.CachedTokens != 1 {
+		t.Fatalf("the report says %d cached, the prompt had 1 reused", r.CachedTokens)
 	}
 	if r.Key != "key_1" || r.Run != "r1" || r.Model != "Qwen3-8B-4bit" || r.Host != "63000001" || r.Finish != "stop" || r.ID != v["id"] {
 		t.Fatalf("the report: %+v (the reply's id %v)", r, v["id"])
@@ -107,12 +112,12 @@ func TestAGrantedCallReportsTheUsageItsReplyCarried(t *testing.T) {
 }
 
 // A REPORT WAITS ON DISK WHILE THE ENDPOINT IS DOWN, across a restart of
-// janis, and is posted once when the endpoint is back.
+// memdoorllm, and is posted once when the endpoint is back.
 func TestAReportSurvivesTheEndpointDownAndARestart(t *testing.T) {
 	in := &intake{secret: []byte("host-secret"), down: true}
 	endpoint := httptest.NewServer(in)
 	defer endpoint.Close()
-	spool := filepath.Join(t.TempDir(), "janis", "spool.jsonl")
+	spool := filepath.Join(t.TempDir(), "memdoorllm", "spool.jsonl")
 
 	first, err := NewReporter(endpoint.URL, in.secret, spool, t.Logf)
 	if err != nil {
@@ -126,11 +131,17 @@ func TestAReportSurvivesTheEndpointDownAndARestart(t *testing.T) {
 		t.Fatalf("with the endpoint down: %d accepted, %d waiting", len(in.reports()), first.Pending())
 	}
 
-	// janis restarts: a new reporter on the same spool. (The first is left
+	// memdoorllm restarts: a new reporter on the same spool. (The first is left
 	// to its retries, as a killed process is not.)
 	first.mu.Lock()
 	first.pending = nil
 	first.mu.Unlock()
+	// The first reporter's loop may hold the two reports it read before
+	// they were taken from it: it is left the time of a few retries, with
+	// the endpoint still down, to fail them, find nothing and wait. Brought
+	// up at once, the endpoint took one of them twice and the test waited
+	// for three reports forever (CI, 2026-12-05).
+	time.Sleep(10 * first.retry)
 	again, err := NewReporter(endpoint.URL, in.secret, spool, t.Logf)
 	if err != nil {
 		t.Fatal(err)

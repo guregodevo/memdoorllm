@@ -6,7 +6,7 @@ import (
 	"io"
 	"net/http"
 
-	llm "github.com/guregodevo/janis"
+	llm "github.com/guregodevo/memdoorllm"
 )
 
 // Editor is a Generator whose weights a request may read and replace
@@ -45,7 +45,7 @@ func edits(ed Editor) editsAnswer {
 	return editsAnswer{Edits: append([]string{}, ed.Edits()...)}
 }
 
-// weightRoutes adds the weight-edit endpoints (janis serve --edit).
+// weightRoutes adds the weight-edit endpoints (memdoorllm serve --edit).
 func (s *Server) weightRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/weights", s.handleWeights)
 	mux.HandleFunc("GET /v1/weights/{name}", s.handleReadWeight)

@@ -8,9 +8,9 @@ import (
 	"math/rand"
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/ggml"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/ggml"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // THE GGML BACKEND FOLLOWS THE REFERENCE.
@@ -72,7 +72,7 @@ func TestGGMLMatchesTheReference(t *testing.T) {
 // held to 3% of the largest logit. TestGGMLATokensOperationsAreTheModels
 // holds each operation to the model's own.
 func TestGGMLStepsFollowOnePass(t *testing.T) {
-	t.Setenv("JANIS_GGML_REL_F32", "1")
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
 	b := ggml.New()
 	t.Cleanup(b.Close)
 	m, want := loadTiny(t, b, "f32", false)
@@ -109,8 +109,8 @@ func TestGGMLStepsFollowOnePass(t *testing.T) {
 // from the middle. The backend takes a chunk's queries in pieces over a
 // long context; here in pieces of 4.
 func TestGGMLChunksGiveTheLogitsOfOnePass(t *testing.T) {
-	t.Setenv("JANIS_GGML_REL_F32", "1")
-	t.Setenv("JANIS_GGML_REL_PIECE", "4") // a chunk's queries in two pieces
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+	t.Setenv("MEMDOORLLM_GGML_REL_PIECE", "4") // a chunk's queries in two pieces
 	b := ggml.New()
 	t.Cleanup(b.Close)
 	m, want := loadTiny(t, b, "f32", false)
@@ -250,13 +250,13 @@ func TestGGMLATokensOperationsAreTheModels(t *testing.T) {
 // A RECORDED STEP GENERATES WHAT A STEP BUILT EVERY TOKEN GENERATES.
 //
 // Greedy from the first 8 tokens: with the decode step recorded once and
-// run again (JANIS_GGML_REPLAY=cpu) and with it built every token, then a
+// run again (MEMDOORLLM_GGML_REPLAY=cpu) and with it built every token, then a
 // second reply on the same session from a prompt that keeps the first 6
 // tokens, which cuts the caches back before decoding again.
 func TestGGMLARecordedStepGeneratesTheSameTokens(t *testing.T) {
-	t.Setenv("JANIS_GGML_REL_F32", "1")
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
 	run := func(replay string) [][]int32 {
-		t.Setenv("JANIS_GGML_REPLAY", replay)
+		t.Setenv("MEMDOORLLM_GGML_REPLAY", replay)
 		b := ggml.New()
 		defer b.Close()
 		m, want := loadTiny(t, b, "f32", false)
@@ -292,13 +292,13 @@ func TestGGMLARecordedStepGeneratesTheSameTokens(t *testing.T) {
 // a prompt that shares only its first 4 tokens with the reply is read
 // again, the same tokens either way.
 func TestGGMLATrimmedSlidingLayerGeneratesTheSameTokens(t *testing.T) {
-	t.Setenv("JANIS_GGML_REL_F32", "1")
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
 	for _, tc := range []struct {
 		replay   string
 		n, bound int // tokens generated, and the keys a sliding layer may hold after
 	}{{"0", 24, 7 + 3 + 1}, {"cpu", 400, 7 + 3 + 1 + 256}} {
 		t.Run("replay "+tc.replay, func(t *testing.T) {
-			t.Setenv("JANIS_GGML_REPLAY", tc.replay)
+			t.Setenv("MEMDOORLLM_GGML_REPLAY", tc.replay)
 			type result struct {
 				first, again []int32
 				held         int
@@ -359,11 +359,11 @@ func TestATrimmedCacheGoesBackOnlyToWhatItHolds(t *testing.T) {
 // off a fresh session's by 80% of the largest (main at 3f56556). The
 // latest mark now keeps a copy of its window, and the logits are a fresh
 // session's.
-// JANIS_INKLING_HOST_MARKS=1: the window a sliding layer keeps at a mark
+// MEMDOORLLM_INKLING_HOST_MARKS=1: the window a sliding layer keeps at a mark
 // is in host memory, not on the device, and the next turn returning there
 // reads it back: the logits of TestGGMLATrimKeepsTheNextTurnsMark.
 func TestGGMLAMarkKeptInHostMemoryGivesTheNextTurnsLogits(t *testing.T) {
-	t.Setenv("JANIS_GGML_REL_F32", "1")
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
 	oldSlack, oldHost := trimSlack, hostMarks
 	trimSlack, hostMarks = 3, true
 	defer func() { trimSlack, hostMarks = oldSlack, oldHost }()
@@ -401,7 +401,7 @@ func TestGGMLAMarkKeptInHostMemoryGivesTheNextTurnsLogits(t *testing.T) {
 }
 
 func TestGGMLATrimKeepsTheNextTurnsMark(t *testing.T) {
-	t.Setenv("JANIS_GGML_REL_F32", "1")
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
 	old := trimSlack
 	trimSlack = 3
 	defer func() { trimSlack = old }()

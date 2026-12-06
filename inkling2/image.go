@@ -12,7 +12,7 @@ import (
 
 // MaxImageTokens bounds one image. The reference encodes an image at its
 // own size, 40 pixels a token, so a 12-megapixel photo would be 7,500
-// tokens; janis scales a larger image down to fit.
+// tokens; memdoorllm scales a larger image down to fit.
 const MaxImageTokens = 1024
 
 // PrepareImage decodes a PNG, JPEG or GIF into what the vision tower

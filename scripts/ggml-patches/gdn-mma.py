@@ -2,7 +2,7 @@
 """gdn-mma.py LLAMA_SRC_DIR: ggml-cuda's GATED_DELTA_NET runs a prompt through llama.cpp's chunked kernel when
 the node's op_params[2] is 1, after gdn-inplace.py and gdn-tiles.py. The kernel is llama.cpp v1.1.0's
 ggml/src/ggml-cuda/gated-delta-net-mma.cu and .cuh (ggml-org/llama.cpp #29353, MIT, from QVAC fabric), written in
-as janis-gdn-mma.cu and .cuh: chunks of 16 tokens through bf16 tensor cores, each f32 value split in a high and
+as memdoorllm-gdn-mma.cu and .cuh: chunks of 16 tokens through bf16 tensor cores, each f32 value split in a high and
 a low bf16 term. A 27B prompt's delta net was 27.6 ms of a 1,113-token prompt on an RTX 5090, vLLM's chunked one
 8.5 ms (r69); upstream measured +5.5% on the whole 27B prompt on a 5090.
 
@@ -12,7 +12,7 @@ from its common.cuh (the shuffles' CUDA branch); q and
 k with one head for each value head (H_k == H, as gdn-prompt.py writes them) are taken besides upstream's 16 key
 heads. The kernel picks itself as upstream does: Ampere GA10x, Ada, Blackwell, GB10; S_v = 128; 64 tokens or more;
 16, 32, 48 or 64 value heads; else the op runs as before. The state goes where gdn-inplace.py says (in place or
-after the outputs). janis_gdn_mma_v1, exported, tells janis the patch is in. Idempotent."""
+after the outputs). memdoorllm_gdn_mma_v1, exported, tells memdoorllm the patch is in. Idempotent."""
 import pathlib, sys
 
 # llama.cpp v1.1.0, ggml/src/ggml-cuda/gated-delta-net-mma.cuh, unchanged.
@@ -56,14 +56,14 @@ bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & args, c
 '''
 
 # llama.cpp v1.1.0, ggml/src/ggml-cuda/gated-delta-net-mma.cu, with the changes above.
-CU = r'''#include "janis-gdn-mma.cuh"
+CU = r'''#include "memdoorllm-gdn-mma.cuh"
 #include "mma.cuh"
 
 #include <climits>
 #include <mutex>
 
-// janis: what ggml b8640's ggml-cuda lacks of this file's needs, from llama.cpp v1.1.0's common.cuh and mma.cuh
-// (the swizzle verbatim; the two loads and two warp shuffles their CUDA branch, the only one a CUDA build of janis
+// memdoorllm: what ggml b8640's ggml-cuda lacks of this file's needs, from llama.cpp v1.1.0's common.cuh and mma.cuh
+// (the swizzle verbatim; the two loads and two warp shuffles their CUDA branch, the only one a CUDA build of memdoorllm
 // takes).
 #ifndef GGML_CUDA_CC_AMPERE_GA10X
 #define GGML_CUDA_CC_AMPERE_GA10X 860
@@ -665,18 +665,18 @@ bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & a, cuda
     return true;
 }
 
-extern "C" __attribute__((visibility("default"))) int janis_gdn_mma_v1(void) {
+extern "C" __attribute__((visibility("default"))) int memdoorllm_gdn_mma_v1(void) {
     return 1;
 }
 '''
 
 root = pathlib.Path(sys.argv[1]) / "ggml/src/ggml-cuda"
-MARK = "// janis: gdn-mma"
+MARK = "// memdoorllm: gdn-mma"
 p = root / "gated_delta_net.cu"
 s = p.read_text()
 if MARK in s:
     sys.exit(0)
-if "janis: gdn-inplace" not in s:
+if "memdoorllm: gdn-inplace" not in s:
     sys.exit("gdn-mma: apply gdn-inplace.py first")
 
 def edit(old, new):
@@ -686,7 +686,7 @@ def edit(old, new):
     s = s.replace(old, new)
 
 edit('''#include "gated_delta_net.cuh"''', '''#include "gated_delta_net.cuh"
-#include "janis-gdn-mma.cuh" ''' + MARK)
+#include "memdoorllm-gdn-mma.cuh" ''' + MARK)
 edit('''    cudaStream_t stream = ctx.stream();
 ''', '''    cudaStream_t stream = ctx.stream();
 
@@ -699,7 +699,7 @@ edit('''    cudaStream_t stream = ctx.stream();
         }
     }
 ''')
-(root / "janis-gdn-mma.cuh").write_text(CUH)
-(root / "janis-gdn-mma.cu").write_text(CU)
+(root / "memdoorllm-gdn-mma.cuh").write_text(CUH)
+(root / "memdoorllm-gdn-mma.cu").write_text(CU)
 p.write_text(s)
 print(f"gdn-mma: patched {p}")

@@ -1,4 +1,4 @@
-// Package evals measures a model a janis server serves on a fixed set of
+// Package evals measures a model a memdoorllm server serves on a fixed set of
 // problems with fixed seeds, and compares two such measurements problem by
 // problem. It is the harness of a weight edit (serve --edit): the checkpoint
 // and the edited model answer the same prompts with the same seeds, so a
@@ -78,12 +78,12 @@ type Config struct {
 	Model           string // empty: the model the server has loaded
 	Seed            int
 	MaxTokens       int
-	Parallel        int // requests in flight (JANIS_PARALLEL on the server)
+	Parallel        int // requests in flight (MEMDOORLLM_PARALLEL on the server)
 	Temperature     float64
 	TopP            float64
 	TopK            int
 	ReasoningEffort string // "high" turns thinking on; empty leaves it off
-	// RepetitionPenalty, when above 0, is sent as repetition_penalty (janis:
+	// RepetitionPenalty, when above 0, is sent as repetition_penalty (memdoorllm:
 	// a token seen in the last 64 generated has its logit divided by it).
 	// 0 leaves the server's own.
 	RepetitionPenalty float64

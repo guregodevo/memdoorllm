@@ -7,7 +7,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // A POOL OF ROWS READS AS EACH CONVERSATION'S OWN CACHES.
@@ -19,7 +19,7 @@ import (
 // (full) or from the window's start (a window of 16) to 256. Each row is
 // RelAttend's of that conversation alone, over its own caches with the
 // token appended; a row taken back from the pool holds what the
-// conversation's caches hold. With f16 caches and with JANIS_KV=q8_0
+// conversation's caches hold. With f16 caches and with MEMDOORLLM_KV=q8_0
 // (Q8_0 keys, f16 values in both).
 func TestARelPoolReadsAsEachConversationsOwn(t *testing.T) {
 	const H, G, D, dr, R, at, room = 4, 2, 32, 4, 8, 70, 512
@@ -27,7 +27,7 @@ func TestARelPoolReadsAsEachConversationsOwn(t *testing.T) {
 	B := len(lens)
 	for _, kv := range []string{"f16", "q8_0"} {
 		for _, window := range []int{0, 16} {
-			t.Run(fmt.Sprintf("JANIS_KV=%s,window=%d", kv, window), func(t *testing.T) {
+			t.Run(fmt.Sprintf("MEMDOORLLM_KV=%s,window=%d", kv, window), func(t *testing.T) {
 				t.Setenv(kvEnv, kv)
 				g := New()
 				defer g.Close()

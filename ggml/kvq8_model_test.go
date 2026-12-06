@@ -8,8 +8,8 @@ import (
 	"math/rand"
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // tinyLM is a two-layer attention-only language model of random weights:
@@ -130,10 +130,10 @@ func (m *tinyLM) generate(prompt []int32, n int, force []int32) ([][]float32, []
 // A TINY MODEL GENERATES THE SAME TOKENS OVER Q8_0 CACHES.
 //
 // A prompt of 40 tokens read in one chunk (the caches read padded, the
-// mask past them), then 48 tokens decoded greedily. With JANIS_KV=q8_0 the greedy tokens
+// mask past them), then 48 tokens decoded greedily. With MEMDOORLLM_KV=q8_0 the greedy tokens
 // are those of the f16 caches, and the logits of every step, fed the f16
 // run's tokens, are within 1% of the largest logit of the f16 run. With
-// JANIS_KV unset and with f16 the logits are bit for bit the same.
+// MEMDOORLLM_KV unset and with f16 the logits are bit for bit the same.
 func TestATinyModelGeneratesTheSameTokensOverQ8Caches(t *testing.T) {
 	const n = 48
 	prompt := make([]int32, 40)
@@ -156,7 +156,7 @@ func TestATinyModelGeneratesTheSameTokensOverQ8Caches(t *testing.T) {
 		l16, t16, m16 := run("", nil)
 		lf16, tf16, _ := run("f16", nil)
 		if fmt.Sprint(l16) != fmt.Sprint(lf16) || fmt.Sprint(t16) != fmt.Sprint(tf16) {
-			t.Errorf("%s: JANIS_KV=f16 differs from JANIS_KV unset", name)
+			t.Errorf("%s: MEMDOORLLM_KV=f16 differs from MEMDOORLLM_KV unset", name)
 		}
 		_, t8, m8 := run("q8_0", nil)
 		l8, _, _ := run("q8_0", t16)
@@ -192,7 +192,7 @@ func TestATinyModelGeneratesTheSameTokensOverQ8Caches(t *testing.T) {
 // A key cache by Concat and a value cache by AppendValuesT, 2 key heads of
 // 32 over 70 tokens, read by one query at the last position and by a
 // chunk of 6 queries after it, full and sliding (a window of 16), with
-// JANIS_KV=q8_0 and without. The keys are Q8_0, the values (kept
+// MEMDOORLLM_KV=q8_0 and without. The keys are Q8_0, the values (kept
 // transposed) f16; the attention is within 1% of the largest output of
 // the f16 caches'.
 func TestRelAttendReadsQ8Keys(t *testing.T) {
@@ -220,10 +220,10 @@ func TestRelAttendReadsQ8Keys(t *testing.T) {
 			kc = g.Concat(kc, g.Cast(g.FromFloats(part(k, T-1, 1), 1, G, 1, D), engine.F16), 2)
 			vc = g.AppendValuesT(vc, g.Cast(g.FromFloats(part(v, T-1, 1), 1, G, 1, D), engine.F16))
 			if kt, _ := as(kc).cacheLayout(); kt != map[string]string{"f16": "f16", "q8_0": "q8_0"}[kv] {
-				t.Errorf("JANIS_KV=%s: the keys are %s", kv, kt)
+				t.Errorf("MEMDOORLLM_KV=%s: the keys are %s", kv, kt)
 			}
 			if vt, _ := as(vc).cacheLayout(); vt != "f16" {
-				t.Errorf("JANIS_KV=%s: the values are %s, want f16", kv, vt)
+				t.Errorf("MEMDOORLLM_KV=%s: the values are %s, want f16", kv, vt)
 			}
 			pj := g.FromFloats(proj, dr, R+1)
 			one := g.RelAttend(g.FromFloats(q1, 1, H, 1, D), kc, vc, g.FromFloats(rel1, 1, 1, H, dr), pj, g.FromFloats(sinks1, 1, 1, H), T-1, window, 0.2, 1)
@@ -231,7 +231,7 @@ func TestRelAttendReadsQ8Keys(t *testing.T) {
 			vc6 := g.AppendValuesT(vc, g.Cast(g.FromFloats(part(v, T, 6), 1, G, 6, D), engine.F16))
 			six := g.RelAttend(g.FromFloats(q6, 1, H, 6, D), kc6, vc6, g.FromFloats(rel6, 1, 6, H, dr), pj, g.FromFloats(sinks6, 1, 6, H), T, window, 0.2, 1)
 			if one == nil || six == nil {
-				t.Fatalf("JANIS_KV=%s, window %d: RelAttend read no caches in place (one %v, six %v)", kv, window, one != nil, six != nil)
+				t.Fatalf("MEMDOORLLM_KV=%s, window %d: RelAttend read no caches in place (one %v, six %v)", kv, window, one != nil, six != nil)
 			}
 			outs[kv] = [2][]float32{g.Floats(one), g.Floats(six)}
 			g.Close()

@@ -30,14 +30,14 @@ func TestAModelIsSampledAsItsGenerationConfigSays(t *testing.T) {
 		{"generation_config.json", map[string]string{"generation_config.json": qwen}, "", sampling{temp: 1, topP: 0.95, topK: 20, repeatPenalty: 1}},
 		{"the copy inside config.json", map[string]string{"config.json": `{"generation_config": ` + qwen + `}`}, "", sampling{temp: 1, topP: 0.95, topK: 20, repeatPenalty: 1}},
 		{"its own repetition penalty", map[string]string{"generation_config.json": `{"temperature": 0.7, "repetition_penalty": 1.05}`}, "", sampling{temp: 0.7, topP: 1, repeatPenalty: 1.05}},
-		{"no config", map[string]string{"config.json": `{"model_type": "qwen3"}`}, "", janisSampling},
-		{"a config with no sampling in it", map[string]string{"generation_config.json": `{"eos_token_id": 2}`}, "", janisSampling},
-		{"do_sample false", map[string]string{"generation_config.json": `{"do_sample": false, "temperature": 1.0}`}, "", janisSampling},
-		{"JANIS_MODEL_SAMPLING=0", map[string]string{"generation_config.json": qwen}, "0", janisSampling},
+		{"no config", map[string]string{"config.json": `{"model_type": "qwen3"}`}, "", memdoorllmSampling},
+		{"a config with no sampling in it", map[string]string{"generation_config.json": `{"eos_token_id": 2}`}, "", memdoorllmSampling},
+		{"do_sample false", map[string]string{"generation_config.json": `{"do_sample": false, "temperature": 1.0}`}, "", memdoorllmSampling},
+		{"MEMDOORLLM_MODEL_SAMPLING=0", map[string]string{"generation_config.json": qwen}, "0", memdoorllmSampling},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv("JANIS_MODEL_SAMPLING", c.env)
+			t.Setenv("MEMDOORLLM_MODEL_SAMPLING", c.env)
 			if got := modelSampling(writeModel(t, c.files)); got != c.want {
 				t.Fatalf("sampling %+v, want %+v", got, c.want)
 			}

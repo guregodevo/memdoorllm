@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"github.com/guregodevo/memdoorllm/envvar"
 	"os"
 	"path/filepath"
 	"sort"
@@ -13,7 +14,7 @@ import (
 //
 //	MLX_RERANK=1 go test ./llm/ -run TestRerankerSeparation -v
 func TestRerankerSeparation(t *testing.T) {
-	if os.Getenv("MLX_RERANK") != "1" {
+	if envvar.Getenv("MLX_RERANK") != "1" {
 		t.Skip("set MLX_RERANK=1 to run")
 	}
 	dir := rerankerDir(t)
@@ -23,7 +24,7 @@ func TestRerankerSeparation(t *testing.T) {
 	}
 	defer r.Close()
 
-	cy := filepath.Join(os.Getenv("HOME"), ".memdoor/workspaces/hackernews/wikis/cyberlaw")
+	cy := filepath.Join(envvar.Getenv("HOME"), ".memdoor/workspaces/hackernews/wikis/cyberlaw")
 	read := func(slug string) string {
 		b, err := os.ReadFile(filepath.Join(cy, slug))
 		if err != nil {
@@ -72,7 +73,7 @@ func TestRerankerSeparation(t *testing.T) {
 //
 //	MLX_RERANK=1 MLX_RERANKER_DIR=<dir> go test ./llm/ -run TestRerankerSchoolPrecision -v
 func TestRerankerSchoolPrecision(t *testing.T) {
-	if os.Getenv("MLX_RERANK") != "1" {
+	if envvar.Getenv("MLX_RERANK") != "1" {
 		t.Skip("set MLX_RERANK=1 to run")
 	}
 	dir := rerankerDir(t)
@@ -83,7 +84,7 @@ func TestRerankerSchoolPrecision(t *testing.T) {
 	defer r.Close()
 	t.Logf("reranker dir: %s", dir)
 
-	cy := filepath.Join(os.Getenv("HOME"), ".memdoor/workspaces/hackernews/wikis/cyberlaw")
+	cy := filepath.Join(envvar.Getenv("HOME"), ".memdoor/workspaces/hackernews/wikis/cyberlaw")
 	read := func(slug string) string {
 		b, err := os.ReadFile(filepath.Join(cy, slug+".md"))
 		if err != nil {
@@ -152,10 +153,10 @@ func TestRerankerSchoolPrecision(t *testing.T) {
 
 func rerankerDir(t *testing.T) string {
 	t.Helper()
-	if d := os.Getenv("MLX_RERANKER_DIR"); d != "" {
+	if d := envvar.Getenv("MLX_RERANKER_DIR"); d != "" {
 		return d
 	}
-	m, _ := filepath.Glob(filepath.Join(os.Getenv("HOME"), ".cache/huggingface/hub/models--BAAI--bge-reranker-base/snapshots/*/model.safetensors"))
+	m, _ := filepath.Glob(filepath.Join(envvar.Getenv("HOME"), ".cache/huggingface/hub/models--BAAI--bge-reranker-base/snapshots/*/model.safetensors"))
 	if len(m) == 0 {
 		t.Skip("bge-reranker-base not downloaded")
 	}

@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/guregodevo/janis/mlxc"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/mlxc"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // AN IMAGE BECOMES THE ROWS THE REFERENCE GIVES, AND A PROMPT THAT HOLDS

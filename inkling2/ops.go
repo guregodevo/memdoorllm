@@ -3,7 +3,7 @@ package inkling2
 import (
 	"math"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // ctx is what every part of a forward pass needs: the backend, its extra

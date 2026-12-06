@@ -5,13 +5,13 @@ import (
 	"math"
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // passMarkTurns is a conversation's first turn, then a second prompt that
 // parts from it one token short of the first prompt's end, as on sets
-// JANIS_PASS_MARK: how many forwards read the first prompt, the second
+// MEMDOORLLM_PASS_MARK: how many forwards read the first prompt, the second
 // prompt's tokens forwarded, the reply, the second prompt's logits, the
 // first prompt's and the session's marks. chunk, when not 0, is the
 // session's prefill chunk.

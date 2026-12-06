@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // Milestone 3 receipt: the Go decoder's greedy transcript of the oracle clip

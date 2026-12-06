@@ -13,9 +13,9 @@ package ggml
 #include "ggml.h"
 #include "ggml-backend.h"
 
-// janis_gdn_decode_patched reports whether the ggml-cuda this process
+// memdoorllm_gdn_decode_patched reports whether the ggml-cuda this process
 // loaded has scripts/ggml-patches/gdn-decode.py: its exported marker.
-static int janis_gdn_decode_marker(const char *marker) {
+static int memdoorllm_gdn_decode_marker(const char *marker) {
 	const char *names[] = {"libggml-cuda.so", "libggml-cuda.so.0", NULL};
 	for (int i = 0; names[i] != NULL; i++) {
 		void *h = dlopen(names[i], RTLD_NOW | RTLD_NOLOAD);
@@ -28,30 +28,33 @@ static int janis_gdn_decode_marker(const char *marker) {
 	return g != NULL ? g() : 0;
 }
 
-static int janis_gdn_decode_patched(void) { return janis_gdn_decode_marker("janis_gdn_decode_v1"); }
+static int memdoorllm_gdn_decode_patched(void) { return memdoorllm_gdn_decode_marker("memdoorllm_gdn_decode_v1"); }
 
-// janis_gdn_prompt_patched: scripts/ggml-patches/gdn-prompt.py is in.
-static int janis_gdn_prompt_patched(void) { return janis_gdn_decode_marker("janis_gdn_prompt_v1"); }
+// memdoorllm_sample_patched: scripts/ggml-patches/sample.py is in.
+static int memdoorllm_sample_patched(void) { return memdoorllm_gdn_decode_marker("memdoorllm_sample_v1"); }
 
-// janis_gdn_mma_patched: scripts/ggml-patches/gdn-mma.py is in.
-static int janis_gdn_mma_patched(void) { return janis_gdn_decode_marker("janis_gdn_mma_v1"); }
+// memdoorllm_gdn_prompt_patched: scripts/ggml-patches/gdn-prompt.py is in.
+static int memdoorllm_gdn_prompt_patched(void) { return memdoorllm_gdn_decode_marker("memdoorllm_gdn_prompt_v1"); }
 
-// janis_gdn_decode_holds reports whether the patch takes the rows on and
+// memdoorllm_gdn_mma_patched: scripts/ggml-patches/gdn-mma.py is in.
+static int memdoorllm_gdn_mma_patched(void) { return memdoorllm_gdn_decode_marker("memdoorllm_gdn_mma_v1"); }
+
+// memdoorllm_gdn_decode_holds reports whether the patch takes the rows on and
 // held (src4 of the prep mode).
-static int janis_gdn_decode_holds(void) { return janis_gdn_decode_marker("janis_gdn_decode_v2"); }
+static int memdoorllm_gdn_decode_holds(void) { return memdoorllm_gdn_decode_marker("memdoorllm_gdn_decode_v2"); }
 
-// janis_set_param_f32 writes a float into a node's op_params at slot i.
-static void janis_set_param_f32(struct ggml_tensor *t, int i, float v) {
+// memdoorllm_set_param_f32 writes a float into a node's op_params at slot i.
+static void memdoorllm_set_param_f32(struct ggml_tensor *t, int i, float v) {
 	memcpy((char *) t->op_params + i * sizeof(int32_t), &v, sizeof(float));
 }
 */
 import "C"
 
 import (
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
-	"os"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // The modes of an RMS_NORM node's op_params[1]
@@ -61,13 +64,13 @@ const (
 	gdnPostOp = 0x4a47504f
 )
 
-// gdnFuseWanted is JANIS_GGML_GDN_FUSE=1: a decode step's gated delta net
+// gdnFuseWanted is MEMDOORLLM_GGML_GDN_FUSE=1: a decode step's gated delta net
 // layer prepares the scan's inputs in one kernel and its output in another,
 // where the backend's ggml has the patch (engine.GatedDeltaDecoder), in
 // place of ~18 small ones a layer.
-var gdnFuseWanted = os.Getenv("JANIS_GGML_GDN_FUSE") == "1"
+var gdnFuseWanted = envvar.Getenv("MEMDOORLLM_GGML_GDN_FUSE") == "1"
 
-// SetGDNFuse sets JANIS_GGML_GDN_FUSE for the graphs built from now on and
+// SetGDNFuse sets MEMDOORLLM_GGML_GDN_FUSE for the graphs built from now on and
 // returns the value it replaces: for tests and measurements.
 func SetGDNFuse(on bool) bool {
 	old := gdnFuseWanted
@@ -79,13 +82,13 @@ func SetGDNFuse(on bool) bool {
 // (scripts/ggml-patches/gdn-prompt.py).
 const gdnPromptOp = 0x4a475052
 
-// gdnPromptWanted is JANIS_GGML_GDN_PROMPT=1: a prompt's gated delta net
+// gdnPromptWanted is MEMDOORLLM_GGML_GDN_PROMPT=1: a prompt's gated delta net
 // layer runs its conv, SiLU, q and k norm and gates in one kernel, vLLM's
 // gdn_prefill_conv in f32 (engine.GatedDeltaPrompter), and its output in the
 // fused output op, where the backend's ggml has the patches.
-var gdnPromptWanted = os.Getenv("JANIS_GGML_GDN_PROMPT") == "1"
+var gdnPromptWanted = envvar.Getenv("MEMDOORLLM_GGML_GDN_PROMPT") == "1"
 
-// SetGDNPrompt sets JANIS_GGML_GDN_PROMPT for the graphs built from now on
+// SetGDNPrompt sets MEMDOORLLM_GGML_GDN_PROMPT for the graphs built from now on
 // and returns the value it replaces: for tests and measurements.
 func SetGDNPrompt(on bool) bool {
 	old := gdnPromptWanted
@@ -93,12 +96,12 @@ func SetGDNPrompt(on bool) bool {
 	return old
 }
 
-// GDNPromptOn reports whether JANIS_GGML_GDN_PROMPT is set and the backend
+// GDNPromptOn reports whether MEMDOORLLM_GGML_GDN_PROMPT is set and the backend
 // runs the prompt op.
 func (b *Backend) GDNPromptOn() bool { return gdnPromptWanted && b.GDNPrompts() }
 
 // GDNPrompts reports whether this backend runs the prompt op (its ggml has
-// the patch), whatever JANIS_GGML_GDN_PROMPT says: for tests.
+// the patch), whatever MEMDOORLLM_GGML_GDN_PROMPT says: for tests.
 func (b *Backend) GDNPrompts() bool {
 	b.GDNFuses()
 	return b.gdnPromptPatched
@@ -110,7 +113,7 @@ func (b *Backend) GDNPrompts() bool {
 // the write's at offB), tail [1, 3, C] the stored conv inputs, newTail a
 // buffer of its own [1, 3, C] the last 3 inputs are written into, w the
 // conv's [C, 4, 1] weight, state [1, Hv, D, D]. It returns y [1, S, Hv, D]
-// and the new state. ok false, nothing built, when JANIS_GGML_GDN_PROMPT is
+// and the new state. ok false, nothing built, when MEMDOORLLM_GGML_GDN_PROMPT is
 // off, the backend has no patch, or the shapes are not the kernel's (D 128,
 // a conv of 4 taps, rows of 4-float multiples).
 func (b *Backend) GatedDeltaPrompt(whole, tail, newTail, w engine.Tensor, offA, offB int, dtBias, negA, state engine.Tensor, Hk, Hv, D int) (y, st engine.Tensor, ok bool) {
@@ -137,8 +140,8 @@ func (b *Backend) GatedDeltaPrompt(whole, tail, newTail, w engine.Tensor, offA, 
 		r.op_params[0] = C.int32_t(gdnPromptOp)
 		r.op_params[2], r.op_params[3] = C.int32_t(offA), C.int32_t(offB)
 		r.op_params[4], r.op_params[5] = C.int32_t(Hk), C.int32_t(Hv)
-		C.janis_set_param_f32(r, 6, C.float(1/math.Sqrt(float64(D))))
-		C.janis_set_param_f32(r, 7, 1e-6)
+		C.memdoorllm_set_param_f32(r, 6, C.float(1/math.Sqrt(float64(D))))
+		C.memdoorllm_set_param_f32(r, 7, 1e-6)
 		return r
 	})
 	tp := as(prep)
@@ -165,13 +168,14 @@ var gdnFused int
 func GDNFused() int { return gdnFused }
 
 // GDNFuses reports whether this backend runs the fused decode ops (its
-// ggml has the patch), whatever JANIS_GGML_GDN_FUSE says: for tests.
+// ggml has the patch), whatever MEMDOORLLM_GGML_GDN_FUSE says: for tests.
 func (b *Backend) GDNFuses() bool {
 	b.gdnFuseOnce.Do(func() {
-		b.gdnFusePatched = !b.cpu && C.janis_gdn_decode_patched() == 1
-		b.gdnFuseHolds = b.gdnFusePatched && C.janis_gdn_decode_holds() == 1
-		b.gdnPromptPatched = !b.cpu && C.janis_gdn_prompt_patched() == 1
-		b.gdnMMAPatched = !b.cpu && C.janis_gdn_mma_patched() == 1
+		b.gdnFusePatched = !b.cpu && C.memdoorllm_gdn_decode_patched() == 1
+		b.gdnFuseHolds = b.gdnFusePatched && C.memdoorllm_gdn_decode_holds() == 1
+		b.gdnPromptPatched = !b.cpu && C.memdoorllm_gdn_prompt_patched() == 1
+		b.gdnMMAPatched = !b.cpu && C.memdoorllm_gdn_mma_patched() == 1
+		b.samplePatched = !b.cpu && C.memdoorllm_sample_patched() == 1
 	})
 	return b.gdnFusePatched
 }
@@ -187,7 +191,7 @@ func (b *Backend) GDNFuses() bool {
 // and the new state (state itself when written in place, else [B, Hv, D,
 // D]), as GatedDeltaConvScan with logG = softplus(a + dtBias) * negA and
 // beta = sigmoid(b) does: the same values. ok false, nothing built, when
-// JANIS_GGML_GDN_FUSE is off or the backend has no patch.
+// MEMDOORLLM_GGML_GDN_FUSE is off or the backend has no patch.
 func (b *Backend) GatedDeltaDecode(conv, whole engine.Tensor, offA, offB int, dtBias, negA, state, on engine.Tensor, Hk, Hv, D int) (y, st engine.Tensor, ok bool) {
 	if !gdnFuseWanted || !b.GDNFuses() || (on != nil && !b.gdnFuseHolds) {
 		return nil, nil, false
@@ -222,11 +226,11 @@ func (b *Backend) GatedDeltaDecode(conv, whole engine.Tensor, offA, offB int, dt
 		if to != nil {
 			r.src[4] = contig(ctx, to.t)
 		}
-		C.janis_set_param_f32(r, 0, 1e-6)
+		C.memdoorllm_set_param_f32(r, 0, 1e-6)
 		r.op_params[1] = C.int32_t(gdnPrepOp)
 		r.op_params[2], r.op_params[3] = C.int32_t(offA), C.int32_t(offB)
 		r.op_params[4], r.op_params[5], r.op_params[6] = C.int32_t(Hk), C.int32_t(Hv), C.int32_t(D)
-		C.janis_set_param_f32(r, 7, C.float(1/math.Sqrt(float64(D))))
+		C.memdoorllm_set_param_f32(r, 7, C.float(1/math.Sqrt(float64(D))))
 		return r
 	})
 	tp := as(prep)
@@ -271,7 +275,7 @@ func (b *Backend) GatedDeltaDecode(conv, whole engine.Tensor, offA, offB int, dt
 // (engine.GatedDeltaDecoder): y [.., Hv, D] the scan's output for B rows,
 // whole's rows the fused projection with the gate z (Hv*D values) at offZ,
 // w the norm's weight [D]. The result is [1, B, Hv, D]; nil when
-// JANIS_GGML_GDN_FUSE is off or the backend has no patch.
+// MEMDOORLLM_GGML_GDN_FUSE is off or the backend has no patch.
 func (b *Backend) GatedDeltaOutput(y, whole engine.Tensor, offZ int, w engine.Tensor, eps float32, Hv, D int) engine.Tensor {
 	if !gdnFuseWanted || !b.GDNFuses() {
 		return nil
@@ -290,7 +294,7 @@ func (b *Backend) GatedDeltaOutput(y, whole engine.Tensor, offZ int, w engine.Te
 		r := C.ggml_new_tensor_4d(ctx, C.GGML_TYPE_F32, C.int64_t(D), C.int64_t(Hv), C.int64_t(B), 1)
 		r.op = C.GGML_OP_RMS_NORM
 		r.src[0], r.src[1], r.src[2] = y3, x2, contig(ctx, tw.t)
-		C.janis_set_param_f32(r, 0, C.float(eps))
+		C.memdoorllm_set_param_f32(r, 0, C.float(eps))
 		r.op_params[1] = C.int32_t(gdnPostOp)
 		r.op_params[2] = C.int32_t(offZ)
 		r.op_params[5], r.op_params[6] = C.int32_t(Hv), C.int32_t(D)

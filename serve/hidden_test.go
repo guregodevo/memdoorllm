@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	llm "github.com/guregodevo/janis"
+	llm "github.com/guregodevo/memdoorllm"
 )
 
 type fakeHidden struct {

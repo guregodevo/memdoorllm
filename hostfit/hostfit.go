@@ -1,5 +1,5 @@
 // Package hostfit is the domain model for "which local model fits this machine,
-// and how well". It answers two questions in one place — what `janis pull`
+// and how well". It answers two questions in one place — what `memdoorllm pull`
 // installs with no name, and the traffic-light the /model picker shows — so the RAM
 // tiers live once instead of being re-derived per call site.
 //
@@ -204,8 +204,8 @@ func IsEmbeddingModel(name string) bool {
 	return false
 }
 
-// DefaultOrg is the HuggingFace organization janis's models come from: a
-// model of it goes by its bare name. OtherOrgs are the ones janis also
+// DefaultOrg is the HuggingFace organization memdoorllm's models come from: a
+// model of it goes by its bare name. OtherOrgs are the ones memdoorllm also
 // reads conversions of, whose models go by org/name.
 const DefaultOrg = "mlx-community"
 

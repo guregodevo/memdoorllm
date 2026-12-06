@@ -1,4 +1,4 @@
-"""Builds the tiny Inkling 2 models janis's port is checked against.
+"""Builds the tiny Inkling 2 models memdoorllm's port is checked against.
 
 Run with the mlx-lm that has models/inkling2: ml-explore/mlx-lm pull
 request 2086, here at commit 0c4c99192230f1943dd468d297f0b8a64ae7b7c2 with

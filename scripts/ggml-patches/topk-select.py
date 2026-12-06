@@ -11,7 +11,7 @@ import pathlib, sys
 
 p = pathlib.Path(sys.argv[1]) / "ggml/src/ggml-cuda/top-k.cu"
 s = p.read_text()
-MARK = "// janis: topk-select"
+MARK = "// memdoorllm: topk-select"
 if MARK in s:
     sys.exit(0)
 
@@ -23,7 +23,7 @@ def edit(old, new):
 
 KERNEL = MARK + r'''
 // A float's key: the larger the float, the larger the key (unsigned order).
-static __device__ __forceinline__ uint32_t janis_topk_key(float f) {
+static __device__ __forceinline__ uint32_t memdoorllm_topk_key(float f) {
     const uint32_t u = __float_as_uint(f);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
@@ -31,7 +31,7 @@ static __device__ __forceinline__ uint32_t janis_topk_key(float f) {
 // One block a row: the indices of the row's k largest values, ties to the lowest indices.
 template <int NT>
 static __global__ void __launch_bounds__(NT, 1)
-janis_topk_select(const float * x, int * dst, const int ncols, const int k) {
+memdoorllm_topk_select(const float * x, int * dst, const int ncols, const int k) {
     const float * xr = x + (int64_t) blockIdx.x * ncols;
     int *         dr = dst + (int64_t) blockIdx.x * k;
     const int     t  = threadIdx.x;
@@ -56,7 +56,7 @@ janis_topk_select(const float * x, int * dst, const int ncols, const int k) {
         __syncthreads();
         const uint32_t prefix = s_prefix, mask = s_mask;
         for (int i = t; i < ncols; i += NT) {
-            const uint32_t key = janis_topk_key(xr[i]);
+            const uint32_t key = memdoorllm_topk_key(xr[i]);
             if ((key & mask) == prefix) {
                 atomicAdd(&hist[(key >> shift) & 0xffu], 1u);
             }
@@ -86,7 +86,7 @@ janis_topk_select(const float * x, int * dst, const int ncols, const int k) {
 
     // Every key larger than T, and the count of keys equal to it.
     for (int i = t; i < ncols; i += NT) {
-        const uint32_t key = janis_topk_key(xr[i]);
+        const uint32_t key = memdoorllm_topk_key(xr[i]);
         if (key > T) {
             dr[atomicAdd(&s_gt, 1)] = i;
         } else if (key == T) {
@@ -97,7 +97,7 @@ janis_topk_select(const float * x, int * dst, const int ncols, const int k) {
     if (s_eq == ties) {
         // Every key equal to T is taken: their order does not matter.
         for (int i = t; i < ncols; i += NT) {
-            if (janis_topk_key(xr[i]) == T) {
+            if (memdoorllm_topk_key(xr[i]) == T) {
                 dr[atomicAdd(&s_gt, 1)] = i;  // s_gt counts on from above
             }
         }
@@ -109,7 +109,7 @@ janis_topk_select(const float * x, int * dst, const int ncols, const int k) {
     const int hi    = min(ncols, lo + chunk);
     int       mine  = 0;
     for (int i = lo; i < hi; i++) {
-        mine += janis_topk_key(xr[i]) == T;
+        mine += memdoorllm_topk_key(xr[i]) == T;
     }
     s_scan[t] = mine;
     __syncthreads();
@@ -124,7 +124,7 @@ janis_topk_select(const float * x, int * dst, const int ncols, const int k) {
     __syncthreads();
     int at = s_scan[t];
     for (int i = lo; i < hi && at < ties; i++) {
-        if (janis_topk_key(xr[i]) == T) {
+        if (memdoorllm_topk_key(xr[i]) == T) {
             dr[above + at] = i;
             at++;
         }
@@ -140,7 +140,7 @@ edit('''    const int64_t    k     = dst->ne[0];
     ggml_cuda_pool & pool  = ctx.pool();''', '''    const int64_t    k     = dst->ne[0];
     ggml_cuda_pool & pool  = ctx.pool();
     if (ggml_get_op_params_i32(dst, 1) == 1 && ncols < INT32_MAX) {
-        janis_topk_select<1024><<<nrows, 1024, 0, stream>>>(src0_d, dst_d, (int) ncols, (int) k);
+        memdoorllm_topk_select<1024><<<nrows, 1024, 0, stream>>>(src0_d, dst_d, (int) ncols, (int) k);
         return;
     }''')
 p.write_text(s)

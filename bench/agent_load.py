@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Agent traffic against janis serve, replayed from memdoor meters.
+"""Agent traffic against memdoorllm serve, replayed from memdoor meters.
 
 Each line of a memdoor meter.jsonl is one model call: its session, its input
 tokens and its output tokens. A session is one workflow step's conversation;
 its calls grow it a tool result at a time. This replays those shapes: N agents
 each take the next session and send its calls in order, the conversation
-growing by the call's new input (filler text) and the reply janis gave, with
+growing by the call's new input (filler text) and the reply memdoorllm gave, with
 max_tokens the call's recorded output. Every 10 s it prints the output tok/s
 and the calls in flight; at the end, the totals.
 
   python3 bench/agent_load.py --port 8093 --model Qwen3.8-27B-4bit \\
       --agents 10 --seconds 600 meter.jsonl [meter2.jsonl ...]
 
-Run janis with JANIS_PARALLEL=N (and JANIS_BATCH_STATS=1 for where the
+Run memdoorllm with MEMDOORLLM_PARALLEL=N (and MEMDOORLLM_BATCH_STATS=1 for where the
 time goes).
 """
 import argparse

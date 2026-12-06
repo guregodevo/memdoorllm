@@ -2,59 +2,163 @@ package llm
 
 import (
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/qwen"
-	"github.com/guregodevo/janis/qwen35"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/hostfit"
+	"github.com/guregodevo/memdoorllm/inkling2"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/qwen35"
 )
 
 // ggmlFastPath sets a switch the ggml package reads (ggml.SetFastPath); nil
 // in a build without ggml.
 var ggmlFastPath func(name string, on bool, n int)
 
-// defaultFastPaths is the value each measured fast path takes when its env
-// var is not set, for a model of modelType on a backend (cuda: ggml on an
-// NVIDIA GPU) decoding up to parallel replies together (docs/flags.md). Each
-// is on only where a GPU run measured it better: the Qwen3.5 family on CUDA
-// (Qwen3.8-27B 4-bit on RTX 5090 hosts, 2026-11-29 to 2026-12-02). Rows kept
-// stacked across joins, which the conv update needs, did 1.0 to 3.6% more
-// at 2, 6 and 12 streams (r58): on whenever replies decode together. Prompt
-// marks in host memory are what let 16 and more short conversations fit on
-// a 32 GB card, and four of ~19k tokens (up to four marks a conversation,
-// 150 MiB each on the 27B, #141); they add 25-30 ms to a prompt and take
-// no tok/s (r58): on whenever replies decode together. Elsewhere (Metal, the
-// CPU, other families) nothing was measured and nothing changes.
-func defaultFastPaths(cuda bool, modelType string, parallel int) map[string]string {
+// arch is what a model is made of, read from its config when it opens. A
+// fast path acts on a part of a model, not on a family's name: a model of
+// the same architecture gets the same defaults.
+type arch struct {
+	// deltaNet: gated delta net (linear attention) layers between full
+	// attention ones, Qwen3.5 and Qwen3.8 (full_attention_interval,
+	// linear_num_value_heads).
+	deltaNet bool
+	// relAttn: Inkling 2's relative attention over sliding windows and its
+	// depth visits, with routed experts.
+	relAttn bool
+}
+
+// archOf is the architecture of a model whose shared config is cfg;
+// inkling says its config is Inkling 2's own.
+func archOf(cfg qwen.Config, inkling bool) arch {
+	return arch{deltaNet: cfg.FullAttnInterval > 0 && cfg.LinearVHeads > 0, relAttn: inkling}
+}
+
+// fastPath is a measured fast path: the value its env var takes when not
+// set, where on says (the model's architecture, an NVIDIA GPU, the replies
+// decoded together).
+type fastPath struct {
+	env, value string
+	on         func(a arch, cuda bool, parallel int) bool
+}
+
+// fastPaths is each fast path and where a GPU run measured it better
+// (docs/flags.md, AGENTS.md rule 9). The delta net architecture: Qwen3.8-27B
+// 4-bit on RTX 5090 hosts, 2026-11-29 to 2026-12-03. Rows kept stacked
+// across joins, which the conv update needs, did 1.0 to 3.6% more at 2, 6
+// and 12 streams (r58); prompt marks in host memory let 16 and more short
+// conversations fit on a 32 GB card, and four of ~19k tokens (#141), for
+// 25-30 ms a prompt and no tok/s (r58): both whenever replies decode
+// together. Inkling 2's: Inkling 2 Mini, 40 streams on an RTX 5090 (r78):
+// the set 475.4 / 473.2 tok/s in a burst, none 56.6 and out of memory;
+// without the flat conv 419.1, without short dots 424.3, without parallel
+// sampling 344.8; without Q8_0 experts, fixed rows with their marks in host
+// memory or pooled rows, out of memory or errors. The few-row matmul (patch
+// mmq-few.py) for the delta net architecture: a burst of 20 684-687 -> 717
+// tok/s (r98). Tokens drawn on the device and the next step launched before
+// this one is read (patch sample.py), as vLLM's asynchronous scheduling: one
+// stream 74 -> 78 tok/s, a burst of 20 671 -> 701, staggered +2% (r104). Elsewhere (Metal, the CPU, other architectures) nothing was
+// measured and nothing changes.
+var fastPaths = func() []fastPath {
+	deltaNet := func(a arch, cuda bool, _ int) bool { return cuda && a.deltaNet }
+	deltaNetFrom := func(n int) func(arch, bool, int) bool {
+		return func(a arch, cuda bool, parallel int) bool { return cuda && a.deltaNet && parallel >= n }
+	}
+	relAttn := func(a arch, cuda bool, _ int) bool { return cuda && a.relAttn }
+	relAttnFrom2 := func(a arch, cuda bool, parallel int) bool { return cuda && a.relAttn && parallel >= 2 }
+	var out []fastPath
+	for _, k := range []string{"MEMDOORLLM_GGML_GQA_ROWS", "MEMDOORLLM_FUSE_PROJ", "MEMDOORLLM_GGML_GDN_INPLACE", "MEMDOORLLM_GGML_FEWER_COPIES",
+		"MEMDOORLLM_GGML_CONV_UPDATE", "MEMDOORLLM_GGML_GDN_FUSE", "MEMDOORLLM_GGML_GDN_PROMPT", "MEMDOORLLM_GGML_FLASH_PROMPT", "MEMDOORLLM_GGML_GDN_MMA",
+		"MEMDOORLLM_PASS_MARK", "MEMDOORLLM_GGML_EMBED_ROWS", "MEMDOORLLM_MMQ_FEW", "MEMDOORLLM_GGML_GPU_SAMPLE", "MEMDOORLLM_GPU_PIPE"} {
+		out = append(out, fastPath{k, "1", deltaNet})
+	}
+	out = append(out,
+		fastPath{"MEMDOORLLM_GGML_GDN_TILES", "6", deltaNet},
+		fastPath{"MEMDOORLLM_GGML_TOPK", "84", deltaNet},
+		fastPath{"MEMDOORLLM_PREFILL_ALL", "6", deltaNetFrom(6)},
+		fastPath{"MEMDOORLLM_MOVE_ROWS", "1", deltaNetFrom(2)},
+		fastPath{"MEMDOORLLM_HOST_MARKS", "1", deltaNetFrom(2)},
+		fastPath{"MEMDOORLLM_PARALLEL_SAMPLE", "1", func(a arch, cuda bool, parallel int) bool {
+			return deltaNet(a, cuda, parallel) || relAttnFrom2(a, cuda, parallel)
+		}},
+		fastPath{"MEMDOORLLM_GGML_FLATCONV", "1", relAttn},
+		fastPath{"MEMDOORLLM_GGML_SHORTDOTS", "1", relAttn},
+		fastPath{"MEMDOORLLM_GGML_MXFP8", "q8_0", relAttn},
+		fastPath{"MEMDOORLLM_INKLING_ROWS", "1", relAttnFrom2},
+		fastPath{"MEMDOORLLM_FIXED_ROWS", "1", relAttnFrom2},
+		fastPath{"MEMDOORLLM_INKLING_HOST_MARKS", "1", relAttnFrom2},
+	)
+	return out
+}()
+
+// streamBytes is the device memory one stream takes on average at the
+// streams measured best, by architecture: the memory left beside the
+// weights on an RTX 5090 (33.7 GB as ggml reads it) over those streams and
+// a half, so that the card gives them whatever its last digits. The 27B
+// (16.05 GB of safetensors) at 20 streams, the most it ran in a burst with
+// its marks in host memory (r58-r80); Inkling 2 Mini (17.31 GB) at 40
+// (r78). One stream short of a burst is a cliff: at 19 streams the 20th of
+// a burst of 20 waited for a whole reply, 380.3 tok/s against 670.2 (r80).
+var streamBytes = map[arch]int64{
+	{deltaNet: true}: perStream(33.7e9, 16.05e9, 20.5),
+	{relAttn: true}:  perStream(33.7e9, 17.31e9, 40.5),
+}
+
+// perStream is a stream's share of the memory left beside the weights.
+func perStream(device, weights, streams float64) int64 { return int64((device - weights) / streams) }
+
+// maxStreams bounds the streams a default gives.
+const maxStreams = 64
+
+// defaultStreams is how many replies decode together when MEMDOORLLM_PARALLEL is
+// not set: on a GPU, for an architecture measured batching, the memory left
+// beside the weights over a stream's share of it; 1 elsewhere. A prompt
+// that finds no room for its cache waits for a reply to end (#141).
+func defaultStreams(a arch, device, weights int64) int {
+	per, ok := streamBytes[a]
+	if !ok || device <= 0 || device <= weights {
+		return 1
+	}
+	return int(max(1, min(maxStreams, (device-weights)/per)))
+}
+
+// weightBytes is the size of a model's safetensors files.
+func weightBytes(modelDir string) int64 {
+	files, _ := filepath.Glob(filepath.Join(modelDir, "*.safetensors"))
+	var n int64
+	for _, f := range files {
+		if fi, err := os.Stat(f); err == nil {
+			n += fi.Size()
+		}
+	}
+	return n
+}
+
+// defaultFastPaths is the value each fast path takes when its env var is
+// not set, for a model of architecture a on a backend (cuda: ggml on an
+// NVIDIA GPU) decoding up to parallel replies together.
+func defaultFastPaths(cuda bool, a arch, parallel int) map[string]string {
 	d := map[string]string{}
-	if !cuda || modelType != "qwen3_5" {
-		return d
-	}
-	for _, k := range []string{"JANIS_PARALLEL_SAMPLE", "JANIS_GGML_GQA_ROWS", "JANIS_FUSE_PROJ", "JANIS_GGML_GDN_INPLACE",
-		"JANIS_GGML_FEWER_COPIES", "JANIS_GGML_CONV_UPDATE", "JANIS_GGML_GDN_FUSE", "JANIS_GGML_GDN_PROMPT", "JANIS_GGML_FLASH_PROMPT", "JANIS_GGML_GDN_MMA", "JANIS_PASS_MARK"} {
-		d[k] = "1"
-	}
-	d["JANIS_GGML_GDN_TILES"] = "6"
-	d["JANIS_GGML_TOPK"] = "84"
-	if parallel >= 6 {
-		d["JANIS_PREFILL_ALL"] = "6"
-	}
-	if parallel >= 2 {
-		d["JANIS_MOVE_ROWS"] = "1"
-		d["JANIS_HOST_MARKS"] = "1"
+	for _, f := range fastPaths {
+		if f.on(a, cuda, parallel) {
+			d[f.env] = f.value
+		}
 	}
 	return d
 }
 
-// defaultPrefillAll is JANIS_PREFILL_ALL's default as resolved (Open): 0
+// defaultPrefillAll is MEMDOORLLM_PREFILL_ALL's default as resolved (Open): 0
 // leaves it to the server's own (one a round).
 var defaultPrefillAll int
 
 // DefaultPrefillAll is how many waiting requests a server begins in one
-// round when JANIS_PREFILL_ALL is not set, as janis resolved it for the
+// round when MEMDOORLLM_PREFILL_ALL is not set, as memdoorllm resolved it for the
 // model it opened: 0 for the server's own default.
 func DefaultPrefillAll() int { return defaultPrefillAll }
 
@@ -74,27 +178,36 @@ func unsetFastPaths(d map[string]string, lookup func(string) (string, bool)) map
 // measured better for this backend and model, each one whose env var is
 // not set (an env var set, to 0 among others, decides it). It prints what
 // it turned on.
-func resolveFastPaths(b engine.Backend, modelType string) {
+func resolveFastPaths(b engine.Backend, a arch, modelType string) {
 	cuda := false
 	if c, ok := b.(interface{ IsCUDA() bool }); ok {
 		cuda = c.IsCUDA()
 	}
 	var on []string
-	for k, v := range unsetFastPaths(defaultFastPaths(cuda, modelType, parallel), os.LookupEnv) {
+	for k, v := range unsetFastPaths(defaultFastPaths(cuda, a, parallel), os.LookupEnv) {
 		n, _ := strconv.Atoi(v)
 		switch k {
-		case "JANIS_PARALLEL_SAMPLE":
+		case "MEMDOORLLM_PARALLEL_SAMPLE":
 			qwen.ParallelSample = true
-		case "JANIS_FUSE_PROJ":
+		case "MEMDOORLLM_FUSE_PROJ":
 			qwen.FuseProjections = true
-		case "JANIS_MOVE_ROWS":
+		case "MEMDOORLLM_MOVE_ROWS":
 			engine.MoveRows = true
-		case "JANIS_HOST_MARKS":
+		case "MEMDOORLLM_HOST_MARKS":
 			qwen35.SetHostMarks(true)
-		case "JANIS_PASS_MARK":
+		case "MEMDOORLLM_FIXED_ROWS":
+			fixedRows = true
+		case "MEMDOORLLM_INKLING_HOST_MARKS":
+			inkling2.SetHostMarks(true)
+		case "MEMDOORLLM_GGML_FLATCONV", "MEMDOORLLM_GGML_SHORTDOTS", "MEMDOORLLM_GGML_MXFP8", "MEMDOORLLM_INKLING_ROWS":
+			// Read where they act, at each call.
+			os.Setenv(k, v)
+		case "MEMDOORLLM_PASS_MARK":
 			qwen.SetPassMark(true)
-		case "JANIS_PREFILL_ALL":
+		case "MEMDOORLLM_PREFILL_ALL":
 			defaultPrefillAll = n
+		case "MEMDOORLLM_GPU_PIPE":
+			engine.GPUPipe = true
 		}
 		if ggmlFastPath != nil {
 			ggmlFastPath(k, true, n)
@@ -103,7 +216,102 @@ func resolveFastPaths(b engine.Backend, modelType string) {
 	}
 	if len(on) > 0 {
 		sort.Strings(on)
-		fmt.Fprintf(os.Stderr, "janis: fast paths on by default for %s on %s, %d streams (docs/flags.md; set one to 0 to turn it off): %s\n",
+		fmt.Fprintf(os.Stderr, "memdoorllm: fast paths on by default for %s on %s, %d streams (docs/flags.md; set one to 0 to turn it off): %s\n",
 			modelType, "CUDA", parallel, strings.Join(on, " "))
+	}
+}
+
+// resolveStreams sets the replies decoded together, before the model loads,
+// when MEMDOORLLM_PARALLEL is not set (defaultStreams), and prints it.
+func resolveStreams(b engine.Backend, a arch, modelDir string) {
+	if _, set := envvar.Lookup("MEMDOORLLM_PARALLEL"); set {
+		return
+	}
+	d, ok := b.(interface{ DeviceTotal() int64 })
+	if !ok {
+		return
+	}
+	device, weights := d.DeviceTotal(), weightBytes(modelDir)
+	if n := defaultStreams(a, device, weights); n > 1 {
+		parallel = n
+		fmt.Fprintf(os.Stderr, "memdoorllm: %d streams by default (%.1f GB of device memory, %.1f GB of weights; MEMDOORLLM_PARALLEL=N sets them)\n",
+			n, float64(device)/1e9, float64(weights)/1e9)
+	}
+}
+
+// tokenBudget is the most tokens the replies decoding together may hold, a
+// prompt and the most its reply may add each (Engine.BeginChat), 0 for no
+// bound: a request past it waits for a reply to end. Set when a model opens
+// (resolveTokenBudget), MEMDOORLLM_TOKEN_BUDGET=N sets it, 0 turns it off.
+var tokenBudget int
+
+// workingBytes is the device memory a step and a prompt's chunk take beside
+// the weights and the caches: a step after a row joins asked for up to 3.2
+// GB of results at 8 agents of the 27B (r90).
+const workingBytes = 4e9
+
+// defaultTokenBudget is the tokens the device holds for a model of
+// architecture a beside its weights and workingBytes: a token's keys and
+// values in the full attention layers, three times (a conversation's
+// caches, the batch's results while it stacks them, and the pools they are
+// stacked into). The 27B on an RTX 5090: 69k. 8 agents of conversations of
+// 10k to 26k tokens, at 8 and 6 streams, failed steps (14 and 5 errors, r90);
+// with twice (104k) 3 errors were left (r92): 8 conversations of ~10k joined
+// together, and stacking them asked for 7.1 GB of results. 0 where it was
+// not measured: other architectures, the CPU.
+func defaultTokenBudget(a arch, cfg qwen.Config, device, weights int64) int {
+	if !a.deltaNet || device <= 0 || cfg.FullAttnInterval <= 0 || cfg.NKVHeads <= 0 || cfg.HeadDim <= 0 {
+		return 0
+	}
+	full := int64(cfg.Layers / cfg.FullAttnInterval)
+	perToken := full * 2 * int64(cfg.NKVHeads) * int64(cfg.HeadDim) * 2 // f16 keys and values
+	left := device - weights - int64(workingBytes)
+	if perToken <= 0 || left <= 0 {
+		return 0
+	}
+	return int(left / (3 * perToken))
+}
+
+// forkPrefix: a new conversation starts from the prefix another conversation
+// shares with it and is marked at (Engine.startFromShared).
+// MEMDOORLLM_FORK_PREFIX=0 turns it off.
+var forkPrefix = envvar.Getenv("MEMDOORLLM_FORK_PREFIX") != "0"
+
+// parkBudget is the host memory the conversations moved off the device for
+// room may take (Engine.giveUpWaiting), 0 for none: a conversation given
+// up is then dropped and read again. MEMDOORLLM_PARK_MB sets it; a quarter of
+// the host's memory otherwise (resolveParkBudget).
+var parkBudget int64
+
+var parkBudgetOnce sync.Once
+
+// resolveParkBudget sets parkBudget, once.
+func resolveParkBudget() {
+	parkBudgetOnce.Do(func() {
+		if v, set := envvar.Lookup("MEMDOORLLM_PARK_MB"); set {
+			mb, _ := strconv.Atoi(v)
+			parkBudget = int64(max(mb, 0)) << 20
+			return
+		}
+		if h, err := hostfit.Detect(); err == nil {
+			parkBudget = int64(h.RAMGiB) << 30 / 4
+		}
+	})
+}
+
+// resolveTokenBudget sets tokenBudget when a model opens, unless
+// MEMDOORLLM_TOKEN_BUDGET sets it, and prints it.
+func resolveTokenBudget(b engine.Backend, a arch, cfg qwen.Config, modelDir string) {
+	if v, set := envvar.Lookup("MEMDOORLLM_TOKEN_BUDGET"); set {
+		tokenBudget, _ = strconv.Atoi(v)
+		return
+	}
+	d, ok := b.(interface{ DeviceTotal() int64 })
+	if !ok {
+		return
+	}
+	if n := defaultTokenBudget(a, cfg, d.DeviceTotal(), weightBytes(modelDir)); n > 0 {
+		tokenBudget = n
+		fmt.Fprintf(os.Stderr, "memdoorllm: the replies decoding together hold up to %d tokens, a prompt and its reply's room each (MEMDOORLLM_TOKEN_BUDGET=N sets it, 0 turns it off)\n", n)
 	}
 }

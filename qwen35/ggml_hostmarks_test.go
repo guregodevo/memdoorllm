@@ -7,10 +7,10 @@ import (
 	"math"
 	"testing"
 
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
-// JANIS_HOST_MARKS=1: A MARK KEPT IN HOST MEMORY GIVES THE NEXT TURN'S LOGITS,
+// MEMDOORLLM_HOST_MARKS=1: A MARK KEPT IN HOST MEMORY GIVES THE NEXT TURN'S LOGITS,
 // on ggml.
 //
 // A conversation's first turn is generated, then a second prompt that
@@ -21,7 +21,7 @@ import (
 // run zeroes one layer's mark in host memory and the logits change: the
 // second prompt was read from the mark, not prefilled again.
 //
-//	JANIS_BATCH_E2E=1 go test -tags ggml ./qwen35 -run HostMemory -v
+//	MEMDOORLLM_BATCH_E2E=1 go test -tags ggml ./qwen35 -run HostMemory -v
 func TestAMarkKeptInHostMemoryGivesTheNextTurnsLogits(t *testing.T) {
 	b, m := ggmlModel(t)
 	defer b.Close()
@@ -58,7 +58,7 @@ func TestAMarkKeptInHostMemoryGivesTheNextTurnsLogits(t *testing.T) {
 		t.Fatal("the first turn left no mark on the device without the flag: nothing to move")
 	}
 	if onHost != devMarks || onDevice != 0 {
-		t.Fatalf("with JANIS_HOST_MARKS=1: %d marks in host memory, %d on the device; want %d and 0", onHost, onDevice, devMarks)
+		t.Fatalf("with MEMDOORLLM_HOST_MARKS=1: %d marks in host memory, %d on the device; want %d and 0", onHost, onDevice, devMarks)
 	}
 	if gotMarks != wantMarks {
 		t.Fatalf("marks %s, want %s", gotMarks, wantMarks)
@@ -80,7 +80,7 @@ func TestAMarkKeptInHostMemoryGivesTheNextTurnsLogits(t *testing.T) {
 	t.Logf("%d recurrent-layer marks in host memory; marks %s; the second prompt's logits equal; one zeroed mark moves them by up to %.3g", onHost, gotMarks, moved)
 }
 
-// JANIS_HOST_MARKS_LATER=1: MARKS MOVED TO HOST MEMORY BETWEEN THE STEPS
+// MEMDOORLLM_HOST_MARKS_LATER=1: MARKS MOVED TO HOST MEMORY BETWEEN THE STEPS
 // AFTER A PROMPT GIVE THE NEXT TURN'S LOGITS, on ggml.
 //
 // The scenario above with the marks left on the device at the prompt's
@@ -89,7 +89,7 @@ func TestAMarkKeptInHostMemoryGivesTheNextTurnsLogits(t *testing.T) {
 // layer's mark is left on the device and it returns to the mark in host
 // memory. Both give the logits of the marks kept on the device.
 //
-//	JANIS_BATCH_E2E=1 go test -tags ggml ./qwen35 -run HostMemory -v
+//	MEMDOORLLM_BATCH_E2E=1 go test -tags ggml ./qwen35 -run HostMemory -v
 func TestMarksMovedToHostMemoryLaterGiveTheNextTurnsLogits(t *testing.T) {
 	b, m := ggmlModel(t)
 	defer b.Close()

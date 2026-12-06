@@ -9,15 +9,15 @@ import (
 
 // THE NEXT TOKEN OVER Q8_0 CACHES IS THE NEXT TOKEN OVER F16 ONES, on ggml.
 //
-// Three prompts decode 32 tokens greedily with JANIS_KV unset (f16
-// caches), then again with JANIS_KV=q8_0 fed the f16 reply's tokens, and
+// Three prompts decode 32 tokens greedily with MEMDOORLLM_KV unset (f16
+// caches), then again with MEMDOORLLM_KV=q8_0 fed the f16 reply's tokens, and
 // then on their own. Fed the same tokens, the next-token distributions are
 // within a mean KL of 0.01 nats a token and pick the same top token at all
 // steps but one. The greedy replies on their own are counted, not held: a
-// near tie parts them, as it parts two kernels (with JANIS_GGML_FLASH=1
+// near tie parts them, as it parts two kernels (with MEMDOORLLM_GGML_FLASH=1
 // two of the three part by token 7).
 //
-//	JANIS_BATCH_E2E=1 go test -tags ggml ./qwen35 -run Q8 -v
+//	MEMDOORLLM_BATCH_E2E=1 go test -tags ggml ./qwen35 -run Q8 -v
 func TestTheNextTokenOverQ8CachesIsTheNextTokenOverF16OnesOnGGML(t *testing.T) {
 	prompts := [][]int32{{785, 6722, 315, 9625, 374}, {9707, 11, 1879}, {40, 1079, 264, 2632, 315, 279, 1879, 13}}
 	const steps = 32
@@ -31,7 +31,7 @@ func TestTheNextTokenOverQ8CachesIsTheNextTokenOverF16OnesOnGGML(t *testing.T) {
 		return int32(best)
 	}
 	decode := func(kv string, force [][]int32) ([][]int32, [][][]float32) {
-		t.Setenv("JANIS_KV", kv)
+		t.Setenv("MEMDOORLLM_KV", kv)
 		b, m := ggmlModel(t)
 		defer b.Close()
 		toks := make([][]int32, len(prompts))

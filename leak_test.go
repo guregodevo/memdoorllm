@@ -6,12 +6,13 @@
 package llm
 
 import (
+	"github.com/guregodevo/memdoorllm/envvar"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/guregodevo/janis/mlxc"
+	"github.com/guregodevo/memdoorllm/mlxc"
 )
 
 // TestEmbedMemoryGrowth probes whether MLX's buffer-reuse cache grows unbounded
@@ -19,7 +20,7 @@ import (
 //
 //	MLX_LEAK=1 go test ./llm/ -run TestEmbedMemoryGrowth -v
 func TestEmbedMemoryGrowth(t *testing.T) {
-	if os.Getenv("MLX_LEAK") != "1" {
+	if envvar.Getenv("MLX_LEAK") != "1" {
 		t.Skip("set MLX_LEAK=1 to run")
 	}
 	dir := bgeDir(t)
@@ -30,8 +31,8 @@ func TestEmbedMemoryGrowth(t *testing.T) {
 	defer e.Close()
 	bk := e.bk.(*mlxc.Backend) // MLX-only test (build-tagged); safe assertion
 
-	clear := os.Getenv("MLX_CLEAR") == "1"
-	if os.Getenv("MLX_CACHE_LIMIT") != "" {
+	clear := envvar.Getenv("MLX_CLEAR") == "1"
+	if envvar.Getenv("MLX_CACHE_LIMIT") != "" {
 		bk.SetCacheLimit(0) // disable cache entirely
 		t.Log("cache limit set to 0 (caching disabled)")
 	}
@@ -56,7 +57,7 @@ func TestEmbedMemoryGrowth(t *testing.T) {
 
 func bgeDir(t *testing.T) string {
 	t.Helper()
-	if d := os.Getenv("MLX_EMBED_DIR"); d != "" {
+	if d := envvar.Getenv("MLX_EMBED_DIR"); d != "" {
 		return d
 	}
 	home, _ := os.UserHomeDir()

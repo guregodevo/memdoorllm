@@ -1,8 +1,9 @@
 package qwen35
 
 import (
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/envvar"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // BatchDecoder runs decode steps of several conversations, one token each,
@@ -31,6 +32,25 @@ type BatchDecoder struct {
 	// Last is how the last Step ran: "replay" (the recorded step run
 	// again), "record" (recorded, then run) or "plain" (computed as usual).
 	Last string
+}
+
+// recordAtJoin records the first step of rows that joined ahead
+// (joinAhead), where it ran plain and the step after it was recorded:
+// MEMDOORLLM_RECORD_AT_JOIN=0 turns it off. The plain step was to spare rows
+// that change after one step a recording, but a join's cost is its copies
+// (36 ms at 6 rows, 89-99 ms at 18-20 of the 27B, RTX 5090), the recording
+// 26-42 ms either way, and a batch with no recorded step reads the next
+// prompt in one piece (Engine.keepsStepFor): with arrivals 1.5 s apart,
+// give or take 0.6 s, a stream's stops of 0.3 s 1.1, 0.35 -> 0, 0
+// (2026-12-05, finding 130).
+var recordAtJoin = envvar.Getenv("MEMDOORLLM_RECORD_AT_JOIN") != "0"
+
+// SetRecordAtJoin sets MEMDOORLLM_RECORD_AT_JOIN for the steps from now on and
+// returns the value it replaces.
+func SetRecordAtJoin(on bool) bool {
+	old := recordAtJoin
+	recordAtJoin = on
+	return old
 }
 
 // NewBatchDecoder is a batch decoder for the model.
@@ -64,10 +84,10 @@ func (d *BatchDecoder) StepOn(b engine.Backend, toks []int32, offsets []int, cac
 	recordNow := true
 	if engine.MoveRows && on == nil {
 		d.joinAhead(b, caches, offsets)
-		// The first step of these rows runs plain on the stacks, in place,
-		// and the next one is recorded, as without the flag: rows that
-		// change after one step do not pay for a recording.
-		recordNow = d.ranPlain(caches)
+		// The rows are stacked and pooled: their first step is recorded
+		// (recordAtJoin). Off, it runs plain on the stacks, in place, and
+		// the next one is recorded.
+		recordNow = recordAtJoin || d.ranPlain(caches)
 	}
 	if recordNow {
 		if floats := d.record(b, toks, offsets, caches, on, false); floats != nil {
@@ -221,7 +241,7 @@ func (d *BatchDecoder) replayed(caches [][]qwen.LayerCache, offsets []int, on []
 // StepCandidates is Step reading each row's candidates, its n most likely
 // tokens and their logits, instead of every logit (qwen.CandidateStepper):
 // when the step replays one recorded with at least k a row
-// (JANIS_GGML_TOPK). ok false, nothing run, otherwise.
+// (MEMDOORLLM_GGML_TOPK). ok false, nothing run, otherwise.
 func (d *BatchDecoder) StepCandidates(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, k int) (ids []int32, vals []float32, n int, ok bool) {
 	if d.step == nil || !d.same(caches) || !d.step.FitsRows(offsets) {
 		return nil, nil, 0, false
@@ -235,6 +255,51 @@ func (d *BatchDecoder) StepCandidates(b engine.Backend, toks []int32, offsets []
 	}
 	d.replayed(caches, offsets, nil)
 	return ids, vals, n, true
+}
+
+// StepLaunch launches the next step of the rows at offsets without
+// waiting for it (qwen.PipeStepper): toks, set and ring as
+// engine.PipeStep's LaunchRows (nil: what the step before left on the
+// device). The caches are advanced as the step will leave them. ok false,
+// nothing launched: no step recorded for these rows that can be.
+func (d *BatchDecoder) StepLaunch(b engine.Backend, offsets []int, caches [][]qwen.LayerCache, k int, toks, set, ring []int32) bool {
+	if d.step == nil || !d.same(caches) || !d.step.FitsRows(offsets) {
+		return false
+	}
+	ps, can := d.step.(engine.PipeStep)
+	if !can || ps.Sampled() < k || !ps.Piped() || !ps.LaunchRows(offsets, toks, set, ring) {
+		return false
+	}
+	d.replayed(caches, offsets, nil)
+	return true
+}
+
+// StepCollect waits for the oldest step launched and returns its tokens,
+// nil when none waits (qwen.PipeStepper).
+func (d *BatchDecoder) StepCollect() []int32 {
+	if ps, ok := d.step.(engine.PipeStep); ok && ps.Launched() > 0 {
+		return ps.Collect()
+	}
+	return nil
+}
+
+// StepSampled is StepCandidates with each row's token drawn on the device
+// (qwen.SampleStepper): when the step replays one recorded with the draw
+// over at least k candidates a row. ok false, nothing run, otherwise.
+func (d *BatchDecoder) StepSampled(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, k int, set, ring []int32) ([]int32, bool) {
+	if d.step == nil || !d.same(caches) || !d.step.FitsRows(offsets) {
+		return nil, false
+	}
+	ss, can := d.step.(engine.SampleStep)
+	if !can || ss.Sampled() < k {
+		return nil, false
+	}
+	out, ok := ss.RunRowsSampled(toks, offsets, set, ring)
+	if !ok {
+		return nil, false
+	}
+	d.replayed(caches, offsets, nil)
+	return out, true
 }
 
 // StepRowsCandidates is StepCandidates with rows held
@@ -314,6 +379,13 @@ func holdRows(b engine.Backend, caches [][]qwen.LayerCache, offsets []int, on []
 	}
 }
 
+// Replays reports whether a step of these conversations at these offsets is
+// the recorded step run again: nothing is stacked, recorded or allocated
+// for it (qwen.WouldReplay).
+func (d *BatchDecoder) Replays(offsets []int, caches [][]qwen.LayerCache) bool {
+	return d.step != nil && d.same(caches) && d.step.FitsRows(offsets)
+}
+
 // Ran is how the last Step ran (Last).
 func (d *BatchDecoder) Ran() string { return d.Last }
 
@@ -380,7 +452,7 @@ func (d *BatchDecoder) same(caches [][]qwen.LayerCache) bool {
 // nil with nothing computed when the stacks cannot be the step's as they
 // are.
 func (d *BatchDecoder) record(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, on []bool, first bool) []float32 {
-	if d.off || len(caches) < 2 {
+	if d.off {
 		return nil
 	}
 	rp, ok := b.(engine.BatchStepReplayer)

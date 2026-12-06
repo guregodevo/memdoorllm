@@ -6,11 +6,11 @@ import (
 	"math"
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // A DECODE TOKEN'S CONV UPDATE IS THE JOINED CONV'S BITS, AND SHIFTS THE
-// STORED INPUTS (scripts/ggml-patches/conv-update.py, JANIS_GGML_CONV_UPDATE).
+// STORED INPUTS (scripts/ggml-patches/conv-update.py, MEMDOORLLM_GGML_CONV_UPDATE).
 //
 // A pool of 6 slots of 3 stored inputs over 512 channels; 4 rows whose new
 // inputs lie at an offset in wider rows, as the fused projection holds them.
@@ -20,7 +20,7 @@ import (
 // stays as it was. Once with the rows in slots 0..3, once with the slots a
 // permutation names. Skipped where ggml has no patch (the CPU among them).
 //
-//	JANIS_GGML_DEVICE=gpu go test -tags ggml ./ggml -run ConvUpdate -v
+//	MEMDOORLLM_GGML_DEVICE=gpu go test -tags ggml ./ggml -run ConvUpdate -v
 func TestADecodeTokensConvUpdateIsTheJoinedConvsBitsAndShiftsTheStoredInputs(t *testing.T) {
 	b := New()
 	defer b.Close()
@@ -95,7 +95,7 @@ func TestADecodeTokensConvUpdateIsTheJoinedConvsBitsAndShiftsTheStoredInputs(t *
 // for it; the other rows are the joined conv's bits and their slots shift.
 // Skipped where ggml's patch does not skip rows.
 //
-//	JANIS_GGML_DEVICE=gpu go test -tags ggml ./ggml -run ConvUpdate -v
+//	MEMDOORLLM_GGML_DEVICE=gpu go test -tags ggml ./ggml -run ConvUpdate -v
 func TestARowTheConvUpdateSkipsHasNoOutputAndKeepsItsStoredInputs(t *testing.T) {
 	b := New()
 	defer b.Close()

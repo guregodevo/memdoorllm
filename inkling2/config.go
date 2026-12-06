@@ -151,10 +151,10 @@ func LoadConfig(modelDir string) (Config, error) {
 		return Config{}, fmt.Errorf("%s: config has no text_config", modelDir)
 	}
 	if r.Quantization == nil || r.Quantization.Bits == 0 {
-		return Config{}, fmt.Errorf("%s: the projections are not quantized; janis loads the MLX conversions (affine 4-bit and up)", modelDir)
+		return Config{}, fmt.Errorf("%s: the projections are not quantized; memdoorllm loads the MLX conversions (affine 4-bit and up)", modelDir)
 	}
 	if m := r.Quantization.Mode; m != "" && m != "affine" {
-		return Config{}, fmt.Errorf("%s: projections quantized in mode %q, janis reads affine", modelDir, m)
+		return Config{}, fmt.Errorf("%s: projections quantized in mode %q, memdoorllm reads affine", modelDir, m)
 	}
 	cfg := Config{
 		ModelType: r.ModelType,

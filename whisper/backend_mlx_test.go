@@ -3,8 +3,8 @@
 package whisper
 
 import (
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/mlxc"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/mlxc"
 )
 
 func testBackend() engine.Backend { return mlxc.New() }

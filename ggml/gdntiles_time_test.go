@@ -4,23 +4,23 @@ package ggml
 
 import (
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
-	"os"
 	"testing"
 	"time"
 )
 
 // THE GATED DELTA NET'S TIME AT THE 27B'S SIZES, the kernel as it was,
-// tiled layouts (JANIS_GGML_GDN_TILES=1, 4, 6, 7) and llama.cpp's chunked
-// kernel (JANIS_GGML_GDN_MMA, "mma" in the log): 48 value heads of 128, a
+// tiled layouts (MEMDOORLLM_GGML_GDN_TILES=1, 4, 6, 7) and llama.cpp's chunked
+// kernel (MEMDOORLLM_GGML_GDN_MMA, "mma" in the log): 48 value heads of 128, a
 // 1,124-token prompt. Ten scans run one after another, each on the state
 // the last gave, and only the last state is read back, so the time is the
 // kernels'. For a profiler (ncu) more than a verdict: it checks nothing.
 //
-//	JANIS_GDN_TIME=1 JANIS_GGML_DEVICE=gpu go test -tags ggml ./ggml -run GatedDeltaNetTime -v
+//	MEMDOORLLM_GDN_TIME=1 MEMDOORLLM_GGML_DEVICE=gpu go test -tags ggml ./ggml -run GatedDeltaNetTime -v
 func TestTheGatedDeltaNetTimeAtThe27BsSizes(t *testing.T) {
-	if os.Getenv("JANIS_GDN_TIME") != "1" {
-		t.Skip("set JANIS_GDN_TIME=1 to run")
+	if envvar.Getenv("MEMDOORLLM_GDN_TIME") != "1" {
+		t.Skip("set MEMDOORLLM_GDN_TIME=1 to run")
 	}
 	b := New()
 	defer b.Close()

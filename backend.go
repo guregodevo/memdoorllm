@@ -1,6 +1,6 @@
 package llm
 
-import "github.com/guregodevo/janis/engine"
+import "github.com/guregodevo/memdoorllm/engine"
 
 // pinAll / sweep drive the OPTIONAL engine.Sweeper: the MLX backend needs manual
 // array lifecycle (Pin/Sweep), while the pure-Go CPU backend is GC-managed and

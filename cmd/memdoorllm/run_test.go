@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"net"
 	"net/http"
 	"os"
@@ -13,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	llm "github.com/guregodevo/janis"
-	"github.com/guregodevo/janis/serve"
+	llm "github.com/guregodevo/memdoorllm"
+	"github.com/guregodevo/memdoorllm/serve"
 )
 
 // A server's state file is its own: a server that stops late never removes
@@ -74,11 +75,11 @@ func TestLoopbackHosts(t *testing.T) {
 	}
 }
 
-// A pid that is not a live janis is not running: the test binary is
-// janis.test, a pid nothing has is nothing.
+// A pid that is not a live memdoorllm is not running: the test binary is
+// memdoorllm.test, a pid nothing has is nothing.
 func TestRunningIsALiveJanis(t *testing.T) {
 	if !running(os.Getpid()) {
-		t.Fatal("this janis.test process")
+		t.Fatal("this memdoorllm.test process")
 	}
 	if running(0) || running(1<<22) {
 		t.Fatal("no process")
@@ -89,11 +90,11 @@ func TestStopOnAnEmptyPortSaysSo(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	l, _ := net.Listen("tcp", "127.0.0.1:0")
 	port := l.Addr().(*net.TCPAddr).Port
-	if _, err := liveState(port); err == nil || !strings.Contains(err.Error(), "served by a program that is not janis") {
+	if _, err := liveState(port); err == nil || !strings.Contains(err.Error(), "served by a program that is not memdoorllm") {
 		t.Fatalf("a port something else serves: %v", err)
 	}
 	l.Close()
-	if _, err := liveState(port); err == nil || err.Error() != fmt.Sprintf("no janis server on port %d", port) {
+	if _, err := liveState(port); err == nil || err.Error() != fmt.Sprintf("no memdoorllm server on port %d", port) {
 		t.Fatalf("an empty port: %v", err)
 	}
 	if err := (runState{PID: 1 << 22, Port: port}).write(); err != nil {
@@ -184,11 +185,11 @@ func TestShutdownLetsRequestsFinishThenCancelsTheRest(t *testing.T) {
 	}
 }
 
-// TestMain runs the test binary as a stand-in `janis serve` when
-// JANIS_TEST_OLD_SERVE is set: a server an older janis started, with no
+// TestMain runs the test binary as a stand-in `memdoorllm serve` when
+// MEMDOORLLM_TEST_OLD_SERVE is set: a server an older memdoorllm started, with no
 // state file.
 func TestMain(m *testing.M) {
-	if os.Getenv("JANIS_TEST_OLD_SERVE") == "1" {
+	if envvar.Getenv("MEMDOORLLM_TEST_OLD_SERVE") == "1" {
 		time.Sleep(time.Minute)
 		os.Exit(0)
 	}
@@ -211,7 +212,7 @@ func TestAServeCommandLineIsRead(t *testing.T) {
 	}
 }
 
-// A `janis serve` an older janis started has no state file: status finds
+// A `memdoorllm serve` an older memdoorllm started has no state file: status finds
 // it on its port, restart reads its flags, stop ends it.
 func TestAnOlderJanisOnThePortIsFoundAndStopped(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
@@ -220,7 +221,7 @@ func TestAnOlderJanisOnThePortIsFoundAndStopped(t *testing.T) {
 	l.Close()
 	old := exec.Command(os.Args[0])
 	old.Args = []string{"janis", "serve", "--host", "0.0.0.0", "--port", fmt.Sprint(port), "--model", "Qwen3.5-9B-MLX-4bit"}
-	old.Env = append(os.Environ(), "JANIS_TEST_OLD_SERVE=1")
+	old.Env = append(os.Environ(), "MEMDOORLLM_TEST_OLD_SERVE=1")
 	if err := old.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -244,6 +245,6 @@ func TestAnOlderJanisOnThePortIsFoundAndStopped(t *testing.T) {
 	select {
 	case <-exited:
 	case <-time.After(5 * time.Second):
-		t.Fatal("the older janis still runs")
+		t.Fatal("the older memdoorllm still runs")
 	}
 }

@@ -9,7 +9,7 @@
 | Right/wrong between two unedited runs | | differs on 21 of 280 |
 | Pairing for the sign test | holds | still holds: right/wrong mostly repeats |
 
-## Revert on CUDA does not restore replies (janis #110, open)
+## Revert on CUDA does not restore replies (memdoorllm #110, open)
 
 | Comparison (8 problems, one at a time) | Identical replies |
 |---|---|
@@ -27,9 +27,9 @@ Cause not established. Rule: restart the server after a revert on a CUDA host; r
 | On-demand only | a bid host was preempted mid-run |
 | Check the credit against every running host on the account before a long run | at $0 every host stops, and a stopped host's GPU can be rented away |
 | Destroy the host when the run ends | |
-| Verify the GPU is in use after start | `nvidia-smi` memory; a wrong libcuda put janis on the CPU once |
+| Verify the GPU is in use after start | `nvidia-smi` memory; a wrong libcuda put memdoorllm on the CPU once |
 | A model download can come up short | on 2026-12-01 two installs stopped at 2.4 of 3.0 GB; fetch in ranges, retry each range, check the size |
-| `janis eval` keeps results in OUT.partial | the same command asks only what is missing |
+| `memdoorllm eval` keeps results in OUT.partial | the same command asks only what is missing |
 
 ## Replies at a time on a CUDA host (27B, replies of about 12,000 tokens)
 
@@ -41,7 +41,7 @@ Cause not established. Rule: restart the server after a revert on a CUDA host; r
 | A100, 80 GB | 12 | about 190 tok/s (11 min only) |
 | A100, 80 GB | 14 | 3 h 50, no failure, up to 44 GB; about 0.8 problems a minute |
 
-A script that retries at the failing setting loses every long reply each time, so only short replies finish and the sample is biased. Lower the count instead (janis #98).
+A script that retries at the failing setting loses every long reply each time, so only short replies finish and the sample is biased. Lower the count instead (memdoorllm #98).
 
 ## Shell traps met
 

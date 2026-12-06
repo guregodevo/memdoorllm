@@ -11,20 +11,20 @@ dt_bias [Hv], src3 -exp(A_log) [Hv]. dst, B*(2*Hv*D + 2*Hv) f32: q then k of eac
 softplus(a + dt_bias) * -exp(A_log); then every row's write sigmoid(b). It replaces the cuts, the cast, add,
 softplus, mul and sigmoid, the norm, the scale and the repeat. src4, when set, is an f32 [B] of the rows on (1) and
 held (0): a held row's log decay and write are 0, which leave its state as the scan read it
-(janis_gdn_decode_v2 tells janis the patch takes it).
+(memdoorllm_gdn_decode_v2 tells memdoorllm the patch takes it).
 
 JANIS_GDN_POST: src0 the scan's output [D, Hv, 1, B], src1 the fused projection's rows with the gate z at
 op_params[2], src2 the norm's weight [D]. dst [D, Hv, B] = silu(z) * (rms_norm(y) * weight). It replaces the norm,
 the cut, the SiLU and the mul.
 
 The sums are block_reduce's over 256 threads, as rms_norm_f32<256>'s, and each product is formed as the ops formed
-it, so the values are the ops' bits. janis_gdn_decode_v1, exported, tells janis the patch is in. op_params[1] 0,
+it, so the values are the ops' bits. memdoorllm_gdn_decode_v1, exported, tells memdoorllm the patch is in. op_params[1] 0,
 the default, leaves the op as it was. Idempotent."""
 import pathlib, sys
 
 p = pathlib.Path(sys.argv[1]) / "ggml/src/ggml-cuda/norm.cu"
 s = p.read_text()
-MARK = "// janis: gdn-decode"
+MARK = "// memdoorllm: gdn-decode"
 if MARK in s:
     sys.exit(0)
 
@@ -36,7 +36,7 @@ KERNELS = MARK + r'''
 
 // A block a head of q then of k, a row: the head's RMS norm, scaled, written to each value head it serves. The first
 // block of a row also writes the row's gates.
-static __global__ void janis_gdn_prep_f32(const float * conv, const int64_t conv_row, const char * x, const int64_t x_nb1,
+static __global__ void memdoorllm_gdn_prep_f32(const float * conv, const int64_t conv_row, const char * x, const int64_t x_nb1,
                                           const int64_t off_a, const int64_t off_b, const float * dt_bias,
                                           const float * neg_a, const float * on, float * dst, const int B,
                                           const int Hk, const int Hv, const int D, const float eps,
@@ -82,7 +82,7 @@ static __global__ void janis_gdn_prep_f32(const float * conv, const int64_t conv
 }
 
 // A block a value head, a row: silu(z) * (rms_norm(y) * weight).
-static __global__ void janis_gdn_post_f32(const float * y, const int64_t y_head, const int64_t y_row, const char * x,
+static __global__ void memdoorllm_gdn_post_f32(const float * y, const int64_t y_head, const int64_t y_row, const char * x,
                                           const int64_t x_nb1, const int64_t off_z, const float * w, float * dst,
                                           const int Hv, const int D, const float eps) {
     const int head = blockIdx.x;
@@ -110,7 +110,7 @@ static __global__ void janis_gdn_post_f32(const float * y, const int64_t y_head,
     }
 }
 
-static void janis_gdn_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int mode) {
+static void memdoorllm_gdn_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int mode) {
     cudaStream_t stream = ctx.stream();
     float eps;
     memcpy(&eps, dst->op_params, sizeof(float));
@@ -139,7 +139,7 @@ static void janis_gdn_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         const ggml_tensor * on = dst->src[4];
         GGML_ASSERT(on == nullptr || (on->type == GGML_TYPE_F32 && ggml_nelements(on) == B && ggml_is_contiguous(on)));
         const dim3 blocks(2 * Hk, (unsigned) B, 1);
-        janis_gdn_prep_f32<<<blocks, threads, shared, stream>>>((const float *) conv->data, conv->ne[0],
+        memdoorllm_gdn_prep_f32<<<blocks, threads, shared, stream>>>((const float *) conv->data, conv->ne[0],
             (const char *) x->data, x->nb[1], off_a, off_b, (const float *) bias->data, (const float *) nega->data,
             on ? (const float *) on->data : nullptr, (float *) dst->data, (int) B, Hk, Hv, D, eps, qk_scale);
         return;
@@ -156,15 +156,15 @@ static void janis_gdn_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     const int64_t y_head = y->nb[1] / sizeof(float);
     const int64_t y_row  = (y->ne[2] == B ? y->nb[2] : y->nb[3]) / sizeof(float);
     const dim3    blocks(Hv, (unsigned) B, 1);
-    janis_gdn_post_f32<<<blocks, threads, shared, stream>>>((const float *) y->data, y_head, y_row,
+    memdoorllm_gdn_post_f32<<<blocks, threads, shared, stream>>>((const float *) y->data, y_head, y_row,
         (const char *) x->data, x->nb[1], off_z, (const float *) w->data, (float *) dst->data, Hv, D, eps);
 }
 
-extern "C" __attribute__((visibility("default"))) int janis_gdn_decode_v1(void) {
+extern "C" __attribute__((visibility("default"))) int memdoorllm_gdn_decode_v1(void) {
     return 1;
 }
 
-extern "C" __attribute__((visibility("default"))) int janis_gdn_decode_v2(void) {
+extern "C" __attribute__((visibility("default"))) int memdoorllm_gdn_decode_v2(void) {
     return 1;
 }
 
@@ -175,7 +175,7 @@ if s.count(old) != 1:
     sys.exit("gdn-decode: ggml_cuda_op_rms_norm not found once in norm.cu")
 s = s.replace(old, KERNELS + old +
               "    if (const int mode = ggml_get_op_params_i32(dst, 1); mode == JANIS_GDN_PREP || mode == JANIS_GDN_POST) {\n"
-              "        janis_gdn_decode(ctx, dst, mode);\n"
+              "        memdoorllm_gdn_decode(ctx, dst, mode);\n"
               "        return;\n"
               "    }\n")
 p.write_text(s)

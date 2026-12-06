@@ -1,11 +1,11 @@
 package engine
 
 import (
-	"os"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"strconv"
 )
 
-// RowPrefix is JANIS_ROW_PREFIX=N: on fixed rows (JANIS_FIXED_ROWS=1) a
+// RowPrefix is MEMDOORLLM_ROW_PREFIX=N: on fixed rows (MEMDOORLLM_FIXED_ROWS=1) a
 // decode step computes the first slots only, up to the last one with a
 // reply, rounded up to a multiple of N: a recorded step is kept for each
 // such count, over the same stacks and pools. Unset (0), every step
@@ -14,7 +14,7 @@ import (
 // (RTX 5090, 2026-12-02). vLLM's step is over the requests running,
 // addressed by state index.
 var RowPrefix = func() int {
-	n, _ := strconv.Atoi(os.Getenv("JANIS_ROW_PREFIX"))
+	n, _ := strconv.Atoi(envvar.Getenv("MEMDOORLLM_ROW_PREFIX"))
 	return max(n, 0)
 }()
 

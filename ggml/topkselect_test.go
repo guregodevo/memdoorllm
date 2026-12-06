@@ -3,9 +3,9 @@
 package ggml
 
 import (
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
 	"math/rand"
-	"os"
 	"slices"
 	"sort"
 	"testing"
@@ -46,11 +46,11 @@ func logitRows(rows, cols int, ties bool, seed int64) []float32 {
 // 20 rows of 248,320 logits, the 27B's vocabulary. Without ties, ggml's
 // TOP_K and the radix select are each the reference's set. With many values
 // equal to the k-th largest, the radix select takes the lowest indices, as
-// janis's sampling breaks ties by the lower id; ggml's TOP_K does not
+// memdoorllm's sampling breaks ties by the lower id; ggml's TOP_K does not
 // promise which (the CPU's takes others), so its differences are counted,
 // not held. Where ggml has no patch (the CPU) the tied rows are not checked.
 //
-//	JANIS_GGML_DEVICE=gpu go test -tags ggml ./ggml -run RadixSelect -v
+//	MEMDOORLLM_GGML_DEVICE=gpu go test -tags ggml ./ggml -run RadixSelect -v
 func TestARowsKLargestByRadixSelectAreTheKLargestTiesToTheLowestIndices(t *testing.T) {
 	b := New()
 	defer b.Close()
@@ -93,10 +93,10 @@ func diffCount(a, b []int32) int {
 // THE TIME OF TOP_K OVER 20 ROWS OF THE 27B'S VOCABULARY, sorted and selected.
 // Ten nodes a run on the same rows, the indices of the last read back.
 //
-//	JANIS_TOPK_TIME=1 JANIS_GGML_DEVICE=gpu go test -tags ggml ./ggml -run TopKTime -v
+//	MEMDOORLLM_TOPK_TIME=1 MEMDOORLLM_GGML_DEVICE=gpu go test -tags ggml ./ggml -run TopKTime -v
 func TestTheTopKTimeOverTheVocabulary(t *testing.T) {
-	if os.Getenv("JANIS_TOPK_TIME") != "1" {
-		t.Skip("set JANIS_TOPK_TIME=1 to run")
+	if envvar.Getenv("MEMDOORLLM_TOPK_TIME") != "1" {
+		t.Skip("set MEMDOORLLM_TOPK_TIME=1 to run")
 	}
 	b := New()
 	defer b.Close()

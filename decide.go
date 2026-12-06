@@ -7,8 +7,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/guregodevo/janis/chat"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/chat"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // Decide is the engine's decision primitive: typed questions about one piece
@@ -135,7 +135,7 @@ const decideSystem = "You are a precise classifier. You will be shown some conte
 // distributions from instruct models are overconfident (a fitted T of 3-15 on
 // public tasks for Qwen3 0.6B-4B); a per-deployment temperature is the cheap
 // fix until a calibrated head exists. 1 = raw.
-var decideTemp = envFloat32("JANIS_DECIDE_TEMP", 1.0)
+var decideTemp = envFloat32("MEMDOORLLM_DECIDE_TEMP", 1.0)
 
 func renderQuestion(q Question) string {
 	var b strings.Builder
@@ -268,6 +268,7 @@ func (e *Engine) DecideContext(ctx context.Context, state string, qs []Question)
 	out := make([]Decision, 0, len(qs))
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
+	e.drainSteps()
 	for _, q := range qs {
 		if err := ctx.Err(); err != nil {
 			return nil, err

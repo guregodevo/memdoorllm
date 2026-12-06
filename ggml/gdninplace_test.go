@@ -5,7 +5,7 @@ package ggml
 import (
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // recordedScan records a batched step of the gated delta net over a carried
@@ -58,7 +58,7 @@ func recordedScan(t *testing.T, inPlace bool) (ys, states [][]float32, wrote boo
 
 // A RECORDED STEP'S GATED DELTA NET WRITES ITS STATE IN PLACE, on a GPU.
 //
-// With JANIS_GGML_GDN_INPLACE=1 and ggml-cuda patched (gdn-inplace.py), the
+// With MEMDOORLLM_GGML_GDN_INPLACE=1 and ggml-cuda patched (gdn-inplace.py), the
 // step's new states go into the carried stack instead of beside the outputs
 // and copied back: the outputs and the stack after each run are the bits of
 // the copied way.

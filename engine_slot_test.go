@@ -1,0 +1,295 @@
+package llm
+
+import (
+	"testing"
+
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/qwen"
+)
+
+func seq(from, n int) []int32 {
+	ids := make([]int32, n)
+	for i := range ids {
+		ids[i] = int32(from + i)
+	}
+	return ids
+}
+
+// slotsOf is an engine whose slots hold convs, each begun with a prompt of
+// first tokens (0: the slot holds nothing), used in their order.
+func slotsOf(convs [][]int32, first []int) *Engine {
+	e := &Engine{slotBusy: make([]bool, len(convs)), slotUsed: make([]int, len(convs)), slotFirst: first}
+	for i, c := range convs {
+		e.slots = append(e.slots, &qwen.Session{IDs: c})
+		if len(c) > 0 {
+			e.slotClock++
+			e.slotUsed[i] = e.slotClock
+		}
+	}
+	return e
+}
+
+// Two agents share a system prompt of 80 tokens. Agent B's prompt took agent
+// A's free slot for the 80 tokens it shares, an empty slot beside it, and
+// wrote over A's conversation: A's next call read it all again and took
+// B's slot the same way.
+func TestAPromptOfAnotherConversationLeavesTheSlotOfTheFirst(t *testing.T) {
+	system := seq(0, 80)
+	a := append(append([]int32{}, system...), seq(1000, 40)...) // A's prompt, 100, and its reply, 20
+	b := append(append([]int32{}, system...), seq(2000, 20)...)
+	e := slotsOf([][]int32{a, nil, nil}, []int{100, 0, 0})
+	if got := e.pickSlot(b); got != 1 {
+		t.Fatalf("another conversation sharing the system prompt: slot %d, want the empty slot 1", got)
+	}
+}
+
+func TestAConversationStaysOnItsSlot(t *testing.T) {
+	system := seq(0, 80)
+	a := append(append([]int32{}, system...), seq(1000, 40)...)
+	other := append(append([]int32{}, system...), seq(3000, 60)...)
+	e := slotsOf([][]int32{other, a, nil}, []int{140, 100, 0})
+	for name, prompt := range map[string][]int32{
+		"its next turn":      append(append([]int32{}, a...), seq(5000, 30)...),
+		"its reply again":    a[:100],
+		"its turn rewritten": append(append([]int32{}, a[:100]...), seq(6000, 10)...),
+	} {
+		if got := e.pickSlot(prompt); got != 1 {
+			t.Errorf("%s: slot %d, want its slot 1", name, got)
+		}
+	}
+}
+
+// With no empty slot the least recently used conversation goes, not the one
+// sharing most.
+func TestWithNoEmptySlotTheLeastRecentlyUsedGoes(t *testing.T) {
+	system := seq(0, 80)
+	old := seq(9000, 50) // shares nothing
+	a := append(append([]int32{}, system...), seq(1000, 40)...)
+	e := slotsOf([][]int32{old, a}, []int{50, 100})
+	b := append(append([]int32{}, system...), seq(2000, 20)...)
+	if got := e.pickSlot(b); got != 0 {
+		t.Fatalf("slot %d, want the least recently used slot 0", got)
+	}
+	e.slotBusy[0] = true
+	if got := e.pickSlot(b); got != 1 {
+		t.Fatalf("the only free slot: %d, want 1", got)
+	}
+	e.slotBusy[1] = true
+	if got := e.pickSlot(b); got != -1 {
+		t.Fatalf("every slot busy: %d, want -1", got)
+	}
+}
+
+type heldTensor []int
+
+func (h *heldTensor) Shape() []int { return *h }
+
+// oneCache is a cache of one tensor, a row of a stack or its own.
+type oneCache struct {
+	t    *heldTensor
+	lent bool
+	host engine.HostCopy // while parked
+	was  *heldTensor
+}
+
+func (c *oneCache) Len() int                     { return 1 }
+func (c *oneCache) CanTruncate(int) bool         { return true }
+func (c *oneCache) Truncate(engine.Backend, int) {}
+func (c *oneCache) Mark()                        {}
+func (c *oneCache) Forget(int)                   {}
+func (c *oneCache) Tensors() []engine.Tensor {
+	if c.t == nil {
+		return nil
+	}
+	return []engine.Tensor{c.t}
+}
+func (c *oneCache) Lent() bool { return c.lent }
+
+// Park moves the cache's tensor to host memory, unless it is a view
+// (qwen.Parker).
+func (c *oneCache) Park(keep func(engine.Tensor) engine.HostCopy) ([]engine.Tensor, bool) {
+	h := keep(c.t)
+	if h == nil {
+		return nil, false
+	}
+	c.host, c.was = h, c.t
+	c.t = nil
+	return []engine.Tensor{c.was}, true
+}
+func (c *oneCache) Unpark(engine.Backend) { c.t, c.host = c.was, nil }
+func (c *oneCache) ParkedBytes() int {
+	if c.host == nil {
+		return 0
+	}
+	return c.host.Size()
+}
+
+type hostBytes int
+
+func (h hostBytes) Size() int { return int(h) }
+
+// hostNow is a backend that copies to host memory in the middle of a call
+// (engine.HostNower): a tensor's first dimension is its bytes, a negative
+// one a tensor it cannot copy.
+type hostNow struct{ engine.Backend }
+
+func (hostNow) ToHostNow(t engine.Tensor) engine.HostCopy {
+	if n := t.Shape()[0]; n >= 0 {
+		return hostBytes(n)
+	}
+	return nil
+}
+
+// A backend out of room is given the least recently used conversation that
+// waits for its next call: not a reply decoding, not the slot a prompt is
+// read on, not a conversation whose caches are rows of a stack. With none
+// left it is given nothing, and the allocation fails as before.
+func TestABackendOutOfRoomIsGivenTheLeastRecentlyUsedWaitingConversation(t *testing.T) {
+	e := slotsOf([][]int32{seq(0, 10), seq(100, 10), seq(200, 10), seq(300, 10), seq(400, 10)}, []int{5, 5, 5, 5, 5})
+	held := make([]*heldTensor, len(e.slots))
+	for i, s := range e.slots {
+		held[i] = &heldTensor{i}
+		s.Caches = []qwen.LayerCache{&oneCache{t: held[i], lent: i == 1}}
+	}
+	e.slotUsed = []int{1, 2, 3, 4, 5}
+	e.slotBusy[0] = true // the oldest decodes
+	e.beginning = 2      // a prompt is read on the third
+	// Slot 1 is a row of a stack: slot 3 goes, then slot 4, then nothing.
+	for _, want := range []int{3, 4} {
+		ts := e.giveUpWaiting()
+		if len(ts) != 1 || ts[0] != engine.Tensor(held[want]) {
+			t.Fatalf("given %v, want the caches of slot %d", ts, want)
+		}
+		if e.slots[want].Caches != nil || len(e.slots[want].IDs) != 0 || e.slotFirst[want] != 0 {
+			t.Fatalf("slot %d still holds its conversation", want)
+		}
+	}
+	if ts := e.giveUpWaiting(); ts != nil {
+		t.Fatalf("given %v with no conversation left to give", ts)
+	}
+	for _, i := range []int{0, 1, 2} {
+		if e.slots[i].Caches == nil || len(e.slots[i].IDs) != 10 {
+			t.Errorf("slot %d lost its conversation", i)
+		}
+	}
+}
+
+// The conversation a prompt started from is not given up for room while
+// that prompt is read: the prompt's keys and values are slices of its own,
+// recorded and not computed yet. The next least recently used goes; with
+// none, nothing. Once the prompt is read it can go as any other.
+func TestTheConversationAPromptStartedFromIsNotGivenUpWhileThePromptIsRead(t *testing.T) {
+	e := slotsOf([][]int32{seq(0, 10), seq(100, 10), seq(200, 10)}, []int{5, 5, 5})
+	held := make([]*heldTensor, len(e.slots))
+	for i, s := range e.slots {
+		held[i] = &heldTensor{i}
+		s.Caches = []qwen.LayerCache{&oneCache{t: held[i]}}
+	}
+	e.slotUsed = []int{1, 2, 3}
+	e.beginning = 2           // a prompt is read on the third
+	e.startsFrom = e.slots[0] // started from the first, the least recently used
+	if ts := e.giveUpWaiting(); len(ts) != 1 || ts[0] != engine.Tensor(held[1]) {
+		t.Fatalf("given %v, want the caches of slot 1: slot 0 is read by the prompt on slot 2", ts)
+	}
+	if ts := e.giveUpWaiting(); ts != nil {
+		t.Fatalf("given %v, want nothing: only the conversation the prompt started from is left", ts)
+	}
+	if e.slots[0].Caches == nil || len(e.slots[0].IDs) != 10 || e.slotFirst[0] != 5 {
+		t.Fatalf("slot 0 lost its conversation while the prompt that started from it was read")
+	}
+	e.beginning, e.startsFrom = -1, nil // the prompt is read
+	if ts := e.giveUpWaiting(); len(ts) != 1 || ts[0] != engine.Tensor(held[0]) {
+		t.Errorf("given %v once the prompt is read, want the caches of slot 0", ts)
+	}
+}
+
+// A backend that copies to host memory is given the least recently used
+// waiting conversation's tensors to free and the conversation stays, in
+// host memory: its slot still names it. One whose cache cannot be copied is
+// dropped. Past the host budget the least recently used parked conversation
+// is dropped.
+func TestAWaitingConversationIsMovedToHostMemoryForRoom(t *testing.T) {
+	was := parkBudget
+	defer func() { parkBudget = was }()
+	parkBudget = 250
+	e := slotsOf([][]int32{seq(0, 10), seq(100, 10), seq(200, 10), seq(300, 10)}, []int{5, 5, 5, 5})
+	e.bk = hostNow{}
+	e.beginning = -1
+	held := []*heldTensor{{100}, {100}, {-1}, {100}} // the third cannot be copied
+	for i, s := range e.slots {
+		s.Caches = []qwen.LayerCache{&oneCache{t: held[i]}}
+	}
+	e.slotUsed = []int{1, 2, 3, 4}
+	parked := func(i int) bool { return e.slots[i].Parked() && len(e.slots[i].IDs) == 10 && e.slotFirst[i] == 5 }
+	dropped := func(i int) bool { return e.slots[i].Caches == nil && len(e.slots[i].IDs) == 0 && e.slotFirst[i] == 0 }
+
+	for _, i := range []int{0, 1} { // 100 and 200 bytes of 250
+		if ts := e.giveUpWaiting(); len(ts) != 1 || ts[0] != engine.Tensor(held[i]) || !parked(i) {
+			t.Fatalf("given %v, slot %d parked: %v; want its tensor, the conversation in host memory", ts, i, parked(i))
+		}
+	}
+	if got := e.slots[0].ParkedBytes() + e.slots[1].ParkedBytes(); got != 200 {
+		t.Fatalf("%d bytes in host memory, want 200", got)
+	}
+	// The third cannot be copied: dropped.
+	if ts := e.giveUpWaiting(); len(ts) != 1 || ts[0] != engine.Tensor(held[2]) || !dropped(2) {
+		t.Fatalf("given %v, slot 2 dropped: %v; want its tensor, the conversation dropped", ts, dropped(2))
+	}
+	// The fourth is parked, 300 bytes of 250: the least recently used parked one goes.
+	if ts := e.giveUpWaiting(); len(ts) != 1 || ts[0] != engine.Tensor(held[3]) || !parked(3) {
+		t.Fatalf("given %v, slot 3 parked: %v", ts, parked(3))
+	}
+	if !dropped(0) || !parked(1) {
+		t.Errorf("past the host budget: slot 0 dropped %v, slot 1 parked %v; want both", dropped(0), parked(1))
+	}
+	if ts := e.giveUpWaiting(); ts != nil {
+		t.Errorf("given %v with nothing left on the device", ts)
+	}
+	// Unparked, a conversation holds its tensor again.
+	e.slots[1].Unpark(nil)
+	if e.slots[1].Parked() || len(e.slots[1].Caches[0].Tensors()) != 1 {
+		t.Errorf("slot 1 after Unpark: parked %v, tensors %v", e.slots[1].Parked(), e.slots[1].Caches[0].Tensors())
+	}
+}
+
+// failingSweeper is a Sweeper whose first sweeps find no room (or fail
+// another way).
+type failingSweeper struct {
+	sweepCounter
+	fail []any // what each sweep panics with, nil for none
+}
+
+type sweepCounter struct{ sweeps int }
+
+func (s *sweepCounter) PinAll()                {}
+func (s *sweepCounter) Pin(...engine.Tensor)   {}
+func (s *sweepCounter) Unpin(...engine.Tensor) {}
+
+func (s *failingSweeper) Sweep() {
+	s.sweeps++
+	if s.sweeps <= len(s.fail) && s.fail[s.sweeps-1] != nil {
+		panic(s.fail[s.sweeps-1])
+	}
+}
+
+// After a prompt found no room the sweep computes what the prompt recorded,
+// and may find no room again: it is made once more, with nothing left to
+// compute. A failure of another kind is not hidden.
+func TestTheSweepAfterAPromptWithNoRoomIsMadeAgainWhenItFindsNoRoomToo(t *testing.T) {
+	ok := &failingSweeper{}
+	sweepAfterNoRoom(ok)
+	if ok.sweeps != 1 {
+		t.Errorf("a sweep with room: %d sweeps, want 1", ok.sweeps)
+	}
+	full := &failingSweeper{fail: []any{"ggml: no room on the device for a batch of 1235 results, 0 of them held (9093.8 MiB without reuse)"}}
+	sweepAfterNoRoom(full)
+	if full.sweeps != 2 {
+		t.Errorf("a sweep with no room: %d sweeps, want 2", full.sweeps)
+	}
+	defer func() {
+		if r := recover(); r != "ggml: compute failed (3)" {
+			t.Errorf("another failure: recovered %v, want it to go on up", r)
+		}
+	}()
+	sweepAfterNoRoom(&failingSweeper{fail: []any{"ggml: compute failed (3)"}})
+}

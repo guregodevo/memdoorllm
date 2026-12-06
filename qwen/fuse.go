@@ -2,20 +2,20 @@ package qwen
 
 import (
 	"fmt"
-	"os"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"slices"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
-// FuseProjections is JANIS_FUSE_PROJ=1: the projections of one input are
+// FuseProjections is MEMDOORLLM_FUSE_PROJ=1: the projections of one input are
 // loaded as one linear layer, their output rows one after the other, and
 // read in one matmul (LoadQuantLinearRows). A decode step of Qwen3.8-27B at
 // 20 rows made ~500 matmuls; the recurrent layers' a and b projections, 48
 // output rows each, were 96 of them and 3.4 ms of a 30 ms step on an RTX
 // 5090, ggml spreading each over every SM and adding the parts back.
-var FuseProjections = os.Getenv("JANIS_FUSE_PROJ") == "1"
+var FuseProjections = envvar.Getenv("MEMDOORLLM_FUSE_PROJ") == "1"
 
 // LoadQuantLinearRows loads the quantized weight triplets under prefixes as
 // one linear layer whose output rows are theirs in order, and returns each

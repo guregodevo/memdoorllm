@@ -11,14 +11,14 @@ import (
 // ggml.
 //
 // Three prompts of 300 to 700 tokens are read whole, then in slices of 256
-// and of 64 tokens (Session.PrefillChunk, as JANIS_PREFILL_SLICE reads
+// and of 64 tokens (Session.PrefillChunk, as MEMDOORLLM_PREFILL_SLICE reads
 // them). The logits after the last token are compared: the same most
 // likely token, and the KL divergence of the next-token distributions,
 // logged with the largest logit difference. On the CPU the slices are the
 // whole prompt's bits; on a GPU the sums round otherwise.
 //
-//	JANIS_BATCH_E2E=1 JANIS_GGML_DEVICE=gpu go test -tags ggml ./qwen35 -run ReadInSlices -v
-//	JANIS_BATCH_MODEL=Qwen3.8-27B-4bit for the 27B.
+//	MEMDOORLLM_BATCH_E2E=1 MEMDOORLLM_GGML_DEVICE=gpu go test -tags ggml ./qwen35 -run ReadInSlices -v
+//	MEMDOORLLM_BATCH_MODEL=Qwen3.8-27B-4bit for the 27B.
 func TestAPromptReadInSlicesGivesTheNextTokenOfThePromptReadWhole(t *testing.T) {
 	b, m := ggmlModel(t)
 	defer b.Close()

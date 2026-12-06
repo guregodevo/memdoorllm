@@ -10,7 +10,7 @@ import (
 
 // THE FLAT CONVOLUTION OPERATIONS GIVE THE BITS OF THE ONES THEY REPLACE.
 //
-// JANIS_GGML_FLATCONV=1: B rows' windows [B, C, K] shifted with the
+// MEMDOORLLM_GGML_FLATCONV=1: B rows' windows [B, C, K] shifted with the
 // channels innermost are the concat's to the bit, on every backend. Their K taps summed
 // by warpSum are ggml_sum_rows' to the bit on a GPU, which adds a row's
 // elements in warpSum's order; on the CPU backend, whose row sum adds in
@@ -27,7 +27,7 @@ func TestTheFlatConvolutionGivesTheBitsOfTheConcatAndTheRowSum(t *testing.T) {
 			}
 			x := rnd(B*C, int64(17+K))
 			shift := func(flat string) []float32 {
-				t.Setenv("JANIS_GGML_FLATCONV", flat)
+				t.Setenv("MEMDOORLLM_GGML_FLATCONV", flat)
 				return g.Floats(g.ShiftIn(g.FromFloats(win, B, C, K), g.FromFloats(x, 1, B, C)))
 			}
 			old, flat := shift(""), shift("1")

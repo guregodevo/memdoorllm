@@ -3,69 +3,231 @@ package llm
 import (
 	"errors"
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"log"
 	"os"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/qwen"
-	"github.com/guregodevo/janis/qwen35"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/qwen35"
 )
 
-// parallel is how many replies a server decodes together (JANIS_PARALLEL).
+// parallel is how many replies a server decodes together (MEMDOORLLM_PARALLEL).
 // 1, the default, decodes one at a time, as before.
-var parallel = envInt("JANIS_PARALLEL", 1)
+var parallel = envInt("MEMDOORLLM_PARALLEL", 1)
 
-// fixedRows (JANIS_FIXED_ROWS=1) decodes every slot as a row of its own,
+// fixedRows (MEMDOORLLM_FIXED_ROWS=1) decodes every slot as a row of its own,
 // held while the slot has no reply: a reply that ends leaves its row in
 // place, and a new one is written into its slot's row after its prefill.
 // The batch's stacks and its recorded step then stay while replies come
 // and go, where otherwise each change takes every row back, stacks them
 // again and records the step again. Off, the batch is the replies, as before.
 // Qwen3.5, and Inkling 2 on pooled rows (fixedRowsOn).
-var fixedRows = os.Getenv("JANIS_FIXED_ROWS") == "1"
+var fixedRows = envvar.Getenv("MEMDOORLLM_FIXED_ROWS") == "1"
 
-// prefillSlice (JANIS_PREFILL_SLICE=N, on fixed rows) reads a prompt N
+// prefillSlice (MEMDOORLLM_PREFILL_SLICE=N, on fixed rows) reads a prompt N
 // tokens at a time and decodes a step of the running replies between the
 // slices: a prompt of the 27B stopped every stream for its ~400 ms on an
 // RTX 5090, 0.54 s at an arrival against vLLM's 0.17, which reads prompt
 // chunks in the forwards that decode (r61). Fixed rows keep the batch's
 // stacks and its recorded step while a slot is prefilled, which is what a
-// step between slices needs. 0, unset: the prompt in one piece.
-var prefillSlice = envInt("JANIS_PREFILL_SLICE", 0)
+// step between slices needs; moving rows keep them when the slot is no row
+// of the batch (keepsStepFor), and there N caps the chunk the backend
+// chose. On moving rows it is on, at movingSlice tokens, with nothing set;
+// on fixed rows it is asked for. 0: the prompt in one piece.
+var prefillSlice = envInt("MEMDOORLLM_PREFILL_SLICE", -1)
+
+// movingSlice is the slice on moving rows when MEMDOORLLM_PREFILL_SLICE is not
+// set: of the sizes measured (384 to 1,024, finding 128) the one that left
+// the fewest stops of 0.3 s at an arrival on an RTX 5090.
+const movingSlice = 512
+
+// sliceTokens is the slice a prompt is read in on moving rows, 0 for one
+// piece.
+func sliceTokens() int {
+	if prefillSlice < 0 {
+		return movingSlice
+	}
+	return prefillSlice
+}
+
+// slicesOn: on moving rows a prompt is read in slices of at most
+// prefillSlice tokens with a step of the replies decoding between them.
+func (e *Engine) slicesOn() bool {
+	return sliceTokens() > 0 && e.q35 != nil && e.moveRowsOn()
+}
+
+// PromptsWaiting tells the engine how many prompts wait behind the one the
+// server begins next. With any, the prompt is read in one piece: 20 prompts
+// at once read in slices gave the replies begun 3 steps a prompt, at 1 to
+// 19 rows, and the last prompt its first token 1.2 s later (a burst of 20 of
+// the 27B 710–723 → 676–677 tok/s, RTX 5090, 2026-12-05).
+func (e *Engine) PromptsWaiting(n int) { e.promptsWaiting = n }
+
+// keepsStepFor: the batch's recorded step stays while slot reads a prompt
+// in slices (slicesOn), so that a step between two slices is the step
+// replayed, ~20 ms at 20 rows of the 27B, not a step run plain and recorded
+// again, ~120 ms (finding 113: the first token 0.12 s later, a burst 4.5%
+// lower). Only when no other prompt waits, slot is no row of the batch,
+// none of its caches is a row of a stack, and the replies of the last step
+// would replay it (replaysBetween); else the step is settled as before and
+// the prompt read in one piece.
+func (e *Engine) keepsStepFor(slot int) bool {
+	return e.slicesOn() && e.promptsWaiting == 0 && e.slotStep != nil && !slices.Contains(e.slotStep, slot) &&
+		!e.slots[slot].Lent() && e.replaysBetween() != nil
+}
+
+// repliesBetween is the replies a step beside a prompt decodes: the replies
+// of the last StepChats that are not finished. ok is false when one of them
+// is done and not finished: its row is in the batch's stacks until the
+// server finishes it, and a step of the others alone rebuilt the stacks
+// without it ("a reused slot's row read past a stack rebuilt smaller between
+// slices", finding 113). False too when another reply has begun since that
+// step.
+func (e *Engine) repliesBetween() (live []Reply, gens []*qwen.Gen, ok bool) {
+	for _, r := range e.stepReplies {
+		c, isChat := r.(*chatGen)
+		if !isChat {
+			return nil, nil, false
+		}
+		if !e.slotBusy[c.slot] {
+			continue // finished since the last step
+		}
+		if r.Done() {
+			return nil, nil, false
+		}
+		live, gens = append(live, r), append(gens, c.g)
+	}
+	busy := 0
+	for _, b := range e.slotBusy {
+		if b {
+			busy++
+		}
+	}
+	if busy != len(live) {
+		// A reply begun since the last step has not decoded with the
+		// others: the batch changes at the next step whatever is done now,
+		// and a step recorded for these rows is recorded for nothing (the
+		// last prompt of a burst of 20: its first token 0.2 s later, the
+		// burst 1.8% lower, RTX 5090, the 27B, 2026-12-05).
+		return nil, nil, false
+	}
+	return live, gens, len(live) > 0
+}
+
+// replaysBetween is the replies a step between two slices decodes, nil for
+// no step: repliesBetween, when their step is the recorded one run again. A
+// step that stacks rows or records asks the device for memory in the middle
+// of a prompt: with none, the batch was left half moved, the prompt put
+// back in the queue as if it had found no room itself, and the next step
+// read freed tensors (8 agents of the 27B, a SIGSEGV in the join's layout,
+// 2026-12-05).
+func (e *Engine) replaysBetween() []Reply {
+	live, gens, ok := e.repliesBetween()
+	st, isStepper := e.slotDecoder.(qwen.BatchStepper)
+	if !ok || !isStepper || !qwen.WouldReplay(st, gens) {
+		return nil
+	}
+	return live
+}
+
+// recordBeforeSlices runs the batch's next steps, two at most, until its
+// step is recorded, before slot reads a prompt in slices: a reply that
+// joined or ended just before leaves the batch with no recorded step for a
+// step or two, and a prompt that came then was read in one piece (with
+// arrivals 1.5 s apart, give or take 0.6 s, 0.7 to 1.45 of the 5.5 stops of
+// 0.3 s a stream saw stayed, RTX 5090, the 27B, 2026-12-05). They are the
+// steps StepChats was to run next, run before the prompt takes any memory;
+// a failure in one is a step's. It reports whether a step ran.
+func (e *Engine) recordBeforeSlices(slot int) (ran bool) {
+	if !e.slicesOn() || e.promptsWaiting > 0 || e.slots[slot].Lent() {
+		return false
+	}
+	st, isStepper := e.slotDecoder.(qwen.BatchStepper)
+	if !isStepper {
+		return false
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			panic(fmt.Sprintf("llm: a step before a prompt's slices failed: %v", r))
+		}
+	}()
+	for i := 0; i < 2; i++ {
+		live, gens, ok := e.repliesBetween()
+		if !ok || qwen.WouldReplay(st, gens) {
+			return ran
+		}
+		for _, r := range live {
+			if r.(*chatGen).slot == slot {
+				return ran
+			}
+		}
+		e.stepChats(live)
+		e.drainSteps()
+		ran = true
+	}
+	return ran
+}
 
 // stepBetween decodes one token of the replies of the last StepChats that
-// are not done, between two slices of a prompt (prefillSlice).
+// are not done, between two slices of a prompt (prefillSlice). On moving
+// rows only a step that replays (replaysBetween), and a failure in it is the
+// batch's, not the prompt's: it goes up as a step's failure does, to the
+// reset of every session.
 func (e *Engine) stepBetween() {
 	var live []Reply
-	for _, r := range e.stepReplies {
-		if !r.Done() {
-			live = append(live, r)
+	if e.fixedRowsOn() {
+		for _, r := range e.stepReplies {
+			if !r.Done() {
+				live = append(live, r)
+			}
 		}
+	} else {
+		live = e.replaysBetween()
+		defer func() {
+			if r := recover(); r != nil {
+				panic(fmt.Sprintf("llm: a step between a prompt's slices failed: %v", r))
+			}
+		}()
 	}
 	if len(live) == 0 {
 		return
 	}
 	t := time.Now()
 	e.stepChats(live)
+	// A step launched ahead (engine.GPUPipe) is collected before the prompt
+	// goes on: nothing but StepChats runs beside a step in flight.
+	e.drainSteps()
 	e.stepsBetween += time.Since(t)
 }
 
-// beginLate (JANIS_BEGIN_LATE=1) leaves a prompt's last token to the next
+// beginLate (MEMDOORLLM_BEGIN_LATE=1) leaves a prompt's last token to the next
 // batched step on moving rows too, as fixed rows do: a prompt read its
 // last token in a forward of its own, ~20 ms of a 27B prompt on an
 // RTX 5090 (r59: 3.7 ms to build and ~15 to compute), every weight read
 // for one token. The reply's first token then comes with the step.
-var beginLate = os.Getenv("JANIS_BEGIN_LATE") == "1"
+var beginLate = envvar.Getenv("MEMDOORLLM_BEGIN_LATE") == "1"
 
 // residentLogger is a backend that prints what its buffers hold
-// (ggml with JANIS_GGML_MEMLOG=1).
+// (ggml with MEMDOORLLM_GGML_MEMLOG=1).
 type residentLogger interface{ LogResident(after string) }
 
 // ErrNoSlot is BeginChat's answer when every slot holds a reply.
 var ErrNoSlot = errors.New("llm: every slot holds a reply")
+
+// tokensHeld is what the busy slots hold against tokenBudget.
+func (e *Engine) tokensHeld() int {
+	n := 0
+	for i, busy := range e.slotBusy {
+		if busy {
+			n += e.slotTokens[i]
+		}
+	}
+	return n
+}
 
 // ErrNoRoom is BeginChat's answer when a prompt's prefill found no room on
 // the device. Only that prompt's slot is dropped: the replies decoding keep
@@ -87,9 +249,9 @@ type chatGen struct {
 
 func (c *chatGen) Done() bool { return c.g.Done() }
 
-// Slots is how many replies StepChats decodes together: JANIS_PARALLEL on a
+// Slots is how many replies StepChats decodes together: MEMDOORLLM_PARALLEL on a
 // Qwen3.5 text model or on Inkling 2, whose batch decoders read the weights
-// once for every reply; 1 on any other model, and with JANIS_PARALLEL unset.
+// once for every reply; 1 on any other model, and with MEMDOORLLM_PARALLEL unset.
 func (e *Engine) Slots() int {
 	if parallel < 2 || (e.q35 == nil && e.ink2 == nil) {
 		return 1
@@ -109,24 +271,34 @@ type slotDecoder interface {
 	Ran() string
 }
 
-// fixedRowsOn is whether the slots decode as fixed rows (JANIS_FIXED_ROWS):
+// drainSteps collects the batched step launched ahead, if any
+// (qwen.DrainSteps, engine.GPUPipe): every entry to the engine but
+// StepChats calls it under mlxComputeMu, before it reads or changes a
+// session, a row or a cache.
+func (e *Engine) drainSteps() {
+	if e.slotDecoder != nil {
+		qwen.DrainSteps(e.bk, e.slotDecoder)
+	}
+}
+
+// fixedRowsOn is whether the slots decode as fixed rows (MEMDOORLLM_FIXED_ROWS):
 // on a Qwen3.5 model, and on Inkling 2 when its rows are pooled
-// (JANIS_INKLING_ROWS=1 on ggml). Inkling 2's per-conversation batch holds
-// no row, and decodes as with JANIS_FIXED_ROWS unset.
+// (MEMDOORLLM_INKLING_ROWS=1 on ggml). Inkling 2's per-conversation batch holds
+// no row, and decodes as with MEMDOORLLM_FIXED_ROWS unset.
 func (e *Engine) fixedRowsOn() bool {
 	return fixedRows && (e.q35 != nil || (e.ink2 != nil && e.ink2.PoolsRows()))
 }
 
 // padForSlots turns padded cache reads on when replies decode together
-// (JANIS_GGML_PADDECODE=1 for the process): a batched step, plain or
+// (MEMDOORLLM_GGML_PADDECODE=1 for the process): a batched step, plain or
 // recorded, then reads every cache padded to the recorded step's bucket, as
 // a reply decoded alone with replay does, and greedy replies decoded
 // together are the replies decoded alone. Exact reads round a few logits
-// differently and can flip a near tie. JANIS_PARALLEL unset leaves the
+// differently and can flip a near tie. MEMDOORLLM_PARALLEL unset leaves the
 // reads as they were.
 func (e *Engine) padForSlots() {
-	if e.Slots() > 1 && os.Getenv("JANIS_GGML_PADDECODE") == "" {
-		os.Setenv("JANIS_GGML_PADDECODE", "1")
+	if e.Slots() > 1 && envvar.Getenv("MEMDOORLLM_GGML_PADDECODE") == "" {
+		os.Setenv("MEMDOORLLM_GGML_PADDECODE", "1")
 	}
 }
 
@@ -139,7 +311,15 @@ func (e *Engine) slotSessions() {
 	n := e.Slots()
 	e.slots = make([]*qwen.Session, n)
 	e.slotBusy = make([]bool, n)
+	e.slotTokens = make([]int, n)
 	e.slotUsed = make([]int, n)
+	e.slotFirst = make([]int, n)
+	e.slotPrompt = make([][]int32, n)
+	e.beginning = -1
+	if rm, ok := e.bk.(engine.RoomMaker); ok {
+		rm.OnNoRoom(e.giveUpWaiting)
+		resolveParkBudget()
+	}
 	newSession := e.newSlotSession()
 	e.slots[0] = e.session
 	if e.ink2 != nil && (e.vision != nil || e.session.Speculator != nil) {
@@ -157,13 +337,13 @@ func (e *Engine) slotSessions() {
 	} else {
 		e.slotDecoder = e.q35.NewBatchDecoder()
 	}
-	if e.fixedRowsOn() && e.q35 != nil && os.Getenv("JANIS_POOL_SPARE") == "" {
+	if e.fixedRowsOn() && e.q35 != nil && envvar.Getenv("MEMDOORLLM_POOL_SPARE") == "" {
 		// A pool with room for a few more turns: a reply that joins a
 		// pool with no room for it stacks every row again. Inkling 2's
 		// full visits are rings on fixed rows, which a reply joins at any
 		// step: their spare stays the default, 32 KiB a slot a row of
 		// Inkling 2 Mini.
-		os.Setenv("JANIS_POOL_SPARE", "2048")
+		os.Setenv("MEMDOORLLM_POOL_SPARE", "2048")
 	}
 	e.slotStats = newBatchStats()
 }
@@ -213,7 +393,7 @@ func (e *Engine) settleStep(slot int) {
 // 6-slot 27B out of a 48 GB card.
 func (e *Engine) restackSlots(why string) {
 	if e.slotStats != nil {
-		// With JANIS_BATCH_STATS=1: why, at once. A restack of many rows can
+		// With MEMDOORLLM_BATCH_STATS=1: why, at once. A restack of many rows can
 		// run out of memory before the stats' next line.
 		busy := 0
 		for _, b := range e.slotBusy {
@@ -245,24 +425,202 @@ func (e *Engine) growPools() {
 	e.restackSlots(qwen.PoolFullAt(e.slots))
 }
 
-// pickSlot is the free slot whose tokens share the longest prefix with ids,
-// the least recently used among equals; -1 when every slot is busy. An
-// agent's next call lands on the slot that holds its conversation. With
-// engine.RowPrefix on fixed rows the first among equals: the replies stay
-// in the first slots, which are the ones a step computes.
+// pickSlot is the free slot for a prompt, -1 when every slot is busy: the
+// slot that holds its conversation (sameConversation), the one sharing the
+// longest prefix; else an empty slot; else the least recently used. An
+// agent's next call lands on the slot that holds its conversation, and a
+// new conversation leaves the others' slots alone: taking the free slot
+// with the longest shared prefix, 8 agents with one system prompt of 8,004
+// tokens wrote over each other's conversations, 12 of 20 slots empty, and
+// read 442k prompt tokens in 300 s where their own slots would have read
+// ~100k (RTX 5090, the 27B, 2026-12-05). The least recently used among
+// equals; with engine.RowPrefix on fixed rows the first among equals: the
+// replies stay in the first slots, which are the ones a step computes.
 func (e *Engine) pickSlot(ids []int32) int {
-	best, bestLen := -1, -1
 	firstSlots := engine.RowPrefix > 0 && e.fixedRowsOn()
+	older := func(i, than int) bool { return than < 0 || (!firstSlots && e.slotUsed[i] < e.slotUsed[than]) }
+	same, sameLen, empty, other := -1, -1, -1, -1
 	for i, s := range e.slots {
 		if e.slotBusy[i] {
 			continue
 		}
 		n := sharedPrefix(s.IDs, ids)
-		if n > bestLen || (n == bestLen && !firstSlots && e.slotUsed[i] < e.slotUsed[best]) {
-			best, bestLen = i, n
+		switch {
+		case e.sameConversation(i, n):
+			if n > sameLen || (n == sameLen && older(i, same)) {
+				same, sameLen = i, n
+			}
+		case len(s.IDs) == 0:
+			if older(i, empty) {
+				empty = i
+			}
+		case older(i, other):
+			other = i
 		}
 	}
-	return best
+	switch {
+	case same >= 0:
+		return same
+	case empty >= 0:
+		return empty
+	}
+	return other
+}
+
+// giveUpWaiting gives the backend, out of room in the middle of an
+// allocation, the caches of the least recently used conversation that waits
+// for its next call (engine.RoomMaker); none when no conversation waits.
+// That conversation is read again at its next call. Without it a step that
+// found no room failed every reply and dropped every conversation: 8
+// agents' conversations of 10k to 25k tokens fill an RTX 5090 beside the
+// replies the token budget lets in, which counts the replies decoding and
+// not the conversations waiting (2026-12-05). Never the conversation the
+// prompt being read started from (startsFrom). Called by the backend, inside
+// one of its calls: it calls nothing of the backend.
+func (e *Engine) giveUpWaiting() []engine.Tensor {
+	keeper, _ := e.bk.(engine.HostNower)
+	kept := map[int]bool{} // rows of a stack, or nothing on the device: left as they are
+	for {
+		lru := -1
+		for i, s := range e.slots {
+			if e.slotBusy[i] || i == e.beginning || kept[i] || s == nil || s.Caches == nil || s.Parked() {
+				continue
+			}
+			if s == e.startsFrom {
+				// The prompt being read started from this conversation: its
+				// keys and values are slices of this one's, recorded and not
+				// computed yet. Freed now, the prompt's next flush read freed
+				// memory (8 agents of the 27B: "CUDA error: an illegal memory
+				// access", the server gone, 2026-12-05).
+				continue
+			}
+			if lru < 0 || e.slotUsed[i] < e.slotUsed[lru] {
+				lru = i
+			}
+		}
+		if lru < 0 {
+			return nil
+		}
+		s := e.slots[lru]
+		tokens := len(s.IDs)
+		var ts []engine.Tensor
+		if keeper != nil && parkBudget > 0 {
+			t := time.Now()
+			var parked bool
+			ts, parked = s.Park(keeper.ToHostNow)
+			if parked && len(ts) > 0 {
+				if e.slotStats != nil {
+					e.slotStats.parked++
+				}
+				log.Printf("memdoorllm: no room on the device: the conversation waiting on slot %d (%d tokens) is moved to host memory (%d MiB, %d ms), and brought back at its next call",
+					lru, tokens, s.ParkedBytes()>>20, time.Since(t).Milliseconds())
+				return append(ts, e.forgetParkedOver(lru)...)
+			}
+		} else {
+			ts = s.GiveUp()
+		}
+		if len(ts) == 0 {
+			kept[lru] = true
+			continue
+		}
+		e.slotFirst[lru] = 0
+		if e.slotStats != nil {
+			e.slotStats.dropped++
+		}
+		log.Printf("memdoorllm: no room on the device: the conversation waiting on slot %d (%d tokens) is dropped, and read again at its next call", lru, tokens)
+		return ts
+	}
+}
+
+// forgetParkedOver drops parked conversations, the least recently used
+// first and never the one on slot keep, while they take more host memory
+// than parkBudget; it returns the device tensors they still held. Called
+// from giveUpWaiting: it calls nothing of the backend.
+func (e *Engine) forgetParkedOver(keep int) []engine.Tensor {
+	var ts []engine.Tensor
+	for {
+		total, lru := int64(0), -1
+		for i, s := range e.slots {
+			if s == nil || !s.Parked() {
+				continue
+			}
+			total += int64(s.ParkedBytes())
+			if i == keep || i == e.beginning || e.slotBusy[i] {
+				continue
+			}
+			if lru < 0 || e.slotUsed[i] < e.slotUsed[lru] {
+				lru = i
+			}
+		}
+		if total <= parkBudget || lru < 0 {
+			return ts
+		}
+		tokens := len(e.slots[lru].IDs)
+		ts = append(ts, e.slots[lru].Forget()...)
+		e.slotFirst[lru] = 0
+		if e.slotStats != nil {
+			e.slotStats.dropped++
+		}
+		log.Printf("memdoorllm: parked conversations pass %d MiB of host memory (MEMDOORLLM_PARK_MB): the one on slot %d (%d tokens) is dropped, and read again at its next call", parkBudget>>20, lru, tokens)
+	}
+}
+
+// startFromShared starts the conversation a prompt begins on slot from the
+// tokens another slot's conversation shares with it and is marked at: the
+// system prompt agents share. Its keys and values are copied and its
+// recurrent state made from the mark (qwen.Session.ForkFrom); the prompt
+// then reads what follows. With no conversation marked there yet, this
+// prompt is marked where it parts from the nearest one (Session.MarkAt), so
+// the next conversation starts from this one. Nothing when the slot's own
+// conversation gives as much (its next turn). 8 agents of the 27B whose
+// conversations begin with one system prompt of 8,004 tokens read it again
+// at each new conversation: ~100k of the ~350k prompt tokens of 150 calls
+// (RTX 5090, 2026-12-05). MEMDOORLLM_FORK_PREFIX=0 turns it off.
+func (e *Engine) startFromShared(slot int, ids []int32) {
+	if !forkPrefix || len(ids) < 2 {
+		return
+	}
+	dst := e.slots[slot]
+	own := sharedPrefix(dst.IDs, ids)
+	if own < len(dst.IDs) {
+		own = dst.MarkAtOrBelow(own) // not its next turn: what it can return to
+	}
+	src, at, shared := -1, own, 0
+	for i, s := range e.slots {
+		if i == slot || s == nil {
+			continue
+		}
+		have := s.IDs
+		if e.slotBusy[i] && e.slotPrompt[i] != nil {
+			have = e.slotPrompt[i] // a reply decodes: the prompt it answers
+		}
+		n := min(sharedPrefix(have, ids), len(ids)-1)
+		shared = max(shared, n)
+		if m := s.MarkAtOrBelow(n); m > at {
+			src, at = i, m
+		}
+	}
+	if src >= 0 {
+		t := time.Now()
+		if dst.ForkFrom(e.bk, e.slots[src], ids[:at]) {
+			e.startsFrom = e.slots[src]
+			e.forked++
+			e.slotStats.add("from a shared prefix", time.Since(t))
+			return
+		}
+	}
+	if shared > own {
+		dst.MarkAt = shared
+	}
+}
+
+// sameConversation is whether a prompt that shares n tokens with slot i is
+// the conversation the slot holds, further on or cut back (its next turn, a
+// reply made again, an edited or rewound turn): it shares the prompt that
+// conversation began with. Sharing less, a system prompt, it is another
+// conversation.
+func (e *Engine) sameConversation(i, n int) bool {
+	return e.slotFirst[i] > 0 && n >= e.slotFirst[i]-1
 }
 
 func sharedPrefix(a, b []int32) int {
@@ -291,13 +649,31 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
+	e.drainSteps()
 	e.slotSessions()
 	e.slotStats.add("encode", encoded)
 	slot := e.pickSlot(ids)
 	if slot < 0 {
 		return nil, ErrNoSlot
 	}
+	began := !e.sameConversation(slot, sharedPrefix(e.slots[slot].IDs, ids))
+	e.beginning = slot
+	defer func() { e.beginning, e.startsFrom = -1, nil }()
+	need := len(ids) + maxTok
+	if held := e.tokensHeld(); tokenBudget > 0 && held > 0 && held+need > tokenBudget {
+		// Beside the replies decoding, this one's tokens would pass what
+		// the device holds: it waits for one of them to end, as a prompt
+		// whose prefill found no room does.
+		return nil, fmt.Errorf("%w: %d tokens beside %d, a budget of %d", ErrNoRoom, need, held, tokenBudget)
+	}
 	g, err := e.beginSlotOrNoRoom(slot, ids, maxTok, p)
+	if err == nil && g != nil {
+		e.slotTokens[slot] = need
+		e.slotPrompt[slot] = ids
+		if began {
+			e.slotFirst[slot] = len(ids)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -323,12 +699,43 @@ func (e *Engine) beginSlotOrNoRoom(slot int, ids []int32, maxTok int, p qwen.Sam
 		}
 		e.slots[slot].Reset(e.bk)
 		e.slotBusy[slot] = false
+		e.slotFirst[slot] = 0
 		if sw, ok := e.bk.(engine.Sweeper); ok {
-			sw.Sweep()
+			sweepAfterNoRoom(sw)
 		}
 		g, err = nil, fmt.Errorf("%w: %v", ErrNoRoom, r)
 	}()
 	return e.beginSlot(slot, ids, maxTok, p), nil
+}
+
+// sweepAfterNoRoom sweeps the device after a prompt found no room. A sweep
+// first computes what is recorded, and the prompt's chunk may be: recorded
+// when a cache buffer found no room, not computed, and with no more room
+// now. That flush then fails too, inside the recovery, and failed every
+// reply with it (8 agents of the 27B with the other conversations in host
+// memory already: "no room on the device for a batch of 1235 results, 0 of
+// them held", RTX 5090, 2026-12-05). A flush that fails drops what it was
+// to compute, so the sweep made again has nothing to compute and frees what
+// the prompt left.
+func sweepAfterNoRoom(sw engine.Sweeper) {
+	if !sweptWithRoom(sw) {
+		sw.Sweep()
+	}
+}
+
+// sweptWithRoom sweeps and reports whether the sweep found room; another
+// failure goes on up.
+func sweptWithRoom(sw engine.Sweeper) (ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			if !noRoom(r) {
+				panic(r)
+			}
+			ok = false
+		}
+	}()
+	sw.Sweep()
+	return true
 }
 
 // noRoom is whether a panic is the ggml backend finding no room on the
@@ -342,6 +749,7 @@ func noRoom(r any) bool {
 // once the slot is picked. Called under mlxComputeMu.
 func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParams) *qwen.Gen {
 	t := time.Now()
+	sliced := false // the prompt is read in slices with steps between (keepsStepFor)
 	if qwen.MarksToHost(e.bk, e.slots, true) > 0 {
 		e.slotStats.add("marks to host", time.Since(t)) // the last prompt's, before this one is read
 		t = time.Now()
@@ -350,12 +758,36 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 		qwen.Reclaim(e.bk, e.slots, slot) // the prefill uses the slot alone
 		e.slotStats.add("reclaim", time.Since(t))
 	} else if e.moveRowsOn() {
-		e.settleStep(slot) // the prefill uses the slot alone; the others stay stacked
-		e.slotStats.add("settle", time.Since(t))
+		if e.recordBeforeSlices(slot) {
+			e.slotStats.add("steps before a prompt", time.Since(t))
+			t = time.Now()
+		}
+		if sliced = e.keepsStepFor(slot); !sliced && e.slicesOn() {
+			_, _, ok := e.repliesBetween()
+			qwen.LogPipe(fmt.Sprintf("engine: slot %d reads its prompt in one piece: %d prompts waiting, the step's slots %v, replies to step %v, they replay %v, the slot a row %v",
+				slot, e.promptsWaiting, e.slotStep, ok, e.replaysBetween() != nil, e.slots[slot].Lent()))
+		}
+		if !sliced {
+			e.settleStep(slot) // the prefill uses the slot alone; the others stay stacked
+			e.slotStats.add("settle", time.Since(t))
+		}
 	} else {
 		e.settleSlots() // the prefill uses the slot alone
 		e.slotStats.add("settle", time.Since(t))
 	}
+	if s := e.slots[slot]; s.Parked() {
+		// The conversation was moved to host memory for room (giveUpWaiting):
+		// back before its prompt is read, unless the prompt shares nothing
+		// with it.
+		t = time.Now()
+		if sharedPrefix(s.IDs, ids) == 0 {
+			s.Reset(e.bk)
+		} else {
+			s.Unpark(e.bk)
+		}
+		e.slotStats.add("from host", time.Since(t))
+	}
+	e.startFromShared(slot, ids)
 	if e.slotStats != nil {
 		e.slotStats.prefill += len(ids) - sharedPrefix(e.slots[slot].IDs, ids)
 	}
@@ -370,6 +802,18 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 			defer func() { s.PrefillChunk, s.BetweenChunks = chunk, between }()
 		}
 		g = s.BeginLate(e.bk, ids, maxTok, p) // the last token in the next step
+	} else if s := e.slots[slot]; sliced {
+		maxChunk, between := s.MaxChunk, s.BetweenChunks
+		s.MaxChunk, s.BetweenChunks = sliceTokens(), e.stepBetween
+		e.stepsBetween = 0
+		func() {
+			defer func() { s.MaxChunk, s.BetweenChunks = maxChunk, between }()
+			g = s.Begin(e.bk, ids, maxTok, p)
+		}()
+		// One more token for the replies decoding before this one joins
+		// them: the join and the step after it then make a gap of their
+		// own, not one with the prompt's last slice.
+		e.stepBetween()
 	} else {
 		g = e.slots[slot].Begin(e.bk, ids, maxTok, p)
 	}
@@ -418,13 +862,27 @@ func (e *Engine) StepChats(rs []Reply) {
 // stepChats is StepChats with the engine's lock held: a prefill in slices
 // calls it between two slices (stepBetween).
 func (e *Engine) stepChats(rs []Reply) {
+	for _, r := range rs {
+		if engine.GPUPipe && !e.fixedRowsOn() && r.Done() { // fixed rows step by StepRows, never launched ahead
+			// A step launched ahead (engine.GPUPipe), collected by another
+			// call, ended this reply: the caller finishes it, and settles its
+			// row, before the batch steps again. A step over the replies
+			// left would take the row out of the stacks behind the engine,
+			// and the finish would then read freed stacks (r93b).
+			return
+		}
+	}
 	e.stepReplies = rs
+	e.allReleased = false
 	gens := make([]*qwen.Gen, 0, len(rs))
 	set := make([]int, 0, len(rs))
 	for _, r := range rs {
 		c := r.(*chatGen)
 		gens = append(gens, c.g)
 		set = append(set, c.slot)
+	}
+	if !slices.Equal(set, e.slotStep) || e.fixedRowsOn() {
+		e.drainSteps() // another set of rows: the step in flight is taken in first
 	}
 	if t := time.Now(); qwen.MarksToHost(e.bk, e.slots, false) > 0 {
 		e.slotStats.add("marks to host", time.Since(t))
@@ -484,6 +942,7 @@ func (e *Engine) stepChats(rs []Reply) {
 	}
 	t := time.Now()
 	qwen.StepBatch(e.bk, e.slotDecoder, gens)
+	qwen.LogPipe(fmt.Sprintf("engine: %d rows, slots %v, the step %s", len(gens), set, e.slotDecoder.Ran()))
 	e.slotStats.step(e.slotDecoder.Ran(), len(gens), time.Since(t))
 	e.slotStats.flush()
 }
@@ -518,7 +977,10 @@ func (e *Engine) packSlots(rs []Reply) {
 			return
 		}
 		e.slotBusy[free], e.slotBusy[last] = true, false
+		e.slotTokens[free], e.slotTokens[last] = e.slotTokens[last], 0
 		e.slotUsed[free], e.slotUsed[last] = e.slotUsed[last], e.slotUsed[free]
+		e.slotFirst[free], e.slotFirst[last] = e.slotFirst[last], e.slotFirst[free]
+		e.slotPrompt[free], e.slotPrompt[last] = e.slotPrompt[last], nil
 		for _, r := range rs {
 			if c := r.(*chatGen); c.slot == last {
 				c.slot = free
@@ -542,6 +1004,7 @@ func (e *Engine) packSlots(rs []Reply) {
 func (e *Engine) ResetSessions() {
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
+	e.drainSteps()
 	if a, ok := e.bk.(interface{ AbortStep() }); ok {
 		a.AbortStep()
 	}
@@ -555,6 +1018,9 @@ func (e *Engine) ResetSessions() {
 	}
 	for i := range e.slotBusy {
 		e.slotBusy[i] = false
+		e.slotTokens[i] = 0
+		e.slotFirst[i] = 0
+		e.slotPrompt[i] = nil
 	}
 	e.slotStep = nil
 	if sw, ok := e.bk.(engine.Sweeper); ok {
@@ -569,13 +1035,43 @@ func (e *Engine) FinishChat(r Reply) string {
 	return text
 }
 
+// everyReplyDone reports whether the last step's replies, two at least,
+// have all ended.
+func (e *Engine) everyReplyDone() bool {
+	if len(e.stepReplies) < 2 {
+		return false
+	}
+	for _, r := range e.stepReplies {
+		if !r.Done() {
+			return false
+		}
+	}
+	return true
+}
+
 // finishSlot is FinishChat's part on the engine: the reply's tokens.
 func (e *Engine) finishSlot(c *chatGen) []int32 {
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
+	e.drainSteps()
 	if e.moveRowsOn() {
 		t := time.Now()
-		e.settleStep(c.slot) // the batch loses this row; the others stay stacked
+		qwen.LogPipe(fmt.Sprintf("engine: finish slot %d", c.slot))
+		switch {
+		case e.allReleased:
+			// Its row came back with the others'.
+		case e.everyReplyDone():
+			// Every reply of the batch ended on this step: the rows come
+			// back a few layers at a time, each layer's stack or pool
+			// freed before the next (settleSlots). One reply at a time,
+			// the 20th row was taken back beside the pools of all 20 and
+			// the 19 copies before it: 32.0 GB on a 32 GB card with the
+			// 27B, 28.2 this way (finding 147).
+			e.settleSlots()
+			e.allReleased = true
+		default:
+			e.settleStep(c.slot) // the batch loses this row; the others stay stacked
+		}
 		e.slotStats.add("settle", time.Since(t))
 	} else if !e.fixedRowsOn() {
 		t := time.Now()
@@ -583,5 +1079,17 @@ func (e *Engine) finishSlot(c *chatGen) []int32 {
 		e.slotStats.add("settle", time.Since(t))
 	}
 	e.slotBusy[c.slot] = false
-	return c.g.Finish()
+	e.slotTokens[c.slot] = 0
+	e.slotPrompt[c.slot] = nil
+	toks := c.g.Finish()
+	if e.moveRowsOn() && !slices.Contains(e.slotBusy, true) {
+		// The last reply of the batch: its stacks and pools have no row
+		// left and went unfreed until the next request's first sweep. 20
+		// replies of the 27B that ended on one step left 29.3 GB held on a
+		// 32 GB card (finding 147).
+		if sw, ok := e.bk.(engine.Sweeper); ok {
+			sw.Sweep()
+		}
+	}
+	return toks
 }

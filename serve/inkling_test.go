@@ -5,7 +5,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/guregodevo/janis/chat"
+	"github.com/guregodevo/memdoorllm/chat"
 )
 
 // INKLING 2 SEES TOOLS AS ITS OWN TEMPLATE WRITES THEM.

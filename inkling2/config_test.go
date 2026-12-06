@@ -27,7 +27,7 @@ func TestLoadConfigReadsTheTextConfig(t *testing.T) {
 	}
 }
 
-// A config janis cannot serve is refused at the load, with the reason, not
+// A config memdoorllm cannot serve is refused at the load, with the reason, not
 // run into a wrong answer or a shape error.
 func TestLoadConfigRefusesWhatItCannotServe(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("testdata", "tiny-f32", "config.json"))

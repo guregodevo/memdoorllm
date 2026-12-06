@@ -5,18 +5,18 @@ package qwen35
 import (
 	"testing"
 
-	"github.com/guregodevo/janis/ggml"
+	"github.com/guregodevo/memdoorllm/ggml"
 )
 
-// A PROMPT READ WITH FEWER COPIES GIVES THE SAME LOGITS (JANIS_GGML_FEWER_COPIES=1),
-// on ggml, with the projections fused (JANIS_FUSE_PROJ=1).
+// A PROMPT READ WITH FEWER COPIES GIVES THE SAME LOGITS (MEMDOORLLM_GGML_FEWER_COPIES=1),
+// on ggml, with the projections fused (MEMDOORLLM_FUSE_PROJ=1).
 //
 // Prompts of 2, 5 and 300 tokens are prefilled in chunks of 64, then 6
 // tokens decoded fed the same tokens, with the copies and without: the delta
 // net convolves its prompt from the fused projection where it lies, and the
 // tail it keeps for the next step is the same. Every logit is the same bits.
 //
-//	JANIS_BATCH_E2E=1 JANIS_FUSE_PROJ=1 go test -tags ggml ./qwen35 -run FewerCopies -v
+//	MEMDOORLLM_BATCH_E2E=1 MEMDOORLLM_FUSE_PROJ=1 go test -tags ggml ./qwen35 -run FewerCopies -v
 func TestAPromptReadWithFewerCopiesGivesTheSameLogits(t *testing.T) {
 	b, m := ggmlModel(t)
 	defer b.Close()

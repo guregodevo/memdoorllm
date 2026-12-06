@@ -1,6 +1,6 @@
 package qwen
 
-import "github.com/guregodevo/janis/engine"
+import "github.com/guregodevo/memdoorllm/engine"
 
 // replayCache is a layer cache a recorded decode step can run on
 // (engine.StepReplayer).

@@ -13,8 +13,8 @@ import (
 	"time"
 )
 
-// releases is where janis's releases are. A var: a test serves its own.
-var releases = "https://github.com/guregodevo/janis/releases"
+// releases is where memdoorllm's releases are. A var: a test serves its own.
+var releases = "https://github.com/guregodevo/memdoorllm/releases"
 
 // latestRelease is the tag of the newest release: where releases/latest
 // redirects. No API call, so no rate limit and no token.
@@ -52,11 +52,11 @@ func upgrade(args []string) error {
 		}
 	}
 	if want == version && !*force {
-		fmt.Printf("janis %s is the release asked for: nothing to do (--force installs it again)\n", version)
+		fmt.Printf("memdoorllm %s is the release asked for: nothing to do (--force installs it again)\n", version)
 		return nil
 	}
 	if *check {
-		fmt.Printf("janis %s is installed, %s is available: janis upgrade\n", version, want)
+		fmt.Printf("memdoorllm %s is installed, %s is available: memdoorllm upgrade\n", version, want)
 		return nil
 	}
 
@@ -79,14 +79,14 @@ func upgrade(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("janis %s → %s in %s\n", version, want, filepath.Dir(exe))
+	fmt.Printf("memdoorllm %s → %s in %s\n", version, want, filepath.Dir(exe))
 	cmd := exec.Command("sh", "-s")
 	cmd.Stdin = strings.NewReader(string(script))
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	cmd.Env = append(os.Environ(), "JANIS_VERSION="+want, "JANIS_INSTALL_DIR="+filepath.Dir(exe))
+	cmd.Env = append(os.Environ(), "MEMDOORLLM_VERSION="+want, "MEMDOORLLM_INSTALL_DIR="+filepath.Dir(exe))
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("the install of %s failed: %w", want, err)
 	}
-	fmt.Println("  a janis already serving runs the old release until: janis restart")
+	fmt.Println("  a memdoorllm already serving runs the old release until: memdoorllm restart")
 	return nil
 }

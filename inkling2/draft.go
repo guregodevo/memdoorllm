@@ -7,9 +7,9 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/qwen"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // DraftFile is the checkpoint of the draft head, beside the model's.
@@ -67,7 +67,7 @@ func LoadDraftConfig(modelDir string, cfg Config) (d DraftConfig, ok bool, err e
 		bad = bad || t < 0 || t > visits || (i > 0 && t <= d.Targets[i-1])
 	}
 	if bad {
-		return d, false, fmt.Errorf("%s: mtp_config is not one janis can run", modelDir)
+		return d, false, fmt.Errorf("%s: mtp_config is not one memdoorllm can run", modelDir)
 	}
 	return d, true, nil
 }

@@ -5,7 +5,7 @@ package ggml
 import (
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // A BACKEND HOLDS NOTHING BEFORE IT IS ASKED FOR SOMETHING.

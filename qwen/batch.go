@@ -2,6 +2,7 @@ package qwen
 
 import (
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
 	"math/rand"
 	"os"
@@ -9,7 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // BatchStepper computes one decode step for B sessions: session j reads
@@ -36,6 +37,34 @@ type Gen struct {
 	// late: tok is the prompt's last token, read by the first step, whose
 	// logits give the reply's first token (BeginLate).
 	late bool
+	// stop is the stop token the reply ended on, and fed whether a step
+	// launched ahead read it (or the reply's last token) into the caches
+	// after the reply ended (engine.GPUPipe): Finish then counts it.
+	stop    int32
+	stopped bool
+	fed     bool
+	// rowsDiffer, rowsDifferAt: the first token of the reply drawn by a
+	// step launched ahead whose rows were not the ones the step would have
+	// had without launching ahead (a reply beside it had ended, or the
+	// replies changed): from there the reply may round otherwise than the
+	// host's, as vLLM's does (engine.GPUPipe).
+	rowsDiffer   bool
+	rowsDifferAt int
+}
+
+// LaunchedRowsDifferAt is the index of the reply's first token drawn by a
+// step launched ahead over other rows than without launching ahead, and
+// whether there was one.
+func (g *Gen) LaunchedRowsDifferAt() (int, bool) { return g.rowsDifferAt, g.rowsDiffer }
+
+// rowsDifferNow marks the replies still decoding as drawing their next
+// token in a step whose rows differ from the host's (LaunchedRowsDifferAt).
+func rowsDifferNow(gens []*Gen) {
+	for _, g := range gens {
+		if !g.done && !g.rowsDiffer {
+			g.rowsDiffer, g.rowsDifferAt = true, len(g.gen)
+		}
+	}
 }
 
 // Begin prefills newIDs into the session, as Generate does, and samples the
@@ -52,6 +81,7 @@ func (s *Session) Begin(b engine.Backend, newIDs []int32, nGen int, p SamplePara
 	if !ok {
 		return nil
 	}
+	s.told(p)
 	s.hintLength(len(newIDs) + nGen)
 	g := &Gen{S: s, p: p, rng: rand.New(rand.NewSource(int64(p.Seed))), newIDs: newIDs, nGen: nGen, valid: len(newIDs)}
 	g.first(floats)
@@ -76,6 +106,7 @@ func (s *Session) BeginLate(b engine.Backend, newIDs []int32, nGen int, p Sample
 	if _, ok := s.prefill(b, newIDs[:n-1], p.Cancel, false); !ok {
 		return nil
 	}
+	s.told(p)
 	s.hintLength(n + nGen)
 	if !canTruncate(s.Caches, 1) {
 		s.mark(b, n-1) // the end of the prompt but its last token, as Begin's prefill marks
@@ -109,7 +140,7 @@ func (g *Gen) firstToken(floats []float32) int32 {
 // token, the token budget or Cancel: Generate's loop head.
 func (g *Gen) commit() {
 	if g.p.Stop[g.tok] {
-		g.done = true
+		g.done, g.stop, g.stopped = true, g.tok, true
 		return
 	}
 	g.gen = append(g.gen, g.tok)
@@ -127,10 +158,18 @@ func (g *Gen) commit() {
 // Done reports whether the reply has ended.
 func (g *Gen) Done() bool { return g.done }
 
+// Len is how many tokens the reply has so far.
+func (g *Gen) Len() int { return len(g.gen) }
+
 // Finish records the prompt and the reply as the session's tokens, for the
 // next prompt's prefix reuse, and returns the reply.
 func (g *Gen) Finish() []int32 {
 	g.S.IDs = append(append([]int32(nil), g.newIDs...), g.gen...)
+	if g.fed && g.stopped {
+		// A step launched ahead read the stop token into the caches: the
+		// session's tokens are what they hold.
+		g.S.IDs = append(g.S.IDs, g.stop)
+	}
 	return g.gen
 }
 
@@ -139,6 +178,9 @@ func (g *Gen) Finish() []int32 {
 // is the batch's row order: a stable order lets the model keep the batch's
 // stacked state between steps.
 func StepBatch(b engine.Backend, st BatchStepper, gens []*Gen) {
+	if engine.GPUPipe && stepPiped(b, st, gens) {
+		return
+	}
 	var live []*Gen
 	for _, g := range gens {
 		if !g.done {
@@ -159,6 +201,28 @@ func StepBatch(b engine.Backend, st BatchStepper, gens []*Gen) {
 	var all, vals []float32
 	var cands []int32
 	n := 0
+	if ss, ok := st.(SampleStepper); ok && engine.GPUSample {
+		if k := candidatesFor(live); k > 0 && sampleWindowFits(live) {
+			set, ring := sampleRows(live)
+			if toks, ok := ss.StepSampled(b, ids, offsets, caches, k, set, ring); ok {
+				if sw, ok := b.(engine.Sweeper); ok {
+					var kept []engine.Tensor
+					for _, g := range live {
+						pinCaches(sw, g.S.Caches)
+						kept = append(kept, cacheTensors(g.S.Caches)...)
+					}
+					unpinGone(sw, prev, kept)
+					sw.Sweep()
+				}
+				for j, g := range live {
+					g.valid++
+					g.tok = toks[j]
+					g.commit()
+				}
+				return
+			}
+		}
+	}
 	if cs, ok := st.(CandidateStepper); ok {
 		if k := candidatesFor(live); k > 0 {
 			cands, vals, n, ok = cs.StepCandidates(b, ids, offsets, caches, k)
@@ -182,7 +246,7 @@ func StepBatch(b engine.Backend, st BatchStepper, gens []*Gen) {
 	if cands != nil {
 		for j, g := range live {
 			g.valid++ // seen: no logits hook (candidatesFor)
-			g.tok = sampleCandidates(cands[j*n:(j+1)*n], vals[j*n:(j+1)*n], g.p, g.rng, g.gen)
+			g.tok = sampleCandidates(cands[j*n:(j+1)*n], vals[j*n:(j+1)*n], g.p, g.gen)
 			g.commit()
 		}
 		return
@@ -191,9 +255,48 @@ func StepBatch(b engine.Backend, st BatchStepper, gens []*Gen) {
 	takeRows(live, func(j int) []float32 { return all[j*width : (j+1)*width] })
 }
 
+// SampleStepper is a BatchStepper whose replayed steps can draw each row's
+// token on the device (qwen35.BatchDecoder with MEMDOORLLM_GGML_GPU_SAMPLE): at
+// least k candidates a row, else ok false and nothing run.
+type SampleStepper interface {
+	StepSampled(b engine.Backend, toks []int32, offsets []int, caches [][]LayerCache, k int, set, ring []int32) ([]int32, bool)
+}
+
+// sampleWindowFits is whether every reply's penalty window fits the ring a
+// device draw keeps.
+func sampleWindowFits(gens []*Gen) bool {
+	for _, g := range gens {
+		if g.p.RepeatPenalty > 1 && g.p.RepeatLastN > engine.SampleWindow {
+			return false
+		}
+	}
+	return true
+}
+
+// sampleRows is the replies' settings and last tokens as a device draw
+// reads them (engine.SampleStep): the draw at each reply's position from
+// its seed, the same as sampleCandidates on the host.
+func sampleRows(gens []*Gen) (set, ring []int32) {
+	W := engine.SampleWindow
+	set, ring = make([]int32, 8*len(gens)), make([]int32, W*len(gens))
+	for j, g := range gens {
+		p, n := g.p, len(g.gen)
+		pen := p.RepeatPenalty
+		if pen <= 1 {
+			pen = 1
+		}
+		copy(set[8*j:], []int32{int32(uint32(p.Seed)), int32(uint32(p.Seed >> 32)), int32(n), int32(p.TopK), int32(p.RepeatLastN),
+			int32(math.Float32bits(p.Temp)), int32(math.Float32bits(p.TopP)), int32(math.Float32bits(pen))})
+		for pos := max(0, n-W); pos < n; pos++ {
+			ring[W*j+pos%W] = g.gen[pos]
+		}
+	}
+	return set, ring
+}
+
 // CandidateStepper is a BatchStepper whose replayed steps can read each
 // row's n most likely tokens and their logits instead of every logit
-// (qwen35.BatchDecoder with JANIS_GGML_TOPK): at least k a row, else ok
+// (qwen35.BatchDecoder with MEMDOORLLM_GGML_TOPK): at least k a row, else ok
 // false and nothing run.
 type CandidateStepper interface {
 	StepCandidates(b engine.Backend, toks []int32, offsets []int, caches [][]LayerCache, k int) (ids []int32, vals []float32, n int, ok bool)
@@ -261,7 +364,7 @@ func Release(b engine.Backend, sessions []*Session) {
 }
 
 // ownFlusher is a backend whose Pin can leave the copy of a row taken back
-// to the next flush (ggml with JANIS_MOVE_ROWS=1): Release flushes once
+// to the next flush (ggml with MEMDOORLLM_MOVE_ROWS=1): Release flushes once
 // after the last row, so all the copies run in one graph.
 type ownFlusher interface{ FlushOwned() }
 
@@ -369,7 +472,7 @@ func StepRows(b engine.Backend, st RowStepper, sessions []*Session, gens []*Gen)
 						continue
 					}
 					g.valid++ // seen: no logits hook (candidatesFor)
-					g.tok = sampleCandidates(cands[i*m:(i+1)*m], vals[i*m:(i+1)*m], g.p, g.rng, g.gen)
+					g.tok = sampleCandidates(cands[i*m:(i+1)*m], vals[i*m:(i+1)*m], g.p, g.gen)
 					g.commit()
 				}
 				return
@@ -432,14 +535,14 @@ func (g *Gen) draw(floats []float32) int32 {
 	return tok
 }
 
-// ParallelSample (JANIS_PARALLEL_SAMPLE=1) samples a batched step's rows
+// ParallelSample (MEMDOORLLM_PARALLEL_SAMPLE=1) samples a batched step's rows
 // in parallel, one goroutine a core, and has the backend read the step's
 // logits into one buffer it keeps. Each row draws from its own random
 // source, so the tokens are the ones drawn in turn. Sampled in turn, 32
 // rows of Inkling 2 Mini's 201,024 logits took 5.1 ms of a 69 ms step on
 // an RTX 5090 host, greedy (2026-11-29, pprof); a draw at a temperature
 // costs more. Opt-in until measured.
-var ParallelSample = os.Getenv("JANIS_PARALLEL_SAMPLE") == "1"
+var ParallelSample = envvar.Getenv("MEMDOORLLM_PARALLEL_SAMPLE") == "1"
 
 // takeRows is take for every row of a step, gens[j] reading row(j). In
 // turn, or with ParallelSample the draws in parallel and the rest in turn:
@@ -580,7 +683,7 @@ func SwapRows(b engine.Backend, sessions []*Session, i, j int) (swapped, joined 
 }
 
 // LaterMarker is a layer cache whose marks may wait on the device for a
-// move to host memory (qwen35.LinearCache with JANIS_HOST_MARKS_LATER=1).
+// move to host memory (qwen35.LinearCache with MEMDOORLLM_HOST_MARKS_LATER=1).
 type LaterMarker interface {
 	MarksLater() int
 	MarkToHostNow(b engine.Backend) bool
@@ -783,4 +886,207 @@ func (c *KVCache) Join(_ engine.Backend, sib LayerCache, j int) {
 		p.(engine.PoolRowWriter).SetRow(j, c.K, c.V)
 	}
 	c.Lend(p, j, n)
+}
+
+// PipeStepper is a BatchStepper whose replayed steps can be launched ahead
+// (qwen35.BatchDecoder with engine.GPUPipe): StepLaunch queues the next step
+// of the same rows, StepCollect waits for the oldest launched and returns
+// its tokens.
+type PipeStepper interface {
+	StepLaunch(b engine.Backend, offsets []int, caches [][]LayerCache, k int, toks, set, ring []int32) bool
+	StepCollect() []int32
+}
+
+// inFlight is a step launched and not yet collected: its replies in row
+// order, and the offsets it read at.
+type inFlight struct {
+	gens    []*Gen
+	offsets []int
+}
+
+// launched is each stepper's step in flight (engine.GPUPipe).
+var launched = map[BatchStepper]*inFlight{}
+
+// pipeLog (MEMDOORLLM_PIPE_LOG=1) prints what stepPiped does with each call:
+// for finding where a reply launched ahead parts from the host's.
+var pipeLog = envvar.Getenv("MEMDOORLLM_PIPE_LOG") == "1"
+
+// LogPipe prints what for MEMDOORLLM_PIPE_LOG.
+func LogPipe(what string) {
+	if pipeLog {
+		fmt.Fprintf(os.Stderr, "pipe: %s\n", what)
+	}
+}
+
+func logPipe(what string, gens []*Gen) {
+	if !pipeLog {
+		return
+	}
+	v := make([]int, len(gens))
+	for j, g := range gens {
+		v[j] = len(g.gen)
+		if g.done {
+			v[j] = -v[j] - 1
+		}
+	}
+	fmt.Fprintf(os.Stderr, "pipe: %s, %d rows, tokens %v\n", what, len(gens), v)
+}
+
+// stepPiped is StepBatch launching ahead (engine.GPUPipe), as vLLM's
+// asynchronous scheduling runs: the next step of the same replies is
+// launched, reading the tokens the step before drew on the device, then
+// the step before is collected and committed, while the next one runs. A
+// first step is launched with the host's tokens and settings and nothing
+// committed; a step in flight that the next cannot follow is collected and
+// committed alone. false: nothing done, the replies step as before.
+func stepPiped(b engine.Backend, st BatchStepper, gens []*Gen) bool {
+	ps, ok := st.(PipeStepper)
+	if !ok {
+		return false
+	}
+	live := liveGens(gens)
+	if f := launched[st]; f != nil {
+		if sameGens(f.gens, live) {
+			next := make([]int, len(f.offsets))
+			for j, o := range f.offsets {
+				next[j] = o + 1
+			}
+			if ps.StepLaunch(b, next, gensCaches(live), candidatesFor(live), nil, nil, nil) {
+				commitLaunched(f.gens, ps.StepCollect())
+				f.offsets = next
+				if anyDone(f.gens) {
+					// A reply ended: the step launched behind it is collected
+					// now, so the caller finishes the reply and settles its
+					// row with nothing in flight, as without launching ahead
+					// (r95e: rows finished beside a step in flight parted from
+					// the host's from the next step on).
+					logPipe("drain: a reply ended", f.gens)
+					rowsDifferNow(f.gens)
+					DrainSteps(b, st)
+				}
+				return true
+			}
+			logPipe("drain: the next step does not launch", f.gens)
+		} else {
+			logPipe("drain: other replies", f.gens)
+			rowsDifferNow(f.gens)
+		}
+		// Another set of replies, or a step that cannot be launched: the
+		// one in flight is this call's step. A reply it ended goes back to
+		// the caller first, which finishes it and settles its row; a step
+		// here over the replies left would take the row out of the batch
+		// behind the engine's back (r93: a row settled after, on a pool
+		// already freed).
+		DrainSteps(b, st)
+		return true
+	}
+	if len(live) == 0 {
+		return false
+	}
+	k := candidatesFor(live)
+	if k == 0 || !sampleWindowFits(live) {
+		return false
+	}
+	ids, offsets := make([]int32, len(live)), make([]int, len(live))
+	for j, g := range live {
+		ids[j], offsets[j] = g.tok, g.valid
+	}
+	set, ring := sampleRows(live)
+	if !ps.StepLaunch(b, offsets, gensCaches(live), k, ids, set, ring) {
+		logPipe("no launch: the step is not recorded for these rows", live)
+		return false
+	}
+	logPipe("first launch", live)
+	launched[st] = &inFlight{gens: live, offsets: offsets}
+	return true
+}
+
+// DrainSteps collects and commits the step st launched ahead, if any: before
+// anything else reads or changes the replies, their rows or their caches.
+func DrainSteps(b engine.Backend, st BatchStepper) {
+	f := launched[st]
+	if f == nil {
+		return
+	}
+	logPipe("drained", f.gens)
+	delete(launched, st)
+	if ps, ok := st.(PipeStepper); ok {
+		if toks := ps.StepCollect(); toks != nil {
+			commitLaunched(f.gens, toks)
+		}
+	}
+}
+
+// commitLaunched takes a collected step's tokens into its replies. A reply
+// that ended while the step ran had its last token, or its stop token,
+// read into its caches by it: counted, and the token drawn dropped.
+func commitLaunched(gens []*Gen, toks []int32) {
+	for j, g := range gens {
+		g.valid++
+		if g.done {
+			g.fed = true
+			continue
+		}
+		g.tok = toks[j]
+		g.commit()
+	}
+}
+
+func anyDone(gens []*Gen) bool {
+	for _, g := range gens {
+		if g.done {
+			return true
+		}
+	}
+	return false
+}
+
+// WouldReplay reports whether StepBatch of gens, none of them done, runs the
+// stepper's recorded step again: no stack is built, no step recorded, no
+// memory asked for. False for a stepper that cannot tell.
+func WouldReplay(st BatchStepper, gens []*Gen) bool {
+	r, ok := st.(interface {
+		Replays(offsets []int, caches [][]LayerCache) bool
+	})
+	if !ok || len(gens) == 0 {
+		return false
+	}
+	offsets := make([]int, len(gens))
+	for j, g := range gens {
+		if g.done {
+			return false
+		}
+		offsets[j] = g.valid
+	}
+	return r.Replays(offsets, gensCaches(gens))
+}
+
+func liveGens(gens []*Gen) []*Gen {
+	var live []*Gen
+	for _, g := range gens {
+		if !g.done {
+			live = append(live, g)
+		}
+	}
+	return live
+}
+
+func sameGens(a, b []*Gen) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func gensCaches(gens []*Gen) [][]LayerCache {
+	out := make([][]LayerCache, len(gens))
+	for j, g := range gens {
+		out[j] = g.S.Caches
+	}
+	return out
 }

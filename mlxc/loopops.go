@@ -12,7 +12,7 @@ import "C"
 import (
 	"unsafe"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // The operations of engine.LoopOps.
@@ -78,7 +78,7 @@ func (b *Backend) GatherModeMatmul(x, w, scales, rhsIndices engine.Tensor, group
 	cmode := C.CString(mode)
 	defer C.free(unsafe.Pointer(cmode))
 	var none C.mlx_array // no zero points, no left gather
-	C.janis_gather_qmm(&out, tx.arr, tw.arr, ts.arr, none, none, tr.arr,
+	C.memdoorllm_gather_qmm(&out, tx.arr, tw.arr, ts.arr, none, none, tr.arr,
 		C.bool(true), optInt(groupSize), optInt(bits), cmode, C.bool(false), b.stream)
 	return b.newT(out, append(cloneShape(tr.shape), 1, tw.shape[1]))
 }

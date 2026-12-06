@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	llm "github.com/guregodevo/janis"
+	llm "github.com/guregodevo/memdoorllm"
 )
 
 // fakeBatcher decodes "reply to <last message>" a word per step, with every
@@ -222,7 +222,7 @@ func TestARequestWhoseClientLeftWhileItWaitedIsNeverBegun(t *testing.T) {
 }
 
 // REQUESTS WAITING TOGETHER BEGIN BEFORE THE NEXT STEP, up to
-// JANIS_PREFILL_ALL=N of them.
+// MEMDOORLLM_PREFILL_ALL=N of them.
 //
 // Four requests wait when the loop starts: the first step decodes all four
 // with N=8, three with N=3, and one a round began only the first. The
@@ -248,12 +248,12 @@ func TestRequestsWaitingTogetherBeginBeforeTheNextStep(t *testing.T) {
 		for _, pc := range pcs {
 			<-pc.done
 			if pc.err != nil {
-				t.Fatalf("JANIS_PREFILL_ALL=%d: %v", all, pc.err)
+				t.Fatalf("MEMDOORLLM_PREFILL_ALL=%d: %v", all, pc.err)
 			}
 		}
 		prefillAll = was
 		if want := min(all, 4); eng.first != want {
-			t.Errorf("JANIS_PREFILL_ALL=%d: the first step decoded %d replies, want %d", all, eng.first, want)
+			t.Errorf("MEMDOORLLM_PREFILL_ALL=%d: the first step decoded %d replies, want %d", all, eng.first, want)
 		}
 	}
 }

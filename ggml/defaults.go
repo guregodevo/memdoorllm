@@ -2,38 +2,48 @@
 
 package ggml
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/guregodevo/memdoorllm/engine"
+)
 
 // IsCUDA reports whether the backend runs on an NVIDIA GPU (ggml-cuda), where
-// janis's fast paths were measured.
+// memdoorllm's fast paths were measured.
 func (b *Backend) IsCUDA() bool { return strings.HasPrefix(b.name, "CUDA") }
 
 // SetFastPath sets one of the switches this package reads from the
-// environment, for the graphs built from now on: the defaults janis resolves
-// at start (janis.Open). name is the env var; on its value when on.
+// environment, for the graphs built from now on: the defaults memdoorllm resolves
+// at start (memdoorllm.Open). name is the env var; on its value when on.
 func SetFastPath(name string, on bool, n int) {
 	switch name {
-	case "JANIS_GGML_GQA_ROWS":
+	case "MEMDOORLLM_GGML_GQA_ROWS":
 		gqaRows = on
-	case "JANIS_GGML_GDN_INPLACE":
+	case "MEMDOORLLM_GGML_GDN_INPLACE":
 		gdnInPlaceWanted = on
-	case "JANIS_GGML_FEWER_COPIES":
+	case "MEMDOORLLM_GGML_FEWER_COPIES":
 		fewerCopies = on
-	case "JANIS_GGML_GDN_TILES":
+	case "MEMDOORLLM_GGML_GDN_TILES":
 		gdnTiles = n
-	case "JANIS_GGML_TOPK":
+	case "MEMDOORLLM_GGML_TOPK":
 		TopKCandidates = n
-	case "JANIS_GGML_CONV_UPDATE":
+	case "MEMDOORLLM_GGML_CONV_UPDATE":
 		convUpdateWanted = on
-	case "JANIS_GGML_GDN_FUSE":
+	case "MEMDOORLLM_GGML_GDN_FUSE":
 		gdnFuseWanted = on
-	case "JANIS_GGML_GDN_MMA":
+	case "MEMDOORLLM_GGML_GDN_MMA":
 		gdnMMAWanted = on
-	case "JANIS_GGML_GDN_PROMPT":
+	case "MEMDOORLLM_GGML_GPU_SAMPLE":
+		engine.GPUSample = on
+	case "MEMDOORLLM_GGML_EMBED_ROWS":
+		embedRowsWanted = on
+	case "MEMDOORLLM_GGML_GDN_PROMPT":
 		gdnPromptWanted = on
-	case "JANIS_GGML_FLASH_PROMPT":
+	case "MEMDOORLLM_GGML_FLASH_PROMPT":
 		freshFlash = on
-	case "JANIS_PARALLEL_SAMPLE":
+	case "MEMDOORLLM_PARALLEL_SAMPLE":
 		keepRowLogits = on
+	case "MEMDOORLLM_MMQ_FEW":
+		SetMMQFew(on)
 	}
 }

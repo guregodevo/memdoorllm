@@ -5,8 +5,8 @@ import (
 	"math"
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // batchCase is one conversation of the batch tests: a prompt, and how many

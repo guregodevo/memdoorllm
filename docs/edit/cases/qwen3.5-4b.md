@@ -21,7 +21,7 @@
 
 | Field | Value |
 |---|---|
-| Harness | janis, Mac, thinking on, block unopened |
+| Harness | memdoorllm, Mac, thinking on, block unopened |
 | Arms | checkpoint 226, control (penalty 1.1) 228, edit 234 |
 | Result | edit against checkpoint 114 gained / 106 lost, +1.4 pts, p 0.32 |
 | Mechanism seen | no: the edit flips 220 answers, the control 18 |
@@ -39,7 +39,7 @@
 
 | Field | Value |
 |---|---|
-| Harness | `JANIS_PARALLEL=8`, block unopened |
+| Harness | `MEMDOORLLM_PARALLEL=8`, block unopened |
 | Dev | 222 → 239, 48 gained / 31 lost, p 0.036, PASS |
 | Held-out | 213 → 221, 52 / 44, p 0.24, FAIL |
 | Mechanism seen | dev: slow replies finished 126 against 101; held-out: 105 against 102 |
@@ -52,24 +52,24 @@
 | Field | Value |
 |---|---|
 | Result | fresh against reverted 0 of 8 identical replies; weights read back equal |
-| Verdict | janis #110, cause unknown |
+| Verdict | memdoorllm #110, cause unknown |
 
 ### 2026-12-01, why two modes? (Mac)
 
 | Field | Value |
 |---|---|
-| Finding | fast replies have no thinking; janis left the think block unopened |
+| Finding | fast replies have no thinking; memdoorllm left the think block unopened |
 | Thinking off, 280 problems, 2,048 cap | 218 right (77.9%), 6 at cap, mean 836 tokens |
 | Block unopened, 40 problems, 16,384 | 29 right, 3 at cap, mean 5,948 |
 | Block opened, same 40 | 35 right, 6 at cap, mean 9,604; 9 gained / 3 lost, p 0.07 |
-| Decision | janis #112 filed, fixed in #114 (merged) |
+| Decision | memdoorllm #112 filed, fixed in #114 (merged) |
 | Files | `~/memdoor-coder/hidden` |
 
 ### 2026-12-01, dt_bias +0.5 with the block opened, 280 dev an arm, RTX 4090
 
 | Field | Value |
 |---|---|
-| Harness | janis at 13dcaad (#114), `JANIS_PARALLEL=8`, seed 5000, cap 16,384 |
+| Harness | memdoorllm at 13dcaad (#114), `MEMDOORLLM_PARALLEL=8`, seed 5000, cap 16,384 |
 | Hypothesis | the edit lets more thinking replies finish; refuted if at-cap counts do not drop |
 | Checkpoint | 235 right (83.9%), 45 at cap, mean 10,119 tokens; all 235 finished replies right |
 | Edit | 237 right (84.6%), 41 at cap, mean 9,721 tokens; 239 finished, 2 of them wrong |

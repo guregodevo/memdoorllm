@@ -9,8 +9,8 @@ import (
 	"math/rand"
 	"testing"
 
-	"github.com/guregodevo/janis/cpu"
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/cpu"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // The CPU backend is the oracle (it is proven against MLX by
@@ -123,7 +123,7 @@ func TestGGMLMatchesCPU(t *testing.T) {
 	for i := range fr {
 		fr[i] = float32(math.Pow(10000, float64(2*i)/8))
 	}
-	// One token and one head: the layout rope wants is a reshape of janis's.
+	// One token and one head: the layout rope wants is a reshape of memdoorllm's.
 	for name, sh := range map[string][]int{"one token": {1, 4, 1, 8}, "one head": {1, 1, 4, 8}} {
 		diffOK(t, "RoPE("+name+", offset=5)", tol,
 			g.Floats(g.RoPE(g.FromFloats(rp[:32], sh...), 8, false, 10000, 1, 5)),

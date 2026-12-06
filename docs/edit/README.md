@@ -1,6 +1,6 @@
 # Model editing playbook
 
-What the weight-edit runs on janis taught (`janis serve --edit`, `janis eval`, `janis weights`). The inference playbook is [docs/playbook/](../playbook/README.md).
+What the weight-edit runs on memdoorllm taught (`memdoorllm serve --edit`, `memdoorllm eval`, `memdoorllm weights`). The inference playbook is [docs/playbook/](../playbook/README.md).
 
 Field notes on editing the weights of a local model to make it answer better. Every claim has a run behind it or is marked. Started 2026-12-01 from the Qwen3.5-4B work of 2026-11-27 to 2026-12-01 (memdoor #390).
 
@@ -10,7 +10,7 @@ Field notes on editing the weights of a local model to make it answer better. Ev
 |---|---|
 | No weight edit has been confirmed on a small model here | dt_bias +0.5 on the 4B: FAIL at a 2,048 cap (560 an arm), dev PASS and held-out FAIL at 16,384 (280 an arm), FAIL with the think block opened (280 an arm, p 0.45) |
 | The paper's edit is not confirmed on its own model either | dt_bias +0.5 on the 27B, subset sum, 100 an arm at 16,384: 65 → 60, p 0.81, run-outs 35 → 38; too small to rule out the paper's +6.6 pts |
-| The largest gain came from the harness, not from an edit | janis left the think block unopened; opening it took the 4B from 29 to 35 of 40 at a 16,384 cap (janis #114) |
+| The largest gain came from the harness, not from an edit | memdoorllm left the think block unopened; opening it took the 4B from 29 to 35 of 40 at a 16,384 cap (memdoorllm #114) |
 | Accuracy on this testbed is set by whether a reply thinks and whether it finishes | every finished thinking reply is right; wrong answers are replies that did not think or ran out |
 | Small samples mislead | the same edit read −16.7 pts at 24 problems, 0 at 144, +1.4 at 560 |
 
@@ -56,7 +56,7 @@ cases/      one file per model: the dated log of runs
 |---|---|
 | A run is recorded the day it ends | one entry in the model's case file ([protocol/entry-template.md](protocol/entry-template.md)), then the ledger row, then the chapter if a rule changed |
 | The ledger is the index | one row per hypothesis; a later run edits the row and keeps the earlier numbers |
-| A verdict names its conditions | model, quant, cap, problems an arm, backend, janis revision |
+| A verdict names its conditions | model, quant, cap, problems an arm, backend, memdoorllm revision |
 | A reversed verdict keeps both records | link the two dated entries; say what changed |
 | No guess | a cause that was not tested is marked (inferred) or "unknown" |
 | Partial tallies are not results | a mid-run count over-represents short replies; interpret at the end |

@@ -1,8 +1,8 @@
 package qwen
 
 import (
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // QuantLinear is an affine-quantized linear layer (QuantizedLinear): a packed

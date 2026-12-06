@@ -6,13 +6,13 @@ import (
 	"math"
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/ggml"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/ggml"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // BATCHED STEPS WITH THE DELTA NET'S FUSED DECODE OPS ARE THE STEPS WITHOUT
-// THEM, BIT FOR BIT (JANIS_GGML_GDN_FUSE=1, scripts/ggml-patches/gdn-decode.py).
+// THEM, BIT FOR BIT (MEMDOORLLM_GGML_GDN_FUSE=1, scripts/ggml-patches/gdn-decode.py).
 //
 // Four conversations of different lengths decode eight tokens through a
 // BatchDecoder with moving rows, the conv update and replay on: a plain
@@ -21,10 +21,10 @@ import (
 // fused ops; every step's logits and the first recurrent layer's states
 // afterwards must be the same bits. Skipped where ggml has no patch.
 //
-//	JANIS_BATCH_E2E=1 JANIS_GGML_DEVICE=gpu go test -tags ggml ./qwen35 -run GDNFuse -v
+//	MEMDOORLLM_BATCH_E2E=1 MEMDOORLLM_GGML_DEVICE=gpu go test -tags ggml ./qwen35 -run GDNFuse -v
 func TestBatchedStepsWithTheFusedDeltaNetDecodeAreTheStepsWithoutIt(t *testing.T) {
-	t.Setenv("JANIS_GGML_REPLAY", "1")
-	t.Setenv("JANIS_GGML_PADDECODE", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "1")
+	t.Setenv("MEMDOORLLM_GGML_PADDECODE", "1")
 	was, fused := engine.MoveRows, qwen.FuseProjections
 	engine.MoveRows, qwen.FuseProjections = true, true // the fused ops read a layer's fused projection
 	t.Cleanup(func() { engine.MoveRows, qwen.FuseProjections = was, fused })
@@ -72,7 +72,7 @@ func TestBatchedStepsWithTheFusedDeltaNetDecodeAreTheStepsWithoutIt(t *testing.T
 	before := ggml.GDNFused()
 	onL, onS, onK := run(true)
 	if built := ggml.GDNFused() - before; built == 0 {
-		t.Fatal("no fused op was built with JANIS_GGML_GDN_FUSE on")
+		t.Fatal("no fused op was built with MEMDOORLLM_GGML_GDN_FUSE on")
 	} else {
 		t.Logf("%d fused ops built", built)
 	}
@@ -116,14 +116,14 @@ func TestBatchedStepsWithTheFusedDeltaNetDecodeAreTheStepsWithoutIt(t *testing.T
 	t.Logf("%d steps, %d replayed: the logits and states compared bit for bit", steps, replayed)
 }
 
-// THE SAME WITH ROWS HELD (JANIS_HOLD_BY_GATE=1, as fixed rows step): row 1
+// THE SAME WITH ROWS HELD (MEMDOORLLM_HOLD_BY_GATE=1, as fixed rows step): row 1
 // is held every third step and row 3 from the seventh. The fused prep op
 // takes the rows on and held and gives a held row a decay of 1 and a write
 // of 0. Every step's logits and the first recurrent layer's states are the
 // separate ops' bits, the held rows' among them.
 func TestBatchedStepsWithARowHeldAndTheFusedDeltaNetDecodeAreTheStepsWithoutIt(t *testing.T) {
-	t.Setenv("JANIS_GGML_REPLAY", "1")
-	t.Setenv("JANIS_GGML_PADDECODE", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "1")
+	t.Setenv("MEMDOORLLM_GGML_PADDECODE", "1")
 	was, fused := engine.HoldByGate, qwen.FuseProjections
 	engine.HoldByGate, qwen.FuseProjections = true, true // a held row by its gates; the fused ops read a layer's fused projection
 	t.Cleanup(func() { engine.HoldByGate, qwen.FuseProjections = was, fused })
@@ -174,7 +174,7 @@ func TestBatchedStepsWithARowHeldAndTheFusedDeltaNetDecodeAreTheStepsWithoutIt(t
 	before := ggml.GDNFused()
 	onL, onS, onK := run(true)
 	if built := ggml.GDNFused() - before; built == 0 {
-		t.Fatal("no fused op was built with JANIS_GGML_GDN_FUSE on")
+		t.Fatal("no fused op was built with MEMDOORLLM_GGML_GDN_FUSE on")
 	} else {
 		t.Logf("%d fused ops built", built)
 	}

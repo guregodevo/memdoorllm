@@ -1,13 +1,13 @@
 package qwen35
 
 import (
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
-	"os"
 	"strconv"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/qwen"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // Attention is Qwen3.5's gated softmax attention (every
@@ -170,22 +170,30 @@ func (a *Attention) attendRows(b engine.Backend, ra engine.RowAttention, q, k, v
 	return b.Reshape(b.Transpose(out, 0, 2, 1, 3), 1, B, a.NHeads*a.HeadDim)
 }
 
-// poolByHint (JANIS_POOL_HINT=1) sizes a new pool for the length each
+// rowRoPE is MEMDOORLLM_ROW_ROPE, on unless 0: a pooled decode step's q, k and
+// v go to RoPE and the pool where the projection left them (engine.RowRoPE),
+// 10 permuted copies a layer fewer.
+var rowRoPE = envvar.Getenv("MEMDOORLLM_ROW_ROPE") != "0"
+
+// SetRowRoPE sets MEMDOORLLM_ROW_ROPE and returns the value it replaces: for tests.
+func SetRowRoPE(on bool) bool { old := rowRoPE; rowRoPE = on; return old }
+
+// poolByHint (MEMDOORLLM_POOL_HINT=1) sizes a new pool for the length each
 // row's reply reaches, when told (qwen.KVCache.WillReach). Off unless set:
 // on moving rows it measured no gain and 0.7 GB more at 20 streams of the
 // 27B (r64: 656.2 / 654.7 against 653.6 tok/s, peak 26.5 against 25.8 GB);
 // fixed rows give a pool room when a reply reaches past it
 // (qwen.GrowPools).
-var poolByHint = os.Getenv("JANIS_POOL_HINT") == "1"
+var poolByHint = envvar.Getenv("MEMDOORLLM_POOL_HINT") == "1"
 
 // poolSpare is the room a new pool has past its longest row, in tokens
-// (JANIS_POOL_SPARE, 512 unset): a pool is made again, its rows copied,
+// (MEMDOORLLM_POOL_SPARE, 512 unset): a pool is made again, its rows copied,
 // when a row fills it.
 // PoolSpare is poolSpare, for the engine that grows a pool.
 func PoolSpare() int { return poolSpare() }
 
 func poolSpare() int {
-	if n, err := strconv.Atoi(os.Getenv("JANIS_POOL_SPARE")); err == nil && n > 0 {
+	if n, err := strconv.Atoi(envvar.Getenv("MEMDOORLLM_POOL_SPARE")); err == nil && n > 0 {
 		return n
 	}
 	return 512
@@ -201,14 +209,24 @@ func (a *Attention) attendPooled(b engine.Backend, ra engine.RowAttention, kp en
 	pool := a.pooled(kp, caches, offsets)
 	// [1, B, heads, hd] -> [1, heads, B, hd]: the rows as the tokens RoPE
 	// rotates, each at its own position; then [B, heads, 1, hd].
-	q = ra.RoPEPositions(b.Transpose(q, 0, 2, 1, 3), a.RopeDims, false, a.RopeBase, 1.0, offsets)
-	k = ra.RoPEPositions(b.Transpose(k, 0, 2, 1, 3), a.RopeDims, false, a.RopeBase, 1.0, offsets)
-	pool.Append(b.Transpose(k, 2, 1, 0, 3), b.Transpose(b.Transpose(v, 0, 2, 1, 3), 2, 1, 0, 3), offsets)
 	lens := make([]int, B)
 	for j, o := range offsets {
 		lens[j] = o + 1
 	}
-	out := pool.Attend(b.Transpose(q, 2, 1, 0, 3), lens, a.Scale) // [B, H, 1, hd]
+	var out engine.Tensor
+	if rr, ok := b.(engine.RowRoPE); ok && rowRoPE {
+		// q, k and v [1, B, H, hd] are [B, H, 1, hd] in the same memory:
+		// RoPE where they lie, then reshapes.
+		q = rr.RoPERows(q, a.RopeDims, false, a.RopeBase, 1.0, offsets)
+		k = rr.RoPERows(k, a.RopeDims, false, a.RopeBase, 1.0, offsets)
+		pool.Append(b.Reshape(k, B, a.NKVHeads, 1, a.HeadDim), b.Reshape(v, B, a.NKVHeads, 1, a.HeadDim), offsets)
+		out = pool.Attend(b.Reshape(q, B, a.NHeads, 1, a.HeadDim), lens, a.Scale) // [B, H, 1, hd]
+	} else {
+		q = ra.RoPEPositions(b.Transpose(q, 0, 2, 1, 3), a.RopeDims, false, a.RopeBase, 1.0, offsets)
+		k = ra.RoPEPositions(b.Transpose(k, 0, 2, 1, 3), a.RopeDims, false, a.RopeBase, 1.0, offsets)
+		pool.Append(b.Transpose(k, 2, 1, 0, 3), b.Transpose(b.Transpose(v, 0, 2, 1, 3), 2, 1, 0, 3), offsets)
+		out = pool.Attend(b.Transpose(q, 2, 1, 0, 3), lens, a.Scale) // [B, H, 1, hd]
+	}
 	for j, c := range caches {
 		c.Grow(lens[j])
 	}

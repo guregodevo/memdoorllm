@@ -2,6 +2,7 @@ package whisper
 
 import (
 	"encoding/json"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
 	"os"
 	"sort"
@@ -15,7 +16,7 @@ import (
 // It logs the receipt and writes the Go words beside the wav as
 // <wav>.go-words.json; it is skipped without the variable.
 func TestTranscribeLongForm(t *testing.T) {
-	spec := os.Getenv("WHISPER_LONG")
+	spec := envvar.Getenv("WHISPER_LONG")
 	if spec == "" {
 		t.Skip("WHISPER_LONG not set")
 	}

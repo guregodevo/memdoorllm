@@ -6,7 +6,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // THE PROMPT OP IS THE CONV, SILU, GATES AND SCAN OF THE SEPARATE OPS.
@@ -19,7 +19,7 @@ import (
 // the new tail the last 3 inputs, bit for bit. Skipped where ggml has no
 // patch.
 //
-//	JANIS_GGML_DEVICE=gpu go test -tags ggml ./ggml -run ThePromptOp -v
+//	MEMDOORLLM_GGML_DEVICE=gpu go test -tags ggml ./ggml -run ThePromptOp -v
 func TestThePromptOpIsTheConvSiLUGatesAndScanOfTheSeparateOps(t *testing.T) {
 	b := New()
 	defer b.Close()

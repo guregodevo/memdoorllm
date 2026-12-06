@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
 	"math/rand"
 	"os"
@@ -15,10 +16,10 @@ import (
 // reply back token for token, and that a saved edit loads back to the
 // damaged reply.
 //
-//	JANIS_EDIT_E2E=1 go test . -run TestWeightEditsLive -v
+//	MEMDOORLLM_EDIT_E2E=1 go test . -run TestWeightEditsLive -v
 func TestWeightEditsLive(t *testing.T) {
-	if os.Getenv("JANIS_EDIT_E2E") != "1" {
-		t.Skip("set JANIS_EDIT_E2E=1 to run (loads Qwen3.5-0.8B-MLX-4bit)")
+	if envvar.Getenv("MEMDOORLLM_EDIT_E2E") != "1" {
+		t.Skip("set MEMDOORLLM_EDIT_E2E=1 to run (loads Qwen3.5-0.8B-MLX-4bit)")
 	}
 	home, _ := os.UserHomeDir()
 	dirs, _ := filepath.Glob(filepath.Join(home,

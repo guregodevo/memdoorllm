@@ -28,7 +28,7 @@ var inklingEfforts = map[string]string{
 	"high": "0.9", "xhigh": "0.99", "max": "0.99",
 }
 
-// The Hermes forms janis's server writes into the messages, which this
+// The Hermes forms memdoorllm's server writes into the messages, which this
 // template turns back into the model's own: the tools block of the system
 // prompt, a call in an assistant turn, a result in a user turn.
 var (
@@ -247,7 +247,7 @@ type InklingMarks struct {
 }
 
 // InklingReply reads the tokens Inkling 2 generated, a run of messages, as
-// the reply janis's callers expect: the text messages as they are, a tool
+// the reply memdoorllm's callers expect: the text messages as they are, a tool
 // call as a Hermes <tool_call> block, and the thinking apart. The markers
 // decode to nothing, so decoding the tokens as one text would give the
 // thoughts as the start of the answer and a call as bare JSON.

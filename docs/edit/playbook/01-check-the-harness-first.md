@@ -6,7 +6,7 @@ Four days of edit runs on the 4B measured a prompt bug. This page is the check t
 
 | Fact | Evidence |
 |---|---|
-| janis ended a thinking prompt at `<|im_start|>assistant\n` | `chat/chat.go` before janis #114 |
+| memdoorllm ended a thinking prompt at `<|im_start|>assistant\n` | `chat/chat.go` before memdoorllm #114 |
 | Qwen3.5's own `chat_template.jinja` ends it with `<think>\n` | read on the 0.8B, 4B, 9B and Qwen3.8-27B; Qwen3's template does not |
 | So the model chose at its first token whether to think | 22 of 40 replies ended under 2,048 tokens with empty `reasoning_content` |
 | Which replies thought was not a property of the problem | same 280 problems and seeds, Mac against CUDA host: agree on 140 of 280 (kappa about 0); CUDA host against itself a day apart: 263 of 280 |

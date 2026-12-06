@@ -9,16 +9,16 @@ import (
 	"os"
 	"testing"
 
-	"github.com/guregodevo/janis/cpu"
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/cpu"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // TestDumpedQuantMatmul replays a QuantMatmul the check dumped under
-// /tmp/janis-nan (a real weight and the real input that gave NaN) on this
-// backend (CPU, or the device JANIS_GGML_DEVICE names) and on the pure-Go
+// /tmp/memdoorllm-nan (a real weight and the real input that gave NaN) on this
+// backend (CPU, or the device MEMDOORLLM_GGML_DEVICE names) and on the pure-Go
 // oracle, and says which rows are bad where. Skipped without a dump.
 func TestDumpedQuantMatmul(t *testing.T) {
-	dir := "/tmp/janis-nan"
+	dir := "/tmp/memdoorllm-nan"
 	mb, err := os.ReadFile(dir + "/meta.json")
 	if err != nil {
 		t.Skip("no dump")

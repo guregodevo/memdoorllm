@@ -7,8 +7,8 @@ import (
 	"math"
 	"testing"
 
-	"github.com/guregodevo/janis/cpu"
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/cpu"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // TestRecordedStepAttention appends a token to a key and value cache and

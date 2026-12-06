@@ -46,10 +46,38 @@ func TestARowsCandidatesDrawTheTokenItsLogitsDraw(t *testing.T) {
 			p.RepeatPenalty, p.RepeatLastN = 1.1+float32(trial%5)*0.4, 64
 		}
 		seed := int64(1000 + trial)
+		p.Seed = uint64(seed)
 		want := sampleToken(append([]float32(nil), logits...), p, rand.New(rand.NewSource(seed)), recent)
-		got := sampleCandidates(cand, vals, p, rand.New(rand.NewSource(seed)), recent)
+		got := sampleCandidates(cand, vals, p, recent)
 		if got != want {
 			t.Fatalf("trial %d: candidates drew %d, every logit %d", trial, got, want)
 		}
+	}
+}
+
+// A REPLY'S DRAWS ARE UNIFORM, AND THE SAME FOR A SEED AND A POSITION: the
+// number the GPU sampler computes the same way (drawUniform).
+func TestDrawsAreUniformAndFollowTheSeedAndThePosition(t *testing.T) {
+	const n = 200000
+	var sum float64
+	bins := make([]int, 10)
+	for i := 0; i < n; i++ {
+		u := drawUniform(uint64(i/1000), i%1000)
+		if u < 0 || u >= 1 {
+			t.Fatalf("draw %d: %v outside [0, 1)", i, u)
+		}
+		sum += u
+		bins[int(u*10)]++
+	}
+	if m := sum / n; m < 0.497 || m > 0.503 {
+		t.Errorf("mean %.4f, want 0.5", m)
+	}
+	for i, c := range bins {
+		if c < n/10*97/100 || c > n/10*103/100 {
+			t.Errorf("bin %d holds %d of %d", i, c, n)
+		}
+	}
+	if drawUniform(7, 3) != drawUniform(7, 3) || drawUniform(7, 3) == drawUniform(7, 4) || drawUniform(7, 3) == drawUniform(8, 3) {
+		t.Error("a draw is not a function of the seed and the position alone")
 	}
 }

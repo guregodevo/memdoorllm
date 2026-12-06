@@ -10,9 +10,9 @@ package ggml
 import "C"
 
 import (
-	"os"
+	"github.com/guregodevo/memdoorllm/envvar"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // A batched decode step's attention read each conversation's own cache:
@@ -39,7 +39,7 @@ func (b *Backend) PoolKV(ks, vs []engine.Tensor, hk, d, dv, room int) engine.Poo
 	room = (room + kvPad - 1) / kvPad * kvPad
 	p := &kvPool{b: b, rows: B, room: room, hk: hk, d: d, dv: dv}
 	// Attend reads the values with v·scores, which takes them transposed:
-	// a pool's values stay f16 under JANIS_KV=q8_0, its keys need not.
+	// a pool's values stay f16 under MEMDOORLLM_KV=q8_0, its keys need not.
 	kShape := []int{B, hk, room, d}
 	p.k = b.poolBuffer(kShape, false, b.cacheType(kShape, false))
 	p.v = b.poolBuffer([]int{B, hk, room, dv}, !b.flash, C.GGML_TYPE_F16)
@@ -214,7 +214,7 @@ func (p *kvPool) Attend(q engine.Tensor, lens []int, scale float32) engine.Tenso
 	kShape, vShape := []int{B, p.hk, L, p.d}, []int{B, p.hk, L, p.dv}
 	if rep := H / p.hk; gqaRows && rep > 1 && H%p.hk == 0 {
 		// The rep query heads that share a key head are the rows of one
-		// matmul against it (JANIS_GGML_GQA_ROWS=1), so each key and value
+		// matmul against it (MEMDOORLLM_GGML_GQA_ROWS=1), so each key and value
 		// is read once: broadcast to every query head, the 27B's keys
 		// were read six times, 3.6 ms of a 25 ms step at 20 rows (RTX 5090).
 		return b.op(engine.F32, []int{B, H, 1, p.dv}, []*tensor{tq, p.k, p.v, mask}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
@@ -237,8 +237,8 @@ func (p *kvPool) Attend(q engine.Tensor, lens []int, scale float32) engine.Tenso
 	})
 }
 
-// gqaRows is JANIS_GGML_GQA_ROWS=1 (kvPool.Attend).
-var gqaRows = os.Getenv("JANIS_GGML_GQA_ROWS") == "1"
+// gqaRows is MEMDOORLLM_GGML_GQA_ROWS=1 (kvPool.Attend).
+var gqaRows = envvar.Getenv("MEMDOORLLM_GGML_GQA_ROWS") == "1"
 
 // poolMaskAt is the [B, n] mask: row j 0 for its first lens[j] keys, -inf
 // past them.

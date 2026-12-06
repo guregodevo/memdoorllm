@@ -1,8 +1,8 @@
 package qwen
 
 import (
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // RMSNorm is a Qwen2 RMS normalization layer (a learned per-channel weight

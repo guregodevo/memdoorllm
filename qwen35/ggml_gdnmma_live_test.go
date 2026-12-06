@@ -6,11 +6,11 @@ import (
 	"math"
 	"testing"
 
-	"github.com/guregodevo/janis/ggml"
+	"github.com/guregodevo/memdoorllm/ggml"
 )
 
 // A PROMPT THROUGH LLAMA.CPP'S CHUNKED GATED DELTA NET GIVES THE KERNEL'S NEXT
-// TOKEN (JANIS_GGML_GDN_MMA=1, scripts/ggml-patches/gdn-mma.py), on ggml.
+// TOKEN (MEMDOORLLM_GGML_GDN_MMA=1, scripts/ggml-patches/gdn-mma.py), on ggml.
 //
 // Prompts of 300 to 1,100 tokens, each in a new session, read whole and in
 // chunks of 256: the next token's KL divergence to the kernel as it was
@@ -18,7 +18,7 @@ import (
 // each other; the recurrent states logged. The kernel on its own is ggml's
 // TestTheChunkedGatedDeltaNetGivesWhatTheKernelGave.
 //
-//	JANIS_BATCH_E2E=1 JANIS_GGML_DEVICE=gpu go test -tags ggml ./qwen35 -run ChunkedGatedDeltaNet -v
+//	MEMDOORLLM_BATCH_E2E=1 MEMDOORLLM_GGML_DEVICE=gpu go test -tags ggml ./qwen35 -run ChunkedGatedDeltaNet -v
 func TestAPromptThroughTheChunkedGatedDeltaNetGivesTheKernelsNextToken(t *testing.T) {
 	b, m := ggmlModel(t)
 	defer b.Close()

@@ -145,6 +145,13 @@ type RowAttention interface {
 	RoPEPositions(x Tensor, dims int, traditional bool, base, scale float32, pos []int) Tensor
 }
 
+// RowRoPE is a backend whose RoPE reads a decode step's rows where the
+// projection left them: x [1, B, H, D], row j at position pos[j], with no
+// permuted copy on the way in or out.
+type RowRoPE interface {
+	RoPERows(x Tensor, dims int, traditional bool, base, scale float32, pos []int) Tensor
+}
+
 type ValueCache interface {
 	AppendValues(cache, x Tensor) Tensor
 }
@@ -249,6 +256,25 @@ type HeldStep interface {
 	RunRowsOn(toks []int32, offsets []int, on []bool) []float32
 }
 
+// RoomMaker is a backend that asks for room before it fails an allocation.
+// f gives up tensors nothing needs more than the allocation (the caches of a
+// conversation that waits for its next call) and the backend frees them and
+// tries again; f returns none when it has nothing to give, and the
+// allocation fails as before. f is called in the middle of a backend call
+// and must call nothing of the backend.
+type RoomMaker interface {
+	OnNoRoom(f func() []Tensor)
+}
+
+// HostNower is a backend that copies a tensor to host memory from inside
+// OnNoRoom's function (RoomMaker), in the middle of one of its own calls:
+// ToHostNow records nothing, computes nothing new and takes no lock. It
+// returns nil for a tensor it cannot copy there (one not computed yet, a
+// view, a Q8_0 cache). HostKeeper.FromHost makes the tensor again.
+type HostNower interface {
+	ToHostNow(t Tensor) HostCopy
+}
+
 // RowWriter is a backend that writes into a row of a tensor in place: a
 // conversation joining a batch's stack at its row.
 type RowWriter interface {
@@ -304,6 +330,15 @@ type DeltaConvScanner interface {
 // the tail and transposed, it was three copies of the conv's input a layer of
 // a prefill. nil when the backend does not take this path (then cut, join
 // and convolve as before). The result is [B, K-1+S-K+1, width], the conv's.
+// EmbedRower is a backend that looks rows of an affine-quantized embedding
+// up on the device, as llama.cpp does: [numel(ids), in] in f32, the rows
+// the host would dequantize. nil where it does not (then the rows are
+// gathered and dequantized as before).
+type EmbedRower interface {
+	EmbedRows(w, scales, biases, ids Tensor, groupSize, bits int) Tensor
+}
+
+// CutConvolver is the backend side of the conv over a cut (see above).
 type CutConvolver interface {
 	Conv1dDepthwiseOver(tail, y Tensor, start, width int, w Tensor) Tensor
 }

@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // A BATCHED STEP GIVES EACH CONVERSATION THE LOGITS OF ITS STEP ALONE.

@@ -1,10 +1,10 @@
 package llm
 
 import (
-	"github.com/guregodevo/janis/bge"
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/safetensors"
-	"github.com/guregodevo/janis/tokenizer"
+	"github.com/guregodevo/memdoorllm/bge"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/safetensors"
+	"github.com/guregodevo/memdoorllm/tokenizer"
 )
 
 // Embedder is a loaded embedding model (bge-m3 / XLM-RoBERTa) that turns text

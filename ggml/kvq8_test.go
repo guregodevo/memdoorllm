@@ -8,17 +8,17 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guregodevo/janis/cpu"
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/cpu"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
-// JANIS_KV takes f16 (the default) and q8_0, in either case; anything else
+// MEMDOORLLM_KV takes f16 (the default) and q8_0, in either case; anything else
 // stops the backend at its start, naming the setting.
 func TestKVSetting(t *testing.T) {
 	for v, want := range map[string]bool{"": false, "f16": false, "F16": false, "q8_0": true, "Q8_0": true} {
 		t.Setenv(kvEnv, v)
 		if got := kvSetting(); got != want {
-			t.Errorf("JANIS_KV=%q: q8_0 %v, want %v", v, got, want)
+			t.Errorf("MEMDOORLLM_KV=%q: q8_0 %v, want %v", v, got, want)
 		}
 	}
 	for _, v := range []string{"q8", "q4_0", "bf16", "1"} {
@@ -26,8 +26,8 @@ func TestKVSetting(t *testing.T) {
 		func() {
 			defer func() {
 				r := recover()
-				if r == nil || !strings.Contains(fmt.Sprint(r), "JANIS_KV") {
-					t.Errorf("JANIS_KV=%q: recovered %v, want a panic naming JANIS_KV", v, r)
+				if r == nil || !strings.Contains(fmt.Sprint(r), "MEMDOORLLM_KV") {
+					t.Errorf("MEMDOORLLM_KV=%q: recovered %v, want a panic naming MEMDOORLLM_KV", v, r)
 				}
 			}()
 			New().Close()
@@ -67,7 +67,7 @@ func kvCaches(g *Backend, k, v []float32, Hk, D int, steps []int) (engine.Tensor
 	return gk, gv
 }
 
-// WITH JANIS_KV=q8_0 THE CACHES THAT CAN BE ARE Q8_0, AND READ AS F16 ONES.
+// WITH MEMDOORLLM_KV=q8_0 THE CACHES THAT CAN BE ARE Q8_0, AND READ AS F16 ONES.
 //
 // Keys of a head dimension of whole blocks are Q8_0; values only under
 // flash attention (without it they are kept transposed, and stay f16); a
@@ -104,9 +104,9 @@ func TestQ8CachesReadAsF16Caches(t *testing.T) {
 				kt, kb := as(gk).cacheLayout()
 				vt, vb := as(gv).cacheLayout()
 				if kv == "f16" && (kt != "f16" || vt != "f16") || kv == "q8_0" && (kt != wantK || vt != wantV) {
-					t.Errorf("%s, JANIS_KV=%s: keys %s, values %s; want %s and %s", name, kv, kt, vt, wantK, wantV)
+					t.Errorf("%s, MEMDOORLLM_KV=%s: keys %s, values %s; want %s and %s", name, kv, kt, vt, wantK, wantV)
 				}
-				t.Logf("%s, JANIS_KV=%s: keys %s %d bytes a token, values %s %d", name, kv, kt, kb, vt, vb)
+				t.Logf("%s, MEMDOORLLM_KV=%s: keys %s %d bytes a token, values %s %d", name, kv, kt, kb, vt, vb)
 				tol := 5e-3
 				if kv == "q8_0" {
 					tol = 1e-2
@@ -125,7 +125,7 @@ func TestQ8CachesReadAsF16Caches(t *testing.T) {
 				// A snapshot (qwen.Session.Save) reads the cache's bytes by its
 				// dtype: f16, two bytes a value, whatever the buffer holds.
 				if dt, raw := g.DTypeOf(gk), g.Bytes(gk); dt != engine.F16 || len(raw) != 2*Hk*total*D {
-					t.Errorf("%s, JANIS_KV=%s: Bytes are %d of dtype %v, want %d of f16", name, kv, len(raw), dt, 2*Hk*total*D)
+					t.Errorf("%s, MEMDOORLLM_KV=%s: Bytes are %d of dtype %v, want %d of f16", name, kv, len(raw), dt, 2*Hk*total*D)
 				} else {
 					diffOK(t, name+" "+kv+": K bytes", tol, f16s(raw), k)
 				}
@@ -134,7 +134,7 @@ func TestQ8CachesReadAsF16Caches(t *testing.T) {
 			if wantK == "f16" && wantV == "f16" {
 				for i := range outs["f16"] {
 					if fmt.Sprint(outs["f16"][i]) != fmt.Sprint(outs["q8_0"][i]) {
-						t.Errorf("%s: read %d differs under JANIS_KV=q8_0, where every cache stays f16", name, i)
+						t.Errorf("%s: read %d differs under MEMDOORLLM_KV=q8_0, where every cache stays f16", name, i)
 					}
 				}
 			}
@@ -241,7 +241,7 @@ func TestARecordedStepOverQ8Caches(t *testing.T) {
 	}
 }
 
-// Under JANIS_KV=q8_0 without flash attention a layer's keys are Q8_0 and
+// Under MEMDOORLLM_KV=q8_0 without flash attention a layer's keys are Q8_0 and
 // its values f16: they still get the same room.
 func TestALayersQ8KeysAndF16ValuesGetTheSameRoom(t *testing.T) {
 	t.Setenv(kvEnv, "q8_0")
