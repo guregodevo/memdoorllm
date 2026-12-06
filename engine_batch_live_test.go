@@ -610,6 +610,83 @@ func TestMovingRowsRepliesThatAllEndOnOneStepAreTheRepliesAlone(t *testing.T) {
 	}
 }
 
+// ROOMY ROWS, REPLIES THAT JOIN AND LEAVE IN ANY ORDER ARE THE REPLIES ALONE.
+//
+// Six replies of different lengths begin at different steps: one joins a
+// stack with a row to spare, one a stack with none (made again, larger),
+// the first row leaves first and the rows after it move down, the last
+// replies decode in a stack mostly empty (made again, smaller). Each text
+// equals the one Chat gives alone.
+func TestRoomyRowsRepliesThatJoinAndLeaveInAnyOrderAreTheRepliesAlone(t *testing.T) {
+	moveRowsOn(t)
+	was := engine.RoomyRows
+	engine.RoomyRows = true
+	t.Cleanup(func() { engine.RoomyRows = was })
+	sameKernels(t)
+	e := batchEngine(t, 6)
+	if _, ok := e.bk.(engine.PrefixWriter); !ok {
+		t.Skip("the backend's steps do not address a stack's first rows")
+	}
+	inPlace := qwen35.JoinsInPlace()
+	t.Cleanup(func() {
+		if qwen35.JoinsInPlace() == inPlace {
+			t.Error("no conversation joined a stack in place")
+		}
+	})
+	prompts := [][]Message{
+		userPrompt("Name three prime numbers."),
+		userPrompt("Write one sentence about the sea, and nothing else."),
+		userPrompt("Count from one to twenty in words."),
+		userPrompt("List ten animals, one a line."),
+		userPrompt("What is 12 times 12? Answer with the number."),
+		userPrompt("Recite the alphabet, a letter a line."),
+	}
+	tokens := []int{6, 30, 12, 24, 9, 18}
+	beginAt := []int{0, 0, 3, 5, 10, 14}
+	fresh := func() {
+		if e.slotDecoder != nil {
+			e.slotDecoder.Settle()
+		}
+		e.session, e.slots = e.q35.NewSession(), nil
+	}
+	alone := make([]string, len(prompts))
+	for i, p := range prompts {
+		fresh()
+		alone[i] = e.Chat(p, Options{Temp: 0, MaxTokens: tokens[i]})
+	}
+	fresh()
+	together := make([]string, len(prompts))
+	var live []Reply
+	var at []int
+	for step, begun := 0, 0; begun < len(prompts) || len(live) > 0; step++ {
+		for i := range prompts {
+			if beginAt[i] != step {
+				continue
+			}
+			r, err := e.BeginChat(prompts[i], Options{Temp: 0, MaxTokens: tokens[i]}, nil)
+			if err != nil || r == nil {
+				t.Fatalf("BeginChat %d: %v %v", i, r, err)
+			}
+			begun++
+			live, at = append(live, r), append(at, i)
+		}
+		if len(live) > 0 {
+			e.StepChats(live)
+		}
+		for j := len(live) - 1; j >= 0; j-- {
+			if live[j].Done() {
+				together[at[j]] = e.FinishChat(live[j])
+				live, at = slices.Delete(live, j, j+1), slices.Delete(at, j, j+1)
+			}
+		}
+	}
+	for i := range prompts {
+		if together[i] != alone[i] {
+			t.Errorf("prompt %d:\n alone    %q\n together %q", i, alone[i], together[i])
+		}
+	}
+}
+
 func moveRowsOn(t *testing.T) {
 	was := engine.MoveRows
 	engine.MoveRows = true

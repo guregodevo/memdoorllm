@@ -40,9 +40,9 @@ func TestTheFastPathsAreOnByDefaultOnlyWhereTheyWereMeasuredBetter(t *testing.T)
 		want     map[string]string
 	}{
 		{true, deltaNet, 1, with(nil)},
-		{true, deltaNet, 2, with(map[string]string{"MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_HOST_MARKS": "1"})},
-		{true, deltaNet, 12, with(map[string]string{"MEMDOORLLM_PREFILL_ALL": "20", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_HOST_MARKS": "1"})},
-		{true, deltaNet, 20, with(map[string]string{"MEMDOORLLM_PREFILL_ALL": "20", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_HOST_MARKS": "1"})},
+		{true, deltaNet, 2, with(map[string]string{"MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_ROOMY_ROWS": "1", "MEMDOORLLM_HOST_MARKS": "1"})},
+		{true, deltaNet, 12, with(map[string]string{"MEMDOORLLM_PREFILL_ALL": "20", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_ROOMY_ROWS": "1", "MEMDOORLLM_HOST_MARKS": "1"})},
+		{true, deltaNet, 20, with(map[string]string{"MEMDOORLLM_PREFILL_ALL": "20", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_ROOMY_ROWS": "1", "MEMDOORLLM_HOST_MARKS": "1"})},
 		{false, deltaNet, 20, map[string]string{}},
 		{true, inkling, 1, map[string]string{"MEMDOORLLM_GGML_FLATCONV": "1", "MEMDOORLLM_GGML_SHORTDOTS": "1", "MEMDOORLLM_GGML_MXFP8": "q8_0"}},
 		{true, inkling, 40, map[string]string{"MEMDOORLLM_GGML_FLATCONV": "1", "MEMDOORLLM_GGML_SHORTDOTS": "1", "MEMDOORLLM_GGML_MXFP8": "q8_0",

@@ -43,9 +43,24 @@ func (d *BatchDecoder) joinLayers(b engine.Backend, sw engine.Sweeper, kp engine
 			}
 			for _, c := range col {
 				old = append(old, c.Tensors()...)
+			}
+			roomy := roomyOn(b)
+			if roomy && joinInPlace(b, col) {
+				for _, c := range col {
+					kept = append(kept, c.Tensors()...)
+				}
+				break
+			}
+			for _, c := range col {
 				c.own()
 			}
-			conv, state := blk.Linear.stackTailsOnce(b, col), blk.Linear.stackStatesOnce(b, col)
+			var conv, state engine.Tensor
+			if roomy {
+				conv, state = blk.Linear.stackRoomy(b, col, d.roomFor(B))
+			}
+			if conv == nil {
+				conv, state = blk.Linear.stackTailsOnce(b, col), blk.Linear.stackStatesOnce(b, col)
+			}
 			for j, c := range col {
 				c.Conv, c.State = nil, nil
 				c.lent = &lentRow{b: b, conv: conv, state: state, row: j}
@@ -108,3 +123,98 @@ func stackOnce(b engine.Backend, caches []*LinearCache, part func(c *LinearCache
 	}
 	return out, true
 }
+
+// roomFor is how many rows a stack made for B conversations has with
+// engine.RoomyRows: half as many again, at most the batch's most (Rows).
+func (d *BatchDecoder) roomFor(B int) int {
+	room := B + (B+1)/2
+	if d.Rows > 0 {
+		room = min(room, d.Rows)
+	}
+	return max(room, B)
+}
+
+// joinInPlace keeps the stack caches' first conversations decoded in
+// (engine.RoomyRows): the ones lent to it, which come first and in the
+// stack's order, move down to their place where a conversation before
+// them left, and the others, each with a tail and a state of its own, are
+// written into the rows after them. False, nothing changed, when the
+// stack has not that many rows, holds less than a third of them after
+// (it is then made again, smaller), or the caches are not so.
+func joinInPlace(b engine.Backend, col []*LinearCache) bool {
+	w, ok := b.(engine.RowWriter)
+	if !ok || col[0] == nil || col[0].lent == nil {
+		return false
+	}
+	st := col[0].lent
+	rows := st.conv.Shape()[0]
+	if rows < len(col) || (rows >= 6 && len(col)*3 <= rows) {
+		return false
+	}
+	n := 0 // the conversations lent to the stack
+	for j, c := range col {
+		switch {
+		case c == nil:
+			return false
+		case c.lent != nil:
+			if j != n || c.lent.conv != st.conv || c.lent.state != st.state || c.lent.row < j || (j > 0 && c.lent.row <= col[j-1].lent.row) {
+				return false
+			}
+			n++
+		case c.Conv == nil || c.State == nil:
+			return false
+		}
+	}
+	joinsInPlace++
+	// Downward, in order: a row is read before a later move writes it.
+	for j, c := range col[:n] {
+		if c.lent.row != j {
+			c.MoveRow(b, j)
+		}
+	}
+	for j := n; j < len(col); j++ {
+		c := col[j]
+		w.WriteRow(st.conv, j, c.Conv)
+		w.WriteRow(st.state, j, c.State)
+		c.Conv, c.State = nil, nil
+		c.lent = &lentRow{b: st.b, conv: st.conv, state: st.state, row: j}
+	}
+	return true
+}
+
+// stackRoomy is the tails and the states of caches in the first rows of
+// stacks of room rows, each row written once; nil when the backend does
+// not write rows in place.
+func (d *GatedDeltaNet) stackRoomy(b engine.Backend, caches []*LinearCache, room int) (conv, state engine.Tensor) {
+	w, ok := b.(engine.RowWriter)
+	if !ok {
+		return nil, nil
+	}
+	convDim := 2*d.KHeads*d.KDim + d.VHeads*d.VDim
+	conv, state = engine.Zeros(b, room, d.ConvK-1, convDim), engine.Zeros(b, room, d.VHeads, d.VDim, d.KDim)
+	for j, c := range caches {
+		if c == nil {
+			continue
+		}
+		if c.Conv != nil {
+			w.WriteRow(conv, j, c.Conv)
+		}
+		if c.State != nil {
+			w.WriteRow(state, j, c.State)
+		}
+	}
+	return conv, state
+}
+
+// roomyOn: engine.RoomyRows on a backend whose steps read and write a
+// stack's first rows (engine.PrefixWriter).
+func roomyOn(b engine.Backend) bool {
+	_, ok := b.(engine.PrefixWriter)
+	return ok && engine.RoomyRows
+}
+
+var joinsInPlace int
+
+// JoinsInPlace counts the layers' stacks conversations joined or left in
+// place (engine.RoomyRows), for tests.
+func JoinsInPlace() int { return joinsInPlace }

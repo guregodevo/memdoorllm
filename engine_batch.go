@@ -335,7 +335,9 @@ func (e *Engine) slotSessions() {
 	if e.ink2 != nil {
 		e.slotDecoder = e.ink2.NewBatchDecoder()
 	} else {
-		e.slotDecoder = e.q35.NewBatchDecoder()
+		bd := e.q35.NewBatchDecoder()
+		bd.Rows = n
+		e.slotDecoder = bd
 	}
 	if e.fixedRowsOn() && e.q35 != nil && envvar.Getenv("MEMDOORLLM_POOL_SPARE") == "" {
 		// A pool with room for a few more turns: a reply that joins a

@@ -83,6 +83,7 @@ var fastPaths = func() []fastPath {
 		fastPath{"MEMDOORLLM_GGML_TOPK", "84", deltaNet},
 		fastPath{"MEMDOORLLM_PREFILL_ALL", "20", deltaNetFrom(6)},
 		fastPath{"MEMDOORLLM_MOVE_ROWS", "1", deltaNetFrom(2)},
+		fastPath{"MEMDOORLLM_ROOMY_ROWS", "1", deltaNetFrom(2)},
 		fastPath{"MEMDOORLLM_HOST_MARKS", "1", deltaNetFrom(2)},
 		fastPath{"MEMDOORLLM_PARALLEL_SAMPLE", "1", func(a arch, cuda bool, parallel int) bool {
 			return deltaNet(a, cuda, parallel) || relAttnFrom2(a, cuda, parallel)
@@ -193,6 +194,8 @@ func resolveFastPaths(b engine.Backend, a arch, modelType string) {
 			qwen.FuseProjections = true
 		case "MEMDOORLLM_MOVE_ROWS":
 			engine.MoveRows = true
+		case "MEMDOORLLM_ROOMY_ROWS":
+			engine.RoomyRows = true
 		case "MEMDOORLLM_HOST_MARKS":
 			qwen35.SetHostMarks(true)
 		case "MEMDOORLLM_FIXED_ROWS":
