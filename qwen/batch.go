@@ -109,7 +109,7 @@ func (s *Session) BeginLate(b engine.Backend, newIDs []int32, nGen int, p Sample
 	s.told(p)
 	s.hintLength(n + nGen)
 	if !canTruncate(s.Caches, 1) {
-		s.mark(b, n-1) // the end of the prompt but its last token, as Begin's prefill marks
+		s.mark(b, n-1, true) // the end of the prompt but its last token, as Begin's prefill marks
 	}
 	return &Gen{S: s, p: p, rng: rand.New(rand.NewSource(int64(p.Seed))), newIDs: newIDs, nGen: nGen,
 		valid: n - 1, tok: newIDs[n-1], late: true}

@@ -186,7 +186,32 @@ type Session struct {
 	MaxChunk int
 }
 
-type sessionMark struct{ at, used int }
+// sessionMark is a mark at a length and when it was last made or returned
+// to. end: made at a prompt's end (prefill's endMark), where the next
+// request of the conversation parts from the reply as it was generated.
+type sessionMark struct {
+	at, used int
+	end      bool
+}
+
+// oneEndMark is MEMDOORLLM_ONE_END_MARK=1 (on by default where measured,
+// defaults.go; =0 turns it off): a session keeps the
+// mark at its last prompt's end and forgets the ones at the ends of the
+// prompts before, which the conversation has read past. An agent's
+// conversation kept four, 150 MiB each for the 27B: 8 agents filled the 4
+// GiB of pinned memory the marks are copied into, and each mark after that
+// was copied synchronously, 49-87 ms of a one-line follow-up against 22
+// (RTX 5090, 2026-12-06). A request that goes back past the last prompt
+// (a turn before the last regenerated) reads from the mark before it.
+var oneEndMark = envvar.Getenv("MEMDOORLLM_ONE_END_MARK") == "1"
+
+// SetOneEndMark sets MEMDOORLLM_ONE_END_MARK for the marks made from now on and
+// returns the value it replaces.
+func SetOneEndMark(on bool) bool {
+	old := oneEndMark
+	oneEndMark = on
+	return old
+}
 
 // maxMarks bounds what the recurrent layers keep: for the 27B about 100 MB
 // a mark across its 48 linear layers.
@@ -231,37 +256,60 @@ func (s *Session) returned(n int) {
 
 // mark keeps every cache's state at its current length, n, forgetting the
 // least recently used mark when there are too many.
-func (s *Session) mark(b engine.Backend, n int) {
+func (s *Session) mark(b engine.Backend, n int, end bool) {
+	s.forgetEndMarks(n, end)
 	for _, c := range s.Caches {
 		c.Mark()
 		if h, ok := c.(HostMarker); ok {
 			h.MarkToHost(b)
 		}
 	}
-	s.keepMark(n)
+	s.keepMark(n, end)
+}
+
+// forgetEndMarks forgets the marks at the ends of earlier prompts before
+// one is made at this prompt's end, n (oneEndMark): before, so that what
+// they held is free for the new one.
+func (s *Session) forgetEndMarks(n int, end bool) {
+	if !end || !oneEndMark {
+		return
+	}
+	kept := s.marks[:0]
+	for _, m := range s.marks {
+		if m.end && m.at != n {
+			for _, c := range s.Caches {
+				c.Forget(m.at)
+			}
+			continue
+		}
+		kept = append(kept, m)
+	}
+	s.marks = kept
 }
 
 // markedWithin records the mark at n the caches kept inside the forward
 // that ran past it (PassMarker).
 func (s *Session) markedWithin(b engine.Backend, n int) {
+	s.forgetEndMarks(n, true)
 	for _, c := range s.Caches {
 		c.(PassMarker).MarkWithin(0)
 		c.(PassMarker).MarkToHostAt(b, n)
 	}
-	s.keepMark(n)
+	s.keepMark(n, true)
 }
 
 // keepMark records a mark at n, forgetting the least recently used one when
 // there are too many.
-func (s *Session) keepMark(n int) {
+func (s *Session) keepMark(n int, end bool) {
 	s.uses++
 	for i := range s.marks {
 		if s.marks[i].at == n {
 			s.marks[i].used = s.uses
+			s.marks[i].end = s.marks[i].end && end // a mark prompts parted at stays
 			return
 		}
 	}
-	s.marks = append(s.marks, sessionMark{at: n, used: s.uses})
+	s.marks = append(s.marks, sessionMark{at: n, used: s.uses, end: end})
 	if len(s.marks) > maxMarks {
 		old := 0
 		for i, m := range s.marks {
@@ -489,11 +537,11 @@ func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, 
 		clk.lap(fmt.Sprintf("graph %d", len(chunk)))
 		offset += len(chunk)
 		if want > 0 && offset == want {
-			s.mark(b, want)
+			s.mark(b, want, false)
 			clk.lap("mark")
 		}
 		if last > 0 && offset == last && last != want && !canTruncate(s.Caches, 1) {
-			s.mark(b, last)
+			s.mark(b, last, true)
 			clk.lap("mark")
 		}
 		if inside && !canTruncate(s.Caches, 1) {

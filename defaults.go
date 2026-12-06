@@ -75,7 +75,7 @@ var fastPaths = func() []fastPath {
 	var out []fastPath
 	for _, k := range []string{"MEMDOORLLM_GGML_GQA_ROWS", "MEMDOORLLM_FUSE_PROJ", "MEMDOORLLM_GGML_GDN_INPLACE", "MEMDOORLLM_GGML_FEWER_COPIES",
 		"MEMDOORLLM_GGML_CONV_UPDATE", "MEMDOORLLM_GGML_GDN_FUSE", "MEMDOORLLM_GGML_GDN_PROMPT", "MEMDOORLLM_GGML_FLASH_PROMPT", "MEMDOORLLM_GGML_GDN_MMA",
-		"MEMDOORLLM_PASS_MARK", "MEMDOORLLM_GGML_EMBED_ROWS", "MEMDOORLLM_MMQ_FEW", "MEMDOORLLM_GGML_GPU_SAMPLE", "MEMDOORLLM_GPU_PIPE"} {
+		"MEMDOORLLM_PASS_MARK", "MEMDOORLLM_ONE_END_MARK", "MEMDOORLLM_GGML_EMBED_ROWS", "MEMDOORLLM_MMQ_FEW", "MEMDOORLLM_GGML_GPU_SAMPLE", "MEMDOORLLM_GPU_PIPE"} {
 		out = append(out, fastPath{k, "1", deltaNet})
 	}
 	out = append(out,
@@ -196,6 +196,8 @@ func resolveFastPaths(b engine.Backend, a arch, modelType string) {
 			engine.MoveRows = true
 		case "MEMDOORLLM_ROOMY_ROWS":
 			engine.RoomyRows = true
+		case "MEMDOORLLM_ONE_END_MARK":
+			qwen.SetOneEndMark(true)
 		case "MEMDOORLLM_HOST_MARKS":
 			qwen35.SetHostMarks(true)
 		case "MEMDOORLLM_FIXED_ROWS":
