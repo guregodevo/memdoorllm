@@ -157,6 +157,8 @@ func TestTheSessionGeneratesTheReferenceTokens(t *testing.T) {
 // that shares that prefix starts from the mark, and its logits are those
 // of a session that read it from the first token.
 func TestTheSessionReturnsToAMark(t *testing.T) {
+	// The prompts share 11 tokens, below the default floor of a mark (256).
+	defer qwen.SetMarkMinTokens(qwen.SetMarkMinTokens(0))
 	b, m, want := tiny(t, "f32")
 	ids := wantTokens(t, want)
 	shared := ids[:11]
