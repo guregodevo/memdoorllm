@@ -56,6 +56,7 @@ func (d *BatchDecoder) joinLayers(b engine.Backend, sw engine.Sweeper, kp engine
 				}
 				break
 			}
+			d.Forget() // the kept steps run on the stack this one replaces
 			for _, c := range col {
 				c.own()
 			}
@@ -90,6 +91,7 @@ func (d *BatchDecoder) joinLayers(b engine.Backend, sw engine.Sweeper, kp engine
 				p, _ := col[0].Lent()
 				kept = p.Tensors()
 			} else if roomy {
+				d.Forget() // the kept steps run on the pool this one replaces
 				kept = blk.Attn.pooledRoomy(kp, col, offsets, d.roomFor(B, had)).Tensors()
 			} else {
 				kept = blk.Attn.pooled(kp, col, offsets).Tensors()
