@@ -237,11 +237,17 @@ func (a *Attention) attendPooled(b engine.Backend, ra engine.RowAttention, kp en
 // caches are lent to, rows in order with room for the step, else a new
 // one their keys and values are copied into.
 func (a *Attention) pooled(kp engine.KVPooler, caches []*qwen.KVCache, offsets []int) engine.Pool {
-	if pool := sharedPool(caches, offsets); pool != nil {
+	return a.pooledRoomy(kp, caches, offsets, 0)
+}
+
+// pooledRoomy is pooled, a new pool made with up to rows rows
+// (engine.RoomyRows): as many past the caches' as spareBytes holds.
+func (a *Attention) pooledRoomy(kp engine.KVPooler, caches []*qwen.KVCache, offsets []int, rows int) engine.Pool {
+	if pool := sharedPool(caches, offsets); pool != nil && (rows == 0 || !tooRoomy(pool.Rows(), len(caches))) {
 		return pool
 	}
 	B := len(caches)
-	ks, vs := make([]engine.Tensor, B), make([]engine.Tensor, B)
+	ks, vs := make([]engine.Tensor, B, max(B, rows)), make([]engine.Tensor, B, max(B, rows))
 	room := 0
 	told := 0
 	for j, c := range caches {
@@ -254,6 +260,12 @@ func (a *Attention) pooled(kp engine.KVPooler, caches []*qwen.KVCache, offsets [
 		told = 0
 	}
 	room = max(room+poolSpare(), told+1)
+	if rows > B {
+		// A row's keys and values, f16.
+		row := 2 * a.NKVHeads * room * 2 * a.HeadDim
+		spare := min(rows-B, roomyPoolBytes/row)
+		ks, vs = ks[:B+spare], vs[:B+spare]
+	}
 	pool := kp.PoolKV(ks, vs, a.NKVHeads, a.HeadDim, a.HeadDim, room)
 	for j, c := range caches {
 		c.Lend(pool, j, offsets[j])
@@ -265,8 +277,8 @@ func (a *Attention) pooled(kp engine.KVPooler, caches []*qwen.KVCache, offsets [
 // this step; nil when they are not.
 func sharedPool(caches []*qwen.KVCache, offsets []int) engine.Pool {
 	p, _ := caches[0].Lent()
-	if p == nil || p.Rows() < len(caches) || (p.Rows() > len(caches) && engine.RowPrefix == 0) {
-		return nil // more rows than caches: the pool's first rows (engine.RowPrefix)
+	if p == nil || p.Rows() < len(caches) || (p.Rows() > len(caches) && engine.RowPrefix == 0 && !engine.RoomyRows) {
+		return nil // more rows than caches: the pool's first rows (engine.RowPrefix, engine.RoomyRows)
 	}
 	for j, c := range caches {
 		q, r := c.Lent()
@@ -282,3 +294,9 @@ func (a *Attention) output(b engine.Backend, out, gate engine.Tensor, L int) eng
 	out = b.Mul(out, b.Sigmoid(b.Reshape(gate, 1, L, a.NHeads*a.HeadDim)))
 	return a.OProj.Forward(b, out)
 }
+
+// roomyPoolBytes is the most a pool's spare rows take (engine.RoomyRows):
+// 32 MiB a layer, 512 MiB over the 27B's 16 attention layers, which is 4
+// spare rows at 1,280 tokens and none from 6,400: a spare row of a pool
+// costs its whole context, a state's 150 MiB whatever the context.
+const roomyPoolBytes = 32 << 20
