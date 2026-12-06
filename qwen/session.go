@@ -442,8 +442,12 @@ func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, 
 		head := func(ids []int32) []int32 { return ids[:min(4, len(ids))] }
 		debugLog("prefill: total=%d reused=%d new=%d (chunk=%d) marks=%v had=%v got=%v", len(newIDs), P, len(suffix), chunkSize, s.Marks(), head(s.IDs), head(newIDs))
 	}
+	// No end mark below markMinTokens: neither prefill (above) nor
+	// MarkAtOrBelow returns to a mark that short, and making it copied a
+	// recurrent state nobody read (150 MiB to host memory for the 27B, 20 ms
+	// of a 10-word prompt's 76, finding 143).
 	last := 0
-	if endMark {
+	if endMark && len(newIDs)-1 >= markMinTokens {
 		last = len(newIDs) - 1
 	}
 	// within: the end mark is kept inside the forward that runs past it.

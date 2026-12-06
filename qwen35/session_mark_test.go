@@ -237,3 +237,30 @@ func TestAPrefixShorterThanTheMarkMinimumIsReadAgain(t *testing.T) {
 	step("a prompt that parts after 3 tokens is read from the start, and keeps no mark there", []int32{1, 2, 3, 99, 98}, 5)
 	step("the next that parts after 3 tokens is read from the start again", []int32{1, 2, 3, 77}, 4)
 }
+
+// A PROMPT SHORTER THAN THE MARK MINIMUM GETS NO END MARK: the next request
+// could not return to it (a prefix that short is read again), so Generate
+// does not keep the recurrent state there; a prompt of the minimum's length
+// and more is marked one token short of its end, as before.
+func TestAPromptShorterThanTheMarkMinimumGetsNoEndMark(t *testing.T) {
+	defer qwen.SetMarkMinTokens(qwen.SetMarkMinTokens(8))
+	b := cpu.New()
+	short, total, reset := hybridSession(b)
+	prompt := []int32{1, 2, 3, 4, 5, 6}
+	short.Generate(b, prompt, 2, qwen.SampleParams{})
+	if len(short.Marks()) != 0 {
+		t.Fatalf("a 6-token prompt under a minimum of 8 is marked: %v", short.Marks())
+	}
+	next := append(append([]int32(nil), prompt...), 55, 56, 57)
+	reset()
+	short.Prefill(b, next, nil)
+	if got := total(); got != len(next) {
+		t.Fatalf("the next request prefilled %d tokens, want all %d: the short prompt is read again", got, len(next))
+	}
+
+	long, _, _ := hybridSession(b)
+	long.Generate(b, []int32{1, 2, 3, 4, 5, 6, 7, 8, 9}, 2, qwen.SampleParams{})
+	if fmt.Sprint(long.Marks()) != "[8]" {
+		t.Fatalf("a 9-token prompt at a minimum of 8 is marked one token short of its end: %v", long.Marks())
+	}
+}
