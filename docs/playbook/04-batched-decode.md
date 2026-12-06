@@ -5,7 +5,7 @@
 | # | Principle | Evidence |
 |---|---|---|
 | 4.1 | Run every token-wise operation (projections, MLP, experts, norms) once on B rows, and every sequence operation once over a pool of the B rows. A step's node count must not grow with B. | `AGENTS.md` rule 3; findings 2, 3 (6,409 nodes at 4 rows and 36,886 at 32 before pooling; ~2,990 at any B after) |
-| 4.2 | Record the batched step and replay it (a CUDA graph); record again only when a reply joins or ends. | `AGENTS.md` rule 3a: Inkling at 8 streams 48 → 196 tok/s |
+| 4.2 | Record the batched step and replay it (a CUDA graph); record again only when a reply joins or ends. Keep the recording when the batch changes: it reads the stacks' first rows and takes tokens and positions as inputs, so it is valid again whenever that many rows decode in the same stacks, whoever they are. | `AGENTS.md` rule 3a: Inkling at 8 streams 48 → 196 tok/s, finding 153 (`MEMDOORLLM_KEEP_STEPS`) |
 | 4.3 | Join projections that read the same input into one matmul: fewer, larger matmuls. | `MEMDOORLLM_FUSE_PROJ=1` (#113): ~500 → ~260 matmuls a step |
 | 4.4 | Read each key once for the query heads that share it (grouped-query attention as matmul rows), and group one query row the same way so a conversation alone and in a batch take the same kernel. | `MEMDOORLLM_GGML_GQA_ROWS=1` (#113): 20 streams 425.5 → 449.7 |
 | 4.5 | Write a recurrent state in place instead of beside the outputs and copied back. | `MEMDOORLLM_GGML_GDN_INPLACE=1` (#113): 3.0 GB of copies a step removed, 376.7 → 404.3 at 20 |

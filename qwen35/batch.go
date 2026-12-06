@@ -29,6 +29,13 @@ type BatchDecoder struct {
 	firstUsed []int
 	everyRows int // steps over every row since the last over fewer
 	noFirst   bool
+	// kept are the recorded steps of the batches that were, by how many
+	// rows (engine.RoomyRows): each runs on the stacks and pools in on,
+	// and is the recorded step again when that many conversations decode
+	// in them. stacks are step's. keptUsed: least recently kept first.
+	kept     map[int]keptStep
+	keptUsed []int
+	stacks   []engine.Tensor
 	// Rows is the most conversations a batch holds (the engine's slots),
 	// 0 when not known: a stack with rows to spare (engine.RoomyRows) is
 	// made of no more.
@@ -88,6 +95,11 @@ func (d *BatchDecoder) StepOn(b engine.Backend, toks []int32, offsets []int, cac
 	recordNow := true
 	if engine.MoveRows && on == nil {
 		d.joinAhead(b, caches, offsets)
+		if d.adopt(caches, offsets) {
+			floats := d.step.RunRows(toks, offsets)
+			d.replayed(caches, offsets, nil)
+			return floats
+		}
 		// The rows are stacked and pooled: their first step is recorded
 		// (recordAtJoin). Off, it runs plain on the stacks, in place, and
 		// the next one is recorded.
@@ -407,9 +419,13 @@ func (d *BatchDecoder) Settle() {
 			}
 		}
 	}
-	d.step.Close()
+	if d.stacks != nil {
+		d.keep(len(d.members), keptStep{d.step, d.stacks})
+	} else {
+		d.step.Close()
+	}
 	d.closeFirst()
-	d.step, d.members, d.all, d.lens = nil, nil, nil, nil
+	d.step, d.members, d.all, d.lens, d.stacks = nil, nil, nil, nil, nil
 }
 
 // Drop ends the recorded step without setting the caches at their
@@ -419,7 +435,8 @@ func (d *BatchDecoder) Drop() {
 		d.step.Close()
 	}
 	d.closeFirst()
-	d.step, d.members, d.all, d.lens = nil, nil, nil, nil
+	d.Forget()
+	d.step, d.members, d.all, d.lens, d.stacks = nil, nil, nil, nil, nil
 }
 
 // ranPlain reports whether the last plain step was of these conversations
@@ -562,6 +579,10 @@ func (d *BatchDecoder) record(b engine.Backend, toks []int32, offsets []int, cac
 	}
 	hand(moved)
 	d.rp, d.step, d.failed, d.lens = rp, step, 0, lens
+	d.stacks = nil
+	if roomyOn(b) && on == nil {
+		d.stacks = stacksOf(caches)
+	}
 	d.members = make([]qwen.LayerCache, len(caches))
 	d.all = make([][]qwen.LayerCache, len(caches))
 	for j, cs := range caches {

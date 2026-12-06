@@ -363,6 +363,9 @@ func (e *Engine) newSlotSession() func() *qwen.Session {
 // slots lent to it: before a slot is used alone or the batch changes.
 func (e *Engine) settleSlots() {
 	e.slotDecoder.Settle()
+	if f, ok := e.slotDecoder.(interface{ Forget() }); ok {
+		f.Forget() // the steps kept run on the stacks the rows leave
+	}
 	qwen.Release(e.bk, e.slots)
 	e.slotStep, e.rowOrder = nil, nil
 }
