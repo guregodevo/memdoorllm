@@ -264,3 +264,38 @@ func TestAPromptShorterThanTheMarkMinimumGetsNoEndMark(t *testing.T) {
 		t.Fatalf("a 9-token prompt at a minimum of 8 is marked one token short of its end: %v", long.Marks())
 	}
 }
+
+// A CONVERSATION KEEPS THE MARK AT ITS LAST PROMPT'S END, NOT THE ONES BEFORE.
+//
+// Three turns, each prompt the one before with its reply and a new
+// question: after each the marks are the last prompt's end alone, and the
+// mark where two conversations parted stays. The next turn that drops the
+// reply as it was generated still starts from the last prompt's end.
+func TestAConversationKeepsOneEndMark(t *testing.T) {
+	was := qwen.SetOneEndMark(true)
+	t.Cleanup(func() { qwen.SetOneEndMark(was) })
+	b := cpu.New()
+	s, total, reset := hybridSession(b)
+	system := []int32{1, 2, 3, 4, 5, 6}
+	// Two conversations that share the system prompt: a mark where they parted.
+	s.Prefill(b, append(append([]int32(nil), system...), 20, 21), nil)
+	prompt := append(append([]int32(nil), system...), 30, 31, 32, 33)
+	s.Generate(b, prompt, 2, qwen.SampleParams{})
+	if got := fmt.Sprint(s.Marks()); got != "[6 9]" {
+		t.Fatalf("after the first turn the marks are %s, want [6 9]: where the conversations parted and the prompt's end", got)
+	}
+	for turn := 0; turn < 3; turn++ {
+		prompt = append(append([]int32(nil), s.IDs...), 40, 41, 42) // the reply as generated, then a question
+		s.Generate(b, prompt, 2, qwen.SampleParams{})
+		if got, want := fmt.Sprint(s.Marks()), fmt.Sprint([]int{6, len(prompt) - 1}); got != want {
+			t.Fatalf("turn %d: the marks are %s, want %s", turn+2, got, want)
+		}
+	}
+	// The reply rendered another way: the request parts at the last prompt's end.
+	next := append(append([]int32(nil), prompt...), 77, 78)
+	reset()
+	s.Prefill(b, next, nil)
+	if got := total(); got != 3 {
+		t.Fatalf("the next request prefilled %d tokens, want 3: the prompt's last token and the 2 new ones", got)
+	}
+}
