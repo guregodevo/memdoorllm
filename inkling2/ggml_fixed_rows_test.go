@@ -310,3 +310,28 @@ func TestGGMLOnFixedRowsARowWithNoRoomToGiveBackIsDropped(t *testing.T) {
 		}
 	}
 }
+
+// ON FIXED ROWS, ONE ROW ALONE IS RECORDED ONCE AND REPLAYED.
+//
+// The engine stacks the rows that hold replies (Engine.rowsInUse): one
+// stream decodes on one row. A batch of one row is pooled as any other
+// and its step replayed: before, one row was never pooled, the forward
+// took the row back in the middle of the recording and every token
+// recorded its step again or ran it as usual (Inkling 2 Mini, RTX 5090:
+// 35.8 ms a token against 14.6). The reply is the one a fresh session
+// generates alone.
+func TestGGMLOnFixedRowsOneRowAloneIsRecordedOnceAndReplayed(t *testing.T) {
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
+	b := ggml.New()
+	defer b.Close()
+	m, want := loadTiny(t, b, "f32", false)
+	b.PinAll()
+	ids := wantTokens(t, want)
+	ran := decodeOnFixedRows(t, b, m, 1, []fixedCase{{slot: 0, prompt: ids[:12], gen: 30, after: -1}})
+	t.Logf("%v", ran)
+	if ran["plain"] != 0 || ran["record"] != 1 || ran["replay"] < 25 {
+		t.Errorf("the steps ran %v, want the step recorded once and replayed", ran)
+	}
+}

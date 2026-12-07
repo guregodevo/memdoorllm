@@ -536,7 +536,7 @@ func (e *Engine) growPools() {
 // equals; with engine.RowPrefix on fixed rows the first among equals: the
 // replies stay in the first slots, which are the ones a step computes.
 func (e *Engine) pickSlot(ids []int32) int {
-	firstSlots := engine.RowPrefix > 0 && e.fixedRowsOn()
+	firstSlots := (engine.RowPrefix > 0 || (e.ink2 != nil && e.rowsInUseOn())) && e.fixedRowsOn()
 	older := func(i, than int) bool { return than < 0 || (!firstSlots && e.slotUsed[i] < e.slotUsed[than]) }
 	same, sameLen, empty, other := -1, -1, -1, -1
 	for i, s := range e.slots {
@@ -1077,8 +1077,11 @@ func (e *Engine) stepChats(rs []Reply) {
 // each (finding 155). A conversation that begins past them stacks the rows
 // again (Relend fails). MEMDOORLLM_ROWS_IN_USE=0: every slot.
 func (e *Engine) rowsInUse() []*qwen.Session {
-	if !rowsInUse {
+	if !e.rowsInUseOn() {
 		return e.slots
+	}
+	if e.ink2 != nil {
+		return e.slots[:e.rowsOfReplies()]
 	}
 	hi := 0
 	for i, s := range e.slots {
@@ -1096,6 +1099,57 @@ func (e *Engine) rowsInUse() []*qwen.Session {
 	e.rowsHeld = max(e.rowsHeld, min(len(e.slots), (hi+3)/4*4))
 	return e.slots[:e.rowsHeld]
 }
+
+// rowsInUseOn: a step stacks the slots in use, not every slot. Set by
+// hand for the Qwen3.5 family (rowsInUse); for Inkling 2 on unless
+// MEMDOORLLM_ROWS_IN_USE=0: its batch pools the rows it is given again
+// whenever they change, and one reply among 40 slots decoded at 28.2 tok/s
+// against 83.1 with one slot (RTX 5090, finding 158).
+func (e *Engine) rowsInUseOn() bool {
+	if e.ink2 != nil {
+		return envvar.Getenv("MEMDOORLLM_ROWS_IN_USE") != "0"
+	}
+	return rowsInUse
+}
+
+// rowsOfReplies is the rows an Inkling 2 step stacks: the slots up to the
+// last one that holds a reply, the prompts waiting behind it counted in. A
+// conversation that waits past them keeps its own caches. 1, 2, 4 or 8
+// rows, then every slot; the count comes down only while no reply decodes.
+func (e *Engine) rowsOfReplies() int {
+	hi, decoding := 0, false
+	for i := range e.slots {
+		if e.slotBusy[i] || i == e.beginning {
+			hi = i + 1
+			decoding = decoding || (e.slotBusy[i] && i != e.beginning)
+		}
+	}
+	need := min(len(e.slots), hi+e.promptsWaiting)
+	switch {
+	case need > rowsFew:
+		// Past a few rows, every slot at once: rows that grow while
+		// replies decode are taken back and pooled again, and with the
+		// device nearly full a row that cannot be given back is dropped,
+		// its reply with it. A burst of 40 after 15 conversations grew 8,
+		// 16, 32, 40: a reply at token 1,144 went on over a cache of 5,
+		// and every step was recorded again, 1.9 s each (RTX 5090,
+		// 2026-12-07). At a few rows there is room to give them back.
+		need = len(e.slots)
+	case need > 2:
+		need = (need + 3) / 4 * 4
+	}
+	switch {
+	case need > e.rowsHeld:
+		e.rowsHeld = need
+	case !decoding:
+		e.rowsHeld = max(need, 1)
+	}
+	return e.rowsHeld
+}
+
+// rowsFew is the most rows an Inkling 2 step stacks short of every slot
+// (rowsOfReplies).
+const rowsFew = 8
 
 // StackFirst reports that the replies begun should take a step before
 // another prompt is read: on rows in place with nothing stacked yet. That

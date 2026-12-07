@@ -258,6 +258,20 @@ func (c *VisitCache) update(b engine.Backend, k, v engine.Tensor, keep int) (eng
 	return k, v
 }
 
+// atLength views K and V at the cache's length when they hold more slots:
+// a step computed as usual pads the keys to a bucket (160 slots at 139
+// tokens), and a cache whose keys were not its length was refused by the
+// batch's pools and by a row, for good: its conversation then decoded
+// plain, 38 to 45 ms a step against 14.5 (RTX 5090, finding 158).
+func (c *VisitCache) atLength(b engine.Backend) {
+	if c.rel == nil || c.K == nil || c.V == nil || c.lent != nil {
+		return
+	}
+	if c.K.Shape()[2] > c.steps-c.first && c.steps > c.first {
+		c.K, c.V = c.cut(b, c.steps)
+	}
+}
+
 // cut is K and V at n positions, on a backend that keeps them whole.
 func (c *VisitCache) cut(b engine.Backend, n int) (engine.Tensor, engine.Tensor) {
 	return b.Slice(c.K, 2, 0, n-c.first), b.Slice(c.V, 2, 0, n-c.first)
@@ -443,6 +457,7 @@ func (c *VisitCache) CanJoin(b engine.Backend, sib qwen.LayerCache, j, rows int)
 		return false
 	}
 	vr := rb.visits[s.lent.visit]
+	c.atLength(b)
 	held := c.K.Shape()[2]
 	if held != c.steps-c.first {
 		return false

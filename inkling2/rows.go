@@ -133,7 +133,7 @@ func (cfg Config) visitLayers() []int {
 // convolution windows are zeros; every visit's pool is a ring.
 func (m *Model) poolRows(caches [][]qwen.LayerCache, on []bool) *rowBatch {
 	c := m.c
-	if c.rows == nil || len(caches) < 2 {
+	if c.rows == nil || len(caches) < 1 {
 		return nil
 	}
 	B := len(caches)
@@ -161,6 +161,7 @@ func (m *Model) poolRows(caches [][]qwen.LayerCache, on []bool) *rowBatch {
 				continue
 			}
 			x := cs[v].(*VisitCache)
+			x.atLength(c)
 			if x.K == nil || x.V == nil || x.K.Shape()[2] != x.steps-x.first {
 				return nil
 			}
@@ -554,7 +555,7 @@ func (rb *rowBatch) slot(vr *visitRows, _ []int) int {
 // they are of; nil when they are not a batch's. On fixed rows the cache of
 // a row with no conversation is any, lent to no batch.
 func pooledRows(caches []*VisitCache) (*rowBatch, *visitRows) {
-	if len(caches) < 2 {
+	if len(caches) < 1 {
 		return nil, nil
 	}
 	var l *rowLent
