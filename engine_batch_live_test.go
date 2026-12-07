@@ -53,7 +53,11 @@ func batchEngine(t *testing.T, n int) *Engine {
 	// Open works the streams out from the device when MEMDOORLLM_PARALLEL is
 	// not set (resolveStreams, #162): set, it keeps n.
 	t.Setenv("MEMDOORLLM_PARALLEL", strconv.Itoa(n))
+	// The rows' mode is the test's: Open turns rows that stay in place on
+	// by default (resolveFastPaths), and the test's settings are put back.
+	fixed, gate, first, slice := fixedRows, engine.HoldByGate, engine.RowPrefix, prefillSlice
 	e, err := Open(dirs[0])
+	fixedRows, engine.HoldByGate, engine.RowPrefix, prefillSlice = fixed, gate, first, slice
 	if err != nil {
 		t.Fatal(err)
 	}

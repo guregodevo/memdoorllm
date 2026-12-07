@@ -183,6 +183,9 @@ func (s *Server) runBatch(b Batcher) {
 				// slot can take start before the next step, so the batch
 				// changes once for them, not once a request.
 				for n := 1; full == 0 && n < prefillAllNow() && len(replies) < b.Slots(); n++ {
+					if sf, ok := b.(interface{ StackFirst() bool }); ok && sf.StackFirst() {
+						break // a step first: it stacks the rows the prompts waiting join
+					}
 					pc := s.nextWaiting(false)
 					if pc == nil {
 						break

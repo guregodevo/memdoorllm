@@ -180,10 +180,23 @@ func (e *Engine) recordBeforeSlices(slot int) (ran bool) {
 func (e *Engine) stepBetween() {
 	var live []Reply
 	if e.fixedRowsOn() {
+		byslot := make([]*qwen.Gen, len(e.slots))
 		for _, r := range e.stepReplies {
 			if !r.Done() {
 				live = append(live, r)
+				byslot[r.(*chatGen).slot] = r.(*chatGen).g
 			}
+		}
+		// Only a step that replays, as on moving rows (replaysBetween): one
+		// that stacks rows or records would pool every row again, the
+		// conversation whose prompt is being read among them, half read
+		// and its row taken back. A burst's second prompt, read in slices
+		// after one plain step: a nil pointer in the pool the first
+		// conversation was lent to, every reply failed (RTX 5090, the 27B,
+		// 20 prompts of 3,000 tokens, 2026-12-07).
+		rows := e.rowsInUse()
+		if rs, ok := e.slotDecoder.(qwen.RowStepper); !rowsBetweenAny && (!ok || !qwen.RowsWouldReplay(rs, rows, byslot[:len(rows)])) {
+			return
 		}
 	} else {
 		live = e.replaysBetween()
@@ -203,6 +216,10 @@ func (e *Engine) stepBetween() {
 	e.drainSteps()
 	e.stepsBetween += time.Since(t)
 }
+
+// rowsBetweenAny is MEMDOORLLM_ROWS_BETWEEN_ANY=1: on rows in place any step
+// runs between a prompt's slices, as before the check in stepBetween.
+var rowsBetweenAny = envvar.Getenv("MEMDOORLLM_ROWS_BETWEEN_ANY") == "1"
 
 // beginLate (MEMDOORLLM_BEGIN_LATE=1) leaves a prompt's last token to the next
 // batched step on moving rows too, as fixed rows do: a prompt read its
@@ -286,7 +303,82 @@ func (e *Engine) drainSteps() {
 // (MEMDOORLLM_INKLING_ROWS=1 on ggml). Inkling 2's per-conversation batch holds
 // no row, and decodes as with MEMDOORLLM_FIXED_ROWS unset.
 func (e *Engine) fixedRowsOn() bool {
-	return fixedRows && (e.q35 != nil || (e.ink2 != nil && e.ink2.PoolsRows()))
+	return fixedRows && !e.rowsApart && (e.q35 != nil || (e.ink2 != nil && e.ink2.PoolsRows()))
+}
+
+// placeRows decides, before slot reads a prompt that with its reply holds
+// need tokens, whether the Qwen3.5 rows stay in place. In place, each row
+// stacked has room in the pools of keys and values for the longest
+// conversation and the pools' spare, and a conversation that waits keeps
+// its row: nothing is given up for room (giveUpWaiting). So the rows stay
+// in place while rows x (longest + spare) tokens fit rowsInPlaceTokens;
+// past it the replies decode on moving rows, which hold a request back and
+// move the conversations that wait to host memory. 20 prompts of 4,000
+// tokens failed every reply on rows in place, and 20 of 3,000 ran (RTX
+// 5090, the 27B, 2026-12-07, finding 157).
+//
+// The rows change place only while no reply decodes: every row then goes
+// back to its conversation (settleSlots) with nothing reading the stacks.
+// A prompt that needs the other place while replies decode gets ErrNoRoom
+// and waits for them, as one the token budget holds back. Called under
+// mlxComputeMu, nothing in flight.
+func (e *Engine) placeRows(slot, need int) error {
+	if !fixedRows || e.q35 == nil || rowsInPlaceTokens <= 0 {
+		return nil
+	}
+	hi, longest := slot+1, need
+	for i, s := range e.slots {
+		if i == slot || s == nil || s.Parked() || (!e.slotBusy[i] && len(s.IDs) == 0) {
+			continue
+		}
+		hi = max(hi, i+1)
+		longest = max(longest, len(s.IDs), e.slotTokens[i])
+	}
+	rows := len(e.slots)
+	if rowsInUse {
+		rows = min(rows, (hi+e.promptsWaiting+3)/4*4)
+	}
+	spare := qwen35.PoolSpare()
+	if e.spareInPlace {
+		spare = 2048
+	}
+	apart := rows*(longest+spare) > rowsInPlaceTokens
+	if apart == e.rowsApart {
+		return nil
+	}
+	if e.tokensHeld() > 0 {
+		if !apart {
+			return nil // they fit in place again: once no reply decodes
+		}
+		return fmt.Errorf("%w: %d rows of up to %d tokens pass the %d held as rows in place, and replies decode", ErrNoRoom, rows, longest, rowsInPlaceTokens)
+	}
+	e.settleSlots()
+	e.rowsApart = apart
+	if !apart {
+		// Back in place, the conversations that wait are dropped, and read
+		// again at their next call: each holds caches of its own, and the
+		// first step would stack them beside the pools it makes. 12 such
+		// conversations held 4.1 GB, the pools of 20 rows took 4.0 GB and
+		// the step 3.25 GB: no room on a 32 GB card, and a SIGSEGV in the
+		// next prompt (RTX 5090, the 27B, 2026-12-07).
+		for i, o := range e.slots {
+			if i != slot && o != nil && o != e.startsFrom && !e.slotBusy[i] && o.Caches != nil && !o.Parked() {
+				o.Reset(e.bk)
+			}
+		}
+	}
+	if e.spareInPlace {
+		// The spare the engine gave the pools in place is theirs alone.
+		if apart {
+			os.Unsetenv("MEMDOORLLM_POOL_SPARE")
+		} else {
+			os.Setenv("MEMDOORLLM_POOL_SPARE", "2048")
+		}
+	}
+	if e.slotStats != nil {
+		log.Printf("rows in place: %v (%d rows of up to %d tokens and %d to spare, %d held in place)", !apart, rows, longest, spare, rowsInPlaceTokens)
+	}
+	return nil
 }
 
 // padForSlots turns padded cache reads on when replies decode together
@@ -346,6 +438,7 @@ func (e *Engine) slotSessions() {
 		// step: their spare stays the default, 32 KiB a slot a row of
 		// Inkling 2 Mini.
 		os.Setenv("MEMDOORLLM_POOL_SPARE", "2048")
+		e.spareInPlace = true
 	}
 	e.slotStats = newBatchStats()
 }
@@ -368,6 +461,7 @@ func (e *Engine) settleSlots() {
 	}
 	qwen.Release(e.bk, e.slots)
 	e.slotStep, e.rowOrder = nil, nil
+	e.rowsHeld = 0
 }
 
 // moveRowsOn: rows stay in the batch's stacks across a change of the batch
@@ -670,6 +764,9 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 		// the device holds: it waits for one of them to end, as a prompt
 		// whose prefill found no room does.
 		return nil, fmt.Errorf("%w: %d tokens beside %d, a budget of %d", ErrNoRoom, need, held, tokenBudget)
+	}
+	if err := e.placeRows(slot, need); err != nil {
+		return nil, err
 	}
 	g, err := e.beginSlotOrNoRoom(slot, ids, maxTok, p)
 	if err == nil && g != nil {
@@ -989,10 +1086,50 @@ func (e *Engine) rowsInUse() []*qwen.Session {
 			hi = i + 1
 		}
 	}
-	return e.slots[:min(len(e.slots), (hi+3)/4*4)]
+	// The prompts waiting behind the one begun take the next slots: a
+	// burst's first step stacks its rows once, and the others join them.
+	hi += e.promptsWaiting
+	// Never fewer than the rows stacked: the prompts waiting come and go
+	// between two steps, and a step over fewer rows than the stacks hold
+	// stacked them again (8 agents: the device full within two turns, then
+	// a SIGSEGV in the fifth conversation's prompt, 2026-12-07).
+	e.rowsHeld = max(e.rowsHeld, min(len(e.slots), (hi+3)/4*4))
+	return e.slots[:e.rowsHeld]
 }
 
-var rowsInUse = envvar.Getenv("MEMDOORLLM_ROWS_IN_USE") != "0"
+// StackFirst reports that the replies begun should take a step before
+// another prompt is read: on rows in place with nothing stacked yet. That
+// step stacks the rows in use, empty ones for the prompts waiting, and
+// each prompt read after it joins its row in place, its own caches freed
+// as it does. With every prompt of a burst read first, the first step
+// stacked them all at once: 20 prompts of 3,000 tokens held 4.1 GB of
+// caches, 4.4 GB of pools beside them and a graph of 3.25 GB, and every
+// reply failed for room (RTX 5090, the 27B, 2026-12-07, finding 157).
+func (e *Engine) StackFirst() bool {
+	if !e.fixedRowsOn() || e.q35 == nil || !stackFirst {
+		return false
+	}
+	busy := false
+	for i, s := range e.slots {
+		if s != nil && s.Lent() {
+			return false
+		}
+		busy = busy || e.slotBusy[i]
+	}
+	return busy
+}
+
+// stackFirst is MEMDOORLLM_STACK_FIRST=0 to turn StackFirst off.
+var stackFirst = envvar.Getenv("MEMDOORLLM_STACK_FIRST") != "0"
+
+// rowsInUse is MEMDOORLLM_ROWS_IN_USE=1: rows in place stack the slots in
+// use, by fours, not every slot. Off by default: the stacks then grow
+// while conversations are held, and each growth holds the old rows, the new
+// pools and a step's graph at once. Two groups of 8 agents one after the
+// other: 22.0 GB held, 3.8 GB of pools and a step of 3.25 GB to grow to 20
+// rows, no room and a SIGSEGV (RTX 5090, the 27B, 2026-12-07, finding
+// 157). Every slot stacked once, nothing grows.
+var rowsInUse = envvar.Getenv("MEMDOORLLM_ROWS_IN_USE") == "1"
 
 // packSlots moves the last replies into the free slots before them
 // (engine.RowPrefix on fixed rows): the replies are then the first slots,
@@ -1019,7 +1156,15 @@ func (e *Engine) packSlots(rs []Reply) {
 			return // a reply not in this step holds the slot: its slot is not ours to change
 		}
 		t := time.Now()
-		swapped, joined := qwen.SwapRows(e.bk, e.slots, free, last)
+		// The rows stacked, not every slot: a join is checked against the
+		// stacks' rows, and with 8 of 20 stacked every pack failed and
+		// stacked the rows again, 15 times in 10 s of 8 agents, until the
+		// device was full (a SIGSEGV, 2026-12-07; main since #216).
+		rows := e.rowsInUse()
+		if last >= len(rows) {
+			return
+		}
+		swapped, joined := qwen.SwapRows(e.bk, rows, free, last)
 		if !swapped {
 			return
 		}

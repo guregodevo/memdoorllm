@@ -605,6 +605,32 @@ func takeRows(gens []*Gen, row func(j int) []float32) {
 	}
 }
 
+// RowsWouldReplay reports whether StepRows of these sessions and replies
+// is a recorded step run again: nothing stacked, recorded or allocated.
+// False for a stepper that cannot tell.
+func RowsWouldReplay(st RowStepper, sessions []*Session, gens []*Gen) bool {
+	r, ok := st.(interface {
+		ReplaysRows(offsets []int, caches [][]LayerCache, on []bool) bool
+	})
+	if !ok {
+		return false
+	}
+	n := len(sessions)
+	offsets, caches, on := make([]int, n), make([][]LayerCache, n), make([]bool, n)
+	for i, s := range sessions {
+		if s.Caches == nil {
+			return false
+		}
+		if g := gens[i]; g != nil && !g.done {
+			offsets[i], on[i] = g.valid, true
+		} else {
+			offsets[i] = cachedLen(s.Caches)
+		}
+		caches[i] = s.Caches
+	}
+	return r.ReplaysRows(offsets, caches, on)
+}
+
 // Reclaim takes session j's rows back from the batch's stacks, for a use
 // of its own (a prefill); the other sessions' rows stay where they are.
 func Reclaim(b engine.Backend, sessions []*Session, j int) {

@@ -436,6 +436,28 @@ func (d *BatchDecoder) Replays(offsets []int, caches [][]qwen.LayerCache) bool {
 	return d.step != nil && d.same(caches) && d.step.FitsRows(offsets)
 }
 
+// ReplaysRows reports whether a step over caches with the rows on (StepFirst
+// on rows that stay in place) is a recorded step run again, the batch's or
+// the one kept for its first rows: nothing is stacked, recorded or
+// allocated for it (qwen.RowsWouldReplay).
+func (d *BatchDecoder) ReplaysRows(offsets []int, caches [][]qwen.LayerCache, on []bool) bool {
+	if d.step == nil || !d.same(caches) {
+		return false
+	}
+	n := len(caches)
+	p := firstRows(on, n)
+	if p >= n || d.noFirst {
+		_, holds := d.step.(engine.HeldStep)
+		return holds && d.step.FitsRows(offsets)
+	}
+	st := d.first[p]
+	if st == nil {
+		return false
+	}
+	_, holds := st.(engine.HeldStep)
+	return holds && st.FitsRows(offsets[:p])
+}
+
 // Ran is how the last Step ran (Last).
 func (d *BatchDecoder) Ran() string { return d.Last }
 

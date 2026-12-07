@@ -84,6 +84,13 @@ var fastPaths = func() []fastPath {
 		fastPath{"MEMDOORLLM_PREFILL_ALL", "20", deltaNetFrom(6)},
 		fastPath{"MEMDOORLLM_MOVE_ROWS", "1", deltaNetFrom(2)},
 		fastPath{"MEMDOORLLM_ROOMY_ROWS", "1", deltaNetFrom(2)},
+		// Rows that stay in place, as vLLM's state indexes: a conversation
+		// that leaves keeps its row, held by its gates; a step runs over the
+		// first rows and is launched ahead (findings 155 to 157).
+		fastPath{"MEMDOORLLM_FIXED_ROWS", "1", deltaNetFrom(2)},
+		fastPath{"MEMDOORLLM_HOLD_BY_GATE", "1", deltaNetFrom(2)},
+		fastPath{"MEMDOORLLM_ROW_PREFIX", "1", deltaNetFrom(2)},
+		fastPath{"MEMDOORLLM_PREFILL_SLICE", "512", deltaNetFrom(2)},
 		fastPath{"MEMDOORLLM_HOST_MARKS", "1", deltaNetFrom(2)},
 		fastPath{"MEMDOORLLM_PARALLEL_SAMPLE", "1", func(a arch, cuda bool, parallel int) bool {
 			return deltaNet(a, cuda, parallel) || relAttnFrom2(a, cuda, parallel)
@@ -211,6 +218,12 @@ func resolveFastPaths(b engine.Backend, a arch, modelType string) {
 			qwen.SetPassMark(true)
 		case "MEMDOORLLM_PREFILL_ALL":
 			defaultPrefillAll = n
+		case "MEMDOORLLM_HOLD_BY_GATE":
+			engine.HoldByGate = true
+		case "MEMDOORLLM_ROW_PREFIX":
+			engine.RowPrefix = n
+		case "MEMDOORLLM_PREFILL_SLICE":
+			prefillSlice = n
 		case "MEMDOORLLM_GPU_PIPE":
 			engine.GPUPipe = true
 		}
@@ -249,6 +262,14 @@ func resolveStreams(b engine.Backend, a arch, modelDir string) {
 // bound: a request past it waits for a reply to end. Set when a model opens
 // (resolveTokenBudget), MEMDOORLLM_TOKEN_BUDGET=N sets it, 0 turns it off.
 var tokenBudget int
+
+// rowsInPlaceTokens is the most tokens the rows stacked may have room for
+// in place, each as long as the longest conversation and the pools' spare
+// (Engine.placeRows): half of what the device has left past the weights,
+// tokenBudget x 3/2, unless MEMDOORLLM_ROWS_IN_PLACE_TOKENS sets it; 0 for
+// no bound. 20 rows of 5,304 tokens (106k) ran and 20 of 6,304 (126k)
+// failed with 207k left (RTX 5090, the 27B).
+var rowsInPlaceTokens int
 
 // workingBytes is the device memory a step and a prompt's chunk take beside
 // the weights and the caches: a step after a row joins asked for up to 3.2
@@ -317,6 +338,11 @@ func resolveTokenBudget(b engine.Backend, a arch, cfg qwen.Config, modelDir stri
 	}
 	if n := defaultTokenBudget(a, cfg, d.DeviceTotal(), weightBytes(modelDir)); n > 0 {
 		tokenBudget = n
+		if v, set := envvar.Lookup("MEMDOORLLM_ROWS_IN_PLACE_TOKENS"); set {
+			rowsInPlaceTokens, _ = strconv.Atoi(v)
+		} else {
+			rowsInPlaceTokens = n * 3 / 2
+		}
 		fmt.Fprintf(os.Stderr, "memdoorllm: the replies decoding together hold up to %d tokens, a prompt and its reply's room each (MEMDOORLLM_TOKEN_BUDGET=N sets it, 0 turns it off)\n", n)
 	}
 }
