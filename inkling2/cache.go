@@ -97,6 +97,9 @@ var hostMarks = envvar.Getenv("MEMDOORLLM_INKLING_HOST_MARKS") == "1"
 // on: the default memdoorllm resolves at start (memdoorllm.Open).
 func SetHostMarks(on bool) { hostMarks = on }
 
+// HostMarks reports whether marks are kept in host memory.
+func HostMarks() bool { return hostMarks }
+
 // window is the mark's window on the device, made again from host memory
 // when it was kept there.
 func (m visitMark) window(b engine.Backend) (engine.Tensor, engine.Tensor) {

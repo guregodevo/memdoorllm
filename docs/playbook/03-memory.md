@@ -14,7 +14,7 @@ The number of streams a card holds sets its throughput and its $/M. Memory is me
 | 3.6 | The library's own pools count. ggml-cuda's pool of temporaries grew from 1.1 to 4.1 GB under load and was not given back. | finding 47 |
 | 3.7 | Near the card's limit, reclaiming before failing finds little: at 31 of 32 GB the memory is live. Fix the holders, not the failure path. | finding 48 |
 | 3.8 | A burst of work beside a full card fails where steady work fits: a prefill beside 19 running replies needed 4.2 GB. Bound bursts (requests started a round, prefill chunk). | finding 44 |
-| 3.9 | Load-time work done at the first request doubles the weights' memory for a moment. Do it at load. | findings 38, 50; #103 |
+| 3.9 | Load-time work done at the first request doubles the weights' memory for a moment. Do it at load. | findings 38, 50, 117, 161; #103 |
 | 3.10 | A collector is a costly liveness oracle when the heap is large. Where the code already knows what it keeps (pinned before a sweep), use that: a collection a flush cost 7 ms with 20 conversations in memory, and the collector still missed results the caller held. | findings 67, 68 |
 | 3.11 | Count the caches kept for speed at the peak: a pool of freed buffers held ~1 GB of the 27B's 27 GB. Each is a memory lever to measure against its speed. | finding 69 |
 | 3.12 | Size a card for the longest conversations it will serve, not the benchmark's prompts. Four 19k-token conversations filled what twenty 1,135-token ones did: a pool is as many rows as replies, each of the longest's room, and a session keeps up to four marks. | finding 91 (#141) |
