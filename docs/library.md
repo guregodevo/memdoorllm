@@ -1,0 +1,31 @@
+# As a library
+
+```go
+import (
+	llm "github.com/guregodevo/memdoorllm"
+	"github.com/guregodevo/memdoorllm/hostfit"
+)
+
+models, _ := hostfit.ListInstalled()          // the snapshots in the Hugging Face cache
+e, err := llm.Open(models[0].Path)
+if err != nil {
+	return err
+}
+defer e.Close()
+reply := e.Chat([]llm.Message{{Role: "user", Content: "2+3?"}}, llm.Options{MaxTokens: 64})
+```
+
+`ChatStream` takes a callback per delta. `Options` carries temperature, top-p,
+a seed, a cancel hook and the tool-call grammar.
+
+| Package | What it is |
+|---|---|
+| `serve`, `cmd/memdoorllm` | the OpenAI endpoints over the engine (`memdoorllm serve`, `start`, `stop`, `restart`, `status`, `list`, `pull`) |
+| `memdoorllm` (the root package) | load a model, chat, stream, decide, swap the loaded model live |
+| `engine` | the tensor interface every backend implements |
+| `qwen`, `qwen35`, `gemma`, `inkling2` | model families |
+| `whisper`, `bge`, `reranker` | speech to text, embeddings, reranking |
+| `grammar` | constrained decoding for tool calls |
+| `hostfit` | which model fits this host's RAM, and how well it will run |
+| `mlxc`, `ggml`, `cpu` | the backends |
+| `safetensors`, `gguf`, `tokenizer` | the loaders. `gguf` reads the container and the GGML quantization types and leaves the architecture to the caller. |
