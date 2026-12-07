@@ -95,6 +95,10 @@ var fastPaths = func() []fastPath {
 		fastPath{"MEMDOORLLM_PREFILL_SLICE", "512", func(a arch, cuda bool, parallel int) bool {
 			return deltaNetFrom(2)(a, cuda, parallel) || relAttnFrom2(a, cuda, parallel)
 		}},
+		// Every prompt in slices on the Qwen3.5 family: slicing only while a
+		// reply decodes and no prompt waits (Engine.slicesHelp), which gains
+		// on Inkling 2, read 20 prompts at 132 tok/s for 163 on the 27B.
+		fastPath{"MEMDOORLLM_SLICE_ALWAYS", "1", deltaNetFrom(2)},
 		fastPath{"MEMDOORLLM_HOST_MARKS", "1", deltaNetFrom(2)},
 		fastPath{"MEMDOORLLM_PARALLEL_SAMPLE", "1", func(a arch, cuda bool, parallel int) bool {
 			return deltaNet(a, cuda, parallel) || relAttnFrom2(a, cuda, parallel)
@@ -228,6 +232,8 @@ func resolveFastPaths(b engine.Backend, a arch, modelType string) {
 			engine.RowPrefix = n
 		case "MEMDOORLLM_PREFILL_SLICE":
 			prefillSlice = n
+		case "MEMDOORLLM_SLICE_ALWAYS":
+			sliceAlways = true
 		case "MEMDOORLLM_GPU_PIPE":
 			engine.GPUPipe = true
 		}
