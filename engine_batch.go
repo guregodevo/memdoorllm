@@ -935,7 +935,14 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 		s := e.slots[slot]
 		if prefillSlice > 0 && e.replaysRows() && e.fixedRowsOn() {
 			chunk, between := s.PrefillChunk, s.BetweenChunks
-			s.PrefillChunk, s.BetweenChunks = prefillSlice, e.stepBetween
+			if e.slicesHelp(slot) {
+				s.PrefillChunk, s.BetweenChunks = prefillSlice, e.stepBetween
+			} else {
+				// Pieces of four slices, not of the memory free at the
+				// moment (the backend's own size): in a burst that was
+				// small pieces, 40 prompts read in 39 to 44 s against 27.
+				s.PrefillChunk = 4 * prefillSlice
+			}
 			e.stepsBetween = 0
 			defer func() { s.PrefillChunk, s.BetweenChunks = chunk, between }()
 		}
@@ -1190,6 +1197,32 @@ func (e *Engine) rowsOfReplies() int {
 // rowsFew is the most rows an Inkling 2 step stacks short of every slot
 // (rowsOfReplies).
 const rowsFew = 8
+
+// slicesHelp reports whether reading slot's prompt in slices buys
+// anything: a reply is decoding, which the steps between the slices keep
+// moving, and no other prompt waits. Each slice is a forward of its own,
+// about 85 ms on Inkling 2 Mini whatever its tokens (RTX 5090): with
+// nothing decoding they only delay the first token, 0.68 s to 0.85 for
+// 1,138 tokens, and with prompts waiting each one waits for every slice
+// before it, a burst of 40 read in 32.5 s where whole prompts took 27.1.
+// As on moving rows, which slice only with no prompt waiting (slicesOn).
+// MEMDOORLLM_SLICE_ALWAYS=1 slices every prompt.
+func (e *Engine) slicesHelp(slot int) bool {
+	if sliceAlways {
+		return true
+	}
+	if e.promptsWaiting > 0 {
+		return false
+	}
+	for i, busy := range e.slotBusy {
+		if busy && i != slot {
+			return true
+		}
+	}
+	return false
+}
+
+var sliceAlways = envvar.Getenv("MEMDOORLLM_SLICE_ALWAYS") == "1"
 
 // replaysRows reports that the decoder can tell whether a step on rows in
 // place is a recorded step run again (qwen.RowsWouldReplay). The blocks

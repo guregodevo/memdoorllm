@@ -351,3 +351,30 @@ func TestTheRowsOfRepliesCountAWaitingPromptInAFreeSlot(t *testing.T) {
 		}
 	}
 }
+
+// A prompt is read in slices only when that buys something: a reply is
+// decoding, which the steps between slices keep moving, and no other
+// prompt waits behind it.
+func TestAPromptIsSlicedOnlyWhileAReplyDecodesAndNoPromptWaits(t *testing.T) {
+	e := slotsOf(make([][]int32, 4), make([]int, 4))
+	if e.slicesHelp(0) {
+		t.Error("nothing decodes: slices only delay the first token")
+	}
+	e.slotBusy[0] = true // the slot the prompt is read on
+	if e.slicesHelp(0) {
+		t.Error("only the prompt's own slot is busy: nothing to step between slices")
+	}
+	e.slotBusy[2] = true
+	if !e.slicesHelp(0) {
+		t.Error("a reply decodes on slot 2 and no prompt waits: want slices")
+	}
+	e.promptsWaiting = 1
+	if e.slicesHelp(0) {
+		t.Error("a prompt waits: each slice makes it wait longer")
+	}
+	sliceAlways = true
+	defer func() { sliceAlways = false }()
+	if !e.slicesHelp(0) {
+		t.Error("MEMDOORLLM_SLICE_ALWAYS=1 slices every prompt")
+	}
+}

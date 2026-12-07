@@ -34,6 +34,7 @@ A scheduling block lives in the engine and asks what a decoder can do. A new mod
 | Prompt in slices, a step between (`prefillSlice`, `stepBetween`) | arrivals stop the streams; late first tokens | `ReplaysRows` | on | on (finding 160) |
 | First slots (`pickSlot`, `toFirstFree`, `packSlots`) | a reply in a late slot stacks every row before it | none for `toFirstFree`; `SwapRows` for `packSlots` | `packSlots` | `toFirstFree` |
 | Pinned memory for marks at open (`PrepareHostCopies`) | the first prompt that keeps a mark waits for the copier | marks kept in host memory | on (finding 117) | on (finding 161) |
+| Slices where they pay (`slicesHelp`) | a slice costs a forward whatever its tokens | nothing | off: every prompt sliced (the rule lost, finding 162) | on (finding 162) |
 | Stack first (`StackFirst`) | a burst read whole stacks every prompt at once | not yet a capability: asks for the model | on | no |
 | Place decision (`placeRows`) | long prompts do not fit in place | not yet a capability: asks for the model | on | no |
 

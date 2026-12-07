@@ -63,3 +63,5 @@
 | A script's bare `wait` | it waits for the memory logger too and never returns: the run looked like a hung server. `wait $pid` |
 | A cache refused for its shape | a step run as usual padded the keys to a bucket, the pool wanted keys at their length and refused the row without a word: every later step ran as usual. Ask why a step is not replayed (`MEMDOORLLM_GGML_REPLAYLOG=1`) and count plain, recorded and replayed steps (`MEMDOORLLM_BATCH_STATS=1`) before timing kernels |
 | A guard of "at least two" | one row was never pooled, so one stream never took the batched path it was measured on. Check the path at 1 as at N |
+| A kernel trace's idle time | with `--cuda-graph-trace=node` the gaps between a recorded step's runs are the tracer's: one stream looked 42% busy and its kernels were back to back (median gap 0.1 µs). Read kernels a step and their time; take the step's time from an untraced run |
+| Bytes a profile attributes to views | `MEMDOORLLM_GGML_PROF=1` counts a reshape's or a slice's result size, which writes nothing: a prompt "wrote 113 GiB". Count copies in a kernel trace (`cpy_scalar`, `concat`) |
