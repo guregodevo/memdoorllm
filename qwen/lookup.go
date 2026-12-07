@@ -18,10 +18,10 @@ const (
 	lookupNgramEnv  = "MEMDOORLLM_PROMPT_LOOKUP_NGRAM"
 	lookupTokensEnv = "MEMDOORLLM_PROMPT_LOOKUP_TOKENS"
 	defaultNgram    = 3
-	// lookupPause is the plain steps read after a block before the recorded
+	defaultTokens   = 16
+	// lookupQuiet is the plain steps read after a block before the recorded
 	// step starts again (session.go).
-	lookupPause   = 2
-	defaultTokens = 16
+	lookupQuiet = 2
 )
 
 // LookupFromEnv is the match length and the proposal length asked for by

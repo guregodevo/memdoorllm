@@ -651,6 +651,10 @@ func (s *Session) Generate(b engine.Backend, newIDs []int32, nGen int, p SampleP
 
 	var gen []int32
 	var rp replaying
+	// quiet is the plain steps still to be read before the recorded step is
+	// started again: recording costs more than the steps it saves while
+	// proposals follow each other.
+	quiet := 0
 	var lk *lookup
 	var hist []int32
 	if s.LookupN > 0 && s.LookupK > 0 && s.ForwardAll != nil && s.Speculator == nil {
@@ -663,10 +667,6 @@ func (s *Session) Generate(b engine.Backend, newIDs []int32, nGen int, p SampleP
 	// the confirmed tokens again.
 	base, kept := -1, false // kept: the session holds a mark at base of its own
 	var block []int32
-	// pause is the plain steps still to be read before the recorded step is
-	// started again: begun on the caches a block has just changed, it read
-	// them wrongly (logits 10 off a plain step's, 2026-12-07).
-	pause := 0
 	// A verified run: rows are the logits after each drafted token still
 	// unread, drafts the tokens they were computed on, and valid the number
 	// of tokens the caches hold that the reply has confirmed.
@@ -728,7 +728,7 @@ func (s *Session) Generate(b engine.Backend, newIDs []int32, nGen int, p SampleP
 		if len(rows) == 0 && lk != nil {
 			found = lk.propose(hist)
 		}
-		if len(found) == 0 && pause == 0 {
+		if len(rows) == 0 && len(found) == 0 && quiet == 0 {
 			f = s.replay(b, &rp, tok, valid)
 		}
 		if f != nil {
@@ -755,14 +755,14 @@ func (s *Session) Generate(b engine.Backend, newIDs []int32, nGen int, p SampleP
 				// again, and marked, before the run reads past it.
 				rp.settle(s, valid)
 				base = valid
-				pause, rp.failed = lookupPause, 0
+				quiet, rp.failed = lookupQuiet, 0
 				kept = slices.ContainsFunc(s.marks, func(m sessionMark) bool { return m.at == base })
 				for _, c := range s.Caches {
 					c.Mark()
 				}
 			}
-			if len(block) == 1 && pause > 0 {
-				pause--
+			if len(block) == 1 && quiet > 0 {
+				quiet--
 			}
 			all := s.readBlock(b, sw, block, valid, len(block) > 1)
 			width := len(all) / len(block)
