@@ -33,8 +33,8 @@ func (m *Model) Params() []qwen.Param {
 				qwen.QuantParam(la+".in_proj_b", d.InB),
 				qwen.QuantParam(la+".out_proj", d.OutProj),
 				qwen.Param{Name: la + ".conv1d.weight", Plain: &d.ConvW},
-				qwen.Param{Name: la + ".dt_bias", Plain: &d.DtBias},
-				qwen.Param{Name: la + ".norm.weight", Plain: &d.NormW},
+				qwen.Param{Name: la + ".dt_bias", Plain: &d.DtBias, Refold: d.refold},
+				qwen.Param{Name: la + ".norm.weight", Plain: &d.NormW, Refold: d.refold},
 			)
 		}
 		if a := bl.Attn; a != nil {

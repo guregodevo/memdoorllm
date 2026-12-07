@@ -285,6 +285,9 @@ func (e *Engine) apply(name string, p qwen.Param, entries map[string]safetensors
 			sw.Unpin(replaced...)
 		}
 	}
+	if p.Refold != nil {
+		p.Refold(e.bk)
+	}
 	rec.entries = entries
 	e.edits[name] = rec
 	return nil
@@ -315,6 +318,9 @@ func (e *Engine) RevertWeights() {
 			*p.Quant = rec.quant
 		} else {
 			*p.Plain = rec.plain
+		}
+		if p.Refold != nil {
+			p.Refold(e.bk)
 		}
 	}
 	e.edits = map[string]*weightEdit{}
