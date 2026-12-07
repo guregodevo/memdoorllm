@@ -31,6 +31,46 @@ func (b *Backend) AppendValuesT(cache, x engine.Tensor) engine.Tensor {
 	return b.appendCache(ta, tb, 2, true)
 }
 
+// StartCache is the keys and values of a prompt's first chunk as caches in
+// buffers with room, the values tokens innermost: what an append would
+// make of them at the next chunk, made now, so that the chunk's own
+// attention reads them in place (relAttendRows) and does not go through
+// the model's operations, which write the scores, the bias and the weights
+// of every query by every slot to the device once each.
+func (b *Backend) StartCache(k, v engine.Tensor) (engine.Tensor, engine.Tensor) {
+	tk, tv := as(k), as(v)
+	if tk.dt != engine.F16 || tv.dt != engine.F16 || len(tk.shape) != 4 || len(tv.shape) != 4 {
+		return k, v
+	}
+	b.mu.Lock()
+	recording := b.rec0 != nil
+	b.mu.Unlock()
+	if recording {
+		return k, v
+	}
+	return b.startCache(tk, false), b.startCache(tv, true)
+}
+
+func (b *Backend) startCache(tb *tensor, vt bool) engine.Tensor {
+	shape := append([]int(nil), tb.shape...)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.rec == nil {
+		b.newRec()
+	}
+	grp := b.newCacheBuffer(shape, 2, vt, 0)
+	b.writeCache(grp, tb, 0)
+	out := &tensor{shape: shape, dt: engine.F16, grp: grp, cacheLen: shape[2]}
+	memMu.Lock()
+	grp.refs++
+	memMu.Unlock()
+	out.t = b.cacheView(grp, shape)
+	b.mu.Unlock()
+	b.track(out)
+	b.mu.Lock()
+	return out
+}
+
 // TrimFront is the cache without its first drop tokens, copied out of its
 // buffer (engine.RelAttention): the next append moves it into a buffer of
 // its own, whose first token is then at the position counted here.

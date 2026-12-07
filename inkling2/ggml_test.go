@@ -130,6 +130,51 @@ func TestGGMLChunksGiveTheLogitsOfOnePass(t *testing.T) {
 	}
 }
 
+// A PROMPT'S FIRST CHUNK THROUGH THE BACKEND'S ATTENTION GIVES THE MODEL'S OWN LOGITS.
+//
+// The first chunk's keys and values are made caches in buffers
+// (StartCache) and its attention reads them in place, as the chunks after
+// it do: the model's own operations wrote the scores, the bias and the
+// weights of every query by every slot once each (Inkling 2 Mini, RTX
+// 5090: 1,100 tokens read in 0.57 s for 0.66, 2,300 in 1.12 for 1.57).
+// The whole prompt in one chunk, past the sliding window of 8, both ways:
+// they agree to 0.2% of the largest value, and so do the chunks after it.
+func TestGGMLAFirstChunkThroughTheBackendGivesTheModelsLogits(t *testing.T) {
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+	b := ggml.New()
+	t.Cleanup(b.Close)
+	m, want := loadTiny(t, b, "f32", false)
+	b.PinAll()
+	ids := wantTokens(t, want)
+	vocab := m.Cfg.UnpaddedVocab
+	read := func(on bool, first int) []float32 {
+		old := firstChunkCache
+		firstChunkCache = on
+		defer func() { firstChunkCache = old }()
+		caches := m.newCaches()
+		var out []float32
+		for pos := 0; pos < len(ids); {
+			n := min(first, len(ids)-pos)
+			if pos > 0 {
+				n = min(6, len(ids)-pos)
+			}
+			out = append(out, b.Floats(m.logits(m.hidden(b.FromInt32(ids[pos:pos+n], n), n, pos, caches, nil)))...)
+			pos += n
+		}
+		if len(out) != len(ids)*vocab {
+			t.Fatalf("%d logits, want %d", len(out), len(ids)*vocab)
+		}
+		return out
+	}
+	for _, first := range []int{len(ids), 12} {
+		own, fused := read(false, first), read(true, first)
+		_, scale := maxDiff(own, own)
+		if d, _ := maxDiff(fused, own); d > 2e-3*scale || math.IsNaN(d) {
+			t.Errorf("a first chunk of %d tokens: off by %.3g from the model's own attention (largest value %.3g)", first, d, scale)
+		}
+	}
+}
+
 // A TOKEN'S OPERATIONS ON GGML ARE THE MODEL'S OWN.
 //
 // Each part of a layer that has no state, on one token: through the

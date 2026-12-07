@@ -244,6 +244,8 @@ func (c *VisitCache) update(b engine.Backend, k, v engine.Tensor, keep int) (eng
 		k, v = b.Cast(k, engine.F16), b.Cast(v, engine.F16)
 		if c.K != nil {
 			k, v = b.Concat(c.K, k, 2), c.rel.AppendValuesT(c.V, v)
+		} else if sc, ok := c.rel.(cacheStarter); ok && firstChunkCache && k.Shape()[2] > 1 {
+			k, v = sc.StartCache(k, v)
 		}
 		c.K, c.V = k, v
 		return k, v
@@ -512,3 +514,14 @@ func (c *VisitCache) Join(b engine.Backend, sib qwen.LayerCache, j int) {
 		fr.Free(homes...) // written into the pool now
 	}
 }
+
+// cacheStarter is a backend that makes a prompt's first chunk of keys and
+// values caches its attention reads in place.
+type cacheStarter interface {
+	StartCache(k, v engine.Tensor) (engine.Tensor, engine.Tensor)
+}
+
+// firstChunkCache (MEMDOORLLM_INKLING_FIRST_CHUNK=0 off) is whether a
+// prompt's first chunk goes through the attention that reads caches in
+// place, as its later chunks do.
+var firstChunkCache = envvar.Getenv("MEMDOORLLM_INKLING_FIRST_CHUNK") != "0"
