@@ -22,6 +22,7 @@
 | 4.16 | Stack a pool of rows once, when nothing is held. Growing it later holds the old rows, the new pools and a step's graph together. | finding 157: 22.0 GB held, 3.8 GB of pools and 3.25 GB of graph to grow to 20 rows; no room on 32 GB |
 | 4.17 | A mode that fits only some conversation lengths needs a bound and the other mode behind it, changed while nothing decodes. | finding 157: rows in place up to rows × (longest + spare) = 1.5 × the token budget, moving rows past it |
 | 4.18 | Scheduling blocks belong to the engine, keyed on what a decoder can do, not on the model: rows in use moved from the 27B to Inkling 2 with one function of its own for the count | finding 159 |
+| 4.19 | What a row's draw needs from the vocabulary is a sum and a few candidates: take both where the logits are and read those, not every logit. A model whose config has no top-k still gets candidates, with their share of the softmax; the draw that falls past them reads its row. | findings 75, 164 |
 
 ## Common blocks
 
@@ -36,6 +37,7 @@ A scheduling block lives in the engine and asks what a decoder can do. A new mod
 | Pinned memory for marks at open (`PrepareHostCopies`) | the first prompt that keeps a mark waits for the copier | marks kept in host memory | on (finding 117) | on (finding 161) |
 | Slices where they pay (`slicesHelp`) | a slice costs a forward whatever its tokens | nothing | off: every prompt sliced (the rule lost, finding 162) | on (finding 162) |
 | Room at the edge (`edgeRoom`) | a reclaim that leaves the device full repeats at every allocation | nothing (backend) | 0: never | on (finding 163) |
+| Candidates, not every logit (`StepRowsCandidates`, `StepRowsProbs`) | the host reads and scans every row's vocabulary each step | the decoder's step method | off: every logit read | on (findings 75, 164); the probabilities for a draw with no top-k on Inkling 2 only |
 | Stack first (`StackFirst`) | a burst read whole stacks every prompt at once | not yet a capability: asks for the model | on | no |
 | Place decision (`placeRows`) | long prompts do not fit in place | not yet a capability: asks for the model | on | no |
 

@@ -19,6 +19,18 @@ type HeldCandidateStep interface {
 	RunRowsCandidatesOn(toks []int32, offs []int, on []bool) (ids []int32, vals []float32, n int, ok bool)
 }
 
+// ProbCandidateStep is a HeldCandidateStep that can also read each
+// candidate's probability among every token at its row's temperature
+// (MEMDOORLLM_GGML_TOPK_PROBS): invT[j] is 1 over row j's temperature.
+// RowLogits is one row's logits of the run before, for the draw the
+// candidates do not reach.
+type ProbCandidateStep interface {
+	HeldCandidateStep
+	HasProbs() bool
+	RunRowsCandidateProbsOn(toks []int32, offs []int, on []bool, invT []float32) (ids []int32, vals, probs []float32, n int, ok bool)
+	RowLogits(j int) []float32
+}
+
 // SampleStep is a recorded batched step that draws each row's token on the
 // device from its candidates (MEMDOORLLM_GGML_GPU_SAMPLE), the draw the host's
 // sampler makes from them (qwen.sampleCandidates): set holds each row's

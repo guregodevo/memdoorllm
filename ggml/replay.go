@@ -852,6 +852,13 @@ type step struct {
 	readCands        bool
 	candIDs          []int32
 	candVals         []float32
+	// candProb: the candidates' probabilities among every token at each
+	// row's temperature (CandidateProbs), candTemp the rows' 1/temperature
+	// it reads; readProbs has a run read them into candProbs.
+	candProb  *C.struct_ggml_tensor
+	candTemp  *tensor
+	readProbs bool
+	candProbs []float32
 	// sampled is each row's token drawn on the device from the candidates
 	// (gpuSample), written into the step's token input as well;
 	// sampleSet and sampleRing are the rows' settings and last tokens it
@@ -948,6 +955,24 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 		C.ggml_build_forward_expand(g, candIdx)
 		C.ggml_build_forward_expand(g, candVal)
 	}
+	var candProb *C.struct_ggml_tensor
+	var ctemp *tensor
+	if candIdx != nil && CandidateProbs {
+		// The softmax over every token stays on the device and the
+		// candidates' share of it is read: a draw with no top-k took an
+		// exponent of every logit of every row on the host.
+		V, rows := tl.t.ne[0], int(tl.t.ne[1])
+		ctemp = b.replayInput(engine.F32, rows, 1)
+		ones := make([]float32, rows)
+		for i := range ones {
+			ones[i] = 1
+		}
+		setFloat32(ctemp, ones)
+		probs := C.ggml_soft_max(ctx, C.ggml_mul(ctx, tl.t, ctemp.t))
+		candProb = C.ggml_get_rows(ctx, C.ggml_reshape_3d(ctx, probs, 1, V, C.int64_t(rows)), candIdx)
+		keep(candProb)
+		C.ggml_build_forward_expand(g, candProb)
+	}
 	var sampled *C.struct_ggml_tensor
 	var sset, sring *tensor
 	if candIdx != nil && engine.GPUSample && b.samplePatched && candN <= 1024 {
@@ -992,6 +1017,9 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 	if candIdx != nil {
 		s.candIdx, s.candVal, s.candN = candIdx, candVal, candN
 	}
+	if candProb != nil {
+		s.candProb, s.candTemp = candProb, ctemp
+	}
 	if sampled != nil {
 		s.sampled, s.sampleSet, s.sampleRing = sampled, sset, sring
 	}
@@ -1030,6 +1058,12 @@ func (s *step) computeInto(out []float32) []float32 {
 		}
 		C.ggml_backend_tensor_get(s.candIdx, unsafe.Pointer(&s.candIDs[0]), 0, C.size_t(4*n))
 		C.ggml_backend_tensor_get(s.candVal, unsafe.Pointer(&s.candVals[0]), 0, C.size_t(4*n))
+		if s.readProbs {
+			if len(s.candProbs) != n {
+				s.candProbs = make([]float32, n)
+			}
+			C.ggml_backend_tensor_get(s.candProb, unsafe.Pointer(&s.candProbs[0]), 0, C.size_t(4*n))
+		}
 	} else {
 		C.ggml_backend_tensor_get(s.logits.t, unsafe.Pointer(&out[0]), 0, C.size_t(4*s.vocab))
 	}
@@ -1114,6 +1148,42 @@ func (s *step) RunRowsCandidatesOn(toks []int32, offs []int, on []bool) (ids []i
 		s.rs.on = append(s.rs.on[:0], on...)
 	}
 	return s.RunRowsCandidates(toks, offs)
+}
+
+// CandidateProbs (MEMDOORLLM_GGML_TOPK_PROBS=1, with MEMDOORLLM_GGML_TOPK) has a
+// recorded batched step also compute its candidates' probabilities among
+// every token, at each row's temperature: a row that draws with no top-k
+// then draws from its candidates (qwen.sampleCandidateProbs), and reads
+// its logits only when the draw falls past them. 40 rows of Inkling 2
+// Mini's 201,024 logits drawn at a temperature were 12 ms of a 59 ms step
+// on the host, behind a 7.68-CPU limit (RTX 5090, 2026-12-07).
+var CandidateProbs = envvar.Getenv("MEMDOORLLM_GGML_TOPK_PROBS") == "1"
+
+// HasProbs is whether the step was recorded with its candidates'
+// probabilities (engine.ProbCandidateStep).
+func (s *step) HasProbs() bool { return s.candProb != nil }
+
+// RunRowsCandidateProbsOn is RunRowsCandidatesOn reading the candidates'
+// probabilities as well, at the rows' 1/temperature invT
+// (engine.ProbCandidateStep).
+func (s *step) RunRowsCandidateProbsOn(toks []int32, offs []int, on []bool, invT []float32) (ids []int32, vals, probs []float32, n int, ok bool) {
+	if s.candProb == nil || len(invT) != len(toks) {
+		return nil, nil, nil, 0, false
+	}
+	setFloat32(s.candTemp, invT)
+	s.readProbs = true
+	ids, vals, n, ok = s.RunRowsCandidatesOn(toks, offs, on)
+	s.readProbs = false
+	return ids, vals, s.candProbs, n, ok
+}
+
+// RowLogits is row j's logits of the run before (engine.ProbCandidateStep):
+// they stay on the device until the next run.
+func (s *step) RowLogits(j int) []float32 {
+	V := int(s.logits.t.ne[0])
+	out := make([]float32, V)
+	C.ggml_backend_tensor_get(s.logits.t, unsafe.Pointer(&out[0]), C.size_t(4*V*j), C.size_t(4*V))
+	return out
 }
 
 // Sampled is how many candidates a row's device draw reads, 0 when the
@@ -1230,6 +1300,12 @@ func (s *step) Launched() int {
 // sampledSteps counts the steps whose tokens were drawn on the device.
 var sampledSteps int
 
+// candidateSteps counts the steps that read candidates, not every logit.
+var candidateSteps int
+
+// CandidateSteps is how many steps read their rows' candidates: for tests.
+func CandidateSteps() int { return candidateSteps }
+
 // SampledSteps is how many steps drew their tokens on the device: for tests.
 func SampledSteps() int { return sampledSteps }
 
@@ -1246,6 +1322,7 @@ func (s *step) RunRowsCandidates(toks []int32, offs []int) (ids []int32, vals []
 	s.readCands = true
 	s.computeInto(nil)
 	s.readCands = false
+	candidateSteps++
 	return s.candIDs, s.candVals, s.candN, true
 }
 
