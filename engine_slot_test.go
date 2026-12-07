@@ -293,3 +293,61 @@ func TestTheSweepAfterAPromptWithNoRoomIsMadeAgainWhenItFindsNoRoomToo(t *testin
 	}()
 	sweepAfterNoRoom(&failingSweeper{fail: []any{"ggml: compute failed (3)"}})
 }
+
+// After a burst of 40, the first slot with no conversation was slot 16: an
+// agent's prompt took it and 8 agents stacked every row. The conversation
+// moves to the first slot with no reply, and that slot's to the one it
+// left; a conversation that is a row of a stack stays where it is.
+func TestAPromptsConversationMovesToTheFirstSlotWithNoReply(t *testing.T) {
+	a, b, c := seq(0, 10), seq(100, 10), seq(200, 10)
+	e := slotsOf([][]int32{a, b, nil, c}, []int{10, 10, 0, 10})
+	e.slotTokens, e.slotPrompt = make([]int, 4), make([][]int32, 4)
+	e.slotBusy[0] = true
+	if got := e.firstFree(2); got != 1 {
+		t.Fatalf("the prompt given slot 2 is on slot %d, want 1, the first with no reply", got)
+	}
+	if len(e.slots[1].IDs) != 0 || &e.slots[2].IDs[0] != &b[0] || e.slotFirst[2] != 10 || e.slotUsed[1] != 0 {
+		t.Errorf("slot 1 holds %d tokens and slot 2 %d: want the empty conversation on 1 and B, with its counts, on 2", len(e.slots[1].IDs), len(e.slots[2].IDs))
+	}
+	e.slots[1].Caches = []qwen.LayerCache{&oneCache{lent: true}}
+	if got := e.firstFree(3); got != 3 {
+		t.Errorf("the prompt given slot 3 is on slot %d: slot 1's conversation is a row of a stack and stays", got)
+	}
+}
+
+// Inkling 2 stacks the rows that hold replies. A prompt waiting takes a
+// free slot below the last reply: 8 agents with one prompt waiting are 8
+// rows, not 9 and so every slot. Past 8, every slot; fewer only once no
+// reply decodes.
+func TestTheRowsOfRepliesCountAWaitingPromptInAFreeSlot(t *testing.T) {
+	e := slotsOf(make([][]int32, 40), make([]int, 40))
+	e.beginning = -1
+	rows := func(busy []int, waiting int) int {
+		for i := range e.slotBusy {
+			e.slotBusy[i] = false
+		}
+		for _, i := range busy {
+			e.slotBusy[i] = true
+		}
+		e.promptsWaiting = waiting
+		return e.rowsOfReplies()
+	}
+	for _, c := range []struct {
+		busy    []int
+		waiting int
+		want    int
+		why     string
+	}{
+		{[]int{0}, 0, 1, "one reply"},
+		{[]int{0, 1}, 0, 2, "two replies"},
+		{[]int{0, 1, 2}, 0, 4, "three replies, by fours"},
+		{[]int{0, 1, 2, 3, 4, 5, 7}, 1, 8, "seven replies of eight agents and one prompt waiting for slot 6"},
+		{[]int{0, 1, 2, 3, 4, 5, 6, 7}, 1, 40, "eight replies and a ninth prompt: every slot"},
+		{[]int{0}, 0, 40, "one reply left decoding: the rows stay"},
+		{nil, 0, 1, "no reply: one row"},
+	} {
+		if got := rows(c.busy, c.waiting); got != c.want {
+			t.Errorf("%s: %d rows, want %d", c.why, got, c.want)
+		}
+	}
+}

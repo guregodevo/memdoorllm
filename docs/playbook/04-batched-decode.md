@@ -23,6 +23,19 @@
 | 4.17 | A mode that fits only some conversation lengths needs a bound and the other mode behind it, changed while nothing decodes. | finding 157: rows in place up to rows × (longest + spare) = 1.5 × the token budget, moving rows past it |
 | 4.18 | Scheduling blocks belong to the engine, keyed on what a decoder can do, not on the model: rows in use moved from the 27B to Inkling 2 with one function of its own for the count | finding 159 |
 
+## Common blocks
+
+A scheduling block lives in the engine and asks what a decoder can do. A new model that batches gets each block by giving its decoder the method.
+
+| Block | Problem it answers | What the decoder provides | 27B | Inkling 2 |
+|---|---|---|---|---|
+| Rows in use (`Engine.rowsInUse`) | every step stacks every slot | a step over some rows (`qwen.RowStepper`) | opt-in (growth crashed, finding 157) | on (finding 159) |
+| Grow once | rows that grow while replies decode hold the old rows and the new | nothing | every slot stacked once | 1, 2, 4, 8, then every slot |
+| Prompt in slices, a step between (`prefillSlice`, `stepBetween`) | arrivals stop the streams; late first tokens | `ReplaysRows` | on | on (finding 160) |
+| First slots (`pickSlot`, `toFirstFree`, `packSlots`) | a reply in a late slot stacks every row before it | none for `toFirstFree`; `SwapRows` for `packSlots` | `packSlots` | `toFirstFree` |
+| Stack first (`StackFirst`) | a burst read whole stacks every prompt at once | not yet a capability: asks for the model | on | no |
+| Place decision (`placeRows`) | long prompts do not fit in place | not yet a capability: asks for the model | on | no |
+
 ## What did not work
 
 | Tried | Result | Where |
