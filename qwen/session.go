@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/rand"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -156,6 +157,11 @@ type Session struct {
 	// sampled ones while it lasts (a diagnostic hook, with OnLogits: two
 	// ways of computing a step compared over the same tokens).
 	Force []int32
+	// LookupN and LookupK turn on prompt lookup (lookup.go) with ForwardAll:
+	// the LookupK tokens that followed the last LookupN of the reply, where
+	// they occurred before in the prompt or the reply, are the drafts. Zero
+	// (the default) leaves decoding as it was.
+	LookupN, LookupK int
 	// Drafted and Accepted count the tokens proposed and the ones kept.
 	Drafted, Accepted int
 
@@ -644,8 +650,23 @@ func (s *Session) Generate(b engine.Backend, newIDs []int32, nGen int, p SampleP
 	}
 
 	var gen []int32
-	var logits engine.Tensor
 	var rp replaying
+	var lk *lookup
+	var hist []int32
+	if s.LookupN > 0 && s.LookupK > 0 && s.ForwardAll != nil && s.Speculator == nil {
+		lk = newLookup(s.LookupN, s.LookupK)
+		hist = append(make([]int32, 0, len(newIDs)+nGen), newIDs...)
+	}
+	// base is the length the caches held when the verified run began, with a
+	// mark there on every cache: a recurrent state cannot be cut back to a
+	// length in the middle of the run, so it returns to the mark and reads
+	// the confirmed tokens again.
+	base, kept := -1, false // kept: the session holds a mark at base of its own
+	var block []int32
+	// pause is the plain steps still to be read before the recorded step is
+	// started again: begun on the caches a block has just changed, it read
+	// them wrongly (logits 10 off a plain step's, 2026-12-07).
+	pause := 0
 	// A verified run: rows are the logits after each drafted token still
 	// unread, drafts the tokens they were computed on, and valid the number
 	// of tokens the caches hold that the reply has confirmed.
@@ -656,13 +677,28 @@ func (s *Session) Generate(b engine.Backend, newIDs []int32, nGen int, p SampleP
 		// Take back what was read past the confirmed tokens.
 		if cachedLen(s.Caches) > valid {
 			prev := cacheTensors(s.Caches)
-			for _, c := range s.Caches {
-				c.Truncate(b, valid)
+			if base >= 0 && !canTruncate(s.Caches, valid) {
+				for _, c := range s.Caches {
+					c.Truncate(b, base)
+				}
+				s.readBlock(b, sw, block[:valid-base], base, false)
+			} else {
+				for _, c := range s.Caches {
+					c.Truncate(b, valid)
+				}
 			}
 			if sw != nil {
 				pinCaches(sw, s.Caches)
 				unpinGone(sw, prev, cacheTensors(s.Caches))
 			}
+		}
+		if base >= 0 {
+			if !kept {
+				for _, c := range s.Caches {
+					c.Forget(base)
+				}
+			}
+			base = -1
 		}
 		rows, drafts = nil, nil
 	}
@@ -671,6 +707,9 @@ func (s *Session) Generate(b engine.Backend, newIDs []int32, nGen int, p SampleP
 			break
 		}
 		gen = append(gen, tok)
+		if lk != nil {
+			hist = append(hist, tok)
+		}
 		if p.Grammar != nil {
 			p.Grammar.Advance(tok) // commit the token so the next sample sees updated state
 		}
@@ -684,7 +723,15 @@ func (s *Session) Generate(b engine.Backend, newIDs []int32, nGen int, p SampleP
 			break
 		}
 		var floats []float32
-		if f := s.replay(b, &rp, tok, valid); f != nil {
+		var f []float32
+		var found []int32
+		if len(rows) == 0 && lk != nil {
+			found = lk.propose(hist)
+		}
+		if len(found) == 0 && pause == 0 {
+			f = s.replay(b, &rp, tok, valid)
+		}
+		if f != nil {
 			floats = f
 			valid++
 		} else if len(rows) > 0 {
@@ -694,30 +741,30 @@ func (s *Session) Generate(b engine.Backend, newIDs []int32, nGen int, p SampleP
 			s.Accepted++
 		} else {
 			cut()
-			block := []int32{tok}
+			block = []int32{tok}
 			if s.Speculator != nil && s.ForwardAll != nil {
 				drafts = s.Speculator.Propose(b, tok, s.Caches)
 				s.Drafted += len(drafts)
 				block = append(block, drafts...)
 			}
-			prev := cacheTensors(s.Caches)
-			if len(block) == 1 {
-				logits = s.Forward(b, b.FromInt32(block, 1), 1, valid, s.Caches)
-			} else {
-				logits = s.ForwardAll(b, b.FromInt32(block, len(block)), len(block), valid, s.Caches)
+			if len(found) > 0 {
+				drafts = found
+				s.Drafted += len(drafts)
+				block = append(block, drafts...)
+				// The recorded step holds the caches: they are read at valid
+				// again, and marked, before the run reads past it.
+				rp.settle(s, valid)
+				base = valid
+				pause, rp.failed = lookupPause, 0
+				kept = slices.ContainsFunc(s.marks, func(m sessionMark) bool { return m.at == base })
+				for _, c := range s.Caches {
+					c.Mark()
+				}
 			}
-			if sw != nil {
-				// Swept before the eval, as in prefill: MLX frees and reuses each
-				// intermediate once its last consumer has run.
-				sw.Pin(logits)
-				pinCaches(sw, s.Caches)
-				unpinGone(sw, prev, cacheTensors(s.Caches))
-				sw.Sweep()
+			if len(block) == 1 && pause > 0 {
+				pause--
 			}
-			all := b.Floats(logits)
-			if sw != nil {
-				sw.Unpin(logits)
-			}
+			all := s.readBlock(b, sw, block, valid, len(block) > 1)
 			width := len(all) / len(block)
 			floats = all[:width]
 			for i := 1; i < len(block); i++ {
@@ -752,4 +799,29 @@ func (s *Session) told(p SampleParams) {
 	if p.OnReused != nil {
 		p.OnReused(s.Reused)
 	}
+}
+
+// readBlock reads the tokens of block at offset into the caches and returns
+// the logits of every position when all is set, else those of the last.
+func (s *Session) readBlock(b engine.Backend, sw engine.Sweeper, block []int32, offset int, all bool) []float32 {
+	prev := cacheTensors(s.Caches)
+	var logits engine.Tensor
+	if all {
+		logits = s.ForwardAll(b, b.FromInt32(block, len(block)), len(block), offset, s.Caches)
+	} else {
+		logits = s.Forward(b, b.FromInt32(block, len(block)), len(block), offset, s.Caches)
+	}
+	if sw != nil {
+		// Swept before the eval, as in prefill: MLX frees and reuses each
+		// intermediate once its last consumer has run.
+		sw.Pin(logits)
+		pinCaches(sw, s.Caches)
+		unpinGone(sw, prev, cacheTensors(s.Caches))
+		sw.Sweep()
+	}
+	floats := b.Floats(logits)
+	if sw != nil {
+		sw.Unpin(logits)
+	}
+	return floats
 }
