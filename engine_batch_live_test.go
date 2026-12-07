@@ -33,6 +33,20 @@ func batchEngine(t *testing.T, n int) *Engine {
 	if len(dirs) == 0 {
 		t.Skip(name + " not installed")
 	}
+	if _, set := envvar.Lookup("MEMDOORLLM_GGML_GQA_ROWS"); fixedRows && !set && ggmlFastPath != nil {
+		// On rows that stay in place a step runs over a held row too, and
+		// the attention that reads each key once for the query heads that
+		// share it (MEMDOORLLM_GGML_GQA_ROWS) is then a matmul of another
+		// shape than the reply alone's: 4 of the tests that compare the two
+		// token for token parted at a near tie on the 27B (RTX 5090,
+		// 2026-12-07, main 0d544d1), none with it off from the start. 40
+		// greedy replies of 64 tokens decoded 20 at once equal the replies
+		// alone as often with it as on moving rows, 25 of 40 (finding
+		// 155). The next engine opened with the env var unset turns it on
+		// again.
+		t.Setenv("MEMDOORLLM_GGML_GQA_ROWS", "0")
+		ggmlFastPath("MEMDOORLLM_GGML_GQA_ROWS", false, 0)
+	}
 	old := parallel
 	parallel = n
 	t.Cleanup(func() { parallel = old })

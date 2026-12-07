@@ -27,6 +27,9 @@ type BatchDecoder struct {
 	first map[int]engine.BatchStep
 	// firstUsed are the row counts of first, least recently used first.
 	firstUsed []int
+	// flying is the step over the first rows the last launch ran on
+	// (StepLaunch), nil when it ran on step.
+	flying    engine.PipeStep
 	everyRows int // steps over every row since the last over fewer
 	noFirst   bool
 	// kept are the recorded steps of the batches that were, by how many
@@ -161,8 +164,8 @@ func (d *BatchDecoder) StepFirst(b engine.Backend, toks []int32, offsets []int, 
 }
 
 // firstRows is how many of n rows a step computes with engine.RowPrefix:
-// up to the last row on, rounded up to a multiple of it, at least 2 (a
-// batch of one row is not a batched step); n with it unset.
+// up to the last row on, rounded up to a multiple of it, at least 1 (one
+// reply alone is a step over its row, launched ahead as any); n with it unset.
 func firstRows(on []bool, n int) int {
 	m := engine.RowPrefix
 	if m <= 0 || on == nil {
@@ -174,7 +177,7 @@ func firstRows(on []bool, n int) int {
 			last = j + 1
 		}
 	}
-	return min(n, max(2, (last+m-1)/m*m))
+	return min(n, max(1, (last+m-1)/m*m))
 }
 
 // SwapRows exchanges rows i and j of the batch the recorded steps run on
@@ -225,6 +228,7 @@ func (d *BatchDecoder) usedFirst(p int) {
 
 // closeFirst ends the recorded steps over the batch's first rows.
 func (d *BatchDecoder) closeFirst() {
+	d.flying = nil
 	for _, st := range d.first {
 		st.Close()
 	}
@@ -279,20 +283,50 @@ func (d *BatchDecoder) StepCandidates(b engine.Backend, toks []int32, offsets []
 // device). The caches are advanced as the step will leave them. ok false,
 // nothing launched: no step recorded for these rows that can be.
 func (d *BatchDecoder) StepLaunch(b engine.Backend, offsets []int, caches [][]qwen.LayerCache, k int, toks, set, ring []int32) bool {
-	if d.step == nil || !d.same(caches) || !d.step.FitsRows(offsets) {
+	st := d.stepOver(caches)
+	if st == nil || !st.FitsRows(offsets) {
 		return false
 	}
-	ps, can := d.step.(engine.PipeStep)
+	ps, can := st.(engine.PipeStep)
 	if !can || ps.Sampled() < k || !ps.Piped() || !ps.LaunchRows(offsets, toks, set, ring) {
 		return false
+	}
+	if d.flying = nil; st != d.step {
+		d.flying = ps
+		d.usedFirst(len(caches))
 	}
 	d.replayed(caches, offsets, nil)
 	return true
 }
 
+// stepOver is the recorded step whose rows are caches' conversations: the
+// batch's, or the one kept for its first rows when they are those
+// (engine.RowPrefix on rows that stay in place); nil for none.
+func (d *BatchDecoder) stepOver(caches [][]qwen.LayerCache) engine.BatchStep {
+	if d.step == nil {
+		return nil
+	}
+	if d.same(caches) {
+		return d.step
+	}
+	p := len(caches)
+	if p == 0 || p >= len(d.members) || d.first[p] == nil {
+		return nil
+	}
+	for j, cs := range caches {
+		if cs[0] != d.members[j] {
+			return nil
+		}
+	}
+	return d.first[p]
+}
+
 // StepCollect waits for the oldest step launched and returns its tokens,
 // nil when none waits (qwen.PipeStepper).
 func (d *BatchDecoder) StepCollect() []int32 {
+	if d.flying != nil && d.flying.Launched() > 0 {
+		return d.flying.Collect()
+	}
 	if ps, ok := d.step.(engine.PipeStep); ok && ps.Launched() > 0 {
 		return ps.Collect()
 	}

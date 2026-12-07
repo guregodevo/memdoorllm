@@ -57,6 +57,25 @@ func TestTwentyRepliesLaunchedAheadFinishAsTheHostsDo(t *testing.T) {
 	compareLaunched(t, prompts, Options{Temp: 1, TopP: 0.95, TopK: 20, MaxTokens: 600, Seed: 7})
 }
 
+// ON ROWS THAT STAY IN PLACE, TWENTY REPLIES LAUNCHED AHEAD FINISH AS THE
+// HOST'S DO: the test above with MEMDOORLLM_FIXED_ROWS, MEMDOORLLM_HOLD_BY_GATE
+// and MEMDOORLLM_ROW_PREFIX=1, the server's defaults for this family on CUDA.
+// A step whose rows on are the batch's first rows draws its tokens on the
+// device and is launched ahead (qwen.StepRows); when a reply ends its row
+// is held, the step in flight is collected, and the rows left go on.
+//
+//	MEMDOORLLM_BATCH_E2E=1 go test -tags ggml . -run OnRowsInPlaceTwentyReplies -v
+func TestOnRowsInPlaceTwentyRepliesLaunchedAheadFinishAsTheHostsDo(t *testing.T) {
+	fixed, gate, first := fixedRows, engine.HoldByGate, engine.RowPrefix
+	fixedRows, engine.HoldByGate, engine.RowPrefix = true, true, 1
+	t.Cleanup(func() { fixedRows, engine.HoldByGate, engine.RowPrefix = fixed, gate, first })
+	var prompts [][]Message
+	for i := 0; i < 20; i++ {
+		prompts = append(prompts, userPrompt(fmt.Sprintf("Request %d. Write %d sentences about the sea and a lighthouse.", i, 2+i%9)))
+	}
+	compareLaunched(t, prompts, Options{Temp: 1, TopP: 0.95, TopK: 20, MaxTokens: 600, Seed: 7})
+}
+
 // compareLaunched decodes prompts together three ways (on the host, on the
 // device, on the device launched ahead) and checks the replies as the two
 // tests above say.

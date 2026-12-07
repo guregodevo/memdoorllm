@@ -28,3 +28,4 @@
 | Pooled flash attention in decode | faster early, slower late | #113 (reverted) |
 | Device top-k sampling candidates | `ggml_top_k` over 248k logits cost 1.6 ms, saved 0.9 | #113 (reverted) |
 | Logits into page-locked memory | no change | finding 28 |
+| Rows in place by default (vLLM's state indexes) | +12 to 23% on short agent conversations; every reply fails past ~2,000-token prompts at 20 slots: the pools are every slot × the longest conversation + 2,048 spare. A default needs pools sized by what is in use | finding 155 |

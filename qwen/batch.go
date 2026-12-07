@@ -383,6 +383,14 @@ type FirstRowsStepper interface {
 	StepFirst(b engine.Backend, toks []int32, offsets []int, caches [][]LayerCache, on []bool) ([]float32, int)
 }
 
+// rowsPiped is MEMDOORLLM_ROWS_PIPED=0 to turn off: with rows that stay in
+// place (MEMDOORLLM_FIXED_ROWS), a step whose rows on are the batch's first
+// rows is launched ahead (engine.GPUPipe).
+var rowsPiped = envvar.Getenv("MEMDOORLLM_ROWS_PIPED") != "0"
+
+// RowsPiped reports MEMDOORLLM_ROWS_PIPED with engine.GPUPipe.
+func RowsPiped() bool { return rowsPiped && engine.GPUPipe }
+
 // RowCandidateStepper is a RowStepper whose replayed steps can read each
 // row's candidates instead of every logit, with rows held
 // (qwen35.BatchDecoder.StepRowsCandidates): ids and vals hold n a row for
@@ -444,6 +452,27 @@ func StepRows(b engine.Backend, st RowStepper, sessions []*Session, gens []*Gen)
 	}
 	if !any {
 		return
+	}
+	if bs, ok := st.(BatchStepper); ok && engine.GPUPipe && rowsPiped {
+		// The rows on are the first rows and none is held among them: their
+		// step is launched ahead, as a batch's (stepPiped). Else the step in
+		// flight is collected, and is this call's step.
+		first := 0
+		for first < n && on[first] {
+			first++
+		}
+		compact := first >= 1
+		for i := first; i < n; i++ {
+			compact = compact && !on[i]
+		}
+		if compact && stepPiped(b, bs, gens[:first]) {
+			return
+		}
+		if f := launched[bs]; f != nil {
+			rowsDifferNow(f.gens)
+			DrainSteps(b, bs) // the step in flight is this call's
+			return
+		}
 	}
 	var all []float32
 	computed := n
