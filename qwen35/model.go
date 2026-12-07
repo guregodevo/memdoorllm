@@ -159,6 +159,19 @@ func (m *Model) forwardCachedT(b engine.Backend, idsT engine.Tensor, seqLen, off
 	return m.head(b, h)
 }
 
+// forwardAllT is forwardCachedT for every position: [1, seqLen, vocab].
+func (m *Model) forwardAllT(b engine.Backend, idsT engine.Tensor, seqLen, offset int, caches []qwen.LayerCache) engine.Tensor {
+	h := b.Reshape(m.Embed.Forward(b, idsT), 1, seqLen, m.Cfg.Hidden)
+	for i, blk := range m.Blocks {
+		var c qwen.LayerCache
+		if caches != nil {
+			c = caches[i]
+		}
+		h = blk.ForwardCached(b, h, c, offset)
+	}
+	return m.head(b, m.Norm.Forward(b, h))
+}
+
 // ForwardBatch is one decode step for B conversations: ids[j] is the next
 // token of conversation j, at offsets[j], on its caches[j] -> logits
 // [1, B, vocab]. The weights are read once for the B tokens.
@@ -224,10 +237,15 @@ func (m *Model) newCache(layer int) qwen.LayerCache {
 // The hybrid cache mix means a diverged prefix resets rather than truncates
 // (see LinearCache); prefix extension — the multi-turn case — reuses fully.
 func (m *Model) NewSession() *qwen.Session {
-	return &qwen.Session{
+	n, k := qwen.LookupFromEnv()
+	s := &qwen.Session{
 		NLayers:  m.Cfg.Layers,
 		Vocab:    m.Cfg.Vocab,
 		Forward:  m.forwardCachedT,
 		NewCache: m.newCache,
 	}
+	if n > 0 {
+		s.ForwardAll, s.LookupN, s.LookupK = m.forwardAllT, n, k
+	}
+	return s
 }
