@@ -868,7 +868,7 @@ func (e *Engine) StepChats(rs []Reply) {
 // calls it between two slices (stepBetween).
 func (e *Engine) stepChats(rs []Reply) {
 	for _, r := range rs {
-		if engine.GPUPipe && !e.fixedRowsOn() && r.Done() { // fixed rows step by StepRows, never launched ahead
+		if engine.GPUPipe && !e.fixedRowsOn() && r.Done() { // on fixed rows a reply that ended is a row held: the set changes and the step in flight is taken in below
 			// A step launched ahead (engine.GPUPipe), collected by another
 			// call, ended this reply: the caller finishes it, and settles its
 			// row, before the batch steps again. A step over the replies
@@ -905,7 +905,7 @@ func (e *Engine) stepChats(rs []Reply) {
 		}
 		e.stepReplies, set = inRows, order
 	}
-	if !slices.Equal(set, e.slotStep) || e.fixedRowsOn() {
+	if !slices.Equal(set, e.slotStep) || (e.fixedRowsOn() && !qwen.RowsPiped()) {
 		e.drainSteps() // another set of rows: the step in flight is taken in first
 	}
 	if t := time.Now(); qwen.MarksToHost(e.bk, e.slots, false) > 0 {
@@ -929,6 +929,7 @@ func (e *Engine) stepChats(rs []Reply) {
 		}
 		e.slotStep = set
 		if qwen.PoolsShort(e.slots) {
+			e.drainSteps() // the pools are made again: nothing in flight on them
 			e.growPools()
 			e.slotStats.add("grow", time.Since(t0))
 		}

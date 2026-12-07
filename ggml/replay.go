@@ -1172,6 +1172,13 @@ func (s *step) LaunchRows(offs []int, toks, set, ring []int32) bool {
 		return false
 	}
 	rows := int(C.ggml_nelements(s.sampled))
+	if s.rs.onB != nil {
+		// Recorded with rows that can be held: a launched run holds none.
+		s.rs.on = s.rs.on[:0]
+		for range rows {
+			s.rs.on = append(s.rs.on, true)
+		}
+	}
 	p.used, p.staging = p.head, true
 	if toks != nil {
 		s.rs.setI(s.ids, toks)
