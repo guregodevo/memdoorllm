@@ -1153,6 +1153,12 @@ func (b *Backend) flushLocked() {
 		galloc = C.ggml_gallocr_new(b.buft)
 		fmt.Fprintf(os.Stderr, "ggml: no room for a batch of %d results: %.1f MiB free after a reclaim, %.1f before\n",
 			len(pending), float64(b.devFree())/(1<<20), float64(before)/(1<<20))
+		if edgeRoom > 0 && b.devFree() < edgeRoom {
+			// The reclaim left the device full: the next allocation
+			// fails as this one did, and a reclaim is six collections.
+			// A waiting conversation is given up now for the room.
+			b.moreRoom()
+		}
 	}
 	for !allocGraph(galloc, g) {
 		C.ggml_gallocr_free(galloc)
@@ -1338,6 +1344,18 @@ func (b *Backend) reclaim() {
 	drainOwned(b.buft)
 	memMu.Unlock()
 }
+
+// edgeRoom is the free device memory under which a reclaim is followed by
+// giving up a waiting conversation (MEMDOORLLM_EDGE_ROOM_MB, 0 for never).
+// A reclaim that leaves less is repeated at the next allocation: a burst of
+// 40 prompts of Inkling 2 Mini reclaimed 397 times, with 4 to 14 MiB free,
+// and each conversation took 265 ms to join its row for 28 (RTX 5090).
+var edgeRoom = func() int64 {
+	if n, err := strconv.Atoi(envvar.Getenv("MEMDOORLLM_EDGE_ROOM_MB")); err == nil && n >= 0 {
+		return int64(n) << 20
+	}
+	return 256 << 20
+}()
 
 // OnNoRoom sets what gives up tensors when an allocation finds no room
 // (engine.RoomMaker).

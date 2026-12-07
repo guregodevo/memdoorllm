@@ -18,6 +18,7 @@ The number of streams a card holds sets its throughput and its $/M. Memory is me
 | 3.10 | A collector is a costly liveness oracle when the heap is large. Where the code already knows what it keeps (pinned before a sweep), use that: a collection a flush cost 7 ms with 20 conversations in memory, and the collector still missed results the caller held. | findings 67, 68 |
 | 3.11 | Count the caches kept for speed at the peak: a pool of freed buffers held ~1 GB of the 27B's 27 GB. Each is a memory lever to measure against its speed. | finding 69 |
 | 3.12 | Size a card for the longest conversations it will serve, not the benchmark's prompts. Four 19k-token conversations filled what twenty 1,135-token ones did: a pool is as many rows as replies, each of the longest's room, and a session keeps up to four marks. | finding 91 (#141) |
+| 3.13 | A reclaim that leaves the device full is repeated at the next allocation. When it frees less than a margin, give up a waiting conversation in the same call; count reclaims in the log before and after. | finding 163 |
 
 ## Where the 27B's memory goes at 20 streams (RTX 5090, 32,607 MiB)
 
