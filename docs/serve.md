@@ -1,0 +1,99 @@
+# Serve
+
+`memdoorllm serve` serves the installed models to any OpenAI-compatible client:
+`GET /v1/models` and `POST /v1/chat/completions`, streamed or not, with tools.
+The tool schemas are rendered into the system prompt the Hermes way, the
+engine's grammar keeps every `<tool_call>` well-formed, and the call comes
+back as OpenAI `tool_calls`. One model is loaded at a time. A request naming
+another installed model swaps it. `/v1/models` carries each model's
+`context_length` from its config. `--host 0.0.0.0` opens it to the network.
+Memdoor connects it with `memdoor connect local --base http://localhost:8090/v1`,
+no key, on this machine or on a box reached over ssh.
+
+`reasoning_effort` turns thinking on (any level) or off (`none`) for Qwen3 and
+Qwen3.5. The thinking comes back as `reasoning_content`. For Qwen3.5 the
+prompt opens the `<think>` block, as the model's own chat template does, so a
+turn that is asked to think does. `MEMDOORLLM_OPEN_THINK=0` leaves the choice to
+the model.
+
+In a turn that thinks, the assistant turns of the tool loop open with a think
+block, as the same template writes them: the turn's `reasoning_content` when
+the request sends it back, an empty block when it does not.
+`MEMDOORLLM_PAST_THINK=0` leaves the blocks out.
+
+## Many requests on one GPU
+
+memdoorllm decodes up to N requests together on a GPU, N worked out from the
+card's memory when the model opens (20 for the 27B and 40 for Inkling 2 Mini
+on an RTX 5090; `MEMDOORLLM_PARALLEL=N` sets it). A step reads
+the weights once for all of them, so the box's tokens a second grow with N
+until the card's memory is full. One RTX 5090, 1,024 tokens out
+([docs/performance.md](performance.md)):
+
+| Model | Streams | Prompts | Box tok/s | $/M out | Cheapest OpenRouter host |
+|---|---|---|---|---|---|
+| Qwen3.8-27B 4-bit, 2026-12-01 | 20 | ~1,100 tokens | 624.7 | 0.32 at $0.73/h | StreamLake, $1.05 |
+| Qwen3.8-27B 4-bit, 2026-12-01 | 12 | ~1,100 tokens | 468.3 | 0.43 at $0.73/h | StreamLake, $1.05 |
+| Inkling 2 Mini 4-bit, 2026-11-29 | 40 | ~1,400 tokens | 462.5 | 0.378 at $0.63/h | Darkbloom, $0.105 |
+
+The 27B's rows ran with no flag set: the measured fast paths are on by
+default on an NVIDIA GPU ([docs/flags.md](flags.md)). The figures at 20
+are the mean of two runs on one host, memdoorllm and vLLM 0.34.0 (AWQ INT4, Marlin)
+alternating (r61): 661.3 and 655.6 tok/s against 800.3 and 796.9 at 20
+streams, 262.5 and 262.8 against 285.9 and 285.7 with requests arriving one
+every 1.5 s; the others are one run. That morning, before #142–#147, memdoorllm did
+559.1 and 559.6 tok/s at 20 streams on the same host (r50). RTX 5090 hosts
+differ: memdoorllm did 624.7 tok/s at 20 streams on another (r49) and 667.3 on a
+third (r51). With every fast path off, as before
+the defaults, 12 streams did 314.6 tok/s on r49's host, and 16 and more run
+out of memory (#95).
+
+$/M is $/h ÷ (3,600 · box tok/s) · 10⁶. Setup and idle time are not in it.
+The first request after a start takes ~26 s: the weights are repacked on
+first use.
+
+```bash
+# Qwen3.8-27B: 20 streams on an RTX 5090, its fast paths on (docs/flags.md).
+# memdoorllm prints what it chose; MEMDOORLLM_<NAME>=0 turns a fast path off.
+memdoorllm serve --model Qwen3.8-27B-4bit
+# Inkling 2 Mini: 40 streams on an RTX 5090, its fast paths on (finding 103).
+memdoorllm serve --model Inkling-2-Mini-4bit
+# Fewer streams than the card fits
+MEMDOORLLM_PARALLEL=12 memdoorllm serve --model Qwen3.8-27B-4bit
+```
+
+On an NVIDIA GPU the Qwen3.5 family decodes on rows that stay in place: a conversation keeps its row between calls. Conversations too long for the rows' pools decode on moving rows. `MEMDOORLLM_FIXED_ROWS=0` turns the mode off ([flags.md](flags.md), finding 157).
+
+## Metrics
+
+`GET /metrics` answers the server's counts since it started, in the
+Prometheus text format. It reads counters only, so it answers while a request
+holds the engine. Times are taken where the engine commits each token, the
+thinking included.
+
+```bash
+curl -s localhost:8090/metrics | grep -v _bucket
+```
+
+| Metric | Type | Is |
+|---|---|---|
+| `memdoorllm_info{version,model}` | gauge | 1, with the release and the loaded model |
+| `memdoorllm_start_time_seconds` | gauge | when the server started |
+| `memdoorllm_requests_waiting` | gauge | chat requests accepted whose prompt the engine has not begun |
+| `memdoorllm_requests_running` | gauge | chat requests whose prompt is being read or whose reply decodes |
+| `memdoorllm_replies_decoding` | gauge | replies in the latest batched decode step |
+| `memdoorllm_requests_total{finish_reason}` | counter | chat requests ended: `stop`, `length`, `tool_calls`, or `cancelled` and `error` for one with no reply |
+| `memdoorllm_prompt_tokens_total` | counter | prompt tokens of the requests answered |
+| `memdoorllm_generation_tokens_total` | counter | tokens generated, counted as each is committed |
+| `memdoorllm_time_to_first_token_seconds` | histogram | from a request's arrival to its first token |
+| `memdoorllm_longest_token_gap_seconds` | histogram | the longest wait between two tokens of one reply |
+| `memdoorllm_time_per_output_token_seconds` | histogram | a reply's mean time a token after its first |
+| `memdoorllm_request_seconds` | histogram | from a request's arrival to the end of its reply |
+| `memdoorllm_decode_steps_total`, `memdoorllm_decode_step_rows_total` | counter | batched decode steps and the replies they decoded; rows over steps is the mean batch |
+| `memdoorllm_decode_step_seconds` | histogram | one batched decode step |
+| `memdoorllm_decision_questions_total` | counter | questions answered by `/v1/systemone` |
+| `memdoorllm_decision_seconds` | histogram | one decision request on the engine |
+
+The box's tokens a second is `rate(memdoorllm_generation_tokens_total[1m])`. The
+last three histograms of a request hold answered requests only. GPU memory
+is not in it.
