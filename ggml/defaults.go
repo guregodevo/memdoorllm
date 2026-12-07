@@ -27,6 +27,8 @@ func SetFastPath(name string, on bool, n int) {
 		gdnTiles = n
 	case "MEMDOORLLM_GGML_TOPK":
 		TopKCandidates = n
+	case "MEMDOORLLM_GGML_TOPK_PROBS":
+		CandidateProbs = on
 	case "MEMDOORLLM_GGML_CONV_UPDATE":
 		convUpdateWanted = on
 	case "MEMDOORLLM_GGML_GDN_FUSE":

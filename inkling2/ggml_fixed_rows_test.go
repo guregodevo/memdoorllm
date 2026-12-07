@@ -311,6 +311,40 @@ func TestGGMLOnFixedRowsARowWithNoRoomToGiveBackIsDropped(t *testing.T) {
 	}
 }
 
+// ON FIXED ROWS, REPLIES DRAWN FROM CANDIDATES ARE THE REPLIES ALONE.
+//
+// A replayed step reads each row's candidates and their probabilities
+// among every token, both taken on the device (MEMDOORLLM_GGML_TOPK,
+// MEMDOORLLM_GGML_TOPK_PROBS), and not every logit: Inkling 2's own
+// sampling has no top-k, and 40 rows of 201,024 logits drawn on the host
+// were 12 ms of a 59 ms step (RTX 5090). Greedy replies here, which take
+// the top candidate: three conversations joining a step apart, each the
+// reply a fresh session generates alone from every logit.
+func TestGGMLOnFixedRowsRepliesFromCandidatesAreTheRepliesAlone(t *testing.T) {
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
+	ggml.SetFastPath("MEMDOORLLM_GGML_TOPK", true, 16)
+	ggml.SetFastPath("MEMDOORLLM_GGML_TOPK_PROBS", true, 1)
+	defer ggml.SetFastPath("MEMDOORLLM_GGML_TOPK", false, 0)
+	defer ggml.SetFastPath("MEMDOORLLM_GGML_TOPK_PROBS", false, 0)
+	b := ggml.New()
+	defer b.Close()
+	m, want := loadTiny(t, b, "f32", false)
+	b.PinAll()
+	ids := wantTokens(t, want)
+	before := ggml.CandidateSteps()
+	ran := decodeOnFixedRows(t, b, m, 3, []fixedCase{
+		{slot: 0, prompt: ids[:12], gen: 14, after: -1},
+		{slot: 1, prompt: ids[:9], gen: 12, join: 1, after: -1},
+		{slot: 2, prompt: ids[:15], gen: 10, join: 2, after: -1},
+	})
+	t.Logf("%v", ran)
+	if got := ggml.CandidateSteps() - before; got < 8 {
+		t.Errorf("%d steps read candidates (the steps ran %v), want most of them", got, ran)
+	}
+}
+
 // ON FIXED ROWS, ONE ROW ALONE IS RECORDED ONCE AND REPLAYED.
 //
 // The engine stacks the rows that hold replies (Engine.rowsInUse): one

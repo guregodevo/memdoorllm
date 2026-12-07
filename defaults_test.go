@@ -49,7 +49,7 @@ func TestTheFastPathsAreOnByDefaultOnlyWhereTheyWereMeasuredBetter(t *testing.T)
 		{false, deltaNet, 20, map[string]string{}},
 		{true, inkling, 1, map[string]string{"MEMDOORLLM_GGML_FLATCONV": "1", "MEMDOORLLM_GGML_SHORTDOTS": "1", "MEMDOORLLM_GGML_MXFP8": "q8_0"}},
 		{true, inkling, 40, map[string]string{"MEMDOORLLM_GGML_FLATCONV": "1", "MEMDOORLLM_GGML_SHORTDOTS": "1", "MEMDOORLLM_GGML_MXFP8": "q8_0",
-			"MEMDOORLLM_INKLING_ROWS": "1", "MEMDOORLLM_FIXED_ROWS": "1", "MEMDOORLLM_INKLING_HOST_MARKS": "1", "MEMDOORLLM_PARALLEL_SAMPLE": "1",
+			"MEMDOORLLM_INKLING_ROWS": "1", "MEMDOORLLM_FIXED_ROWS": "1", "MEMDOORLLM_INKLING_HOST_MARKS": "1", "MEMDOORLLM_PARALLEL_SAMPLE": "1", "MEMDOORLLM_GGML_TOPK": "256", "MEMDOORLLM_GGML_TOPK_PROBS": "1",
 			"MEMDOORLLM_PREFILL_SLICE": "512"}},
 		{false, inkling, 40, map[string]string{}},
 		{true, dense, 20, map[string]string{}},

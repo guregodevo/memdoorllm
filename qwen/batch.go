@@ -399,6 +399,71 @@ type RowCandidateStepper interface {
 	StepRowsCandidates(b engine.Backend, toks []int32, offsets []int, caches [][]LayerCache, on []bool, k int) (ids []int32, vals []float32, n, rows int, ok bool)
 }
 
+// RowProbStepper is a RowCandidateStepper whose replayed steps can also
+// read each candidate's probability among every token, at the rows'
+// 1/temperature invT (inkling2.BatchDecoder with
+// MEMDOORLLM_GGML_TOPK_PROBS): row(j) is row j's logits, for a draw its
+// candidates do not reach. At least k candidates a row, else ok false and
+// nothing run.
+type RowProbStepper interface {
+	StepRowsProbs(b engine.Backend, toks []int32, offsets []int, caches [][]LayerCache, on []bool, k int, invT []float32) (ids []int32, vals, probs []float32, n int, row func(j int) []float32, ok bool)
+}
+
+// probsFor is how many candidates a row, with their probabilities, draw
+// the token every logit draws for every one of gens, and each row's
+// 1/temperature: a greedy reply takes the top one, a reply with a top-k
+// its candidatesFor, a reply at a temperature with no top-k as many as
+// there are (its draw reads the logits when it falls past them). No
+// grammar, no logits hook, no forced token, not the reply's first token,
+// and a repetition penalty only with a top-k and a window. some reports a
+// reply that needs the probabilities; ok false when a reply fits none.
+func probsFor(gens []*Gen) (k int, invT []float32, some, ok bool) {
+	invT = make([]float32, len(gens))
+	for i, g := range gens {
+		p := g.p
+		invT[i] = 1
+		if g.late || g.S.OnLogits != nil || len(g.gen) < len(g.S.Force) || p.Grammar != nil {
+			return 0, nil, false, false
+		}
+		switch {
+		case p.Temp <= 0:
+			if p.RepeatPenalty > 1 {
+				return 0, nil, false, false
+			}
+			k = max(k, 1)
+		case p.TopK > 0:
+			if p.RepeatPenalty > 1 && p.RepeatLastN <= 0 {
+				return 0, nil, false, false
+			}
+			n := p.TopK
+			if p.RepeatPenalty > 1 {
+				n += p.RepeatLastN
+			}
+			k = max(k, n)
+		default:
+			if p.RepeatPenalty > 1 {
+				return 0, nil, false, false
+			}
+			k, some = max(k, 1), true
+			invT[i] = 1 / p.Temp
+		}
+	}
+	return k, invT, some, len(gens) > 0
+}
+
+// drawCandidates is the token of a reply probsFor let in, from its row's
+// candidates.
+func (g *Gen) drawCandidates(ids []int32, vals, probs []float32, full func() []float32) int32 {
+	switch p := g.p; {
+	case p.Temp <= 0:
+		return topCandidate(ids, vals)
+	case p.TopK > 0:
+		return sampleCandidates(ids, vals, p, g.gen)
+	default:
+		return sampleCandidateProbs(ids, vals, probs, p, g.rng, full)
+	}
+}
+
 // LengthHinter is a layer cache told the most tokens its conversation
 // holds by the end of the reply being begun: the prompt and its token
 // budget. A pool of rows that must not be made again sizes itself by it.
@@ -476,6 +541,47 @@ func StepRows(b engine.Backend, st RowStepper, sessions []*Session, gens []*Gen)
 	}
 	var all []float32
 	computed := n
+	if ps, ok := st.(RowProbStepper); ok {
+		// Each row's candidates and their probabilities: a draw with no
+		// top-k, or a greedy one, without every logit on the host.
+		invT := make([]float32, len(gens))
+		var live []*Gen
+		for i, g := range gens {
+			invT[i] = 1
+			if on[i] {
+				live = append(live, g)
+			}
+		}
+		if k, inv, _, ok := probsFor(live); ok {
+			at := 0
+			for i := range gens {
+				if on[i] {
+					invT[i] = inv[at]
+					at++
+				}
+			}
+			if cands, vals, probs, m, row, ok := ps.StepRowsProbs(b, ids, offsets, caches, on, k, invT); ok {
+				if sw, ok := b.(engine.Sweeper); ok {
+					var kept []engine.Tensor
+					for _, s := range sessions {
+						pinCaches(sw, s.Caches)
+						kept = append(kept, cacheTensors(s.Caches)...)
+					}
+					unpinGone(sw, prev, kept)
+					sw.Sweep()
+				}
+				for i, g := range gens {
+					if !on[i] {
+						continue
+					}
+					g.valid++ // seen: no logits hook (probsFor)
+					g.tok = g.drawCandidates(cands[i*m:(i+1)*m], vals[i*m:(i+1)*m], probs[i*m:(i+1)*m], func() []float32 { return row(i) })
+					g.commit()
+				}
+				return
+			}
+		}
+	}
 	if cs, ok := st.(RowCandidateStepper); ok {
 		// Each row's candidates, not every logit, when every reply's
 		// sampling can do with them (StepBatch does the same).

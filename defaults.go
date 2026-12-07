@@ -109,6 +109,11 @@ var fastPaths = func() []fastPath {
 		fastPath{"MEMDOORLLM_INKLING_ROWS", "1", relAttnFrom2},
 		fastPath{"MEMDOORLLM_FIXED_ROWS", "1", relAttnFrom2},
 		fastPath{"MEMDOORLLM_INKLING_HOST_MARKS", "1", relAttnFrom2},
+		// A row's token from 256 candidates and their share of the softmax,
+		// both taken on the device: Inkling 2's own sampling has no top-k,
+		// and the host took an exponent of every logit of every row.
+		fastPath{"MEMDOORLLM_GGML_TOPK", "256", relAttnFrom2},
+		fastPath{"MEMDOORLLM_GGML_TOPK_PROBS", "1", relAttnFrom2},
 	)
 	return out
 }()

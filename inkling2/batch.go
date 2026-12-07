@@ -124,6 +124,58 @@ func (d *BatchDecoder) StepOn(b engine.Backend, toks []int32, offsets []int, cac
 	return floats
 }
 
+// StepRowsCandidates is StepOn reading each row's candidates, not every
+// logit (qwen.RowCandidateStepper), when the recorded step would be run
+// again as it is and was recorded with at least k a row
+// (MEMDOORLLM_GGML_TOPK): the block the Qwen3.5 family's decoder has. ok
+// false, nothing run, otherwise: the caller steps as usual.
+func (d *BatchDecoder) StepRowsCandidates(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, on []bool, k int) (ids []int32, vals []float32, n, rows int, ok bool) {
+	cs, can := d.step.(engine.HeldCandidateStep)
+	if !can || cs.Candidates() < k || !d.replaysCandidates(caches, offsets, on) {
+		return nil, nil, 0, 0, false
+	}
+	if ids, vals, n, ok = cs.RunRowsCandidatesOn(toks, offsets, on); !ok {
+		return nil, nil, 0, 0, false
+	}
+	d.rows.advance()
+	d.Last = "replay"
+	return ids, vals, n, len(caches), true
+}
+
+// replaysCandidates reports that StepOn of these rows would run the
+// recorded step again as it is: the rows are the pool's, it has room, and
+// no reply that ended still holds its row (StepOn takes it back first).
+func (d *BatchDecoder) replaysCandidates(caches [][]qwen.LayerCache, offsets []int, on []bool) bool {
+	rb := d.rows
+	if d.step == nil || rb == nil || !rb.holds(caches, offsets, on) || rb.t >= d.limit || rb.full() {
+		return false
+	}
+	if rb.fixed && on != nil {
+		for j, cs := range caches {
+			if !on[j] && rb.lends(j, cs) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// StepRowsProbs is StepRowsCandidates reading the candidates'
+// probabilities among every token as well (qwen.RowProbStepper), when the
+// step was recorded with them (MEMDOORLLM_GGML_TOPK_PROBS).
+func (d *BatchDecoder) StepRowsProbs(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, on []bool, k int, invT []float32) (ids []int32, vals, probs []float32, n int, row func(j int) []float32, ok bool) {
+	ps, can := d.step.(engine.ProbCandidateStep)
+	if !can || !ps.HasProbs() || ps.Candidates() < k || !d.replaysCandidates(caches, offsets, on) {
+		return nil, nil, nil, 0, nil, false
+	}
+	if ids, vals, probs, n, ok = ps.RunRowsCandidateProbsOn(toks, offsets, on, invT); !ok {
+		return nil, nil, nil, 0, nil, false
+	}
+	d.rows.advance()
+	d.Last = "replay"
+	return ids, vals, probs, n, ps.RowLogits, true
+}
+
 // stepSome steps the rows on as a batch of their own and returns B rows
 // of logits, a held row's zeros.
 func (d *BatchDecoder) stepSome(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, on []bool) []float32 {

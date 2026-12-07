@@ -181,6 +181,13 @@ func sampleToken(logits []float32, p SampleParams, rng *rand.Rand, recent []int3
 // enough to hold the top-p share, get a probability of their own. A slice
 // of 248k probabilities a token, sorted from a heap of them, took 1.4 ms.
 func sampleTopP(logits []float32, p SampleParams, rng *rand.Rand) int32 {
+	return sampleTopPDrawn(logits, p, rng, 0, false)
+}
+
+// sampleTopPDrawn is sampleTopP whose uniform draw over every token, u, was
+// taken already when drawn (sampleCandidateProbs, whose candidates the
+// draw fell past).
+func sampleTopPDrawn(logits []float32, p SampleParams, rng *rand.Rand, u float64, drawn bool) int32 {
 	maxL := float64(logits[argmax(logits)])
 	inv := 1.0 / float64(p.Temp)
 	sum := expSum(logits, maxL, inv)
@@ -189,9 +196,11 @@ func sampleTopP(logits []float32, p SampleParams, rng *rand.Rand) int32 {
 	// With no top-p the draw is over every token: the candidates are taken
 	// as far as the draw reaches, not all 248k sorted.
 	need, all := topP, false
-	var u float64
 	if topP <= 0 || topP >= 1 {
-		u, all = rng.Float64(), true
+		if !drawn {
+			u = rng.Float64()
+		}
+		all = true
 		need = u
 	}
 	var idx []int
@@ -299,6 +308,72 @@ func sampleTopK(logits []float32, p SampleParams, u float64, constrain bool) int
 		idx = topProbs(logits, p.TopK, nil)
 	}
 	return int32(idx[drawTopK(idx, logits, p, u)])
+}
+
+// sampleCandidateProbs is sampleTopP over a row's most likely tokens ids,
+// their logits vals and their probabilities among every token probs, in
+// no order (MEMDOORLLM_GGML_TOPK_PROBS): the softmax over the vocabulary
+// was taken on the device. The candidates are walked in sampleTopP's
+// order, the larger logit first and the lower id on a tie, and the draw is
+// the same one from the same random source. When they do not hold the
+// share the draw needs, full gives the row's logits and the draw is
+// sampleTopP's own. A probability is the device's f32 where the host took
+// an f64: the token differs only when the draw falls within that rounding
+// of a boundary.
+func sampleCandidateProbs(ids []int32, vals, probs []float32, p SampleParams, rng *rand.Rand, full func() []float32) int32 {
+	topP := float64(p.TopP)
+	need, all := topP, false
+	var u float64
+	if topP <= 0 || topP >= 1 {
+		u, all = rng.Float64(), true
+		need = u
+	}
+	ord := make([]int, len(ids))
+	for i := range ord {
+		ord[i] = i
+	}
+	sort.Slice(ord, func(a, b int) bool {
+		if vals[ord[a]] != vals[ord[b]] {
+			return vals[ord[a]] > vals[ord[b]]
+		}
+		return ids[ord[a]] < ids[ord[b]]
+	})
+	var cum float64
+	cut := 0
+	for rank, o := range ord {
+		cum += float64(probs[o])
+		if cum >= need {
+			cut = rank + 1
+			break
+		}
+	}
+	if cut == 0 {
+		return sampleTopPDrawn(full(), p, rng, u, all)
+	}
+	r := u
+	if !all {
+		r = rng.Float64() * cum
+	}
+	var acc float64
+	for rank := 0; rank < cut; rank++ {
+		acc += float64(probs[ord[rank]])
+		if r <= acc {
+			return ids[ord[rank]]
+		}
+	}
+	return ids[ord[cut-1]]
+}
+
+// topCandidate is the greedy token among a row's candidates: the largest
+// logit, the lower id on a tie, as argmax over every logit.
+func topCandidate(ids []int32, vals []float32) int32 {
+	best := 0
+	for i := range ids {
+		if vals[i] > vals[best] || (vals[i] == vals[best] && ids[i] < ids[best]) {
+			best = i
+		}
+	}
+	return ids[best]
 }
 
 // sampleCandidates is sampleToken, top-k at a temperature and no grammar,
