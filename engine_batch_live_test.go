@@ -228,6 +228,73 @@ func TestOnFixedRowsRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.T) {
 	joinAndLeave(t, 24, true)
 }
 
+// ON ROWS IN PLACE, A CONVERSATION THAT BEGINS PAST THE ROWS STACKED GETS
+// THE REPLY IT GETS WITH EVERY SLOT STACKED.
+//
+// MEMDOORLLM_FIXED_ROWS with MEMDOORLLM_HOLD_BY_GATE=1 MEMDOORLLM_ROW_PREFIX=1, 8
+// slots: a step stacks the slots in use by fours (Engine.rowsInUse), not
+// the 8. Six conversations begin one after another while the ones before
+// decode: the first four decode in stacks of 4 rows, the fifth begins on
+// slot 4 and every row is stacked again, in 8. Greedy, each text equals
+// the one decoded with the 8 slots stacked from the start
+// (MEMDOORLLM_ROWS_IN_USE=0). Not the reply alone: two of the six part
+// from it at a near tie either way on an RTX 5090 ("colors" for
+// "colours", a full stop for a comma; the 27B, 2026-12-07).
+func TestOnRowsInPlaceAConversationPastTheRowsStackedGetsTheSameReply(t *testing.T) {
+	gate, first, fixed, inUse := engine.HoldByGate, engine.RowPrefix, fixedRows, rowsInUse
+	engine.HoldByGate, engine.RowPrefix, fixedRows = true, 1, true
+	t.Cleanup(func() { engine.HoldByGate, engine.RowPrefix, fixedRows, rowsInUse = gate, first, fixed, inUse })
+	e := batchEngine(t, 8)
+	sameKernels(t)
+	opts := Options{Temp: 0, MaxTokens: 24}
+	prompts := [][]Message{
+		userPrompt("Name three prime numbers."),
+		userPrompt("Write one sentence about the sea, and nothing else."),
+		userPrompt("What is 12 times 12? Answer in one sentence."),
+		userPrompt("Name four colours."),
+		userPrompt("Write one sentence about a lighthouse, and nothing else."),
+		userPrompt("Name three rivers."),
+	}
+	together := func(inUse bool) (texts []string, rows []int) {
+		rowsInUse = inUse
+		if e.slotDecoder != nil {
+			e.slotDecoder.Settle()
+		}
+		e.session, e.slots = e.q35.NewSession(), nil
+		var live []Reply
+		for _, m := range prompts {
+			r, err := e.BeginChat(m, opts, nil)
+			if err != nil || r == nil {
+				t.Fatalf("BeginChat: %v %v", r, err)
+			}
+			live = append(live, r)
+			for i := 0; i < 2; i++ {
+				e.StepChats(live)
+			}
+			rows = append(rows, len(e.rowsInUse()))
+		}
+		for slices.ContainsFunc(live, func(r Reply) bool { return !r.Done() }) {
+			e.StepChats(live)
+		}
+		for _, r := range live {
+			texts = append(texts, e.FinishChat(r))
+		}
+		return texts, rows
+	}
+	every, _ := together(false)
+	used, rows := together(true)
+	if want := []int{4, 4, 4, 4, 8, 8}; !slices.Equal(rows, want) {
+		t.Errorf("rows stacked as the conversations began: %v, want %v", rows, want)
+	}
+	for i := range prompts {
+		t.Logf("%d every slot    %q", i, every[i])
+		t.Logf("%d slots in use  %q", i, used[i])
+		if used[i] == "" || used[i] != every[i] {
+			t.Errorf("conversation %d:\n every slot   %q\n slots in use %q", i, every[i], used[i])
+		}
+	}
+}
+
 // ON FIXED ROWS, A ROW HELD BY ITS GATES IS THE REPLY DECODED ALONE.
 //
 // MEMDOORLLM_FIXED_ROWS with MEMDOORLLM_HOLD_BY_GATE=1: a held row's recurrent state

@@ -836,7 +836,7 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 			e.slotStats.add("grow", time.Since(t))
 		}
 		t = time.Now()
-		if !qwen.Relend(e.bk, e.slots, slot) {
+		if !qwen.Relend(e.bk, e.rowsInUse(), slot) {
 			e.restackSlots(fmt.Sprintf("slot %d could not join its row", slot))
 			e.slotStats.add("relend failed", time.Since(t))
 		} else {
@@ -945,7 +945,8 @@ func (e *Engine) stepChats(rs []Reply) {
 			byslot[set[i]] = g
 		}
 		t := time.Now()
-		qwen.StepRows(e.bk, e.slotDecoder.(qwen.RowStepper), e.slots, byslot)
+		rows := e.rowsInUse()
+		qwen.StepRows(e.bk, e.slotDecoder.(qwen.RowStepper), rows, byslot[:len(rows)])
 		e.slotStats.step(e.slotDecoder.Ran(), len(gens), time.Since(t))
 		e.slotStats.flush()
 		return
@@ -971,6 +972,27 @@ func (e *Engine) stepChats(rs []Reply) {
 	e.slotStats.step(e.slotDecoder.Ran(), len(gens), time.Since(t))
 	e.slotStats.flush()
 }
+
+// rowsInUse is the slots a step on rows in place stacks: up to the last
+// one that holds a reply or a conversation, by fours, not every slot. The
+// stacks and the pools of keys and values then have those rows: 20 slots
+// with one conversation of 4,000 tokens held 32 pools of 239 MiB, 20 rows
+// each (finding 155). A conversation that begins past them stacks the rows
+// again (Relend fails). MEMDOORLLM_ROWS_IN_USE=0: every slot.
+func (e *Engine) rowsInUse() []*qwen.Session {
+	if !rowsInUse {
+		return e.slots
+	}
+	hi := 0
+	for i, s := range e.slots {
+		if e.slotBusy[i] || i == e.beginning || (s != nil && len(s.IDs) > 0) {
+			hi = i + 1
+		}
+	}
+	return e.slots[:min(len(e.slots), (hi+3)/4*4)]
+}
+
+var rowsInUse = envvar.Getenv("MEMDOORLLM_ROWS_IN_USE") != "0"
 
 // packSlots moves the last replies into the free slots before them
 // (engine.RowPrefix on fixed rows): the replies are then the first slots,
