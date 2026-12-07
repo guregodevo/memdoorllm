@@ -61,3 +61,5 @@
 | A mode measured from one start | rows in place passed every cell after a burst of 20 and crashed on a fresh server at the second group of 8 agents: the burst had stacked 20 rows first, so nothing grew. Run each cell on a fresh server too, and a sequence that mixes them (finding 157) |
 | Two runs on one GPU | a command that timed out locally went on in the background and started main's server while the next build was measured: both lines showed the same wrong numbers. Before a run, check no server and no client of an earlier one is alive |
 | A script's bare `wait` | it waits for the memory logger too and never returns: the run looked like a hung server. `wait $pid` |
+| A cache refused for its shape | a step run as usual padded the keys to a bucket, the pool wanted keys at their length and refused the row without a word: every later step ran as usual. Ask why a step is not replayed (`MEMDOORLLM_GGML_REPLAYLOG=1`) and count plain, recorded and replayed steps (`MEMDOORLLM_BATCH_STATS=1`) before timing kernels |
+| A guard of "at least two" | one row was never pooled, so one stream never took the batched path it was measured on. Check the path at 1 as at N |

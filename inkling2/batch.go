@@ -28,9 +28,11 @@ type BatchDecoder struct {
 	rp   engine.BatchStepReplayer
 	step engine.BatchStep
 	// limit is the batch's step (rowBatch.t) the recorded step runs to.
-	limit  int
-	off    bool // the backend does not record, or recordings keep failing
-	failed int
+	limit int
+	off   bool // the backend does not record, or recordings keep failing
+	// noRecord: the backend does not record, whatever the rows.
+	noRecord bool
+	failed   int
 	// Last is how the last Step ran: "replay" (the recorded step run
 	// again), "record" (recorded, then run) or "plain" (computed as
 	// usual), as qwen35.BatchDecoder names its steps.
@@ -94,6 +96,11 @@ func (d *BatchDecoder) StepOn(b engine.Backend, toks []int32, offsets []int, cac
 		d.rows = nil
 	}
 	if d.rows == nil {
+		// New rows, a new count of failed recordings: three in a burst of
+		// 40 as its replies ended turned recording off for good, and a
+		// reply alone afterwards ran plain, 45 ms a step (RTX 5090,
+		// 2026-12-07). A backend that does not record stays off (noRecord).
+		d.failed, d.off = 0, d.noRecord
 		d.rows = m.poolRows(caches, on)
 		if d.rows == nil && on != nil {
 			return d.stepSome(b, toks, offsets, caches, on)
@@ -149,12 +156,12 @@ func (d *BatchDecoder) record(b engine.Backend, toks []int32, offsets []int, cac
 	}
 	rp, ok := b.(engine.BatchStepReplayer)
 	if !ok {
-		d.off = true
+		d.off, d.noRecord = true, true
 		return nil
 	}
 	moved := rp.BeginBatchStep(offsets, d.rows.convs())
 	if moved == nil {
-		d.off = true
+		d.off, d.noRecord = true, true
 		return nil
 	}
 	d.rows.setConvs(moved)

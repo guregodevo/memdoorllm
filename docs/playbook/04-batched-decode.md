@@ -21,6 +21,7 @@
 | 4.15 | A prompt need not stop the streams: read it in slices and decode a step between them. The slice sets the stall, and each slice is a pass over the weights, so the first token pays for small ones: 512 tokens cost it nothing, 256 cost 0.06 s, 64 cost 0.5 s. | finding 95 (r62, r63) |
 | 4.16 | Stack a pool of rows once, when nothing is held. Growing it later holds the old rows, the new pools and a step's graph together. | finding 157: 22.0 GB held, 3.8 GB of pools and 3.25 GB of graph to grow to 20 rows; no room on 32 GB |
 | 4.17 | A mode that fits only some conversation lengths needs a bound and the other mode behind it, changed while nothing decodes. | finding 157: rows in place up to rows × (longest + spare) = 1.5 × the token budget, moving rows past it |
+| 4.18 | Scheduling blocks belong to the engine, keyed on what a decoder can do, not on the model: rows in use moved from the 27B to Inkling 2 with one function of its own for the count | finding 159 |
 
 ## What did not work
 
