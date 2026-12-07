@@ -19,6 +19,8 @@
 | 4.13 | Keep a row out of a step by its inputs, not by blending its outputs: a held row's state kept as old·off + new·on costs a second copy of every state a layer and forbids writing in place. Gates of 1 and 0, or a kernel that skips the row, cost nothing. | finding 81 (r50, r51): 29.2 → 20.0 ms a step |
 | 4.14 | A slot pool that computes every slot pays the full batch from the first arrival. Compute the rows in use, addressed by index, as vLLM's state indices do. | finding 81: fixed rows 226–248 tok/s against moving rows' 236–269 |
 | 4.15 | A prompt need not stop the streams: read it in slices and decode a step between them. The slice sets the stall, and each slice is a pass over the weights, so the first token pays for small ones: 512 tokens cost it nothing, 256 cost 0.06 s, 64 cost 0.5 s. | finding 95 (r62, r63) |
+| 4.16 | Stack a pool of rows once, when nothing is held. Growing it later holds the old rows, the new pools and a step's graph together. | finding 157: 22.0 GB held, 3.8 GB of pools and 3.25 GB of graph to grow to 20 rows; no room on 32 GB |
+| 4.17 | A mode that fits only some conversation lengths needs a bound and the other mode behind it, changed while nothing decodes. | finding 157: rows in place up to rows × (longest + spare) = 1.5 × the token budget, moving rows past it |
 
 ## What did not work
 
@@ -28,4 +30,3 @@
 | Pooled flash attention in decode | faster early, slower late | #113 (reverted) |
 | Device top-k sampling candidates | `ggml_top_k` over 248k logits cost 1.6 ms, saved 0.9 | #113 (reverted) |
 | Logits into page-locked memory | no change | finding 28 |
-| Rows in place by default (vLLM's state indexes) | +12 to 23% on short agent conversations; every reply fails past ~2,000-token prompts at 20 slots: the pools are every slot × the longest conversation + 2,048 spare. Stacking the slots in use and not all 20 took 5 of 8 failing bursts through (finding 156); bursts of 20 long prompts still need the first step's pools and graph to fit beside the caches | findings 155, 156 |

@@ -147,6 +147,15 @@ type Engine struct {
 	slots    []*qwen.Session
 	slotBusy []bool
 	slotUsed []int
+	// rowsApart: the conversations are too long to stay rows in place, and
+	// decode on moving rows (placeRows).
+	rowsApart bool
+	// rowsHeld is how many rows the stacks in place hold (rowsInUse), 0
+	// when nothing is stacked.
+	rowsHeld int
+	// spareInPlace: the engine set the pools' spare for rows in place
+	// (MEMDOORLLM_POOL_SPARE unset by the user).
+	spareInPlace bool
 	// slotTokens is what each busy slot holds against tokenBudget: its
 	// prompt and the most its reply may add.
 	slotTokens []int
