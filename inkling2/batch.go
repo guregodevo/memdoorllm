@@ -184,6 +184,14 @@ func (d *BatchDecoder) record(b engine.Backend, toks []int32, offsets []int, cac
 	return floats
 }
 
+// ReplaysRows reports whether a step over caches with the rows on is the
+// recorded step run again: nothing is pooled, recorded or allocated for it
+// (qwen.RowsWouldReplay). The engine steps the replies between a prompt's
+// slices only then.
+func (d *BatchDecoder) ReplaysRows(offsets []int, caches [][]qwen.LayerCache, on []bool) bool {
+	return d.step != nil && d.rows != nil && d.rows.holds(caches, offsets, on) && d.rows.t < d.limit && !d.rows.full()
+}
+
 // Ran is how the last Step ran (Last).
 func (d *BatchDecoder) Ran() string { return d.Last }
 

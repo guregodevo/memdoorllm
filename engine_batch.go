@@ -566,6 +566,41 @@ func (e *Engine) pickSlot(ids []int32) int {
 	return other
 }
 
+// toFirstFree moves the conversation a prompt was given to the first slot
+// with no reply, and that slot's conversation to the one it left: where
+// the rows in use are stacked, a reply in a late slot stacks every row
+// before it. Only while both conversations hold their own caches (neither
+// is a row of a stack): then the move is two entries swapped. An agent
+// given slot 16, the first with no conversation after a burst of 40, made
+// 8 agents 40 rows: 165 tok/s to 113 (Inkling 2 Mini, RTX 5090,
+// 2026-12-07). Where rows wait in the stacks the replies are packed as
+// they decode (packSlots).
+func (e *Engine) toFirstFree(slot int) int {
+	if !e.fixedRowsOn() || !e.rowsInUseOn() {
+		return slot
+	}
+	return e.firstFree(slot)
+}
+
+// firstFree is toFirstFree's move.
+func (e *Engine) firstFree(slot int) int {
+	for f := 0; f < slot; f++ {
+		if e.slotBusy[f] {
+			continue
+		}
+		if e.slots[f].Lent() || e.slots[slot].Lent() {
+			return slot
+		}
+		e.slots[f], e.slots[slot] = e.slots[slot], e.slots[f]
+		e.slotUsed[f], e.slotUsed[slot] = e.slotUsed[slot], e.slotUsed[f]
+		e.slotTokens[f], e.slotTokens[slot] = e.slotTokens[slot], e.slotTokens[f]
+		e.slotFirst[f], e.slotFirst[slot] = e.slotFirst[slot], e.slotFirst[f]
+		e.slotPrompt[f], e.slotPrompt[slot] = e.slotPrompt[slot], e.slotPrompt[f]
+		return f
+	}
+	return slot
+}
+
 // giveUpWaiting gives the backend, out of room in the middle of an
 // allocation, the caches of the least recently used conversation that waits
 // for its next call (engine.RoomMaker); none when no conversation waits.
@@ -755,6 +790,7 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 	if slot < 0 {
 		return nil, ErrNoSlot
 	}
+	slot = e.toFirstFree(slot)
 	began := !e.sameConversation(slot, sharedPrefix(e.slots[slot].IDs, ids))
 	e.beginning = slot
 	defer func() { e.beginning, e.startsFrom = -1, nil }()
@@ -897,7 +933,7 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 	var g *qwen.Gen
 	if e.fixedRowsOn() || (beginLate && e.q35 != nil && e.Slots() > 1) {
 		s := e.slots[slot]
-		if prefillSlice > 0 && e.q35 != nil && e.fixedRowsOn() {
+		if prefillSlice > 0 && e.replaysRows() && e.fixedRowsOn() {
 			chunk, between := s.PrefillChunk, s.BetweenChunks
 			s.PrefillChunk, s.BetweenChunks = prefillSlice, e.stepBetween
 			e.stepsBetween = 0
@@ -1117,14 +1153,18 @@ func (e *Engine) rowsInUseOn() bool {
 // conversation that waits past them keeps its own caches. 1, 2, 4 or 8
 // rows, then every slot; the count comes down only while no reply decodes.
 func (e *Engine) rowsOfReplies() int {
-	hi, decoding := 0, false
+	hi, busy, decoding := 0, 0, false
 	for i := range e.slots {
 		if e.slotBusy[i] || i == e.beginning {
 			hi = i + 1
+			busy++
 			decoding = decoding || (e.slotBusy[i] && i != e.beginning)
 		}
 	}
-	need := min(len(e.slots), hi+e.promptsWaiting)
+	// A prompt waiting takes the first free slot, one below hi while there
+	// is one. Counted past hi, 8 agents with one prompt waiting were 9 rows
+	// and went to every slot: 166 tok/s to 114 (RTX 5090, 2026-12-07).
+	need := min(len(e.slots), max(hi, busy+e.promptsWaiting))
 	switch {
 	case need > rowsFew:
 		// Past a few rows, every slot at once: rows that grow while
@@ -1150,6 +1190,17 @@ func (e *Engine) rowsOfReplies() int {
 // rowsFew is the most rows an Inkling 2 step stacks short of every slot
 // (rowsOfReplies).
 const rowsFew = 8
+
+// replaysRows reports that the decoder can tell whether a step on rows in
+// place is a recorded step run again (qwen.RowsWouldReplay). The blocks
+// that step the replies while a prompt is read ask for this, not for a
+// model: a prompt read in slices with a step between them (prefillSlice).
+func (e *Engine) replaysRows() bool {
+	_, ok := e.slotDecoder.(interface {
+		ReplaysRows(offsets []int, caches [][]qwen.LayerCache, on []bool) bool
+	})
+	return ok
+}
 
 // StackFirst reports that the replies begun should take a step before
 // another prompt is read: on rows in place with nothing stacked yet. That
