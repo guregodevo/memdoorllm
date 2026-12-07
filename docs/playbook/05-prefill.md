@@ -17,6 +17,7 @@ Prefill reads a prompt in a few large forwards. It sets the time to first token 
 | 5.9 | Count copies by call site after each change: the 27B's prompt copies moved from the delta net (its paths now read in place) to attention (64% of 38.2 GB for 6 prompts). | finding 64 (`MEMDOORLLM_GGML_COPYLOG=1`) |
 | 5.10 | A state kept inside a prompt is a cut in the recurrent layers' scan, not a forward of its own: the weights are read once either way. Judge the rounding it brings against the floor, the same prompt read in other chunks, not against bits. | finding 101 (`MEMDOORLLM_PASS_MARK=1`) |
 | 5.11 | Profile the host's CPU time against its wall time: a gap is the host waiting on the device. A lookup the device does in one op must not be a host loop: the 27B's embedding, three synchronous reads a token, was 24 ms of a prompt's 31 ms of recording; the ops themselves under 1 ms. | finding 102 (`MEMDOORLLM_GGML_EMBED_ROWS=1`) |
+| 5.12 | A slice of a prompt is a forward of its own, with a cost that does not depend on its tokens (Inkling 2 Mini: ~85 ms, ~10,000 kernels launched one by one). Slice only where a step between slices serves a reply and no prompt waits; measure the rule on each architecture, the 27B lost with it. | finding 162 |
 
 ## The 27B's prefill, one ~1,150-token prompt (nsys, RTX 5090)
 
