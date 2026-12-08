@@ -182,6 +182,7 @@ type recording struct {
 	colsB  map[[3]int]*tensor // per (row, capacity, m): its elements in a transposed value cache
 	masksB map[[2]int]*tensor // F32 [bucket] per (row, bucket)
 	limits []int              // per row: the least room of the caches it writes
+	soft   []int              // per row: limits, less replayAhead where a bucket set it (FitsRows)
 	cur    int                // the row the cache appends are for (AppendRow)
 	// A pool's inputs: the value elements per (room, m), the mask per length.
 	poolCols  map[[2]int]*tensor
@@ -548,6 +549,7 @@ func (b *Backend) BeginBatchStep(offsets []int, carry []engine.Tensor) []engine.
 		rs.rowsB = append(rs.rowsB, b.replayInput(engine.I32, 1))
 		rs.limits[j] = math.MaxInt
 	}
+	rs.soft = slices.Repeat([]int{math.MaxInt}, B)
 	moved := make([]engine.Tensor, len(carry))
 	for i, c := range carry {
 		x := as(c)
@@ -781,6 +783,7 @@ func (b *Backend) recordAppend(grp *batch, tb *tensor, shape []int, axis int) (*
 	}
 	if rs.offs != nil {
 		rs.limits[rs.cur] = min(rs.limits[rs.cur], bucket)
+		rs.soft[rs.cur] = min(rs.soft[rs.cur], bucket)
 	} else {
 		rs.limit = min(rs.limit, bucket+grp.off)
 	}
@@ -1109,14 +1112,44 @@ func (b *Backend) EndBatchStep(ids, logits engine.Tensor, next []engine.Tensor) 
 	return s.(*step), floats
 }
 
-// FitsRows: every row has room in the caches it writes (engine.BatchStep).
-func (s *step) FitsRows(offs []int) bool {
+// FitsRows: every row has room in the caches it writes, and replayAhead
+// tokens more where a bucket ends it (engine.BatchStep): a step that runs
+// out of room is recorded again a few tokens early, at a step of its own
+// rather than between a prompt's slices (FitsRowsNow).
+func (s *step) FitsRows(offs []int) bool { return fitsUnder(offs, s.rs.soft) }
+
+// FitsRowsNow: every row has room in the caches it writes, the step to run
+// now. Between a prompt's slices a step runs only if it replays
+// (qwen.RowsWouldReplay); there the room is the caches', not FitsRows'.
+func (s *step) FitsRowsNow(offs []int) bool { return fitsUnder(offs, s.rs.limits) }
+
+func fitsUnder(offs, limits []int) bool {
 	for j, o := range offs {
-		if o >= s.rs.limits[j] {
+		if o >= limits[j] {
 			return false
 		}
 	}
 	return true
+}
+
+// replayAhead (MEMDOORLLM_GGML_REPLAY_AHEAD=N) is how many tokens before a
+// bucket's end a batched step over pooled caches is recorded again with
+// the next bucket. At the end itself the steps between a prompt's slices
+// are skipped, since a step that records does not run there: every reply
+// waited for the whole prompt, 0.37-0.39 s for 0.19 (the 27B, 20 arrivals
+// 0.5 s apart, RTX 5090, finding 166). On by default from 2 streams on the
+// Qwen3.5 family at 32 (finding 167).
+var replayAhead = func() int {
+	n, _ := strconv.Atoi(envvar.Getenv("MEMDOORLLM_GGML_REPLAY_AHEAD"))
+	return aheadTokens(n)
+}()
+
+// aheadTokens is n as replayAhead: 0 for none, less than a bucket.
+func aheadTokens(n int) int {
+	if n < 0 || n >= replayBucket {
+		return 0
+	}
+	return n
 }
 
 // RunRowsOn is RunRows with the rows on (engine.HeldStep); a step recorded
