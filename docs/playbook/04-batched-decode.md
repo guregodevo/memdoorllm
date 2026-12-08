@@ -23,6 +23,7 @@
 | 4.17 | A mode that fits only some conversation lengths needs a bound and the other mode behind it, changed while nothing decodes. | finding 157: rows in place up to rows × (longest + spare) = 1.5 × the token budget, moving rows past it |
 | 4.18 | Scheduling blocks belong to the engine, keyed on what a decoder can do, not on the model: rows in use moved from the 27B to Inkling 2 with one function of its own for the count | finding 159 |
 | 4.19 | What a row's draw needs from the vocabulary is a sum and a few candidates: take both where the logits are and read those, not every logit. A model whose config has no top-k still gets candidates, with their share of the softmax; the draw that falls past them reads its row. | findings 75, 164 |
+| 4.20 | A batch that grows by making its pools again fails when the device is full, which is when it grows. Keep the pools at every slot and change what a step computes: a recorded step for the first rows in use reads and writes the same buffers. Tried both ways on Inkling 2: pooling again 397 → 184 tok/s and no room; first rows 388 → 392 with 12 streams among 40 slots 232 → 319. | findings 155–157, 159, 165 |
 
 ## Common blocks
 
@@ -38,6 +39,7 @@ A scheduling block lives in the engine and asks what a decoder can do. A new mod
 | Slices where they pay (`slicesHelp`) | a slice costs a forward whatever its tokens | nothing | off: every prompt sliced (the rule lost, finding 162) | on (finding 162) |
 | Room at the edge (`edgeRoom`) | a reclaim that leaves the device full repeats at every allocation | nothing (backend) | 0: never | on (finding 163) |
 | Candidates, not every logit (`StepRowsCandidates`, `StepRowsProbs`) | the host reads and scans every row's vocabulary each step | the decoder's step method | off: every logit read | on (findings 75, 164); the probabilities for a draw with no top-k on Inkling 2 only |
+| A step over the first rows (`FirstRowsStepper`, `PrefixWriter`) | every slot is computed while few hold a reply | the decoder's `StepFirst`; the backend's `WritePrefix` | Qwen3.5 family: off (`MEMDOORLLM_ROW_PREFIX`) | Inkling 2: on (finding 165) |
 | Stack first (`StackFirst`) | a burst read whole stacks every prompt at once | not yet a capability: asks for the model | on | no |
 | Place decision (`placeRows`) | long prompts do not fit in place | not yet a capability: asks for the model | on | no |
 

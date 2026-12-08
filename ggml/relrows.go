@@ -84,7 +84,13 @@ func (b *Backend) RelPoolWrite(kp, vp, k, v, slot, cols engine.Tensor) {
 		src = C.ggml_cont(ctx, f32(ctx, tk))
 	}
 	src = C.ggml_reshape_4d(ctx, src, cD, 1, cG, cB) // ne (D, 1, G, B): a row a slot
-	b.extra = append(b.extra, C.ggml_set_rows(ctx, tkp.grp.base, src, C.ggml_reshape_3d(ctx, ts.t, 1, 1, 1)))
+	kb := tkp.grp.base
+	if int(kb.ne[3]) > B {
+		// The pool's first B rows: a step over a batch's first rows.
+		kb = C.ggml_view_4d(ctx, kb, kb.ne[0], kb.ne[1], kb.ne[2], cB, kb.nb[1], kb.nb[2], kb.nb[3], 0)
+		C.ggml_backend_view_init(kb)
+	}
+	b.extra = append(b.extra, C.ggml_set_rows(ctx, kb, src, C.ggml_reshape_3d(ctx, ts.t, 1, 1, 1)))
 	// Values, tokens innermost: element (slot, d, g, j) is
 	// slot + room*(d + D*(g + G*j)), the i-th of v's in order at slot + room*i.
 	base := tvp.grp.base

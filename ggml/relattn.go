@@ -785,6 +785,9 @@ func laneDot(ctx *C.struct_ggml_context, x, w *C.struct_ggml_tensor) *C.struct_g
 func (b *Backend) ShiftIn(window, x engine.Tensor) engine.Tensor {
 	tw, tx := as(window), as(x)
 	B, C_, K := tw.shape[0], tw.shape[1], tw.shape[2]
+	// x of fewer rows than the windows: their first rows, the rows a step
+	// over a batch's first rows computes (engine.PrefixWriter).
+	B = min(B, numel(tx.shape)/C_)
 	if B > 1 && flatConv() {
 		// The concat with the channels innermost, a block of threads a
 		// tap and row over the channels, then the taps put back innermost:

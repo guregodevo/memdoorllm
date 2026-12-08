@@ -383,6 +383,13 @@ type FirstRowsStepper interface {
 	StepFirst(b engine.Backend, toks []int32, offsets []int, caches [][]LayerCache, on []bool) ([]float32, int)
 }
 
+// stepsFirstRows: the stepper leaves out the last rows whatever
+// engine.RowPrefix (inkling2.BatchDecoder, whose pools keep every slot).
+func stepsFirstRows(st any) bool {
+	f, ok := st.(interface{ StepsFirstRows() bool })
+	return ok && f.StepsFirstRows()
+}
+
 // rowsPiped is MEMDOORLLM_ROWS_PIPED=0 to turn off: with rows that stay in
 // place (MEMDOORLLM_FIXED_ROWS), a step whose rows on are the batch's first
 // rows is launched ahead (engine.GPUPipe).
@@ -614,7 +621,7 @@ func StepRows(b engine.Backend, st RowStepper, sessions []*Session, gens []*Gen)
 			}
 		}
 	}
-	if fs, ok := st.(FirstRowsStepper); ok && engine.RowPrefix > 0 {
+	if fs, ok := st.(FirstRowsStepper); ok && (engine.RowPrefix > 0 || stepsFirstRows(st)) {
 		all, computed = fs.StepFirst(b, ids, offsets, caches, on)
 	} else {
 		all = st.StepOn(b, ids, offsets, caches, on)
