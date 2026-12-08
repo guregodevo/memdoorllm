@@ -185,8 +185,8 @@ func (c *ctx) joinRows(parts []engine.Tensor) engine.Tensor {
 // [1, B, C] holding one token of each and caches their caches: each token
 // is filtered with its own conversation's tail. One cache is shortConv.
 func (c *ctx) shortConvRows(x, w engine.Tensor, caches []*VisitCache, slot int) engine.Tensor {
-	if _, vr := pooledRows(caches); vr != nil {
-		return c.shortConvPool(vr, x, w, slot)
+	if rb, vr := pooledRows(caches); vr != nil {
+		return c.shortConvPool(rb, vr, x, w, slot)
 	}
 	if len(caches) == 1 {
 		return c.shortConv(x, w, caches[0], slot)

@@ -75,6 +75,47 @@ type rowBatch struct {
 	offs      []int
 	recording bool
 	inputs    map[string]engine.Tensor
+	// p: the step being built computes the first p rows only (a recorded
+	// step over the rows in use, BatchDecoder.StepFirst); 0, every row.
+	// The pools and the windows keep every row: the step reads and writes
+	// their first p. unwritten: a window's first rows could not be
+	// written in place, and the step is not to be kept.
+	p         int
+	unwritten bool
+}
+
+// width is the rows the step being built computes.
+func (rb *rowBatch) width() int {
+	if rb.p > 0 {
+		return rb.p
+	}
+	return len(rb.rows)
+}
+
+// beginFirst is beginStep for a recorded step over the first p rows.
+func (rb *rowBatch) beginFirst(offsets []int, p int) {
+	rb.beginStep(offsets, true)
+	rb.p, rb.unwritten = p, false
+}
+
+// endFirst ends the forward of a step over the first rows, and reports
+// whether every window took its new rows.
+func (rb *rowBatch) endFirst() bool {
+	rb.p = 0
+	return !rb.unwritten
+}
+
+// shifted keeps a visit's windows after a step shifted the new token in:
+// in their place, or over their first rows for a step of those.
+func (rb *rowBatch) shifted(vr *visitRows, slot int, window engine.Tensor) {
+	if rb.p == 0 {
+		vr.conv[slot] = window
+		return
+	}
+	pw, ok := rb.c.Backend.(engine.PrefixWriter)
+	if !ok || !pw.WritePrefix(vr.conv[slot], window) {
+		rb.unwritten = true
+	}
 }
 
 // visitRows is one layer visit of a batch.
@@ -569,7 +610,7 @@ func pooledRows(caches []*VisitCache) (*rowBatch, *visitRows) {
 		return nil, nil
 	}
 	rb := l.batch
-	if rb.gone || len(rb.rows) != len(caches) {
+	if rb.gone || rb.width() != len(caches) {
 		return nil, nil
 	}
 	for j, x := range caches {
@@ -585,9 +626,9 @@ func pooledRows(caches []*VisitCache) (*rowBatch, *visitRows) {
 
 // shortConvPool is shortConv for the rows of a batch: one shift of the B
 // windows and one filter.
-func (c *ctx) shortConvPool(vr *visitRows, x, w engine.Tensor, slot int) engine.Tensor {
+func (c *ctx) shortConvPool(rb *rowBatch, vr *visitRows, x, w engine.Tensor, slot int) engine.Tensor {
 	window := c.rel.ShiftIn(vr.conv[slot], c.f32(x))
-	vr.conv[slot] = window
+	rb.shifted(vr, slot, window)
 	out := c.rel.ConvTaps(window, w)
 	if out == nil {
 		panic("inkling2: a pooled convolution whose filter is not a weight")
@@ -596,9 +637,9 @@ func (c *ctx) shortConvPool(vr *visitRows, x, w engine.Tensor, slot int) engine.
 }
 
 // dynamicConvPool is dynamicConv for the rows of a batch.
-func (a *Attention) dynamicConvPool(c *ctx, vr *visitRows, x, chosen, static engine.Tensor, slot int) engine.Tensor {
+func (a *Attention) dynamicConvPool(c *ctx, rb *rowBatch, vr *visitRows, x, chosen, static engine.Tensor, slot int) engine.Tensor {
 	window := c.rel.ShiftIn(vr.conv[slot], c.f32(x))
-	vr.conv[slot] = window
+	rb.shifted(vr, slot, window)
 	out := c.rel.ConvTapsDyn(window, static, chosen)
 	if out == nil {
 		panic("inkling2: a pooled convolution whose filter is not a weight")
@@ -614,7 +655,7 @@ func (a *Attention) dynamicConvPool(c *ctx, vr *visitRows, x, chosen, static eng
 // masked where it holds no key or its query does not reach. It returns
 // [1, B, H*D] float32.
 func (a *Attention) attendPool(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, k, v, qUnit, relUnit, sinks engine.Tensor) engine.Tensor {
-	B, G, D := len(rb.rows), a.KVHeads, a.HeadDim
+	B, G, D := rb.width(), a.KVHeads, a.HeadDim
 	room := vr.room
 	slot := func(offs []int) int { return rb.slot(vr, offs) }
 	// at is where a slot lies in the buffer: itself, or in a ring its
@@ -696,7 +737,7 @@ func (a *Attention) attendPool(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, 
 // same slots: the step is recorded again only for the full visits, unless
 // they are rings too (fixed rows), whose window is the whole ring.
 func (a *Attention) attendRing(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, geo string, qUnit, relUnit, sinks engine.Tensor) engine.Tensor {
-	B, room, extent, window := len(rb.rows), vr.room, a.RelExtent, a.Window
+	B, room, extent, window := rb.width(), vr.room, a.RelExtent, a.Window
 	slot := func(offs []int) int { return rb.slot(vr, offs) }
 	dist := func(s, i int) int { return ((s-i)%room + room) % room }
 	vr.to = room
@@ -728,7 +769,7 @@ func (a *Attention) attendRing(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, 
 // attendRead is attendPool's attention over the slots from..to-1 of the
 // pool, idx each slot's bias column and hidden the rows' masks.
 func (a *Attention) attendRead(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, qUnit, relUnit, sinks, idx, hidden engine.Tensor, from, to int) engine.Tensor {
-	B, H, D := len(rb.rows), a.Heads, a.HeadDim
+	B, H, D := rb.width(), a.Heads, a.HeadDim
 	q, rel := qUnit, relUnit
 	if a.Window == 0 {
 		tau := rb.floats("tau", func(offs []int) []float32 {

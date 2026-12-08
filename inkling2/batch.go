@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"github.com/guregodevo/memdoorllm/qwen"
 )
 
@@ -33,6 +34,13 @@ type BatchDecoder struct {
 	// noRecord: the backend does not record, whatever the rows.
 	noRecord bool
 	failed   int
+	// first are the recorded steps over the batch's first rows, by how
+	// many (StepFirst): they read and write the pools and the windows the
+	// batch's own step does. firstUsed are their row counts, least
+	// recently used first; noFirst, the backend does not keep one.
+	first     map[int]engine.BatchStep
+	firstUsed []int
+	noFirst   bool
 	// Last is how the last Step ran: "replay" (the recorded step run
 	// again), "record" (recorded, then run) or "plain" (computed as
 	// usual), as qwen35.BatchDecoder names its steps.
@@ -65,6 +73,128 @@ func (d *BatchDecoder) Step(b engine.Backend, toks []int32, offsets []int, cache
 // come and go. Elsewhere the rows on are stepped as a batch of their own.
 // on nil holds none: the batch is the conversations, as before.
 func (d *BatchDecoder) StepOn(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, on []bool) []float32 {
+	floats, _ := d.stepOn(b, toks, offsets, caches, on, false)
+	return floats
+}
+
+// firstRows is MEMDOORLLM_INKLING_FIRST_ROWS=0 to turn off: on fixed rows a
+// step computes the rows up to the last one with a reply, by fours, when
+// they are fewer than the batch's (StepFirst).
+var firstRows = envvar.Getenv("MEMDOORLLM_INKLING_FIRST_ROWS") != "0"
+
+// FirstRowSteps counts the steps recorded over a batch's first rows: for tests.
+var FirstRowSteps int
+
+// firstStepsKept is the most recorded steps over first rows kept beside
+// the batch's own: each holds its graph's buffer on the device.
+const firstStepsKept = 3
+
+// StepsFirstRows: StepFirst is to be called whatever engine.RowPrefix
+// (qwen.FirstRowsStepper).
+func (d *BatchDecoder) StepsFirstRows() bool { return firstRows }
+
+// StepFirst is StepOn over the batch's first rows when the last ones hold
+// no reply (qwen.FirstRowsStepper): the Qwen3.5 family's block. Every
+// slot is a row of the pools once more than a few replies decode
+// (Engine.rowsOfReplies), and 12 replies among 40 slots were a step of
+// 40.9 ms where 12 rows take 28.0 (RTX 5090, 2026-12-08); pooling the
+// rows again as they grow fails on a full device (finding 159). The rows
+// up to the last one on, rounded up to four, run a recorded step of their
+// own over the same pools and windows, recorded the first time that many
+// rows run. It returns the logits of the rows computed and how many they
+// are: every row, as StepOn, when none can be left out.
+func (d *BatchDecoder) StepFirst(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, on []bool) ([]float32, int) {
+	return d.stepOn(b, toks, offsets, caches, on, true)
+}
+
+// stepOver is the recorded step to run for the rows on and how many rows
+// it computes: the batch's own over all n, or the one over the first
+// rows, nil when that one is still to be recorded.
+func (d *BatchDecoder) stepOver(on []bool, n int) (engine.BatchStep, int) {
+	if !firstRows || d.noFirst || on == nil || d.rows == nil || !d.rows.fixed {
+		return d.step, n
+	}
+	last := 0
+	for j, o := range on {
+		if o {
+			last = j + 1
+		}
+	}
+	p := max(4, (last+3)/4*4)
+	if p >= n {
+		return d.step, n
+	}
+	if st := d.first[p]; st != nil {
+		d.usedFirst(p)
+		return st, p
+	}
+	return nil, p
+}
+
+// firstOf is on's first p rows; nil for nil.
+func firstOf(on []bool, p int) []bool {
+	if on == nil {
+		return nil
+	}
+	return on[:p]
+}
+
+// usedFirst notes the step over the first p rows as the last one used.
+func (d *BatchDecoder) usedFirst(p int) {
+	for i, q := range d.firstUsed {
+		if q == p {
+			d.firstUsed = append(d.firstUsed[:i], d.firstUsed[i+1:]...)
+			break
+		}
+	}
+	d.firstUsed = append(d.firstUsed, p)
+}
+
+// recordFirst records the step over the first p rows and computes it:
+// those rows' logits, or nil with nothing computed when the backend does
+// not keep one. The windows are the batch's step's inputs, written in
+// place (engine.PrefixWriter).
+func (d *BatchDecoder) recordFirst(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, p int) []float32 {
+	if _, writes := b.(engine.PrefixWriter); !writes || d.rp == nil {
+		d.noFirst = true
+		return nil
+	}
+	for len(d.firstUsed) >= firstStepsKept {
+		old := d.firstUsed[0]
+		d.firstUsed = d.firstUsed[1:]
+		if st := d.first[old]; st != nil {
+			st.Close()
+			delete(d.first, old)
+		}
+	}
+	if d.rp.BeginBatchStep(offsets[:p], nil) == nil {
+		d.noFirst = true
+		return nil
+	}
+	m := d.m
+	d.rows.beginFirst(offsets[:p], p)
+	idsT := b.FromInt32(toks[:p], p)
+	logits := m.logits(m.hiddenRows(idsT, p, offsets[:p], caches[:p], nil))
+	written := d.rows.endFirst()
+	step, floats := d.rp.EndBatchStep(idsT, logits, nil)
+	d.rows.t++
+	if !written {
+		panic("inkling2: a step over a batch's first rows could not write their windows in place")
+	}
+	if step == nil {
+		d.noFirst = true // computed as usual: the pools and the windows hold the step
+		return floats
+	}
+	if d.first == nil {
+		d.first = map[int]engine.BatchStep{}
+	}
+	d.first[p] = step
+	d.usedFirst(p)
+	FirstRowSteps++
+	return floats
+}
+
+func (d *BatchDecoder) stepOn(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, on []bool, firstOnly bool) ([]float32, int) {
 	m := d.m
 	visits := m.Cfg.Visits()
 	for j, cs := range caches {
@@ -73,7 +203,7 @@ func (d *BatchDecoder) StepOn(b engine.Backend, toks []int32, offsets []int, cac
 		}
 	}
 	if on != nil && m.c.rows == nil {
-		return d.stepSome(b, toks, offsets, caches, on)
+		return d.stepSome(b, toks, offsets, caches, on), len(caches)
 	}
 	if rb := d.rows; on != nil && rb != nil && rb.fixed {
 		for j, cs := range caches {
@@ -84,10 +214,22 @@ func (d *BatchDecoder) StepOn(b engine.Backend, toks []int32, offsets []int, cac
 	}
 	if d.step != nil {
 		if d.rows.holds(caches, offsets, on) && d.rows.t < d.limit && !d.rows.full() {
+			if st, p := d.stepOver(on, len(caches)); firstOnly && p < len(caches) {
+				if st != nil {
+					floats := st.RunRows(toks[:p], offsets[:p])
+					d.rows.advance()
+					d.Last = "replay"
+					return floats, p
+				}
+				if floats := d.recordFirst(b, toks, offsets, caches, p); floats != nil {
+					d.Last = "record"
+					return floats, p
+				}
+			}
 			floats := d.step.RunRows(toks, offsets)
 			d.rows.advance()
 			d.Last = "replay"
-			return floats
+			return floats, len(caches)
 		}
 		d.Settle()
 	}
@@ -103,13 +245,13 @@ func (d *BatchDecoder) StepOn(b engine.Backend, toks []int32, offsets []int, cac
 		d.failed, d.off = 0, d.noRecord
 		d.rows = m.poolRows(caches, on)
 		if d.rows == nil && on != nil {
-			return d.stepSome(b, toks, offsets, caches, on)
+			return d.stepSome(b, toks, offsets, caches, on), len(caches)
 		}
 	}
 	if d.rows != nil {
 		if floats := d.record(b, toks, offsets, caches); floats != nil {
 			d.Last = "record"
-			return floats
+			return floats, len(caches)
 		}
 		d.rows.beginStep(offsets, false)
 	}
@@ -121,7 +263,7 @@ func (d *BatchDecoder) StepOn(b engine.Backend, toks []int32, offsets []int, cac
 		d.rows.t++
 	}
 	d.Last = "plain"
-	return floats
+	return floats, len(caches)
 }
 
 // StepRowsCandidates is StepOn reading each row's candidates, not every
@@ -130,16 +272,20 @@ func (d *BatchDecoder) StepOn(b engine.Backend, toks []int32, offsets []int, cac
 // (MEMDOORLLM_GGML_TOPK): the block the Qwen3.5 family's decoder has. ok
 // false, nothing run, otherwise: the caller steps as usual.
 func (d *BatchDecoder) StepRowsCandidates(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, on []bool, k int) (ids []int32, vals []float32, n, rows int, ok bool) {
-	cs, can := d.step.(engine.HeldCandidateStep)
-	if !can || cs.Candidates() < k || !d.replaysCandidates(caches, offsets, on) {
+	if !d.replaysCandidates(caches, offsets, on) {
 		return nil, nil, 0, 0, false
 	}
-	if ids, vals, n, ok = cs.RunRowsCandidatesOn(toks, offsets, on); !ok {
+	st, p := d.stepOver(on, len(caches))
+	cs, can := st.(engine.HeldCandidateStep)
+	if !can || cs.Candidates() < k {
+		return nil, nil, 0, 0, false // the step over the first rows is still to be recorded: StepFirst
+	}
+	if ids, vals, n, ok = cs.RunRowsCandidatesOn(toks[:p], offsets[:p], firstOf(on, p)); !ok {
 		return nil, nil, 0, 0, false
 	}
 	d.rows.advance()
 	d.Last = "replay"
-	return ids, vals, n, len(caches), true
+	return ids, vals, n, p, true
 }
 
 // replaysCandidates reports that StepOn of these rows would run the
@@ -164,11 +310,15 @@ func (d *BatchDecoder) replaysCandidates(caches [][]qwen.LayerCache, offsets []i
 // probabilities among every token as well (qwen.RowProbStepper), when the
 // step was recorded with them (MEMDOORLLM_GGML_TOPK_PROBS).
 func (d *BatchDecoder) StepRowsProbs(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, on []bool, k int, invT []float32) (ids []int32, vals, probs []float32, n int, row func(j int) []float32, ok bool) {
-	ps, can := d.step.(engine.ProbCandidateStep)
-	if !can || !ps.HasProbs() || ps.Candidates() < k || !d.replaysCandidates(caches, offsets, on) {
+	if !d.replaysCandidates(caches, offsets, on) {
 		return nil, nil, nil, 0, nil, false
 	}
-	if ids, vals, probs, n, ok = ps.RunRowsCandidateProbsOn(toks, offsets, on, invT); !ok {
+	st, p := d.stepOver(on, len(caches))
+	ps, can := st.(engine.ProbCandidateStep)
+	if !can || !ps.HasProbs() || ps.Candidates() < k {
+		return nil, nil, nil, 0, nil, false // the step over the first rows is still to be recorded: StepFirst
+	}
+	if ids, vals, probs, n, ok = ps.RunRowsCandidateProbsOn(toks[:p], offsets[:p], firstOf(on, p), invT[:p]); !ok {
 		return nil, nil, nil, 0, nil, false
 	}
 	d.rows.advance()
@@ -255,6 +405,10 @@ func (d *BatchDecoder) Settle() {
 		d.step.Close()
 		d.step = nil
 	}
+	for _, st := range d.first {
+		st.Close()
+	}
+	d.first, d.firstUsed = nil, nil
 	if d.rows != nil {
 		d.rows.onRelease = nil
 	}

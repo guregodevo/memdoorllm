@@ -345,6 +345,53 @@ func TestGGMLOnFixedRowsRepliesFromCandidatesAreTheRepliesAlone(t *testing.T) {
 	}
 }
 
+// ON FIXED ROWS, A STEP COMPUTES THE FIRST ROWS WHEN THE LAST HOLD NO REPLY.
+//
+// Past a few replies every slot is a row of the pools, and 12 replies
+// among 40 slots were a step of 40.9 ms where 12 rows take 28.0 (RTX
+// 5090): the rows up to the last reply, by fours, run a recorded step of
+// their own over the same pools and windows (BatchDecoder.StepFirst, the
+// Qwen3.5 family's block). Twelve slots here: three replies in the first
+// four, then a reply in slot 6 while they decode (every row of eight
+// computed, the first eight), then one in slot 1 again after its reply
+// ended; each is the reply a fresh session generates alone, from every
+// logit and from candidates.
+func TestGGMLOnFixedRowsAStepComputesTheFirstRows(t *testing.T) {
+	for _, cands := range []bool{false, true} {
+		t.Run(fmt.Sprint("candidates ", cands), func(t *testing.T) {
+			t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+			t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+			t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
+			if cands {
+				ggml.SetFastPath("MEMDOORLLM_GGML_TOPK", true, 16)
+				ggml.SetFastPath("MEMDOORLLM_GGML_TOPK_PROBS", true, 1)
+				defer ggml.SetFastPath("MEMDOORLLM_GGML_TOPK", false, 0)
+				defer ggml.SetFastPath("MEMDOORLLM_GGML_TOPK_PROBS", false, 0)
+			}
+			b := ggml.New()
+			defer b.Close()
+			m, want := loadTiny(t, b, "f32", false)
+			b.PinAll()
+			ids := wantTokens(t, want)
+			before := FirstRowSteps
+			ran := decodeOnFixedRows(t, b, m, 12, []fixedCase{
+				{slot: 0, prompt: ids[:12], gen: 30, after: -1},
+				{slot: 1, prompt: ids[:9], gen: 8, join: 1, after: -1},
+				{slot: 2, prompt: ids[:15], gen: 10, join: 2, after: -1},
+				{slot: 6, prompt: ids[:10], gen: 6, join: 6, after: -1},
+				{slot: 1, prompt: ids[:7], gen: 9, join: 16, after: 1},
+			})
+			t.Logf("%v, %d steps recorded over first rows", ran, FirstRowSteps-before)
+			if got := FirstRowSteps - before; got < 2 {
+				t.Errorf("%d steps were recorded over first rows, want one for four rows and one for eight", got)
+			}
+			if ran["replay"] < 20 {
+				t.Errorf("the steps ran %v, want most of them replayed", ran)
+			}
+		})
+	}
+}
+
 // ON FIXED ROWS, ONE ROW ALONE IS RECORDED ONCE AND REPLAYED.
 //
 // The engine stacks the rows that hold replies (Engine.rowsInUse): one

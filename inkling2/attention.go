@@ -298,7 +298,7 @@ func (a *Attention) forwardRows(c *ctx, qIn, kIn, vIn engine.Tensor, caches []*V
 		dyn := func(x, in, static engine.Tensor, proj projection, slot int) engine.Tensor {
 			chosen := c.f32(proj.Forward(c, in))
 			if pool != nil {
-				return a.dynamicConvPool(c, pool, x, chosen, static, slot)
+				return a.dynamicConvPool(c, rb, pool, x, chosen, static, slot)
 			}
 			return each(func(j int) engine.Tensor {
 				return a.dynamicConv(c, c.row(x, j, rows), c.row(chosen, j, rows), static, caches[j], slot)
