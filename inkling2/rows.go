@@ -148,6 +148,28 @@ type rowLent struct {
 	row, visit int
 }
 
+// PoolBytes is the device memory the pools of rows rows take on fixed rows
+// (poolRows) while the longest reply ends at longest tokens: in each
+// sliding visit a ring of the window a row, in each full visit room for
+// longest tokens and the pool's spare, by rowBucket, a row; f16 keys and
+// values. Inkling 2 Mini: 160 MiB of rings and 32 KiB a token a row.
+func (m *Model) PoolBytes(rows, longest int) int64 {
+	cfg := m.Cfg
+	var full, sliding int64
+	for _, li := range cfg.visitLayers() {
+		if m.Layers[li].Sliding {
+			sliding++
+		} else {
+			full++
+		}
+	}
+	ring := int64((cfg.Window + ringPad - 1) / ringPad * ringPad)
+	room := int64((longest + rowSpare() + rowBucket - 1) / rowBucket * rowBucket)
+	swaToken := 2 * int64(cfg.SWAKVHeads) * int64(cfg.SWAHeadDim) * 2
+	fullToken := 2 * int64(cfg.KVHeads) * int64(cfg.HeadDim) * 2
+	return int64(rows) * (sliding*ring*swaToken + full*room*fullToken)
+}
+
 // visitLayers is the layer of each visit, in the order of the visits.
 func (cfg Config) visitLayers() []int {
 	var out []int
