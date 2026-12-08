@@ -48,6 +48,7 @@ func TestARepackedWeightIsItsOnlyCopy(t *testing.T) {
 	const E, eo, ei = 4, 64, 128
 	xe := b.FromFloats(rnd(3*ei, 5), 1, 3, 1, 1, ei)
 	ids := b.FromInt32([]int32{0, 3, 1, 2, 3, 0}, 1, 3, 2)
+	b.unitScale() // NVFP4's matmul takes a scale: one float of 1, kept for the backend's life
 	before = leaves()
 	scales := make([]byte, E*eo*ei/16)
 	for i := range scales {

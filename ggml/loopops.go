@@ -307,10 +307,21 @@ func (b *Backend) GatherModeMatmul(x, w, scales, rhsIndices engine.Tensor, group
 	K := rs[len(rs)-1]
 	nTok := numel(rs) / K
 	shape := append(append([]int(nil), rs...), 1, q.shape[1])
-	return b.op(engine.F32, shape, []*tensor{tx, ti, q, as(w)}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+	srcs := []*tensor{tx, ti, q, as(w)}
+	var unit *tensor
+	if C.ggml_needs_scale(q.t._type) {
+		unit = b.unitScale()
+		srcs = append(srcs, unit)
+	}
+	return b.op(engine.F32, shape, srcs, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		xb := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tx)), C.int64_t(in), C.int64_t(A), C.int64_t(nTok))
 		ids := C.ggml_reshape_2d(ctx, contig(ctx, ti.t), C.int64_t(K), C.int64_t(nTok))
-		r := C.ggml_mul_mat_id(ctx, q.t, xb, ids) // ne (out, K, nTok)
+		var r *C.struct_ggml_tensor // ne (out, K, nTok)
+		if unit != nil {
+			r = C.ggml_mul_mat_id_ext(ctx, q.t, xb, ids, unit.t, nil)
+		} else {
+			r = C.ggml_mul_mat_id(ctx, q.t, xb, ids)
+		}
 		m := ne(shape)
 		return C.ggml_reshape_4d(ctx, r, m[0], m[1], m[2], m[3])
 	})
@@ -320,3 +331,18 @@ var _ engine.LoopOps = (*Backend)(nil)
 
 // ggmlHalf is ggml's own conversion, which f16bits is tested against.
 func ggmlHalf(v float32) uint16 { return uint16(C.ggml_fp32_to_fp16(C.float(v))) }
+
+// unitScale is a kept scale of 1, for the types ggml multiplies by a scale
+// (NVFP4): the experts' own scales are applied after the matmul.
+func (b *Backend) unitScale() *tensor {
+	b.mu.Lock()
+	u := b.unit
+	b.mu.Unlock()
+	if u == nil {
+		u = b.kept(as(b.FromFloats([]float32{1}, 1)))
+		b.mu.Lock()
+		b.unit = u
+		b.mu.Unlock()
+	}
+	return u
+}

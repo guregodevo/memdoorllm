@@ -42,6 +42,7 @@ A scheduling block lives in the engine and asks what a decoder can do. A new mod
 | A step over the first rows (`FirstRowsStepper`, `PrefixWriter`) | every slot is computed while few hold a reply | the decoder's `StepFirst`; the backend's `WritePrefix` | Qwen3.5 family: off (`MEMDOORLLM_ROW_PREFIX`) | Inkling 2: on (finding 165) |
 | Stack first (`StackFirst`) | a burst read whole stacks every prompt at once | not yet a capability: asks for the model | on | no |
 | Place decision (`placeRows`) | long prompts do not fit in place | not yet a capability: asks for the model | on | no |
+| The ggml pin (`scripts/fetch-ggml.sh`, b13070) | past 8 rows an expert matmul synchronized the stream and turned CUDA graphs off; few-row matmuls and the chunked delta net were patches | nothing | 8 agents 365–366 → 385–389 tok/s (finding 166) | a burst of 40 387–410 → 491–504 tok/s (finding 166) |
 
 ## What did not work
 

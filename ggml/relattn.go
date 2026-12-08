@@ -703,17 +703,31 @@ func (b *Backend) sumRows(x engine.Tensor, warp bool) engine.Tensor {
 	})
 }
 
+// shortRowSum is ggml-cuda's CUDA_REDUCE_ROWS_SHORT_NCOLS (reduce_rows.cuh).
+const shortRowSum = 8
+
 // warpSum is ggml_sum_rows of x over its ne0 ≤ 32 elements as element-wise
-// adds in the order ggml-cuda's reduce_rows_f32 adds them when a row has a
-// warp of its own (more than twice as many rows as SMs): lane i holds
-// element i, and the lanes are summed by xor butterfly, at offset 16, 8, 4,
-// 2, 1. Lane 0 at offset o adds lane o; an element past ne0 is a zero,
-// left out. Four elements: (x0 + x2) + (x1 + x3).
+// adds in the order ggml-cuda adds them. A row of up to 8 elements
+// (reduce_rows_f32_short) is one thread's, summed in order: x0 + x1 + x2 + x3.
+// A longer row has a warp of its own (reduce_rows_f32, more than twice as many
+// rows as SMs): lane i holds element i, and the lanes are summed by xor
+// butterfly, at offset 16, 8, 4, 2, 1. Lane 0 at offset o adds lane o; an
+// element past ne0 is a zero, left out.
 func warpSum(ctx *C.struct_ggml_context, x *C.struct_ggml_tensor) *C.struct_ggml_tensor {
 	n := int(x.ne[0])
 	lanes := make([]*C.struct_ggml_tensor, n)
 	for i := range lanes {
 		lanes[i] = C.ggml_view_4d(ctx, x, 1, x.ne[1], x.ne[2], x.ne[3], x.nb[1], x.nb[2], x.nb[3], C.size_t(i)*x.nb[0])
+	}
+	if n <= shortRowSum {
+		sum := lanes[0]
+		for _, l := range lanes[1:] {
+			sum = C.ggml_add(ctx, sum, l)
+		}
+		if n == 1 {
+			return C.ggml_cont(ctx, sum)
+		}
+		return sum
 	}
 	for o := 16; o >= 1; o >>= 1 {
 		for i := 0; i < o && i+o < len(lanes); i++ {

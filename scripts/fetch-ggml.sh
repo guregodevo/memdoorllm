@@ -17,7 +17,7 @@
 # in place of OpenMP: memdoorllm links them in and ships as one file (the
 # release; a CI job downloads it and runs it, nothing beside it).
 set -euo pipefail
-TAG=${GGML_TAG:-b8640}
+TAG=${GGML_TAG:-b13070}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 if [ "$(uname -s)" = Linux ]; then
 	cuda=; static=

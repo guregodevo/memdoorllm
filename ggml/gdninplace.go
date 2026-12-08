@@ -9,7 +9,6 @@ import "C"
 
 import (
 	"github.com/guregodevo/memdoorllm/envvar"
-	"strconv"
 
 	"github.com/guregodevo/memdoorllm/engine"
 )
@@ -21,36 +20,21 @@ import (
 // 20 rows, 4 ms of 41 (RTX 5090, 2026-11-30).
 var gdnInPlaceWanted = envvar.Getenv("MEMDOORLLM_GGML_GDN_INPLACE") == "1"
 
-// gdnTiles is MEMDOORLLM_GGML_GDN_TILES=N: a gated delta net over a prompt
-// reads its tokens' q, k, v, g and beta from shared memory, a tile at a
-// time, where the backend's ggml does it (scripts/ggml-patches/gdn-tiles.py):
-// the same results. 1 is the layout used; 2-5 other block layouts, for
-// measuring; 6 and 7 a column's rows held in 4 or 8 lanes, summed in
-// another order (results within rounding of the kernel's). ggml without
-// the patch, the CPU's among them, ignores it.
-var gdnTiles = func() int {
-	n, _ := strconv.Atoi(envvar.Getenv("MEMDOORLLM_GGML_GDN_TILES"))
-	return n
-}()
+// The op params of a GATED_DELTA_NET node memdoorllm sets, clear of upstream's
+// 0-2 (the snapshot count, the pending tokens, keep): gdnInPlaceParam 1 writes
+// the new state into the state input (scripts/ggml-patches/gdn-inplace.py),
+// gdnRecurrentParam 2 keeps a prompt off the chunked kernel (gdn-mma.py).
+const (
+	gdnInPlaceParam   = 8
+	gdnRecurrentParam = 9
+)
 
-// SetGDNTiles sets MEMDOORLLM_GGML_GDN_TILES for the graphs built from now on
-// and returns the value it replaces: for tests and measurements.
-func SetGDNTiles(n int) int {
-	old := gdnTiles
-	gdnTiles = n
-	return old
-}
-
-// gdnTiled asks r, a gated delta net over T tokens, for the tiled kernel,
-// with MEMDOORLLM_GGML_GDN_TILES set and more than one token: a decode step's
-// single token gains nothing from a tile. With MEMDOORLLM_GGML_GDN_MMA set and
-// 64 tokens or more it asks for llama.cpp's chunked kernel first.
-func gdnTiled(r *C.struct_ggml_tensor, T int) {
-	if gdnTiles > 0 && T > 1 {
-		r.op_params[1] = C.int32_t(gdnTiles)
-	}
-	if gdnMMAWanted && T >= gdnMMAMinTokens {
-		r.op_params[2] = 1
+// gdnKernel keeps r, a gated delta net over T tokens, off llama.cpp's chunked
+// kernel when MEMDOORLLM_GGML_GDN_MMA is off: ggml runs it whenever the shapes
+// allow it.
+func gdnKernel(r *C.struct_ggml_tensor, T int) {
+	if !gdnMMAWanted && T >= gdnMMAMinTokens {
+		r.op_params[gdnRecurrentParam] = 2
 	}
 }
 
@@ -108,11 +92,11 @@ func (b *Backend) gdnInPlace() bool {
 		q, k, v := as(one(D, 0.1)), as(one(D, 0.2)), as(one(D, 0.3))
 		g, beta := as(one(1, -0.1)), as(one(1, 0.5))
 		y := b.op(engine.F32, []int{1 + D, D}, []*tensor{q, k, v, g, beta, st}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
-			r := C.ggml_gated_delta_net(ctx,
+			r := C.ggml_gated_delta_net_ext(ctx,
 				C.ggml_reshape_4d(ctx, q.t, D, 1, 1, 1), C.ggml_reshape_4d(ctx, k.t, D, 1, 1, 1),
 				C.ggml_reshape_4d(ctx, v.t, D, 1, 1, 1), C.ggml_reshape_4d(ctx, g.t, 1, 1, 1, 1),
-				C.ggml_reshape_4d(ctx, beta.t, 1, 1, 1, 1), C.ggml_reshape_4d(ctx, st.t, D, D, 1, 1))
-			r.op_params[0] = 1
+				C.ggml_reshape_4d(ctx, beta.t, 1, 1, 1, 1), C.ggml_reshape_4d(ctx, st.t, D, D, 1, 1), nil, nil, nil, nil, false)
+			r.op_params[gdnInPlaceParam] = 1
 			return r
 		})
 		b.Floats(y)
