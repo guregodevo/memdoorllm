@@ -19,6 +19,7 @@
 | 2.13 | A CPU profile does not see a thread asleep in a device wait. Read time beyond a graph's compute as host work only once a GPU timeline or a profile accounts for it: a prompt's "~200 ms of host work" was, by profile, ~25 ms of Go and a wait the profile cannot place. | finding 77 (r44, r46) |
 | 2.14 | A share of another server's speed is a same-host figure or an estimate, and says which. Three hosts with the same card ran the same memdoorllm at 559, 625 and 667 tok/s; the cross-host share read 81%, the same-host one 75%. | finding 80 (r49, r50, r51) |
 | 2.15 | Log the host's load beside each arm and reject a loaded host. A shared host at load 106–127 took memdoorllm's staggered run from 257 to 203 tok/s and left vLLM's at 287: host work is memdoorllm's, not vLLM's. | finding 82 (r53, r54) |
+| 2.16 | A rare event in a timed cell is counted against a build only once its cause is logged in both. A faster build moves when a row reaches an edge; a stall 5 of 11 runs on one build and 0 of 11 on the other was the same skip in both, with the same arrival seed. | finding 166 |
 
 ## Tools on a rented GPU host
 
@@ -69,3 +70,4 @@
 | The benchmark client's sampling | the client's temperature, top-k and the model's `generation_config.json` decide what the host does between steps: 40 rows drawn with no top-k cost 12 ms a step, with a top-k of 64 5 ms, on the same model. Record them with the result, and compare engines with the same settings |
 | The CPUs a host shows | `nproc` gave 48 and the cgroup 7.68 (`/sys/fs/cgroup/cpu.max`): work spread over "every core" ran on 8. Record the limit, not the count |
 | A run slow in every cell | one run of six was 10–25% slow in every cell, the ones the change cannot reach too (one stream, which never takes the changed path). Other tenants share the host's CPUs: its load was 5.8 with nothing of ours running. Keep a cell the change cannot reach in every sequence as the control, and run a third pair before reading a difference |
+| A stall counted against one build | one 0.38 s stall every stream shared, in 5 of 11 runs of the bump and 0 of 11 of main. A log of why the step between a prompt's slices was skipped found the same skip in main with the same arrival seed: the faster build reached a row's room edge while a prompt was read | 166 |

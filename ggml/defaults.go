@@ -23,8 +23,6 @@ func SetFastPath(name string, on bool, n int) {
 		gdnInPlaceWanted = on
 	case "MEMDOORLLM_GGML_FEWER_COPIES":
 		fewerCopies = on
-	case "MEMDOORLLM_GGML_GDN_TILES":
-		gdnTiles = n
 	case "MEMDOORLLM_GGML_TOPK":
 		TopKCandidates = n
 	case "MEMDOORLLM_GGML_TOPK_PROBS":

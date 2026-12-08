@@ -253,6 +253,7 @@ type Backend struct {
 	caps map[[3]float32]*tensor
 	// zeros holds a sink logit of zero per head count (zeroSinks).
 	zeros map[int]*tensor
+	unit  *tensor // unitScale
 	// relRows holds a chunk's attention inputs for the pass that made them.
 	relRows map[[6]int]*relRows
 	relPass [2]int
@@ -2722,7 +2723,7 @@ func (b *Backend) SDPA(q, k, v engine.Tensor, scale float32, causal bool) engine
 			vv := C.ggml_cast(ctx, contig(ctx, tv.t), C.GGML_TYPE_F16) // a value cache kept transposed, copied back
 			mask := C.ggml_cast(ctx, fmask.t, C.GGML_TYPE_F16)
 			r := C.ggml_flash_attn_ext(ctx, f32(ctx, tq), kk, vv, mask, C.float(scale), 0, 0) // ne (Dv, H, Lq, B)
-			C.ggml_flash_attn_ext_set_prec(r, C.GGML_PREC_F32)
+			C.ggml_prec_set_acc(r, C.GGML_PREC_F32)
 			return C.ggml_cont(ctx, C.ggml_permute(ctx, r, 0, 2, 1, 3)) // ne (Dv, Lq, H, B)
 		})
 	}
@@ -3748,11 +3749,11 @@ func (b *Backend) GatedDeltaScan(q, k, v, g, beta, state engine.Tensor) (engine.
 		gh := C.ggml_reshape_4d(ctx, C.ggml_log(ctx, contig(ctx, f32(ctx, tg))), 1, C.int64_t(Hv), C.int64_t(T), C.int64_t(B))
 		bh := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tb)), 1, C.int64_t(Hv), C.int64_t(T), C.int64_t(B))
 		sh := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, ts)), C.int64_t(Dk), C.int64_t(Dv), C.int64_t(Hv), C.int64_t(B))
-		r := C.ggml_gated_delta_net(ctx, qh, kh, vh, gh, bh, sh)
+		r := C.ggml_gated_delta_net_ext(ctx, qh, kh, vh, gh, bh, sh, nil, nil, nil, nil, false)
 		if inPlace {
-			r.op_params[0] = 1 // the new state into ts (gdnInPlace)
+			r.op_params[gdnInPlaceParam] = 1 // the new state into ts (gdnInPlace)
 		}
-		gdnTiled(r, T)
+		gdnKernel(r, T)
 		return r
 	})
 	y := b.Reshape(b.Slice(res, 0, 0, T*B), B, T, Hv, Dv)
@@ -3827,11 +3828,11 @@ func (b *Backend) GatedDeltaConvScan(conv, logG, beta, state engine.Tensor, Hk, 
 		} else {
 			sh = C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, ts)), C.int64_t(D), C.int64_t(D), C.int64_t(Hv), C.int64_t(B))
 		}
-		r := C.ggml_gated_delta_net(ctx, half(0), half(Hv), vh, gh, bh, sh)
+		r := C.ggml_gated_delta_net_ext(ctx, half(0), half(Hv), vh, gh, bh, sh, nil, nil, nil, nil, false)
 		if inPlace {
-			r.op_params[0] = 1 // the new state into ts (gdnInPlace)
+			r.op_params[gdnInPlaceParam] = 1 // the new state into ts (gdnInPlace)
 		}
-		gdnTiled(r, T)
+		gdnKernel(r, T)
 		return r
 	})
 	y := b.Reshape(b.Slice(res, 0, 0, T*B), B, T, Hv, D)

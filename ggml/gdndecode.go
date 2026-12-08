@@ -153,8 +153,8 @@ func (b *Backend) GatedDeltaPrompt(whole, tail, newTail, w engine.Tensor, offA, 
 				C.size_t(d)*es, C.size_t(d*heads)*es, C.size_t(S*d*heads)*es, C.size_t(off)*es)
 		}
 		sh := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, ts)), C.int64_t(D), C.int64_t(D), C.int64_t(Hv), 1)
-		r := C.ggml_gated_delta_net(ctx, view(0, D, Hv), view(n, D, Hv), view(2*n, D, Hv), view(3*n, 1, Hv), view(3*n+S*Hv, 1, Hv), sh)
-		gdnTiled(r, S)
+		r := C.ggml_gated_delta_net_ext(ctx, view(0, D, Hv), view(n, D, Hv), view(2*n, D, Hv), view(3*n, 1, Hv), view(3*n+S*Hv, 1, Hv), sh, nil, nil, nil, nil, false)
+		gdnKernel(r, S)
 		return r
 	})
 	gdnFused++
@@ -258,9 +258,9 @@ func (b *Backend) GatedDeltaDecode(conv, whole engine.Tensor, offA, offB int, dt
 		} else {
 			sh = C.ggml_reshape_4d(ctx, all, C.int64_t(D), C.int64_t(D), C.int64_t(Hv), C.int64_t(B))
 		}
-		r := C.ggml_gated_delta_net(ctx, half(0), half(Hv*D), vh, gate(B*2*Hv*D), gate(B*2*Hv*D+B*Hv), sh)
+		r := C.ggml_gated_delta_net_ext(ctx, half(0), half(Hv*D), vh, gate(B*2*Hv*D), gate(B*2*Hv*D+B*Hv), sh, nil, nil, nil, nil, false)
 		if inPlace {
-			r.op_params[0] = 1 // the new state into ts (gdnInPlace)
+			r.op_params[gdnInPlaceParam] = 1 // the new state into ts (gdnInPlace)
 		}
 		return r
 	})

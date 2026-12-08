@@ -79,7 +79,6 @@ var fastPaths = func() []fastPath {
 		out = append(out, fastPath{k, "1", deltaNet})
 	}
 	out = append(out,
-		fastPath{"MEMDOORLLM_GGML_GDN_TILES", "6", deltaNet},
 		fastPath{"MEMDOORLLM_GGML_TOPK", "84", deltaNet},
 		fastPath{"MEMDOORLLM_PREFILL_ALL", "20", deltaNetFrom(6)},
 		fastPath{"MEMDOORLLM_MOVE_ROWS", "1", deltaNetFrom(2)},

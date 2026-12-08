@@ -1,13 +1,13 @@
 # 06 Kernels
 
-memdoorllm runs ggml (llama.cpp b8640). Facts about ggml-cuda that decided a change are in `AGENTS.md` ("ggml-cuda (b8640) facts"); this chapter is how to work with them.
+memdoorllm runs ggml (llama.cpp b13070; b8640 until 2026-12-08). Facts about ggml-cuda that decided a change are in `AGENTS.md` ("ggml-cuda facts"); this chapter is how to work with them.
 
 ## Principles
 
 | # | Principle | Evidence |
 |---|---|---|
 | 6.1 | Change ggml by a patch script in `scripts/ggml-patches/`, applied by `scripts/fetch-ggml.sh --cuda`. The build's tag carries the patches' checksum, so a changed patch rebuilds; the release cache key names them too. | `gdn-inplace.py`; #115 |
-| 6.2 | Add a new kernel beside ggml's and switch to it by the node's `op_params`, set from Go behind a flag. The CPU op and the op's constructor ignore `op_params`, so an unpatched build runs as before. | `gdn-inplace.py` (`op_params[0]`); `gdn-tiles.py` (`op_params[1]`, branch `chunked-gdn`) |
+| 6.2 | Add a new kernel beside ggml's and switch to it by the node's `op_params`, set from Go behind a flag. The CPU op and the op's constructor ignore `op_params`, so an unpatched build runs as before. | `gdn-inplace.py` (`op_params[8]` since b13070, whose own op uses [0] to [2]); `gdn-tiles.py` (`op_params[1]`, branch `chunked-gdn`) |
 | 6.3 | Count a kernel's instructions per unit of work, not only its bytes. By its code, ggml's delta net spends ~43 warp instructions a state column a token, 12 of them arithmetic (a count, not a profile). Measured: three changes to its memory reads did nothing; a mapping with fewer shuffles cut a scan from 1.25–1.44 to 0.91–0.94 ms. | findings 53, 54 |
 | 6.4 | Put the reduced dimension in a lane, not across the warp, when the reduction repeats every step. 4 lanes a 128-row column: 2 shuffles instead of 5, four accumulators a lane. | finding 54 |
 | 6.5 | Measure layouts of one kernel in one build, chosen at run time, so one GPU run compares them. | `MEMDOORLLM_GGML_GDN_TILES=1-7` (branch `chunked-gdn`) |

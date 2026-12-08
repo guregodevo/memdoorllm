@@ -138,9 +138,10 @@ extern "C" __attribute__((visibility("default"))) int memdoorllm_conv_update_v2(
 '''
 
 patch("ssm-conv.cu", [
-    ("void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * silu_dst) {\n",
-     KERNEL + "void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * silu_dst) {\n"
+    ("void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node, ggml_tensor * silu_dst) {\n",
+     KERNEL + "void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node, ggml_tensor * silu_dst) {\n"
      "    if (ggml_get_op_params_i32(dst, 0) == JANIS_CONV_UPDATE) {\n"
+     "        GGML_ASSERT(bias_add_node == nullptr);\n"
      "        memdoorllm_conv_update(ctx, dst, silu_dst);\n"
      "        return;\n"
      "    }\n"),
