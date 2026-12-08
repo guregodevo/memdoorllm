@@ -508,6 +508,13 @@ func (b *Backend) relAttendRows(tq, tk, tv, tr, tp, proj, tsk *tensor, pos, wind
 		} else {
 			pT = C.ggml_scale(ctx, C.ggml_cont(ctx, C.ggml_transpose(ctx, f32(ctx, tp))), C.float(relScale))
 		}
+		if relFlash(f32read, kb, vb) && (b.cpu || D == 64 || D == 128) {
+			fp := make([]flashPart, len(parts))
+			for i, pt := range parts {
+				fp[i] = flashPart{pt.l0, pt.ql, pt.base, pt.n, pt.idx.t, pt.hidden.t}
+			}
+			return relFlashParts(ctx, tq, tr, tsk, pT, kb, vb, zero.t, fp, off, H, L, D, G, dr, extent, scale)
+		}
 		// Each head's bias at each distance for each query, ne (H, L,
 		// extent+1), turned to (H, extent+1, L).
 		rows := C.ggml_mul_mat(ctx, C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tr)), C.int64_t(dr), cH*cL), pT)
@@ -1070,3 +1077,62 @@ func transposed(ctx *C.struct_ggml_context, w, made *tensor) *C.struct_ggml_tens
 }
 
 var _ engine.RelAttention = (*Backend)(nil)
+
+// relFlash is MEMDOORLLM_GGML_REL_FA=1: a prompt's relative attention is
+// ggml's flash attention with the bias indexed by distance (the tile kernel
+// on CUDA), not the bias gathered for every slot and query, the scores, the
+// softmax and the product each a tensor of their own. F16 keys and values
+// only, as the caches hold them, and on CUDA heads of 64 or 128, the sizes
+// its kernels with a bias are built for.
+func relFlash(f32read bool, kb, vb *C.struct_ggml_tensor) bool {
+	return envvar.Getenv("MEMDOORLLM_GGML_REL_FA") == "1" && !f32read &&
+		kb._type == C.GGML_TYPE_F16 && vb._type == C.GGML_TYPE_F16
+}
+
+// flashPart is one piece of a chunk's queries (relAttendRows): its first
+// query l0, ql queries, the slots base..base+n-1, each slot's distance bin
+// for each query and the mask.
+type flashPart struct {
+	l0, ql, base, n int
+	idx, hidden     *C.struct_ggml_tensor
+}
+
+// relFlashParts is relAttendRows' attention for its pieces by flash
+// attention: the bias of each head at each distance for each query, ne
+// (extent+1, H, L), less the query's sink logit, indexed per slot by the
+// piece's bins; the values copied untransposed once for the chunk. Out ne
+// (D, L, H).
+func relFlashParts(ctx *C.struct_ggml_context, tq, tr, tsk *tensor, pT, kb, vb, zero *C.struct_ggml_tensor, parts []flashPart, off, H, L, D, G, dr, extent int, scale float32) *C.struct_ggml_tensor {
+	cL, cH, cG, cD, cE := C.int64_t(L), C.int64_t(H), C.int64_t(G), C.int64_t(D), C.int64_t(extent+1)
+	bias := C.ggml_mul_mat(ctx, pT, C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tr)), C.int64_t(dr), cH*cL)) // ne (extent+1, H*L)
+	bias = C.ggml_sub(ctx, bias, C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tsk)), 1, cH*cL))
+	bias = C.ggml_reshape_3d(ctx, bias, cE, cH, cL)
+	first, last := parts[0].base, parts[0].base+parts[0].n
+	for _, pt := range parts {
+		first, last = min(first, pt.base), max(last, pt.base+pt.n)
+	}
+	cS := C.int64_t(last - first)
+	vT := C.ggml_view_3d(ctx, vb, cS, cD, cG, vb.nb[1], vb.nb[2], C.size_t(first-off)*C.size_t(vb.nb[0]))
+	C.ggml_backend_view_init(vT)
+	vv := C.ggml_cont(ctx, C.ggml_transpose(ctx, vT)) // ne (D, S, G)
+	q := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tq)), cD, cL, cH)
+	var out *C.struct_ggml_tensor
+	for _, pt := range parts {
+		cn, ql, o := C.int64_t(pt.n), C.int64_t(pt.ql), C.size_t(pt.l0)
+		kk := C.ggml_view_3d(ctx, kb, cD, cn, cG, kb.nb[1], kb.nb[2], C.size_t(pt.base-off)*C.size_t(kb.nb[1]))
+		C.ggml_backend_view_init(kk)
+		v := C.ggml_view_3d(ctx, vv, cD, cn, cG, vv.nb[1], vv.nb[2], C.size_t(pt.base-first)*C.size_t(vv.nb[1]))
+		qp := C.ggml_view_3d(ctx, q, cD, ql, cH, q.nb[1], q.nb[2], o*C.size_t(q.nb[1]))
+		bp := C.ggml_view_3d(ctx, bias, cE, cH, ql, bias.nb[1], bias.nb[2], o*C.size_t(bias.nb[2]))
+		r := C.ggml_flash_attn_ext(ctx, qp, kk, v, C.ggml_cast(ctx, pt.hidden, C.GGML_TYPE_F16), C.float(scale), 0, 0) // ne (D, H, ql)
+		C.ggml_prec_set_acc(r, C.GGML_PREC_F32)
+		C.ggml_flash_attn_ext_set_sinks(r, zero)
+		C.ggml_flash_attn_ext_set_bias(r, bp, pt.idx)
+		if out == nil {
+			out = r
+		} else {
+			out = C.ggml_concat(ctx, out, r, 2)
+		}
+	}
+	return C.ggml_reshape_4d(ctx, C.ggml_cont(ctx, C.ggml_permute(ctx, out, 0, 2, 1, 3)), cD, cL, cH, 1)
+}

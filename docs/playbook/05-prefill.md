@@ -19,6 +19,7 @@ Prefill reads a prompt in a few large forwards. It sets the time to first token 
 | 5.11 | Profile the host's CPU time against its wall time: a gap is the host waiting on the device. A lookup the device does in one op must not be a host loop: the 27B's embedding, three synchronous reads a token, was 24 ms of a prompt's 31 ms of recording; the ops themselves under 1 ms. | finding 102 (`MEMDOORLLM_GGML_EMBED_ROWS=1`) |
 | 5.12 | A slice of a prompt is a forward of its own, with a cost that does not depend on its tokens (Inkling 2 Mini: ~85 ms, ~10,000 kernels launched one by one). Slice only where a step between slices serves a reply and no prompt waits; measure the rule on each architecture, the 27B lost with it. | finding 162 |
 | 5.13 | A prompt's first chunk takes the path its later chunks take. A fused attention that needs caches in buffers gets them made at the first chunk: what it keeps in the kernel (scores, bias, weights) the generic chain writes to the device once each. | finding 163 |
+| 5.14 | Look in the pinned library before writing a kernel. A bias that depends on each key's distance from each query is a flash attention with an indexed bias in ggml b13070 (`ggml_flash_attn_ext_set_bias`): the gather, scores, softmax and product of Inkling 2's prompt attention went into one kernel, 271.9 → 203.2 ms of GPU time a prompt. Then measure what is left by wall time: removing the copies around it moved nothing. | finding 169 |
 
 ## The 27B's prefill, one ~1,150-token prompt (nsys, RTX 5090)
 
