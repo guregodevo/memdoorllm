@@ -85,8 +85,8 @@ memdoorllm's stops 0.45 s.
 
 Inkling 2 Mini next to vLLM 0.34.1rc0 on the same RTX 5090 host (400 W,
 Threadripper PRO 5965WX), one server at a time, one round each, 2026-12-08
-([performance.md](performance.md), finding 170). memdoorllm main 23b7529 with no
-flag set runs `mlx-community/Inkling-2-Mini-4bit`; vLLM runs
+([performance.md](performance.md), findings 170 and 171). memdoorllm main 23b7529
+with no flag set runs `mlx-community/Inkling-2-Mini-4bit`; vLLM runs
 `thinkingmachines/Inkling-2-Mini`, its own checkpoint (NVFP4 experts, FP8,
 BF16 attention), `--max-model-len 4096 --gpu-memory-utilization 0.92
 --max-num-seqs 64`. Prompts of ~1,100 tokens and 512 out unless said,
@@ -94,18 +94,19 @@ temperature 1.0.
 
 | Inkling 2 Mini, RTX 5090 | memdoorllm main 23b7529 | vLLM 0.34.1rc0 |
 |---|---:|---:|
-| One stream | 92.9 tok/s | **172.8 tok/s** |
-| 4 streams | 200.2 tok/s | **447.0 tok/s** |
-| A burst of 8 | 273.3 tok/s | **718.9 tok/s** |
-| A burst of 40 | 451.9 tok/s | **1,133.7 tok/s** |
-| The same: first token, median | 13.9 s | **1.65 s** |
-| 40 short prompts (100 tokens, 500 out) | 713.4 tok/s | **2,123.5 tok/s** |
-| 20 requests, one a second | 287.6 tok/s | **445.2 tok/s** |
-| The same: first token, median | 0.90 s | **0.11 s** |
-| 8 agents, 6 turns of 96 tokens | 177.7 tok/s | **378.3 tok/s** |
-| GPU memory | **24.3 GB** | 28.6 GB |
+| One stream | 88.8–89.0 tok/s | **172.8 tok/s** |
+| 4 streams | 197.8 tok/s | **447.0 tok/s** |
+| A burst of 8 | 278.6 tok/s | **718.9 tok/s** |
+| A burst of 40 | 475.2–484.1 tok/s | **1,133.7 tok/s** |
+| The same: first token, median | 11.8–12.3 s | **1.65 s** |
+| 40 short prompts (100 tokens, 500 out) | 691.9–729.7 tok/s | **2,123.5 tok/s** |
+| 20 requests, one a second | 280.5–288.1 tok/s | **445.2 tok/s** |
+| The same: first token, median | 0.86–0.93 s | **0.11 s** |
+| 8 agents, 6 turns of 96 tokens | not run on main | **378.3 tok/s** |
+| GPU memory | not read on main | 28.6 GB |
 
-vLLM leads every cell, by 1.5 to 3 times. Two days before (main a21c758, r12)
+vLLM leads every cell, by 1.5 to 3 times. Ranges are two or more runs. 20 requests one a
+second ran out of device memory once in four runs. Two days before (main a21c758, r12)
 memdoorllm was at 81–83 tok/s one stream, 406–410 in a burst of 40 and 256
 one a second.
 

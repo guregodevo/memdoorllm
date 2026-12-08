@@ -108,10 +108,10 @@ var fastPaths = func() []fastPath {
 		}},
 		fastPath{"MEMDOORLLM_GGML_FLATCONV", "1", relAttn},
 		fastPath{"MEMDOORLLM_GGML_SHORTDOTS", "1", relAttn},
-		// A prompt's relative attention by ggml's flash attention with the
-		// bias indexed by distance: a burst of 40 prompts of 1,100 tokens
-		// read in 283-298 ms each, not 367-404 (finding 169).
-		fastPath{"MEMDOORLLM_GGML_REL_FA", "1", relAttn},
+		// MEMDOORLLM_GGML_REL_FA is not a default: listed from #234, it was
+		// printed on and never applied, and applied, a burst of 40 (1,100
+		// in, 64 out) ran out of device memory in ggml's CUDA pool (finding
+		// 171).
 		fastPath{"MEMDOORLLM_GGML_MXFP8", "q8_0", relAttn},
 		fastPath{"MEMDOORLLM_INKLING_ROWS", "1", relAttnFrom2},
 		fastPath{"MEMDOORLLM_FIXED_ROWS", "1", relAttnFrom2},
@@ -190,6 +190,48 @@ var defaultPrefillAll int
 // model it opened: 0 for the server's own default.
 func DefaultPrefillAll() int { return defaultPrefillAll }
 
+// applyFastPath turns on the default k=v: a switch of this package or of
+// another one, or the env var itself for a switch read where it acts, at
+// each call (os.Setenv). A default read there that is not set here is
+// printed on and stays off: MEMDOORLLM_GGML_REL_FA did, from #234 on.
+func applyFastPath(k, v string, n int) {
+	switch k {
+	case "MEMDOORLLM_PARALLEL_SAMPLE":
+		qwen.ParallelSample = true
+	case "MEMDOORLLM_FUSE_PROJ":
+		qwen.FuseProjections = true
+	case "MEMDOORLLM_MOVE_ROWS":
+		engine.MoveRows = true
+	case "MEMDOORLLM_ROOMY_ROWS":
+		engine.RoomyRows = true
+	case "MEMDOORLLM_ONE_END_MARK":
+		qwen.SetOneEndMark(true)
+	case "MEMDOORLLM_HOST_MARKS":
+		qwen35.SetHostMarks(true)
+	case "MEMDOORLLM_FIXED_ROWS":
+		fixedRows = true
+	case "MEMDOORLLM_INKLING_HOST_MARKS":
+		inkling2.SetHostMarks(true)
+	case "MEMDOORLLM_GGML_FLATCONV", "MEMDOORLLM_GGML_SHORTDOTS", "MEMDOORLLM_GGML_MXFP8", "MEMDOORLLM_INKLING_ROWS", "MEMDOORLLM_GGML_REL_FA":
+		// Read where they act, at each call.
+		os.Setenv(k, v)
+	case "MEMDOORLLM_PASS_MARK":
+		qwen.SetPassMark(true)
+	case "MEMDOORLLM_PREFILL_ALL":
+		defaultPrefillAll = n
+	case "MEMDOORLLM_HOLD_BY_GATE":
+		engine.HoldByGate = true
+	case "MEMDOORLLM_ROW_PREFIX":
+		engine.RowPrefix = n
+	case "MEMDOORLLM_PREFILL_SLICE":
+		prefillSlice = n
+	case "MEMDOORLLM_SLICE_ALWAYS":
+		sliceAlways = true
+	case "MEMDOORLLM_GPU_PIPE":
+		engine.GPUPipe = true
+	}
+}
+
 // unsetFastPaths is the defaults d whose env var lookup does not find set:
 // an env var set, to 0 among others, decides its fast path.
 func unsetFastPaths(d map[string]string, lookup func(string) (string, bool)) map[string]string {
@@ -214,41 +256,7 @@ func resolveFastPaths(b engine.Backend, a arch, modelType string) {
 	var on []string
 	for k, v := range unsetFastPaths(defaultFastPaths(cuda, a, parallel), os.LookupEnv) {
 		n, _ := strconv.Atoi(v)
-		switch k {
-		case "MEMDOORLLM_PARALLEL_SAMPLE":
-			qwen.ParallelSample = true
-		case "MEMDOORLLM_FUSE_PROJ":
-			qwen.FuseProjections = true
-		case "MEMDOORLLM_MOVE_ROWS":
-			engine.MoveRows = true
-		case "MEMDOORLLM_ROOMY_ROWS":
-			engine.RoomyRows = true
-		case "MEMDOORLLM_ONE_END_MARK":
-			qwen.SetOneEndMark(true)
-		case "MEMDOORLLM_HOST_MARKS":
-			qwen35.SetHostMarks(true)
-		case "MEMDOORLLM_FIXED_ROWS":
-			fixedRows = true
-		case "MEMDOORLLM_INKLING_HOST_MARKS":
-			inkling2.SetHostMarks(true)
-		case "MEMDOORLLM_GGML_FLATCONV", "MEMDOORLLM_GGML_SHORTDOTS", "MEMDOORLLM_GGML_MXFP8", "MEMDOORLLM_INKLING_ROWS":
-			// Read where they act, at each call.
-			os.Setenv(k, v)
-		case "MEMDOORLLM_PASS_MARK":
-			qwen.SetPassMark(true)
-		case "MEMDOORLLM_PREFILL_ALL":
-			defaultPrefillAll = n
-		case "MEMDOORLLM_HOLD_BY_GATE":
-			engine.HoldByGate = true
-		case "MEMDOORLLM_ROW_PREFIX":
-			engine.RowPrefix = n
-		case "MEMDOORLLM_PREFILL_SLICE":
-			prefillSlice = n
-		case "MEMDOORLLM_SLICE_ALWAYS":
-			sliceAlways = true
-		case "MEMDOORLLM_GPU_PIPE":
-			engine.GPUPipe = true
-		}
+		applyFastPath(k, v, n)
 		if ggmlFastPath != nil {
 			ggmlFastPath(k, true, n)
 		}
