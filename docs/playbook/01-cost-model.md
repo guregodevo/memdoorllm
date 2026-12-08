@@ -12,8 +12,11 @@
 | 1.6 | The first token of the last of N requests is at least N × one prefill, whatever the order they start in. Only a faster prefill moves it. | finding 45 (20 × 0.41 s = 8.2 s; vLLM 20 × 0.32 s) |
 | 1.7 | Before optimizing joins for staggered arrivals, compute the wall's floor: the last arrival's time plus its reply. When the run ends there, the step at the row count of the tail decides the throughput. | finding 83 (r54): 28.5 s + 0.37 s + 511 × 14.1 ms for vLLM; memdoorllm's step floor is ~3.5 ms higher at any row count |
 | 1.7 | A burst's wall time is its last first token plus its decode steps. Mixing prompt chunks into decode steps lets early streams start sooner but does not move the last first token: for a burst, only prefill speed and the step count. Mixing matters for staggered arrivals, measured apart. | finding 61 (both servers within 0.2 s of the formula) |
+| 1.8 | Place every costly kernel on the card's roofline before changing it: its FLOPs over the bytes it moves from HBM, against the ridge point (peak FLOP/s ÷ bandwidth; 137 FLOP/byte on an RTX 5090 at 400 W). Below the ridge, fewer bytes is the only gain: fuse the op, keep the intermediate in SRAM, read in place. Above it, the arithmetic is the cost. Decode GEMMs rise toward the ridge with the rows a step, so the rows the card's memory holds set their speed | finding 172: of a prompt's 1,186.7 ms on the GPU, 1,055 were ops under 1 FLOP/byte; the expert GEMMs above the ridge matched vLLM's |
 
 ## Numbers to keep in mind (RTX 5090, 32 GB, ~1,450 GB/s)
+
+Measured on one host at 400 W (finding 172): a dense bf16 matmul 209 TFLOP/s, a device copy 1,530 GB/s, so the ridge point is 137 FLOP/byte.
 
 | Model | Weights | State a stream | One stream ceiling | Measured best |
 |---|---|---|---|---|

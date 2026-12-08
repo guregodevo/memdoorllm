@@ -54,5 +54,6 @@ A scheduling block lives in the engine and asks what a decoder can do. A new mod
 |---|---|---|
 | Every expert on every row, to keep CUDA graphs past 8 rows | 418.9 → 305.1 tok/s at 32 | finding 36 |
 | Pooled flash attention in decode | faster early, slower late | #113 (reverted) |
+| A floor of free device memory, conversations given up to hold it | burst of 40 564.1 → 456.9 tok/s, peak unchanged | finding 172 |
 | Device top-k sampling candidates | `ggml_top_k` over 248k logits cost 1.6 ms, saved 0.9 | #113 (reverted) |
 | Logits into page-locked memory | no change | finding 28 |
