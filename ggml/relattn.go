@@ -254,6 +254,33 @@ func (b *Backend) zeroSinks(H int) *tensor {
 	return z
 }
 
+// minusOnesRow is a row of n -1s, kept.
+func (b *Backend) minusOnesRow(n int) *tensor {
+	b.mu.Lock()
+	m := b.minusOnes[n]
+	b.mu.Unlock()
+	if m == nil {
+		v := make([]float32, n)
+		for i := range v {
+			v[i] = -1
+		}
+		m = b.kept(as(b.FromFloats(v, 1, n)))
+		b.mu.Lock()
+		if b.minusOnes == nil {
+			b.minusOnes = map[int]*tensor{}
+		}
+		b.minusOnes[n] = m
+		b.mu.Unlock()
+	}
+	return m
+}
+
+// relSinkRow is MEMDOORLLM_GGML_REL_SINKROW, on unless 0: relFlashParts
+// takes each query's sink logit out of its bias in the product that makes
+// the bias, as one more row (the sink against -1), not in a pass of its own
+// over the bias.
+func relSinkRow() bool { return envvar.Getenv("MEMDOORLLM_GGML_REL_SINKROW") != "0" }
+
 // relInputsFor is the distances and the mask of a query at pos over the n
 // cache slots from base: inputs of the step being recorded when the caches are its
 // padded views, tensors made for this call otherwise.
@@ -514,6 +541,11 @@ func (b *Backend) relAttendRows(tq, tk, tv, tr, tp, proj, tsk *tensor, pos, wind
 	f32read := envvar.Getenv("MEMDOORLLM_GGML_REL_F32") == "1"
 	zero := b.zeroSinks(H)
 	inputs = append(inputs, zero)
+	var minus *tensor
+	if relSinkRow() {
+		minus = b.minusOnesRow(extent + 1)
+		inputs = append(inputs, minus)
+	}
 	return b.op(engine.F32, []int{1, H, L, D}, inputs, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		cL, cH, cG, cD, cper := C.int64_t(L), C.int64_t(H), C.int64_t(G), C.int64_t(D), C.int64_t(per)
 		kb, vb := tk.grp.base, tv.grp.base
@@ -528,7 +560,11 @@ func (b *Backend) relAttendRows(tq, tk, tv, tr, tp, proj, tsk *tensor, pos, wind
 			for i, pt := range parts {
 				fp[i] = flashPart{pt.l0, pt.ql, pt.base, pt.n, pt.idx.t, pt.hidden.t}
 			}
-			return relFlashParts(ctx, tq, tr, tsk, pT, kb, vb, zero.t, fp, off, H, L, D, G, dr, extent, scale)
+			var m *C.struct_ggml_tensor
+			if minus != nil {
+				m = minus.t
+			}
+			return relFlashParts(ctx, tq, tr, tsk, pT, m, kb, vb, zero.t, fp, off, H, L, D, G, dr, extent, scale)
 		}
 		// Each head's bias at each distance for each query, ne (H, L,
 		// extent+1), turned to (H, extent+1, L).
@@ -1153,12 +1189,19 @@ type flashPart struct {
 // relFlashParts is relAttendRows' attention for its pieces by flash
 // attention: the bias of each head at each distance for each query, ne
 // (extent+1, H, L), less the query's sink logit, indexed per slot by the
-// piece's bins; the values copied untransposed once for the chunk. Out ne
-// (D, L, H).
-func relFlashParts(ctx *C.struct_ggml_context, tq, tr, tsk *tensor, pT, kb, vb, zero *C.struct_ggml_tensor, parts []flashPart, off, H, L, D, G, dr, extent int, scale float32) *C.struct_ggml_tensor {
+// piece's bins; the values copied untransposed once for the chunk. With
+// minus, a row of extent+1 -1s, the sink is one more term of the product
+// (relSinkRow). Out ne (D, L, H).
+func relFlashParts(ctx *C.struct_ggml_context, tq, tr, tsk *tensor, pT, minus, kb, vb, zero *C.struct_ggml_tensor, parts []flashPart, off, H, L, D, G, dr, extent int, scale float32) *C.struct_ggml_tensor {
 	cL, cH, cG, cD, cE := C.int64_t(L), C.int64_t(H), C.int64_t(G), C.int64_t(D), C.int64_t(extent+1)
-	bias := C.ggml_mul_mat(ctx, pT, C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tr)), C.int64_t(dr), cH*cL)) // ne (extent+1, H*L)
-	bias = C.ggml_sub(ctx, bias, C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tsk)), 1, cH*cL))
+	rows := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tr)), C.int64_t(dr), cH*cL) // ne (dr, H*L)
+	sinks := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tsk)), 1, cH*cL)
+	var bias *C.struct_ggml_tensor // ne (extent+1, H*L)
+	if minus != nil {
+		bias = C.ggml_mul_mat(ctx, C.ggml_concat(ctx, pT, C.ggml_reshape_2d(ctx, minus, 1, cE), 0), C.ggml_concat(ctx, rows, sinks, 0))
+	} else {
+		bias = C.ggml_sub(ctx, C.ggml_mul_mat(ctx, pT, rows), sinks)
+	}
 	bias = C.ggml_reshape_3d(ctx, bias, cE, cH, cL)
 	first, last := parts[0].base, parts[0].base+parts[0].n
 	for _, pt := range parts {

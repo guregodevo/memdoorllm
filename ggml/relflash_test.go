@@ -15,7 +15,9 @@ import (
 // 4 query heads on 2 key heads of 128, 40 cache slots then a chunk of 24
 // queries, taken in pieces of 8 (MEMDOORLLM_GGML_REL_PIECE), with a bias
 // extent of 8 and a window of 16 or none: MEMDOORLLM_GGML_REL_FA=1 is within
-// 1% of the largest output of the gathered bias's.
+// 1% of the largest output of the gathered bias's, the sink taken out of the
+// bias in its product (MEMDOORLLM_GGML_REL_SINKROW, the default) or in a pass
+// of its own; the two within 1e-3 of each other.
 func TestRelAttendByFlashAttentionIsTheGatheredBiasAttention(t *testing.T) {
 	const H, G, D, T, L, dr, R = 4, 2, 128, 40, 24, 4, 8
 	k, v := rnd(G*(T+L)*D, 71), rnd(G*(T+L)*D, 72)
@@ -24,8 +26,13 @@ func TestRelAttendByFlashAttentionIsTheGatheredBiasAttention(t *testing.T) {
 	t.Setenv("MEMDOORLLM_GGML_REL_PIECE", "8")
 	for _, window := range []int{0, 16} {
 		outs := map[string][]float32{}
-		for _, fa := range []string{"0", "1"} {
+		for _, arm := range []string{"0", "1", "1 sink row"} {
+			fa, sinkRow := arm[:1], "0"
+			if arm == "1 sink row" {
+				sinkRow = "1"
+			}
 			t.Setenv("MEMDOORLLM_GGML_REL_FA", fa)
+			t.Setenv("MEMDOORLLM_GGML_REL_SINKROW", sinkRow)
 			g := New()
 			g.ReserveCache(128)
 			part := func(x []float32, from, n int) []float32 {
@@ -43,10 +50,18 @@ func TestRelAttendByFlashAttentionIsTheGatheredBiasAttention(t *testing.T) {
 			if out == nil {
 				t.Fatalf("MEMDOORLLM_GGML_REL_FA=%s, window %d: RelAttend read no caches in place", fa, window)
 			}
-			outs[fa] = g.Floats(out)
+			outs[arm] = g.Floats(out)
 			g.Close()
 		}
 		_, largest := maxAbs(outs["0"])
 		diffOK(t, fmt.Sprintf("window %d: flash attention against the gathered bias", window), 1e-2*largest, outs["1"], outs["0"])
+		diffOK(t, fmt.Sprintf("window %d: flash attention, the sink row, against the gathered bias", window), 1e-2*largest, outs["1 sink row"], outs["0"])
+		diffOK(t, fmt.Sprintf("window %d: the sink row against the sink's own pass", window), 1e-3*largest, outs["1 sink row"], outs["1"])
+		d := make([]float32, len(outs["1"]))
+		for i := range d {
+			d[i] = outs["1 sink row"][i] - outs["1"][i]
+		}
+		_, most := maxAbs(d)
+		t.Logf("window %d: the sink row is %.3g off the sink's own pass, of %.3g", window, most, largest)
 	}
 }
