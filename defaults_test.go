@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -47,8 +48,8 @@ func TestTheFastPathsAreOnByDefaultOnlyWhereTheyWereMeasuredBetter(t *testing.T)
 		{true, deltaNet, 20, with(map[string]string{"MEMDOORLLM_PREFILL_ALL": "20", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_ROOMY_ROWS": "1", "MEMDOORLLM_HOST_MARKS": "1", "MEMDOORLLM_SLICE_ALWAYS": "1",
 			"MEMDOORLLM_FIXED_ROWS": "1", "MEMDOORLLM_HOLD_BY_GATE": "1", "MEMDOORLLM_ROW_PREFIX": "1", "MEMDOORLLM_PREFILL_SLICE": "512", "MEMDOORLLM_GGML_REPLAY_AHEAD": "32"})},
 		{false, deltaNet, 20, map[string]string{}},
-		{true, inkling, 1, map[string]string{"MEMDOORLLM_GGML_FLATCONV": "1", "MEMDOORLLM_GGML_SHORTDOTS": "1", "MEMDOORLLM_GGML_REL_FA": "1", "MEMDOORLLM_GGML_MXFP8": "q8_0"}},
-		{true, inkling, 40, map[string]string{"MEMDOORLLM_GGML_FLATCONV": "1", "MEMDOORLLM_GGML_SHORTDOTS": "1", "MEMDOORLLM_GGML_REL_FA": "1", "MEMDOORLLM_GGML_MXFP8": "q8_0",
+		{true, inkling, 1, map[string]string{"MEMDOORLLM_GGML_FLATCONV": "1", "MEMDOORLLM_GGML_SHORTDOTS": "1", "MEMDOORLLM_GGML_MXFP8": "q8_0"}},
+		{true, inkling, 40, map[string]string{"MEMDOORLLM_GGML_FLATCONV": "1", "MEMDOORLLM_GGML_SHORTDOTS": "1", "MEMDOORLLM_GGML_MXFP8": "q8_0",
 			"MEMDOORLLM_INKLING_ROWS": "1", "MEMDOORLLM_FIXED_ROWS": "1", "MEMDOORLLM_INKLING_HOST_MARKS": "1", "MEMDOORLLM_PARALLEL_SAMPLE": "1", "MEMDOORLLM_GGML_TOPK": "256", "MEMDOORLLM_GGML_TOPK_PROBS": "1",
 			"MEMDOORLLM_PREFILL_SLICE": "512"}},
 		{false, inkling, 40, map[string]string{}},
@@ -146,6 +147,20 @@ func TestTheTokenBudgetIsTheDevicesRoomForKeysAndValues(t *testing.T) {
 	}{{"the CPU", arch{deltaNet: true}, -1, 16e9}, {"a dense model", arch{}, 33.7e9, 8e9}, {"no room left", arch{deltaNet: true}, 18e9, 16e9}} {
 		if got := defaultTokenBudget(c.a, q27, c.device, c.weights); got != 0 {
 			t.Errorf("%s: %d tokens, want no budget", c.name, got)
+		}
+	}
+}
+
+// A DEFAULT READ WHERE IT ACTS IS SET IN THE ENV: the ggml switches read at
+// each call find the value resolveFastPaths printed. MEMDOORLLM_GGML_REL_FA
+// was printed on and read as off (finding 171).
+func TestADefaultReadAtEachCallIsInTheEnv(t *testing.T) {
+	for k, v := range map[string]string{"MEMDOORLLM_GGML_FLATCONV": "1", "MEMDOORLLM_GGML_SHORTDOTS": "1", "MEMDOORLLM_GGML_MXFP8": "q8_0", "MEMDOORLLM_INKLING_ROWS": "1", "MEMDOORLLM_GGML_REL_FA": "1"} {
+		t.Setenv(k, "")
+		os.Unsetenv(k)
+		applyFastPath(k, v, 0)
+		if got := os.Getenv(k); got != v {
+			t.Errorf("%s: the default %s was printed, the env holds %q", k, v, got)
 		}
 	}
 }
