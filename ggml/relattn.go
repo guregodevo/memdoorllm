@@ -643,6 +643,44 @@ func (b *Backend) DepthMix(stack, queryT engine.Tensor) engine.Tensor {
 	})
 }
 
+// depthMixRows is GGML_CUDA_DEPTH_MIX_MAX_ROWS in ggml b13070: the most
+// blocks ggml-cuda's fused depth mix takes.
+const depthMixRows = 16
+
+// DepthMixRMS is llama.cpp's depth mix, node for node (src/models/inkling2.cpp,
+// mix): RMS_NORM, CONCAT, [REPEAT], MUL_MAT, SOFT_MAX, TRANSPOSE, CONT,
+// MUL_MAT, which ggml-cuda runs as one kernel a query and token
+// (ggml_cuda_try_fuse_depth_mix) with x's norm inside it. CUDA only, for 1 to
+// 16 blocks; MEMDOORLLM_GGML_DEPTH_MIX=0 leaves it to DepthMix.
+func (b *Backend) DepthMixRMS(blocks, x engine.Tensor, eps float32, queryT engine.Tensor) engine.Tensor {
+	tb, tx, tq := as(blocks), as(x), as(queryT)
+	B := tb.shape[2]
+	if b.cpu || B < 1 || B > depthMixRows || envvar.Getenv("MEMDOORLLM_GGML_DEPTH_MIX") == "0" {
+		return nil
+	}
+	q := b.transposedWeight(tq)
+	if q == nil {
+		return nil
+	}
+	L, D, Q := tb.shape[1], tb.shape[3], tq.shape[1]
+	return b.op(engine.F32, []int{1, L, Q, D}, []*tensor{tb, tx, tq, q}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		cD, cB, cL, cQ := C.int64_t(D), C.int64_t(B), C.int64_t(L), C.int64_t(Q)
+		stack := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tb)), cD, cB, cL)
+		norm := C.ggml_rms_norm(ctx, C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tx)), cD, 1, cL), C.float(eps))
+		states := C.ggml_concat(ctx, stack, norm, 1) // ne (D, B+1, L)
+		queries := q.t                               // ne (D, Q)
+		if L > 1 {
+			queries = C.ggml_repeat(ctx, queries, C.ggml_new_tensor_3d(ctx, C.GGML_TYPE_F32, cD, cQ, cL))
+		}
+		scores := C.ggml_soft_max_ext(ctx, C.ggml_mul_mat(ctx, states, queries), nil, C.float(1/math.Sqrt(float64(D))), 0) // ne (B+1, Q, L)
+		out := C.ggml_mul_mat(ctx, scores, C.ggml_cont(ctx, C.ggml_transpose(ctx, states)))                                // ne (Q, D, L)
+		if Q > 1 {
+			out = C.ggml_cont(ctx, C.ggml_permute(ctx, out, 1, 0, 2, 3))
+		}
+		return C.ggml_reshape_4d(ctx, out, cD, cQ, cL, 1)
+	})
+}
+
 // WeightedSum is y's k rows summed by w (engine.RelAttention): the rows
 // copied transposed, then one matmul; with shortDots, laneDot.
 func (b *Backend) WeightedSum(y, w engine.Tensor) engine.Tensor {

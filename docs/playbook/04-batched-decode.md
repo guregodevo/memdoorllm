@@ -47,7 +47,7 @@ A scheduling block lives in the engine and asks what a decoder can do. A new mod
 | Record before the edge (`replayAhead`, `FitsRowsNow`) | a step that reaches its bucket's end between a prompt's slices skips them | nothing (backend) | on (finding 167) | no: its step checks its own limit |
 | Room for the pools (`poolRoom`, `inklingRows`) | requests with long replies pooled rows the device could not hold, and every reply failed | the decoder's `PoolBytes` | its own: the token budget and `placeRows` (finding 106) | on (finding 168) |
 | Attention by an indexed bias (`relFlash`, `ggml_flash_attn_ext_set_bias`) | a prompt's relative bias gathered for every slot and query, then scores, softmax and product each a tensor | a bias by distance (relative attention) | no: its attention has no relative bias | on (finding 169) |
-| Ops in llama.cpp's node order (`CappedSwiGLU` as the situ nodes) | elementwise passes over the experts' activations, each in HBM | the same arithmetic as llama.cpp's graph for the model, node for node, so ggml-cuda's fusion for it fires | — | situ (finding 173) |
+| Ops in llama.cpp's node order (`CappedSwiGLU` as the situ nodes, `DepthMixRMS` as the mix nodes) | elementwise passes over the experts' activations, each in HBM | the same arithmetic as llama.cpp's graph for the model, node for node, so ggml-cuda's fusion for it fires | — | situ, depth mix (findings 173, 174) |
 
 ## What did not work
 

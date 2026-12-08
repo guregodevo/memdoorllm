@@ -313,7 +313,7 @@ func (l *Layer) forwardRows(c *ctx, h engine.Tensor, blocks []engine.Tensor, cac
 	q, k, v := h, h, h
 	var in engine.Tensor // the mix for the attention: one row, or three on a full layer
 	if l.AttnQueryT != nil {
-		in = c.depthAttention(blocks, normed, l.AttnQueryT)
+		in = c.depthAttentionRMS(blocks, hf, l.AttnQueryT)
 		q = c.pick(in, 0)
 		k, v = q, q
 		if !l.Sliding {
@@ -366,7 +366,7 @@ func (l *Layer) forwardRows(c *ctx, h engine.Tensor, blocks []engine.Tensor, cac
 		residual = c.Add(hf, residual)
 	}
 
-	x := c.pick(c.depthAttention(blocks, c.rms(residual, defaultEps), l.MLPQueryT), 0)
+	x := c.pick(c.depthAttentionRMS(blocks, residual, l.MLPQueryT), 0)
 	if messages != nil {
 		x = l.MLPGate.Forward(c, x, c.pick(messages, 3))
 	}

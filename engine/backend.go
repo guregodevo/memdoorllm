@@ -453,6 +453,9 @@ type RelAttention interface {
 	// of queryT [D, Q]: a softmax over the states of their scores against
 	// the query, scaled by 1/sqrt(D), weighs them -> [1, L, Q, D].
 	DepthMix(stack, queryT Tensor) Tensor
+	// DepthMixRMS is DepthMix of blocks [1, L, B, D] followed by RMS(x, eps)
+	// of x [1, L, D], or nil where the backend has no fused form for it.
+	DepthMixRMS(blocks, x Tensor, eps float32, queryT Tensor) Tensor
 	// WeightedSum is the sum over k of y [1, L, k, D] times w [1, L, k]
 	// -> [1, L, D].
 	WeightedSum(y, w Tensor) Tensor
