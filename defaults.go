@@ -108,10 +108,12 @@ var fastPaths = func() []fastPath {
 		}},
 		fastPath{"MEMDOORLLM_GGML_FLATCONV", "1", relAttn},
 		fastPath{"MEMDOORLLM_GGML_SHORTDOTS", "1", relAttn},
-		// MEMDOORLLM_GGML_REL_FA is not a default: listed from #234, it was
-		// printed on and never applied, and applied, a burst of 40 (1,100
-		// in, 64 out) ran out of device memory in ggml's CUDA pool (finding
-		// 171).
+		// A prompt's relative attention by ggml's flash attention with the
+		// bias indexed by distance: a burst of 40 prompts of 1,100 tokens
+		// read in 265-305 ms each, not 348-420, 6% more tokens a second.
+		// Servers ran out of device memory as often without it (findings
+		// 169, 171, 172).
+		fastPath{"MEMDOORLLM_GGML_REL_FA", "1", relAttn},
 		fastPath{"MEMDOORLLM_GGML_MXFP8", "q8_0", relAttn},
 		fastPath{"MEMDOORLLM_INKLING_ROWS", "1", relAttnFrom2},
 		fastPath{"MEMDOORLLM_FIXED_ROWS", "1", relAttnFrom2},
