@@ -46,6 +46,7 @@ A scheduling block lives in the engine and asks what a decoder can do. A new mod
 | The ggml pin (`scripts/fetch-ggml.sh`, b13070) | past 8 rows an expert matmul synchronized the stream and turned CUDA graphs off; few-row matmuls and the chunked delta net were patches | nothing | 8 agents 365–366 → 385–389 tok/s (finding 166) | a burst of 40 387–410 → 491–504 tok/s (finding 166) |
 | Record before the edge (`replayAhead`, `FitsRowsNow`) | a step that reaches its bucket's end between a prompt's slices skips them | nothing (backend) | on (finding 167) | no: its step checks its own limit |
 | Room for the pools (`poolRoom`, `inklingRows`) | requests with long replies pooled rows the device could not hold, and every reply failed | the decoder's `PoolBytes` | its own: the token budget and `placeRows` (finding 106) | on (finding 168) |
+| Attention by an indexed bias (`relFlash`, `ggml_flash_attn_ext_set_bias`) | a prompt's relative bias gathered for every slot and query, then scores, softmax and product each a tensor | a bias by distance (relative attention) | no: its attention has no relative bias | on (finding 169) |
 
 ## What did not work
 

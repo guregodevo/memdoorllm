@@ -108,6 +108,10 @@ var fastPaths = func() []fastPath {
 		}},
 		fastPath{"MEMDOORLLM_GGML_FLATCONV", "1", relAttn},
 		fastPath{"MEMDOORLLM_GGML_SHORTDOTS", "1", relAttn},
+		// A prompt's relative attention by ggml's flash attention with the
+		// bias indexed by distance: a burst of 40 prompts of 1,100 tokens
+		// read in 283-298 ms each, not 367-404 (finding 169).
+		fastPath{"MEMDOORLLM_GGML_REL_FA", "1", relAttn},
 		fastPath{"MEMDOORLLM_GGML_MXFP8", "q8_0", relAttn},
 		fastPath{"MEMDOORLLM_INKLING_ROWS", "1", relAttnFrom2},
 		fastPath{"MEMDOORLLM_FIXED_ROWS", "1", relAttnFrom2},
