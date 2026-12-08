@@ -252,8 +252,9 @@ type Backend struct {
 	// CappedSwiGLU multiplies both halves by.
 	caps map[[3]float32]*tensor
 	// zeros holds a sink logit of zero per head count (zeroSinks).
-	zeros map[int]*tensor
-	unit  *tensor // unitScale
+	zeros     map[int]*tensor
+	minusOnes map[int]*tensor // a row of n -1s (relFlashParts' sink row)
+	unit      *tensor         // unitScale
 	// relRows holds a chunk's attention inputs for the pass that made them.
 	relRows map[[6]int]*relRows
 	relPass [2]int
