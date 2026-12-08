@@ -173,6 +173,7 @@ func (b *Backend) RouteWeights(scores, idx engine.Tensor, scale float32) engine.
 // and one sigmoid over gate and up together, then the halves multiplied
 // as views of those.
 func (b *Backend) CappedSwiGLU(gu engine.Tensor, gateCap, upCap float32) engine.Tensor {
+	situ := envvar.Getenv("MEMDOORLLM_GGML_SITU") != "0"
 	tg := as(gu)
 	L, K, I := tg.shape[1], tg.shape[2], tg.shape[4]/2
 	key := [3]float32{float32(I), gateCap, upCap}
@@ -195,6 +196,20 @@ func (b *Backend) CappedSwiGLU(gu engine.Tensor, gateCap, upCap float32) engine.
 	return b.op(engine.F32, []int{1, L, K, 1, I}, []*tensor{tg, caps}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		cI, cK := C.int64_t(I), C.int64_t(K*L)
 		g := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tg)), 2*cI, cK)
+		if situ {
+			// llama.cpp's situ, node for node (src/llama-graph.cpp,
+			// LLM_FFN_SITU), each cap's outer factor 1 as it stays in the
+			// route weights: ggml-cuda fuses the ten nodes into one kernel
+			// that reads each half once (ggml_cuda_try_fuse_situ). A prompt
+			// of 4,039 tokens: 760.3 -> 689.9 ms on the GPU (finding 173).
+			// MEMDOORLLM_GGML_SITU=0: the five ops of before.
+			gate := C.ggml_view_2d(ctx, g, cI, cK, g.nb[1], 0)
+			up := C.ggml_view_2d(ctx, g, cI, cK, g.nb[1], C.size_t(I)*C.size_t(g.nb[0]))
+			act := C.ggml_scale(ctx, C.ggml_tanh(ctx, C.ggml_scale(ctx, gate, C.float(1/gateCap))), 1)
+			act = C.ggml_mul(ctx, act, C.ggml_sigmoid(ctx, gate))
+			act = C.ggml_mul(ctx, act, C.ggml_scale(ctx, C.ggml_tanh(ctx, C.ggml_scale(ctx, up, C.float(1/upCap))), 1))
+			return C.ggml_reshape_4d(ctx, act, cI, 1, C.int64_t(K), C.int64_t(L))
+		}
 		t := C.ggml_tanh(ctx, C.ggml_mul(ctx, g, caps.t))
 		s := C.ggml_sigmoid(ctx, g)
 		half := C.size_t(I) * C.size_t(t.nb[0])
