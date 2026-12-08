@@ -89,6 +89,10 @@ var fastPaths = func() []fastPath {
 		fastPath{"MEMDOORLLM_FIXED_ROWS", "1", deltaNetFrom(2)},
 		fastPath{"MEMDOORLLM_HOLD_BY_GATE", "1", deltaNetFrom(2)},
 		fastPath{"MEMDOORLLM_ROW_PREFIX", "1", deltaNetFrom(2)},
+		// A step recorded again 32 tokens before its bucket ends, so that
+		// a prompt read meanwhile keeps the steps between its slices
+		// (finding 167).
+		fastPath{"MEMDOORLLM_GGML_REPLAY_AHEAD", "32", deltaNetFrom(2)},
 		// A prompt read in slices with a step of the replies between them:
 		// any decoder that can tell a replayed step (Engine.replaysRows).
 		fastPath{"MEMDOORLLM_PREFILL_SLICE", "512", func(a arch, cuda bool, parallel int) bool {

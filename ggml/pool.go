@@ -195,9 +195,14 @@ func (p *kvPool) Attend(q engine.Tensor, lens []int, scale float32) engine.Tenso
 	var mask *tensor
 	if recorded {
 		// A recorded step reads a bucket, recorded again when a row fills it.
-		L = min(p.room, (longest-1+replayBucket)/replayBucket*replayBucket)
+		L = min(p.room, (longest-1+replayAhead+replayBucket)/replayBucket*replayBucket)
+		soft := L
+		if L < p.room {
+			soft = L - replayAhead
+		}
 		for j := range rs.limits {
 			rs.limits[j] = min(rs.limits[j], L)
+			rs.soft[j] = min(rs.soft[j], soft)
 		}
 		mask = b.replayPoolMask(L)
 	} else {

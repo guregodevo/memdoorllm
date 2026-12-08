@@ -433,7 +433,7 @@ func holdRows(b engine.Backend, caches [][]qwen.LayerCache, offsets []int, on []
 // the recorded step run again: nothing is stacked, recorded or allocated
 // for it (qwen.WouldReplay).
 func (d *BatchDecoder) Replays(offsets []int, caches [][]qwen.LayerCache) bool {
-	return d.step != nil && d.same(caches) && d.step.FitsRows(offsets)
+	return d.step != nil && d.same(caches) && fitsNow(d.step, offsets)
 }
 
 // ReplaysRows reports whether a step over caches with the rows on (StepFirst
@@ -448,14 +448,23 @@ func (d *BatchDecoder) ReplaysRows(offsets []int, caches [][]qwen.LayerCache, on
 	p := firstRows(on, n)
 	if p >= n || d.noFirst {
 		_, holds := d.step.(engine.HeldStep)
-		return holds && d.step.FitsRows(offsets)
+		return holds && fitsNow(d.step, offsets)
 	}
 	st := d.first[p]
 	if st == nil {
 		return false
 	}
 	_, holds := st.(engine.HeldStep)
-	return holds && st.FitsRows(offsets[:p])
+	return holds && fitsNow(st, offsets[:p])
+}
+
+// fitsNow: the step has room for these rows now (ggml's FitsRowsNow), the
+// check of a step between a prompt's slices; FitsRows elsewhere.
+func fitsNow(st engine.BatchStep, offsets []int) bool {
+	if n, ok := st.(interface{ FitsRowsNow([]int) bool }); ok {
+		return n.FitsRowsNow(offsets)
+	}
+	return st.FitsRows(offsets)
 }
 
 // Ran is how the last Step ran (Last).

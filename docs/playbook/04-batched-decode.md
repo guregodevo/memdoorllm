@@ -24,6 +24,7 @@
 | 4.18 | Scheduling blocks belong to the engine, keyed on what a decoder can do, not on the model: rows in use moved from the 27B to Inkling 2 with one function of its own for the count | finding 159 |
 | 4.19 | What a row's draw needs from the vocabulary is a sum and a few candidates: take both where the logits are and read those, not every logit. A model whose config has no top-k still gets candidates, with their share of the softmax; the draw that falls past them reads its row. | findings 75, 164 |
 | 4.20 | A batch that grows by making its pools again fails when the device is full, which is when it grows. Keep the pools at every slot and change what a step computes: a recorded step for the first rows in use reads and writes the same buffers. Tried both ways on Inkling 2: pooling again 397 → 184 tok/s and no room; first rows 388 → 392 with 12 streams among 40 slots 232 → 319. | findings 155–157, 159, 165 |
+| 4.21 | Do what must be recorded again before it must: between a prompt's slices only a replay runs, so a step that reaches its bucket's end there leaves every reply waiting for the whole prompt. Record it a few tokens early, at a step of its own. | finding 167 |
 
 ## Common blocks
 
@@ -43,6 +44,7 @@ A scheduling block lives in the engine and asks what a decoder can do. A new mod
 | Stack first (`StackFirst`) | a burst read whole stacks every prompt at once | not yet a capability: asks for the model | on | no |
 | Place decision (`placeRows`) | long prompts do not fit in place | not yet a capability: asks for the model | on | no |
 | The ggml pin (`scripts/fetch-ggml.sh`, b13070) | past 8 rows an expert matmul synchronized the stream and turned CUDA graphs off; few-row matmuls and the chunked delta net were patches | nothing | 8 agents 365–366 → 385–389 tok/s (finding 166) | a burst of 40 387–410 → 491–504 tok/s (finding 166) |
+| Record before the edge (`replayAhead`, `FitsRowsNow`) | a step that reaches its bucket's end between a prompt's slices skips them | nothing (backend) | on (finding 167) | no: its step checks its own limit |
 
 ## What did not work
 
