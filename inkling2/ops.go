@@ -123,6 +123,17 @@ func (c *ctx) depthAttention(blocks []engine.Tensor, current, queryT engine.Tens
 	return c.MatMul(c.Transpose(weights, 0, 1, 3, 2), stacked)
 }
 
+// depthAttentionRMS is depthAttention(blocks, rms(x), queryT), the norm in
+// the backend's fused depth mix where it has one.
+func (c *ctx) depthAttentionRMS(blocks []engine.Tensor, x, queryT engine.Tensor) engine.Tensor {
+	if c.rel != nil && len(blocks) > 0 {
+		if out := c.rel.DepthMixRMS(c.stack(blocks), x, defaultEps, queryT); out != nil {
+			return out
+		}
+	}
+	return c.depthAttention(blocks, c.rms(x, defaultEps), queryT)
+}
+
 // shortConv is the static short convolution: a causal depthwise filter over
 // the last kernel inputs, added to the input. x is [1, L, C] in the model
 // dtype, w [C, K, 1]; the last K-1 inputs of the steps before are slot's

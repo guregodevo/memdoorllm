@@ -260,7 +260,7 @@ func (m *Model) hiddenRows(ids engine.Tensor, L int, pos []int, caches [][]qwen.
 	}
 	run(cfg.CoreEnd, cfg.Layers, nil, nil)
 
-	out := c.pick(c.depthAttention(blocks, c.rms(c.f32(h), defaultEps), m.FinalQueryT), 0)
+	out := c.pick(c.depthAttentionRMS(blocks, c.f32(h), m.FinalQueryT), 0)
 	final := c.model(m.Norm.Forward(c, out))
 	tap(visit, final)
 	if dc != nil && len(taps) == len(m.draft.Cfg.Targets) {
