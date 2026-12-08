@@ -153,6 +153,13 @@ type Engine struct {
 	// rowsHeld is how many rows the stacks in place hold (rowsInUse), 0
 	// when nothing is stacked.
 	rowsHeld int
+
+	// poolBudget is the device memory Inkling 2's pools may take, 0 for no
+	// bound (resolvePoolBudget, poolRoom).
+	poolBudget int64
+	// beginNeed is the tokens the prompt being begun holds by its reply's
+	// end, 0 between prompts (inklingLongest).
+	beginNeed int
 	// spareInPlace: the engine set the pools' spare for rows in place
 	// (MEMDOORLLM_POOL_SPARE unset by the user).
 	spareInPlace bool
@@ -285,6 +292,7 @@ func Open(modelDir string) (*Engine, error) {
 		}
 		sm = m
 		e.ink2 = m
+		e.poolBudget = resolvePoolBudget(b)
 		if vcfg, ok, err := inkling2.LoadVisionConfig(modelDir); err != nil {
 			return nil, err
 		} else if ok {

@@ -795,6 +795,8 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 	e.beginning = slot
 	defer func() { e.beginning, e.startsFrom = -1, nil }()
 	need := len(ids) + maxTok
+	e.beginNeed = need
+	defer func() { e.beginNeed = 0 }()
 	if held := e.tokensHeld(); tokenBudget > 0 && held > 0 && held+need > tokenBudget {
 		// Beside the replies decoding, this one's tokens would pass what
 		// the device holds: it waits for one of them to end, as a prompt
@@ -802,6 +804,9 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 		return nil, fmt.Errorf("%w: %d tokens beside %d, a budget of %d", ErrNoRoom, need, held, tokenBudget)
 	}
 	if err := e.placeRows(slot, need); err != nil {
+		return nil, err
+	}
+	if err := e.poolRoom(slot, need); err != nil {
 		return nil, err
 	}
 	g, err := e.beginSlotOrNoRoom(slot, ids, maxTok, p)
@@ -1171,19 +1176,13 @@ func (e *Engine) rowsOfReplies() int {
 	// A prompt waiting takes the first free slot, one below hi while there
 	// is one. Counted past hi, 8 agents with one prompt waiting were 9 rows
 	// and went to every slot: 166 tok/s to 114 (RTX 5090, 2026-12-07).
-	need := min(len(e.slots), max(hi, busy+e.promptsWaiting))
-	switch {
-	case need > rowsFew:
-		// Past a few rows, every slot at once: rows that grow while
-		// replies decode are taken back and pooled again, and with the
-		// device nearly full a row that cannot be given back is dropped,
-		// its reply with it. A burst of 40 after 15 conversations grew 8,
-		// 16, 32, 40: a reply at token 1,144 went on over a cache of 5,
-		// and every step was recorded again, 1.9 s each (RTX 5090,
-		// 2026-12-07). At a few rows there is room to give them back.
-		need = len(e.slots)
-	case need > 2:
-		need = (need + 3) / 4 * 4
+	need := inklingRows(min(len(e.slots), max(hi, busy+e.promptsWaiting)), len(e.slots))
+	if e.promptsWaiting > 0 && e.poolBudget > 0 && e.ink2.PoolBytes(need, e.inklingLongest()) > e.poolBudget {
+		// The prompts waiting are counted in so that they join rows already
+		// pooled; rows for them that would not fit beside these replies'
+		// failed the step that pooled them: 20 prompts of up to 16,384
+		// tokens, the first step's pools 13.4 GiB with 14.8 free.
+		need = inklingRows(min(len(e.slots), hi), len(e.slots))
 	}
 	switch {
 	case need > e.rowsHeld:
@@ -1197,6 +1196,60 @@ func (e *Engine) rowsOfReplies() int {
 // rowsFew is the most rows an Inkling 2 step stacks short of every slot
 // (rowsOfReplies).
 const rowsFew = 8
+
+// inklingRows is the rows an Inkling 2 step stacks for n in use among
+// slots: 1, 2, 4 or 8, then every slot. Past a few rows, every slot at
+// once: rows that grow while replies decode are taken back and pooled
+// again, and with the device nearly full a row that cannot be given back
+// is dropped, its reply with it. A burst of 40 after 15 conversations grew
+// 8, 16, 32, 40: a reply at token 1,144 went on over a cache of 5, and
+// every step was recorded again, 1.9 s each (RTX 5090, 2026-12-07). At a
+// few rows there is room to give them back.
+func inklingRows(n, slots int) int {
+	switch {
+	case n > rowsFew:
+		return slots
+	case n > 2:
+		return (n + 3) / 4 * 4
+	}
+	return n
+}
+
+// inklingLongest is the most tokens a reply of the rows an Inkling 2 step
+// stacks holds by its end: the busy slots' and the prompt's being begun.
+func (e *Engine) inklingLongest() int {
+	n := e.beginNeed
+	for i, busy := range e.slotBusy {
+		if busy {
+			n = max(n, e.slotTokens[i])
+		}
+	}
+	return n
+}
+
+// poolRoom: on Inkling 2's fixed rows, an error wrapping ErrNoRoom when the
+// pools of the rows a step stacks, once slot holds a reply of need tokens,
+// would pass e.poolBudget beside the replies decoding: the prompt waits for
+// one of them to end, as one past the token budget does. Before, it was
+// admitted and pooling failed every reply: 20 prompts with up to 16,384
+// tokens each asked for 13.4 GiB of pools with 14.8 free (RTX 5090).
+func (e *Engine) poolRoom(slot, need int) error {
+	if e.ink2 == nil || e.poolBudget <= 0 || !e.fixedRowsOn() || e.tokensHeld() == 0 {
+		return nil
+	}
+	hi, busy, longest := slot+1, 1, need
+	for i, b := range e.slotBusy {
+		if b && i != slot {
+			hi, busy, longest = max(hi, i+1), busy+1, max(longest, e.slotTokens[i])
+		}
+	}
+	rows := max(e.rowsHeld, inklingRows(min(len(e.slots), max(hi, busy)), len(e.slots)))
+	if b := e.ink2.PoolBytes(rows, longest); b > e.poolBudget {
+		return fmt.Errorf("%w: pools of %d rows of up to %d tokens, %.1f GiB, pass the %.1f GiB the device holds for them, and replies decode",
+			ErrNoRoom, rows, longest, float64(b)/(1<<30), float64(e.poolBudget)/(1<<30))
+	}
+	return nil
+}
 
 // slicesHelp reports whether reading slot's prompt in slices buys
 // anything: a reply is decoding, which the steps between the slices keep

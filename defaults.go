@@ -316,6 +316,28 @@ func defaultTokenBudget(a arch, cfg qwen.Config, device, weights int64) int {
 	return int(left / (3 * perToken))
 }
 
+// resolvePoolBudget is the device memory Inkling 2's pools may take, read
+// once its weights are on the device: what is free less workingBytes, for
+// a step's results and a prompt's chunk; 0 for no bound (the CPU, or
+// MEMDOORLLM_POOL_BUDGET_MB=0). On an RTX 5090: 32,607 MiB, 17,182 held at
+// open. MEMDOORLLM_POOL_BUDGET_MB=N sets it.
+func resolvePoolBudget(b engine.Backend) int64 {
+	if v, set := envvar.Lookup("MEMDOORLLM_POOL_BUDGET_MB"); set {
+		mb, _ := strconv.Atoi(v)
+		return int64(max(mb, 0)) << 20
+	}
+	d, ok := b.(engine.DeviceMemory)
+	if !ok {
+		return 0
+	}
+	free := d.DeviceFree() - int64(workingBytes)
+	if free <= 0 {
+		return 0
+	}
+	fmt.Fprintf(os.Stderr, "memdoorllm: the pools of keys and values may take %.1f GiB (MEMDOORLLM_POOL_BUDGET_MB=N sets it, 0 turns it off)\n", float64(free)/(1<<30))
+	return free
+}
+
 // forkPrefix: a new conversation starts from the prefix another conversation
 // shares with it and is marked at (Engine.startFromShared).
 // MEMDOORLLM_FORK_PREFIX=0 turns it off.

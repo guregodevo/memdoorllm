@@ -19,6 +19,7 @@ The number of streams a card holds sets its throughput and its $/M. Memory is me
 | 3.11 | Count the caches kept for speed at the peak: a pool of freed buffers held ~1 GB of the 27B's 27 GB. Each is a memory lever to measure against its speed. | finding 69 |
 | 3.12 | Size a card for the longest conversations it will serve, not the benchmark's prompts. Four 19k-token conversations filled what twenty 1,135-token ones did: a pool is as many rows as replies, each of the longest's room, and a session keeps up to four marks. | finding 91 (#141) |
 | 3.13 | A reclaim that leaves the device full is repeated at the next allocation. When it frees less than a margin, give up a waiting conversation in the same call; count reclaims in the log before and after. | finding 163 |
+| 3.14 | Admit by what the pools will take, not by the tokens: a pool pads every row to the longest reply's end, and a burst's first step pools rows for the prompts still waiting. Estimate it from the config and the device's free memory, and make the prompt wait. 20 short prompts with up to 16,384 tokens asked for 13.8 GiB of pools with 14.8 free, and every reply failed. | finding 168 |
 
 ## Where the 27B's memory goes at 20 streams (RTX 5090, 32,607 MiB)
 
