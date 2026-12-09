@@ -173,13 +173,14 @@ func (c *ctx) convWindow(x, tail engine.Tensor, k int) engine.Tensor {
 }
 
 // row is conversation j's part of x [1, L, ...] in a forward of rows
-// conversations: all of x for one conversation (its L tokens), else its
-// one token.
+// conversations: all of x for one conversation, else its L/rows tokens
+// (one in a decode step, a prompt's in a forward of several prompts).
 func (c *ctx) row(x engine.Tensor, j, rows int) engine.Tensor {
 	if rows == 1 {
 		return x
 	}
-	return c.Slice(x, 1, j, j+1)
+	n := x.Shape()[1] / rows
+	return c.Slice(x, 1, j*n, (j+1)*n)
 }
 
 // joinRows puts the conversations' parts back side by side on the token
@@ -202,9 +203,38 @@ func (c *ctx) shortConvRows(x, w engine.Tensor, caches []*VisitCache, slot int) 
 	if len(caches) == 1 {
 		return c.shortConv(x, w, caches[0], slot)
 	}
+	if out := c.shortConvFresh(x, w, caches, slot); out != nil {
+		return out
+	}
 	parts := make([]engine.Tensor, len(caches))
 	for j, cache := range caches {
 		parts[j] = c.shortConv(c.row(x, j, len(caches)), w, cache, slot)
 	}
 	return c.joinRows(parts)
+}
+
+// shortConvFresh is shortConvRows for the prompts of several conversations
+// none of which has a tail yet, x [1, B*n, C] with n > 1: one convolution
+// over [B, kernel-1+n, C], each row's tail zeros, then each cache's tail
+// taken from its row. Nil otherwise.
+func (c *ctx) shortConvFresh(x, w engine.Tensor, caches []*VisitCache, slot int) engine.Tensor {
+	B := len(caches)
+	L, ch := x.Shape()[1], x.Shape()[2]
+	n, k := L/B, w.Shape()[1]
+	if B < 2 || n < 2 {
+		return nil
+	}
+	for _, cache := range caches {
+		if cache.Conv[slot] != nil {
+			return nil
+		}
+	}
+	xb := c.Reshape(c.f32(x), B, n, ch)
+	window := c.Concat(c.FromFloats(make([]float32, B*(k-1)*ch), B, k-1, ch), xb, 1)
+	out := c.f32(c.Conv1dDepthwise(c.model(window), w))
+	out = c.ScalarMul(c.Add(out, xb), float32(1/math.Sqrt(float64(k+1))))
+	for j, cache := range caches {
+		cache.slide(c, slot, c.Slice(window, 0, j, j+1), k)
+	}
+	return c.model(c.Reshape(out, 1, L, ch))
 }

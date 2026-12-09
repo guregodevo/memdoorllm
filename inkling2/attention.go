@@ -334,6 +334,19 @@ func (a *Attention) forwardRows(c *ctx, qIn, kIn, vIn engine.Tensor, caches []*V
 		out = c.Mul(out, c.Sigmoid(c.f32(gate)))
 		return a.O.Forward(c, c.model(out))
 	}
+	fresh := fused && rows > 1 && n > 1
+	for _, p := range pos {
+		fresh = fresh && p == 0
+	}
+	if fresh {
+		if out := a.attendFresh(c, cfg, masks[0], qUnit, relUnit, k, v, sinks, rows, n); out != nil {
+			for j := range caches {
+				caches[j].updateFresh(c, c.Transpose(c.row(k, j, rows), 0, 2, 1, 3), c.Transpose(c.row(v, j, rows), 0, 2, 1, 3))
+			}
+			out = c.Mul(out, c.Sigmoid(c.f32(gate)))
+			return a.O.Forward(c, c.model(out))
+		}
+	}
 	out := each(func(j int) engine.Tensor {
 		kj, vj := caches[j].update(c, c.Transpose(c.row(k, j, rows), 0, 2, 1, 3), c.Transpose(c.row(v, j, rows), 0, 2, 1, 3), max(a.Window-1, 0))
 		sinksJ := c.row(sinks, j, rows)
@@ -355,6 +368,22 @@ func (a *Attention) forwardRows(c *ctx, qIn, kIn, vIn engine.Tensor, caches []*V
 }
 
 func (a *Attention) scale() float32 { return float32(1 / math.Sqrt(float64(a.HeadDim))) }
+
+// attendFresh is the attention of the prompts of rows conversations of n
+// tokens each, none with keys before them, as one operation of the backend
+// (engine.RelAttention RelAttendFresh): every conversation at positions
+// 0..n-1 reading its own keys, k and v from the forward. Nil where the
+// backend does not have it.
+func (a *Attention) attendFresh(c *ctx, cfg Config, masks *maskMaker, qUnit, relUnit, k, v, sinks engine.Tensor, rows, n int) engine.Tensor {
+	H, D := a.Heads, a.HeadDim
+	q, rel := qUnit, relUnit
+	if a.Window == 0 {
+		tau := masks.tau(0, n)
+		q = c.Reshape(c.Mul(c.Reshape(q, rows, n, H, D), tau), 1, rows*n, H, D)
+		rel = c.Reshape(c.Mul(c.Reshape(rel, rows, n, H, cfg.DRel), tau), 1, rows*n, H, cfg.DRel)
+	}
+	return c.rel.RelAttendFresh(q, k, v, rel, a.RelProjFar, c.f32(sinks), rows, a.Window, a.scale()*cfg.QKClip, cfg.RelClip)
+}
 
 // attend is the attention of one conversation's L queries, on the model's
 // own operations: qRaw [1, L, H, D] and relRaw [1, L, H, d_rel] before

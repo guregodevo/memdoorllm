@@ -254,6 +254,8 @@ type Backend struct {
 	// zeros holds a sink logit of zero per head count (zeroSinks).
 	zeros     map[int]*tensor
 	minusOnes map[int]*tensor // a row of n -1s (relFlashParts' sink row)
+	// freshIdxs holds RelAttendFresh's bias indices and masks.
+	freshIdxs map[[3]int]*tensor
 	// zeroIdx is B zeros as I32 by B: the rows a gather takes one row B
 	// times by (relFlashPoolAttend).
 	zeroIdx map[int]*tensor

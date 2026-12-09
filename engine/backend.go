@@ -456,6 +456,13 @@ type RelAttention interface {
 	// DepthMixRMS is DepthMix of blocks [1, L, B, D] followed by RMS(x, eps)
 	// of x [1, L, D], or nil where the backend has no fused form for it.
 	DepthMixRMS(blocks, x Tensor, eps float32, queryT Tensor) Tensor
+	// RelAttendFresh is RelAttend for the prompts of B conversations of n
+	// tokens each, none with keys before them, in one operation: q [1,
+	// B*n, H, D] (clipped, scaled), k, v [1, B*n, G, D], rel [1, B*n, H,
+	// d_rel], sinks [1, B*n, H], conversation j's tokens at j*n.., each at
+	// positions 0..n-1 and reading its own keys. It returns [1, B*n, H*D]
+	// float32, nil where the backend has no such operation.
+	RelAttendFresh(q, k, v, rel, relProj, sinks Tensor, B, window int, scale, relScale float32) Tensor
 	// WeightedSum is the sum over k of y [1, L, k, D] times w [1, L, k]
 	// -> [1, L, D].
 	WeightedSum(y, w Tensor) Tensor

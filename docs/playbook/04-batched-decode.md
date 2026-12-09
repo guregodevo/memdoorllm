@@ -60,6 +60,7 @@ A scheduling block lives in the engine and asks what a decoder can do. A new mod
 | Tried | Result | Where |
 |---|---|---|
 | Every expert on every row, to keep CUDA graphs past 8 rows | 418.9 → 305.1 tok/s at 32 | finding 36 |
+| No spare past a told reply in the 27B's pools (`MEMDOORLLM_POOL_SPARE=32`) | 40 short +3.5%, 8 agents −11%, a burst's first token 7.7 → 14.7 s | finding 186 |
 | Pooled flash attention in decode | faster early, slower late | #113 (reverted) |
 | A floor of free device memory, conversations given up to hold it | burst of 40 564.1 → 456.9 tok/s, peak unchanged | finding 172 |
 | Device top-k sampling candidates | `ggml_top_k` over 248k logits cost 1.6 ms, saved 0.9 | #113 (reverted) |
