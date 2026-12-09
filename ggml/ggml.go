@@ -1368,6 +1368,21 @@ var edgeRoom = func() int64 {
 // (engine.RoomMaker).
 func (b *Backend) OnNoRoom(f func() []engine.Tensor) { b.noRoom = f }
 
+// KeepRoom gives up what OnNoRoom's function gives until want bytes of the
+// device are free (engine.RoomKeeper); how many it gave up.
+func (b *Backend) KeepRoom(want int64) int {
+	if b.cpu || want <= 0 {
+		return 0
+	}
+	n := 0
+	for b.devFree() < want && b.moreRoom() {
+		n++
+	}
+	return n
+}
+
+var _ engine.RoomKeeper = (*Backend)(nil)
+
 // moreRoom frees what OnNoRoom's function gives up, and the buffers kept
 // for reuse with it; false when it gives nothing.
 func (b *Backend) moreRoom() bool {

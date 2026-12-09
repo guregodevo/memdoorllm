@@ -441,8 +441,11 @@ func (rb *rowBatch) giveBack(v int, vr *visitRows, j int) []engine.Tensor {
 // the row with no conversation, its slots masked from the next one on: the
 // other rows, the pools and the recorded step stay. The copies are
 // computed now, before a step writes the pools and the windows in place
-// again. The last row taken back releases the batch.
-func (rb *rowBatch) takeRow(j int) {
+// again. The last row taken back releases the batch. ended is a row whose
+// reply ended: with no room to give it back once waiting conversations
+// are given up, it is dropped. A reply that goes on gets its caches back
+// whatever the room; dropped, it decoded on without its prompt.
+func (rb *rowBatch) takeRow(j int, ended bool) {
 	if rb.gone || rb.rows[j] == nil {
 		return
 	}
@@ -451,6 +454,9 @@ func (rb *rowBatch) takeRow(j int) {
 		return
 	}
 	if !rb.roomToGiveBack(j) {
+		rb.makeRoomToGiveBack(j)
+	}
+	if !rb.roomToGiveBack(j) && ended {
 		rb.dropRow(j)
 	} else {
 		var made []engine.Tensor
@@ -483,9 +489,25 @@ const giveBackReserve = 1 << 30
 // RTX 5090 out of memory. True when the backend cannot tell.
 func (rb *rowBatch) roomToGiveBack(j int) bool {
 	free := deviceFree(rb.c.Backend)
-	if free < 0 {
-		return true
+	return free < 0 || free >= rb.giveBackNeed(j)
+}
+
+// makeRoomToGiveBack gives up waiting conversations, the least recently
+// used first (engine.RoomKeeper), until the device holds row j's caches
+// out of the pool. A row dropped instead is a reply's prompt gone: the
+// reply decoded on without it, its row out of step with the batch, which
+// was then pooled and recorded again at every step (16 agents of Inkling 2
+// Mini after a burst of 40: 700 ms a step, 27 chunks/s against 213). vLLM
+// frees cached blocks before it touches a running request's.
+func (rb *rowBatch) makeRoomToGiveBack(j int) {
+	if k, ok := rb.c.Backend.(engine.RoomKeeper); ok {
+		k.KeepRoom(rb.giveBackNeed(j))
 	}
+}
+
+// giveBackNeed is the device memory row j's caches take out of the pool,
+// the reserve added.
+func (rb *rowBatch) giveBackNeed(j int) int64 {
 	var need int64
 	s := rb.t
 	for _, vr := range rb.visits {
@@ -496,7 +518,7 @@ func (rb *rowBatch) roomToGiveBack(j int) bool {
 		}
 		need += 2 * int64(n) * int64(sh[1]) * int64(sh[3]) * 2 // keys and values, f16
 	}
-	return free >= need+giveBackReserve
+	return need + giveBackReserve
 }
 
 // deviceFree is the backend's free device memory, -1 unknown

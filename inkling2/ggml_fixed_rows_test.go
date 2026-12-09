@@ -326,6 +326,53 @@ func TestGGMLOnFixedRowsARowTakenBackLeavesTheOthersInPlace(t *testing.T) {
 	}
 }
 
+// ON FIXED ROWS, A REPLY TAKEN BACK WITH NO ROOM KEEPS ITS CONVERSATION.
+//
+// A row taken back while its reply decodes (every row is, when a prompt
+// cannot join the batch) is the reply's caches given back, whatever the
+// device's room: dropped, the reply decoded on without its prompt, out of
+// step with the batch, which was pooled and recorded again at every step
+// (16 agents of Inkling 2 Mini after a burst of 40, RTX 5090: 700 ms a
+// step). The reply after it is the reply alone.
+func TestGGMLOnFixedRowsAReplyTakenBackWithNoRoomKeepsItsConversation(t *testing.T) {
+	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
+	b := ggml.New()
+	defer b.Close()
+	m, want := loadTiny(t, b, "f32", false)
+	b.PinAll()
+	ids := wantTokens(t, want)
+	wantReply := m.NewBatchSession().Generate(b, ids[:12], 20, qwen.SampleParams{})
+	sessions := []*qwen.Session{m.NewBatchSession(), m.NewBatchSession(), m.NewBatchSession()}
+	gens := make([]*qwen.Gen, 3)
+	for j, p := range [][]int32{ids[:3], ids[:12], promptOf(9, 2)} {
+		if gens[j] = sessions[j].Begin(b, p, 20, qwen.SampleParams{}); gens[j] == nil {
+			t.Fatalf("reply %d did not begin", j)
+		}
+	}
+	d := m.NewBatchDecoder()
+	for i := 0; i < 4; i++ {
+		qwen.StepRows(b, d, sessions, gens)
+	}
+	if d.rows == nil || !d.rows.fixed {
+		t.Fatalf("the steps ran %q, want fixed rows", d.Last)
+	}
+	old := deviceFree
+	deviceFree = func(engine.Backend) int64 { return 0 }
+	n := sessions[1].Caches[0].Len()
+	qwen.Reclaim(b, sessions, 1)
+	deviceFree = old
+	if got := sessions[1].Caches[0].Len(); got != n {
+		t.Fatalf("the reply taken back holds %d tokens, want %d", got, n)
+	}
+	for !gens[1].Done() {
+		qwen.StepRows(b, d, sessions, gens)
+	}
+	if got := gens[1].Finish(); fmt.Sprint(got) != fmt.Sprint(wantReply) {
+		t.Errorf("the reply taken back went on to %v, want %v", got, wantReply)
+	}
+}
+
 // A device with no room for a row given back: the rows of the replies
 // that end are dropped, not copied out of the pool, and the replies after
 // them are still the replies alone.

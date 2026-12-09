@@ -266,6 +266,15 @@ type RoomMaker interface {
 	OnNoRoom(f func() []Tensor)
 }
 
+// RoomKeeper is a backend that gives up what RoomMaker's function gives,
+// the least recently used waiting conversation first, until want bytes of
+// its device are free: what is about to be allocated finds its room
+// without failing first (vLLM frees its cached blocks the same way, before
+// it allocates). KeepRoom returns how many it gave up.
+type RoomKeeper interface {
+	KeepRoom(want int64) int
+}
+
 // HostNower is a backend that copies a tensor to host memory from inside
 // OnNoRoom's function (RoomMaker), in the middle of one of its own calls:
 // ToHostNow records nothing, computes nothing new and takes no lock. It
