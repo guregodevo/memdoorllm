@@ -987,10 +987,7 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 			if e.slicesHelp(slot) {
 				s.PrefillChunk, s.BetweenChunks = prefillSlice, e.stepBetween
 			} else {
-				// Pieces of four slices, not of the memory free at the
-				// moment (the backend's own size): in a burst that was
-				// small pieces, 40 prompts read in 39 to 44 s against 27.
-				s.PrefillChunk = 4 * prefillSlice
+				s.PrefillChunk = e.promptPieces()
 			}
 			e.stepsBetween = 0
 			defer func() { s.PrefillChunk, s.BetweenChunks = chunk, between }()
@@ -1306,6 +1303,19 @@ func (e *Engine) poolRoom(slot, need int) error {
 			ErrNoRoom, rows, longest, float64(b)/(1<<30), float64(e.poolBudget)/(1<<30))
 	}
 	return nil
+}
+
+// promptPieces is the chunk a prompt read with no step between its pieces
+// takes on fixed rows that replay their steps: four slices, not the memory
+// free at the moment (the backend's own size, 0). In a burst that was small
+// pieces, 40 prompts read in 39 to 44 s against 27; a lone prompt of 838
+// tokens on Inkling 2 Mini was read in pieces of 512 and 326 once the pools
+// had grown, 262–289 ms against 176–216 whole (RTX 5090).
+func (e *Engine) promptPieces() int {
+	if prefillSlice > 0 && e.replaysRows() && e.fixedRowsOn() {
+		return 4 * prefillSlice
+	}
+	return 0
 }
 
 // slicesHelp reports whether reading slot's prompt in slices buys
