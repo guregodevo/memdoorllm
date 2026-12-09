@@ -444,7 +444,7 @@ func (c *VisitCache) Settle(rp engine.StepReplayer, n int) {
 // alone (rowBatch.takeRow).
 func (c *VisitCache) own() {
 	if c.lent != nil {
-		c.lent.batch.takeRow(c.lent.row)
+		c.lent.batch.takeRow(c.lent.row, false)
 	}
 }
 

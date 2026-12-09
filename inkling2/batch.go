@@ -208,7 +208,7 @@ func (d *BatchDecoder) stepOn(b engine.Backend, toks []int32, offsets []int, cac
 	if rb := d.rows; on != nil && rb != nil && rb.fixed {
 		for j, cs := range caches {
 			if !on[j] && rb.lends(j, cs) {
-				rb.takeRow(j) // its reply ended: the caches as they are now
+				rb.takeRow(j, true) // its reply ended: the caches as they are now
 			}
 		}
 	}
