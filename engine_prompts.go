@@ -245,7 +245,14 @@ func (e *Engine) lateRowsOrNoRoom(sessions []*qwen.Session, g *promptGroup) (gen
 	}
 	gens = make([]*qwen.Gen, len(sessions))
 	for j, s := range sessions {
-		gens[j] = s.BeginLate(e.bk, g.prompts[j], g.nGen[j], g.ps[j])
+		func() {
+			if n := e.promptPieces(); n > 0 {
+				chunk := s.PrefillChunk
+				s.PrefillChunk = n // as beginSlot reads a prompt with nothing to step between
+				defer func() { s.PrefillChunk = chunk }()
+			}
+			gens[j] = s.BeginLate(e.bk, g.prompts[j], g.nGen[j], g.ps[j])
+		}()
 	}
 	return gens, false, nil
 }
