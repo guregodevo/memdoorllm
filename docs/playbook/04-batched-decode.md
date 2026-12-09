@@ -51,6 +51,7 @@ A scheduling block lives in the engine and asks what a decoder can do. A new mod
 | Attention by an indexed bias (`relFlash`, `ggml_flash_attn_ext_set_bias`) | a prompt's relative bias gathered for every slot and query, then scores, softmax and product each a tensor | a bias by distance (relative attention) | no: its attention has no relative bias | on (finding 169) |
 | Ops in llama.cpp's node order (`CappedSwiGLU` as the situ nodes, `DepthMixRMS` as the mix nodes) | elementwise passes over the experts' activations, each in HBM | the same arithmetic as llama.cpp's graph for the model, node for node, so ggml-cuda's fusion for it fires | — | situ, depth mix (findings 173, 174) |
 | A per-row constant as one more row of the product (`relFlashParts`' sink row) | a pass over a large product output to subtract a per-row value | the value as an extra input row and a row of -1s in the weight | — | the relative bias's sink (finding 175) |
+| A sliding visit's ring sized for what its rows reach by the ends of their replies (`MEMDOORLLM_INKLING_RING_FIT`) | 64 short prompts at 64 rows 351.7, 364.9 → 938.1, 900.3 tok/s, none dropped | finding 181 |
 
 ## What did not work
 

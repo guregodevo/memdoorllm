@@ -474,6 +474,9 @@ func (c *VisitCache) CanJoin(b engine.Backend, sib qwen.LayerCache, j, rows int)
 	}
 	if vr.window > 0 {
 		held = min(held, vr.window-1)
+		if vr.room < vr.window && (c.upTo <= 0 || c.upTo >= vr.room) {
+			return false // a ring short of the window fills before the reply ends
+		}
 	} else if c.upTo >= vr.room {
 		return false // the ring would fill before the reply ends
 	}

@@ -22,6 +22,7 @@ The number of streams a card holds sets its throughput and its $/M. Memory is me
 | 3.14 | Admit by what the pools will take, not by the tokens: a pool pads every row to the longest reply's end, and a burst's first step pools rows for the prompts still waiting. Estimate it from the config and the device's free memory, and make the prompt wait. 20 short prompts with up to 16,384 tokens asked for 13.8 GiB of pools with 14.8 free, and every reply failed. | finding 168 |
 | 3.15 | Find what fills the card before freeing anything for room. Giving up waiting conversations to keep 512 MiB free after each graph's allocation cost 19% of a burst and left the peak where it was: each flush's own allocation (about 3.4 GB for a 2,048-token chunk) filled it again. vLLM sizes its activations once at start and allocates nothing while serving | finding 172 |
 | 3.16 | The rows a step can hold are set by the room each conversation takes, not by the step's speed: past it, conversations are dropped and read again and the box slows by half. A pool row sized for the longest conversation of the stack wastes the room the shorter ones do not use; pages given as tokens arrive are what lets more rows fit | finding 180 |
+| 3.17 | A sliding window is the most a row reads, not what it holds: size a ring for what its row reaches by the end of its reply when that is less. A pool sized for the most a row could need is room no row uses | finding 181 |
 
 ## Where the 27B's memory goes at 20 streams (RTX 5090, 32,607 MiB)
 
