@@ -21,6 +21,7 @@ import (
 // GatherModeMatmulScaled with a scale per expert gives GatherModeMatmul's
 // product with each row multiplied by its expert's scale.
 func TestGGMLAnExpertsScaleInTheMatmulIsTheProductScaled(t *testing.T) {
+	t.Setenv("MEMDOORLLM_GGML_EXPERT_SCALE", "1")
 	b := ggml.New()
 	defer b.Close()
 	r := rand.New(rand.NewSource(1))

@@ -25,6 +25,7 @@ func TestRelAttendFreshAtInklingShapes(t *testing.T) {
 }
 
 func relAttendFreshCase(t *testing.T, B, n, H, G, dr, R int, windows []int) {
+	t.Setenv("MEMDOORLLM_INKLING_PROMPT_ROWS", "1")
 	const D = 128
 	L := B * n
 	q, k, v := rnd(L*H*D, 81), rnd(L*G*D, 82), rnd(L*G*D, 83)
