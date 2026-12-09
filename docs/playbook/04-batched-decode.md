@@ -52,6 +52,7 @@ A scheduling block lives in the engine and asks what a decoder can do. A new mod
 | Ops in llama.cpp's node order (`CappedSwiGLU` as the situ nodes, `DepthMixRMS` as the mix nodes) | elementwise passes over the experts' activations, each in HBM | the same arithmetic as llama.cpp's graph for the model, node for node, so ggml-cuda's fusion for it fires | — | situ, depth mix (findings 173, 174) |
 | A per-row constant as one more row of the product (`relFlashParts`' sink row) | a pass over a large product output to subtract a per-row value | the value as an extra input row and a row of -1s in the weight | — | the relative bias's sink (finding 175) |
 | A sliding visit's ring sized for what its rows reach by the ends of their replies (`MEMDOORLLM_INKLING_RING_FIT`) | 64 short prompts at 64 rows 351.7, 364.9 → 938.1, 900.3 tok/s, none dropped | finding 181 |
+| The pooled rows' decode attention as one flash attention over the pool in place (`MEMDOORLLM_GGML_REL_FA_POOL`) | a step at 40 rows 36.0–39.2 → 35.1–36.4 ms; a burst of 40 +4–10% | finding 183 |
 
 ## What did not work
 

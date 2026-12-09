@@ -254,7 +254,10 @@ type Backend struct {
 	// zeros holds a sink logit of zero per head count (zeroSinks).
 	zeros     map[int]*tensor
 	minusOnes map[int]*tensor // a row of n -1s (relFlashParts' sink row)
-	unit      *tensor         // unitScale
+	// zeroIdx is B zeros as I32 by B: the rows a gather takes one row B
+	// times by (relFlashPoolAttend).
+	zeroIdx map[int]*tensor
+	unit    *tensor // unitScale
 	// relRows holds a chunk's attention inputs for the pass that made them.
 	relRows map[[6]int]*relRows
 	relPass [2]int

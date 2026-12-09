@@ -17,6 +17,7 @@ memdoorllm runs ggml (llama.cpp b13070; b8640 until 2026-12-08). Facts about ggm
 | 6.9 | Price a kernel before fusing it away: trace a step, count the kernels and their time, and take the saving from a change already measured on the same kind of kernel. ~770 elementwise kernels a step were worth ~0.7 µs each; the ~190 copies and transposes #130 removed were worth ~5 µs each. | findings 84, 86 (r56, r57) |
 | 6.10 | A step that hardly changes with the rows is bound by what it reads once: the 27B's 4-bit matmul is ~13 ms at 6 rows and at 20. Fewer small kernels do not move that floor. | finding 84 (r56) |
 | 6.11 | Time a step by part before pricing its kernels: the graph call, the read, and the time between steps on the host. At 40 rows of Inkling 2 the host's sampling was 20% of the step and no kernel was in it. | finding 164 |
+| 6.12 | Keep an attention's scores in shared memory: one flash kernel that reads the keys and values where they lie, with the bias and the sink set on it, writes no score matrix to device memory and reads none back. Keep the values in the layout the kernel reads, so nothing is copied before it | finding 183: the pooled decode attention of Inkling 2 at 40 rows, a step 3–5% faster, a burst of 40 4–10% |
 
 ## The delta net kernel, measured (1,124 tokens × 48 heads of 128, RTX 5090)
 
