@@ -237,6 +237,16 @@ func (c *VisitCache) Tensors() []engine.Tensor {
 	return ts
 }
 
+// updateFresh is update for a prompt's first chunk whose attention reads
+// the forward's own keys and values (attendFresh): the cache keeps them
+// as they are, the next append moves them into a buffer with room. Made
+// into one at once (StartCache), their copies beside the batched
+// attention wrote out of bounds (a SIGSEGV in cudaMemcpy2DAsync, 8 prompts
+// of 100 tokens, Inkling 2 Mini, RTX 5090, 2026-12-09).
+func (c *VisitCache) updateFresh(b engine.Backend, k, v engine.Tensor) {
+	c.K, c.V = b.Cast(k, engine.F16), b.Cast(v, engine.F16)
+}
+
 // update appends this step's keys and values and returns all the attention
 // may read. keep bounds what stays for the next step (0: everything).
 func (c *VisitCache) update(b engine.Backend, k, v engine.Tensor, keep int) (engine.Tensor, engine.Tensor) {

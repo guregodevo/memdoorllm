@@ -1250,3 +1250,135 @@ func relFlashParts(ctx *C.struct_ggml_context, tq, tr, tsk *tensor, pT, minus, k
 	}
 	return C.ggml_reshape_4d(ctx, C.ggml_cont(ctx, C.ggml_permute(ctx, out, 0, 2, 1, 3)), cD, cL, cH, 1)
 }
+
+// freshIdx is the bias index of B conversations' n queries over their own
+// n keys, each at positions 0..n-1 (RelAttendFresh): I32 ne (n, n*B), the
+// distance clipped to extent, the queries of every conversation in order.
+// Kept by (n, extent, B).
+func (b *Backend) freshIdx(n, extent, B int) *tensor {
+	key := [3]int{n, extent, B}
+	b.mu.Lock()
+	t := b.freshIdxs[key]
+	b.mu.Unlock()
+	if t != nil {
+		return t
+	}
+	iv := make([]int32, n*n*B)
+	for r := 0; r < B; r++ {
+		for i := 0; i < n; i++ {
+			for j := 0; j < n; j++ {
+				d := i - j
+				v := int32(extent)
+				if d >= 0 && d < extent {
+					v = int32(d)
+				}
+				iv[(r*n+i)*n+j] = v
+			}
+		}
+	}
+	t = b.kept(as(b.FromInt32(iv, n*B, n)))
+	b.mu.Lock()
+	if b.freshIdxs == nil {
+		b.freshIdxs = map[[3]int]*tensor{}
+	}
+	b.freshIdxs[key] = t
+	b.mu.Unlock()
+	return t
+}
+
+// freshMask is the mask of B conversations' n queries over their own n
+// keys at positions 0..n-1: -inf past the query and, with a window, as far
+// back as it, F32 ne (n, n, 1, B), cast to F16 in the graph (flash attention
+// takes no mask broadcast over the bias's streams). Kept by (n, window, B).
+func (b *Backend) freshMask(n, window, B int) *tensor {
+	key := [3]int{n, -1 - window, B}
+	b.mu.Lock()
+	t := b.freshIdxs[key]
+	b.mu.Unlock()
+	if t != nil {
+		return t
+	}
+	hv := make([]float32, n*n*B)
+	ninf := float32(math.Inf(-1))
+	for r := 0; r < B; r++ {
+		for i := 0; i < n; i++ {
+			for j := 0; j < n; j++ {
+				if d := i - j; d < 0 || (window > 0 && d >= window) {
+					hv[(r*n+i)*n+j] = ninf
+				}
+			}
+		}
+	}
+	t = b.kept(as(b.FromFloats(hv, B, 1, n, n)))
+	b.mu.Lock()
+	if b.freshIdxs == nil {
+		b.freshIdxs = map[[3]int]*tensor{}
+	}
+	b.freshIdxs[key] = t
+	b.mu.Unlock()
+	return t
+}
+
+// freshIdxEntries bounds RelAttendFresh's index, n*n*B entries (4 bytes
+// each): 16M, 64 MiB.
+const freshIdxEntries = 16 << 20
+
+// RelAttendFresh is RelAttend for the prompts of B conversations of n
+// tokens each, none with keys before them (engine.RelAttention): one flash
+// attention with the conversations as its fourth axis, the keys and values
+// read from the forward itself, one mask for all, the bias of every query
+// from one product with the sink in it (relFlashParts' sink row), indexed
+// by distance. MEMDOORLLM_INKLING_PROMPT_ROWS=0 turns it off; off on the
+// CPU, for heads not of 64 or 128, and under MEMDOORLLM_GGML_REL_F32.
+func (b *Backend) RelAttendFresh(q, k, v, rel, relProj, sinks engine.Tensor, B, window int, scale, relScale float32) engine.Tensor {
+	tq, tk, tv, tr, tsk, tp := as(q), as(k), as(v), as(rel), as(sinks), as(relProj)
+	L, H, D := tq.shape[1], tq.shape[2], tq.shape[3]
+	G := tk.shape[2]
+	dr, R1 := tp.shape[0], tp.shape[1]
+	extent := R1 - 1
+	if B < 2 || L%B != 0 || b.cpu || (D != 64 && D != 128) || envvar.Getenv("MEMDOORLLM_GGML_REL_F32") == "1" ||
+		envvar.Getenv("MEMDOORLLM_INKLING_PROMPT_ROWS") == "0" {
+		return nil
+	}
+	n := L / B
+	if n < 2 || n*n*B > freshIdxEntries {
+		return nil
+	}
+	proj := b.madeOf(tp, fmt.Sprintf("T*%g", relScale), func(v []float32) ([]float32, []int) {
+		out := make([]float32, len(v))
+		for k := 0; k < dr; k++ {
+			for i := 0; i < R1; i++ {
+				out[i*dr+k] = v[k*R1+i] * relScale
+			}
+		}
+		return out, []int{R1, dr}
+	})
+	idx, mask := b.freshIdx(n, extent, B), b.freshMask(n, window, B)
+	minus, zero := b.minusOnesRow(R1), b.zeroSinks(H)
+	return b.op(engine.F32, []int{1, L, H * D}, []*tensor{tq, tk, tv, tr, tsk, tp, proj, idx, mask, minus, zero}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		cn, cB, cH, cG, cD, cE := C.int64_t(n), C.int64_t(B), C.int64_t(H), C.int64_t(G), C.int64_t(D), C.int64_t(R1)
+		qq := C.ggml_cont(ctx, C.ggml_permute(ctx, C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tq)), cD, cH, cn, cB), 0, 2, 1, 3)) // ne (D, n, H, B)
+		kv := func(t *tensor) *C.struct_ggml_tensor {
+			x := C.ggml_cont(ctx, C.ggml_permute(ctx, C.ggml_reshape_4d(ctx, contig(ctx, t.t), cD, cG, cn, cB), 0, 2, 1, 3)) // ne (D, n, G, B)
+			if x._type != C.GGML_TYPE_F16 {
+				x = C.ggml_cast(ctx, x, C.GGML_TYPE_F16)
+			}
+			return x
+		}
+		rows := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tr)), C.int64_t(dr), cH*cn*cB)
+		sk := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tsk)), 1, cH*cn*cB)
+		var pT *C.struct_ggml_tensor // ne (dr, R1)
+		if proj != nil {
+			pT = proj.t
+		} else {
+			pT = C.ggml_scale(ctx, C.ggml_cont(ctx, C.ggml_transpose(ctx, f32(ctx, tp))), C.float(relScale))
+		}
+		bias := C.ggml_mul_mat(ctx, C.ggml_concat(ctx, pT, C.ggml_reshape_2d(ctx, minus.t, 1, cE), 0), C.ggml_concat(ctx, rows, sk, 0)) // ne (R1, H*n*B)
+		bias = C.ggml_reshape_3d(ctx, bias, cE, cH, cn*cB)
+		r := C.ggml_flash_attn_ext(ctx, qq, kv(tk), kv(tv), C.ggml_cast(ctx, mask.t, C.GGML_TYPE_F16), C.float(scale), 0, 0) // ne (D, H, n, B)
+		C.ggml_prec_set_acc(r, C.GGML_PREC_F32)
+		C.ggml_flash_attn_ext_set_sinks(r, zero.t)
+		C.ggml_flash_attn_ext_set_bias(r, bias, idx.t)
+		return C.ggml_reshape_3d(ctx, r, cH*cD, cn*cB, 1)
+	})
+}
