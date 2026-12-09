@@ -28,6 +28,13 @@ func loadTinyWindow(t *testing.T, b engine.Backend, name string, stream bool, wi
 		t.Fatal(err)
 	}
 	cfg.StreamExperts = stream
+	// ggml-cuda's ssm_conv asserts a channel count that is a multiple of its
+	// 128 threads (ssm-conv.cu: nr % threads == 0) and aborts the whole test
+	// binary; the tiny model's convolutions have 32 and 64 channels (#148).
+	// Inkling 2 Mini's are multiples of 128.
+	if c, ok := b.(interface{ IsCUDA() bool }); ok && c.IsCUDA() && (cfg.KVHeads*cfg.HeadDim%128 != 0 || cfg.Hidden%128 != 0) {
+		t.Skip("ggml-cuda's ssm_conv wants a multiple of 128 channels; the tiny model has fewer (#148)")
+	}
 	st, err := safetensors.OpenModel(dir)
 	if err != nil {
 		t.Fatal(err)
