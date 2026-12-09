@@ -372,9 +372,9 @@ func (l *Layer) forwardRows(c *ctx, h engine.Tensor, blocks []engine.Tensor, cac
 	}
 	x = l.MLP.Forward(c, c.model(l.PostNorm.Forward(c, x)))
 	x = c.shortConvRows(x, l.MLPConv, caches, 3)
-	for _, cache := range caches {
+	for j, cache := range caches {
 		if pool == nil || cache.lent != nil {
-			cache.steps += n
+			cache.steps += c.rowLen(j, n)
 		}
 	}
 	return c.model(c.Add(residual, c.f32(x))), blocks

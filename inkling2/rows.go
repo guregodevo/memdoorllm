@@ -564,9 +564,11 @@ func (rb *rowBatch) holds(caches [][]qwen.LayerCache, offsets []int, on []bool) 
 	return true
 }
 
-// lends reports whether row j of the batch is caches'.
+// lends reports whether row j of the batch is caches': false for a row
+// past the batch's, a step over more conversations than it stacked (40
+// slots taken in one round beside a batch of 4).
 func (rb *rowBatch) lends(j int, caches []qwen.LayerCache) bool {
-	return rb != nil && !rb.gone && rb.rows[j] != nil && len(caches) > 0 && rb.rows[j][0] == caches[0]
+	return rb != nil && !rb.gone && j < len(rb.rows) && rb.rows[j] != nil && len(caches) > 0 && rb.rows[j][0] == caches[0]
 }
 
 // full reports whether a pool has no slot left for the next token: a

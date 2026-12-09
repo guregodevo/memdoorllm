@@ -1,6 +1,8 @@
 package serve
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -270,5 +272,90 @@ func TestAPromptWithNoRoomAloneIsAnswered503(t *testing.T) {
 	}
 	if code, body := ask(t, url, "hello", false); code != http.StatusOK || !strings.Contains(body, "reply to hello") {
 		t.Fatalf("next request: %d %s", code, body)
+	}
+}
+
+// rowsRoomBatcher is a roomBatcher that begins several requests at once
+// (rowsBatcher), as llm.Engine.BeginChats does: in order, and after one that
+// finds no room the rest are llm.ErrNotBegun.
+type rowsRoomBatcher struct {
+	roomBatcher
+	calls [][]string // the requests of each BeginChats call
+}
+
+func (f *rowsRoomBatcher) PromptRows() bool { return true }
+
+func (f *rowsRoomBatcher) BeginChats(reqs []llm.ChatRequest) ([]llm.Reply, []error) {
+	var call []string
+	rs, errs := make([]llm.Reply, len(reqs)), make([]error, len(reqs))
+	for i, r := range reqs {
+		call = append(call, r.Msgs[len(r.Msgs)-1].Content)
+		if rs[i], errs[i] = f.roomBatcher.BeginChat(r.Msgs, r.Opts, r.OnDelta); errs[i] != nil {
+			for j := i + 1; j < len(reqs); j++ {
+				errs[j] = llm.ErrNotBegun
+			}
+			break
+		}
+	}
+	f.calls = append(f.calls, call)
+	return rs, errs
+}
+
+// REQUESTS BEGUN TOGETHER: ONE WITH NO ROOM WAITS IN ITS PLACE.
+//
+// Four requests begun in one call (startMany) beside a reply decoding: the
+// second finds no room, and it and the two behind it go back to the front
+// of the queue in order, ahead of the one waiting already; the first
+// decodes. With no reply decoding, the first of those begins alone, and one
+// that never fits is answered with no room.
+func TestRequestsBegunTogetherOneWithNoRoomWaitsInItsPlace(t *testing.T) {
+	eng := &rowsRoomBatcher{roomBatcher: roomBatcher{fakeBatcher: fakeBatcher{slots: 8}}}
+	eng.decodingNow.Store(1)
+	s := &Server{logf: func(string, ...any) {}, metrics: newMetrics()}
+	pending := func(q string) *pendingChat {
+		return &pendingChat{ctx: context.Background(), msgs: []llm.Message{{Role: "user", Content: q}}, done: make(chan struct{})}
+	}
+	decoding, _ := eng.BeginChat([]llm.Message{{Role: "user", Content: "a long question"}}, llm.Options{}, nil)
+	replies, owners := []llm.Reply{decoding}, []*pendingChat{pending("a long question")}
+	s.batch.waiting = []*pendingChat{pending("fifth")}
+	var starting []*pendingChat
+	pcs := []*pendingChat{pending("first"), pending("needs room"), pending("third"), pending("fourth")}
+	if s.startMany(eng, pcs, &replies, &owners, &starting) {
+		t.Error("startMany reported every request begun")
+	}
+	if len(replies) != 2 || owners[1] != pcs[0] {
+		t.Errorf("%d replies decode, want the one decoding and the first", len(replies))
+	}
+	var queue []string
+	for _, pc := range s.batch.waiting {
+		queue = append(queue, pc.msgs[0].Content)
+	}
+	if want := "[needs room third fourth fifth]"; fmt.Sprint(queue) != want {
+		t.Errorf("the queue %v, want %s", queue, want)
+	}
+	if starting != nil {
+		t.Errorf("%d requests left as starting: a failure now would answer them twice", len(starting))
+	}
+	for _, pc := range pcs[1:] {
+		select {
+		case <-pc.done:
+			t.Errorf("request %q answered: %v", pc.msgs[0].Content, pc.err)
+		default:
+		}
+	}
+
+	eng.decodingNow.Store(0)
+	replies, owners = nil, nil
+	pcs, s.batch.waiting = s.batch.waiting[:2], s.batch.waiting[2:]
+	pcs[0].msgs[0].Content = "never fits"
+	if !s.startMany(eng, pcs, &replies, &owners, &starting) || len(replies) != 0 {
+		t.Errorf("with nothing decoding: %d replies, want the prompt that never fits begun alone and answered", len(replies))
+	}
+	if len(s.batch.waiting) != 3 || s.batch.waiting[0] != pcs[1] {
+		t.Errorf("with nothing decoding: %d waiting, want the one behind the prompt that never fits first of 3", len(s.batch.waiting))
+	}
+	<-pcs[0].done
+	if !errors.Is(pcs[0].err, llm.ErrNoRoom) {
+		t.Errorf("the prompt that never fits: %v, want no room", pcs[0].err)
 	}
 }

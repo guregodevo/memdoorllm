@@ -26,6 +26,19 @@ type ctx struct {
 	// side by side for a depth attention: each mix adds its own state to a
 	// stack the mixes before it built.
 	stacks map[stackKey]engine.Tensor
+
+	// lens is, for one forward of several conversations' prompts padded to
+	// the longest (PrefillRows), each conversation's own length: its
+	// caches keep its tokens and not the padding. Nil otherwise.
+	lens []int
+}
+
+// rowLen is conversation j's own length in a forward of n tokens a row.
+func (c *ctx) rowLen(j, n int) int {
+	if c.lens == nil {
+		return n
+	}
+	return c.lens[j]
 }
 
 // stackKey names a run of block outputs by its ends and its length.
@@ -237,7 +250,7 @@ func (c *ctx) shortConvFresh(x, w engine.Tensor, caches []*VisitCache, slot int)
 	out := c.f32(c.Conv1dDepthwise(c.model(window), w))
 	out = c.ScalarMul(c.Add(out, xb), float32(1/math.Sqrt(float64(k+1))))
 	for j, cache := range caches {
-		cache.slide(c, slot, c.Slice(window, 0, j, j+1), k)
+		cache.slide(c, slot, c.Slice(c.Slice(window, 0, j, j+1), 1, 0, k-1+c.rowLen(j, n)), k)
 	}
 	return c.model(c.Reshape(out, 1, L, ch))
 }

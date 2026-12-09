@@ -275,6 +275,62 @@ func (m *Model) hiddenRows(ids engine.Tensor, L int, pos []int, caches [][]qwen.
 }
 
 // logits is the head: the softly capped scores of the real vocabulary.
+// PrefillRows reads the prompts of several conversations, none of which
+// holds a token, in one forward (qwen.RowsPrefiller): each prompt padded at
+// its end to the longest with its last token, which no token of the prompt
+// reads; each conversation's caches keep its own tokens (ctx.lens). 20
+// prompts of 150 tokens were read in 686 ms together against 2,015 one at
+// a time (RTX 5090). False, nothing read, for one prompt, a cache that
+// holds tokens, or a backend without RelAttention.
+func (m *Model) PrefillRows(b engine.Backend, caches [][]qwen.LayerCache, prompts [][]int32) bool {
+	c := m.c
+	B := len(prompts)
+	if B < 2 || c.rel == nil || len(caches) != B {
+		return false
+	}
+	n := 0
+	for j, p := range prompts {
+		if len(p) == 0 || len(caches[j]) != m.Cfg.Visits() {
+			return false
+		}
+		for _, x := range caches[j] {
+			if v, ok := x.(*VisitCache); !ok || v.steps > 0 || v.K != nil || v.lent != nil {
+				return false
+			}
+		}
+		n = max(n, len(p))
+	}
+	ids := make([]int32, 0, B*n)
+	lens := make([]int, B)
+	for j, p := range prompts {
+		ids = append(ids, p...)
+		for range n - len(p) {
+			ids = append(ids, p[len(p)-1])
+		}
+		lens[j] = len(p)
+	}
+	c.lens = lens
+	defer func() { c.lens = nil }()
+	m.hiddenRows(c.FromInt32(ids, B*n), B*n, make([]int, B), caches, nil)
+	var ts []engine.Tensor
+	for _, cs := range caches {
+		for _, x := range cs {
+			v := x.(*VisitCache)
+			v.last = nil // a pass of n padded tokens, not this conversation's
+			ts = append(ts, v.K, v.V)
+			for _, w := range v.Conv {
+				if w != nil {
+					ts = append(ts, w)
+				}
+			}
+		}
+	}
+	b.Eval(ts...)
+	return true
+}
+
+var _ qwen.RowsPrefiller = (*Model)(nil)
+
 func (m *Model) logits(h engine.Tensor) engine.Tensor {
 	c := m.c
 	out := c.f32(m.Head.Forward(c, h))

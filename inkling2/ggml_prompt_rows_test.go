@@ -3,6 +3,7 @@
 package inkling2
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/guregodevo/memdoorllm/ggml"
@@ -50,6 +51,94 @@ func TestGGMLPromptsOfSeveralConversationsInOneForwardAreEachAlone(t *testing.T)
 		want := b.Floats(m.forwardCachedT(b, b.FromInt32(next, 1), 1, n, aloneCaches[j]))
 		if d, scale := maxDiff(got, want); d > 1e-4*scale {
 			t.Errorf("conversation %d's next token on the caches the forward of all left: logits %g off (largest %g)", j, d, scale)
+		}
+	}
+}
+
+// PROMPTS OF DIFFERENT LENGTHS READ IN ONE FORWARD ARE EACH ALONE.
+//
+// Three conversations' prompts of 12, 7 and 10 tokens read together
+// (PrefillRows: padded at their ends to 12): each conversation's caches
+// hold its own tokens, and the next token on them is the next token after
+// the prompt read alone, past the sliding window of 8 and within it.
+func TestGGMLPromptsOfDifferentLengthsInOneForwardAreEachAlone(t *testing.T) {
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+	b := ggml.New()
+	defer b.Close()
+	m, _ := loadTiny(t, b, "f32", false)
+	b.PinAll()
+	prompts := [][]int32{promptOf(12, 7), promptOf(7, 8), promptOf(10, 9)}
+	caches := make([][]qwen.LayerCache, len(prompts))
+	for j := range caches {
+		caches[j] = m.newCaches()
+	}
+	if !m.PrefillRows(b, caches, prompts) {
+		t.Fatal("the prompts were not read together")
+	}
+	for j, p := range prompts {
+		if got := caches[j][0].Len(); got != len(p) {
+			t.Errorf("conversation %d's caches hold %d tokens, want %d", j, got, len(p))
+		}
+		alone := m.newCaches()
+		b.Floats(m.forwardCachedT(b, b.FromInt32(p, len(p)), len(p), 0, alone))
+		next := []int32{int32(3 + j)}
+		got := b.Floats(m.forwardCachedT(b, b.FromInt32(next, 1), 1, len(p), caches[j]))
+		want := b.Floats(m.forwardCachedT(b, b.FromInt32(next, 1), 1, len(p), alone))
+		if d, scale := maxDiff(got, want); d > 1e-4*scale {
+			t.Errorf("conversation %d (%d tokens): the next token's logits %g off (largest %g)", j, len(p), d, scale)
+		}
+	}
+}
+
+// REPLIES BEGUN TOGETHER ARE THE REPLIES BEGUN ONE AT A TIME.
+//
+// Three conversations begun in one forward (qwen.BeginLateRows: each
+// prompt but its last token read together, of 12, 7 and 10 tokens) and
+// decoded together on fixed rows give each the reply they give begun one
+// at a time (BeginLate) and decoded the same way. Not against a session
+// alone: on fixed rows the 7-token prompt's reply differs from it at its
+// 13th token whichever way it began (#253).
+func TestGGMLRepliesBegunTogetherAreTheRepliesBegunOneAtATime(t *testing.T) {
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
+	b := ggml.New()
+	defer b.Close()
+	m, _ := loadTiny(t, b, "f32", false)
+	b.PinAll()
+	prompts := [][]int32{promptOf(12, 7), promptOf(7, 8), promptOf(10, 9)}
+	nGen := []int{9, 14, 11}
+	decode := func(together bool) [][]int32 {
+		sessions := []*qwen.Session{m.NewBatchSession(), m.NewBatchSession(), m.NewBatchSession()}
+		gens := make([]*qwen.Gen, len(prompts))
+		if together {
+			if gens = qwen.BeginLateRows(b, m, sessions, prompts, nGen, make([]qwen.SampleParams, len(prompts))); gens == nil {
+				t.Fatal("the replies were not begun together")
+			}
+		} else {
+			for j := range gens {
+				gens[j] = sessions[j].BeginLate(b, prompts[j], nGen[j], qwen.SampleParams{})
+			}
+		}
+		d := m.NewBatchDecoder()
+		replies := make([][]int32, len(gens))
+		for left := len(gens); left > 0; {
+			qwen.StepRows(b, d, sessions, gens)
+			for j, g := range gens {
+				if g != nil && g.Done() {
+					replies[j], gens[j] = g.Finish(), nil
+					left--
+				}
+			}
+		}
+		d.Settle()
+		qwen.Release(b, sessions)
+		return replies
+	}
+	got, want := decode(true), decode(false)
+	for j := range prompts {
+		if fmt.Sprint(got[j]) != fmt.Sprint(want[j]) {
+			t.Errorf("reply %d (%d tokens of prompt): begun together %v\nbegun one at a time %v", j, len(prompts[j]), got[j], want[j])
 		}
 	}
 }

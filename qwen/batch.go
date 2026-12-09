@@ -115,6 +115,68 @@ func (s *Session) BeginLate(b engine.Backend, newIDs []int32, nGen int, p Sample
 		valid: n - 1, tok: newIDs[n-1], late: true}
 }
 
+// RowsPrefiller reads the prompts of several conversations, none of which
+// holds a token, in one forward, each conversation's caches keeping its
+// own (inkling2.Model.PrefillRows). False, nothing read, where it cannot.
+type RowsPrefiller interface {
+	PrefillRows(b engine.Backend, caches [][]LayerCache, prompts [][]int32) bool
+}
+
+// BeginLateRows is BeginLate for several sessions that hold no
+// conversation: their prompts but the last token each are read in one
+// forward (RowsPrefiller), and each reply's first token is the next step's.
+// vLLM reads waiting prompts together the same way, up to a budget of
+// tokens a step. Nil, nothing read, when it cannot: fewer than two
+// sessions, a session that holds tokens or marks where the next prompt
+// parts, a prompt BeginLate would read whole, a prefiller that cannot.
+func BeginLateRows(b engine.Backend, pf RowsPrefiller, ss []*Session, prompts [][]int32, nGen []int, ps []SampleParams) []*Gen {
+	if len(ss) < 2 {
+		return nil
+	}
+	most := 0
+	for j, s := range ss {
+		if len(prompts[j]) < 3 || nGen[j] < 1 || s.Caches != nil || s.parked || len(s.IDs) > 0 || s.MarkAt >= markMinTokens {
+			return nil
+		}
+		most = max(most, len(prompts[j])+nGen[j])
+	}
+	if r, ok := b.(engine.CacheReserver); ok {
+		r.ReserveCache(most)
+	}
+	heads := make([][]int32, len(ss))
+	caches := make([][]LayerCache, len(ss))
+	for j, s := range ss {
+		heads[j] = prompts[j][:len(prompts[j])-1]
+		caches[j] = make([]LayerCache, s.NLayers)
+		for l := range caches[j] {
+			caches[j][l] = s.newCache(l)
+		}
+	}
+	if !pf.PrefillRows(b, caches, heads) {
+		return nil
+	}
+	sw, _ := b.(engine.Sweeper)
+	gens := make([]*Gen, len(ss))
+	for j, s := range ss {
+		n := len(prompts[j])
+		s.Caches, s.Reused, s.MarkAt = caches[j], 0, 0
+		if sw != nil {
+			pinCaches(sw, s.Caches)
+		}
+		s.told(ps[j])
+		s.hintLength(n + nGen[j])
+		if !canTruncate(s.Caches, 1) {
+			s.mark(b, n-1, true) // the end of the prompt but its last token, as BeginLate marks
+		}
+		gens[j] = &Gen{S: s, p: ps[j], rng: rand.New(rand.NewSource(int64(ps[j].Seed))), newIDs: prompts[j], nGen: nGen[j],
+			valid: n - 1, tok: prompts[j][n-1], late: true}
+	}
+	if sw != nil {
+		sw.Sweep()
+	}
+	return gens
+}
+
 // first samples the reply's first token from the prompt's last logits.
 func (g *Gen) first(floats []float32) {
 	g.tok = g.firstToken(floats)

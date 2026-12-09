@@ -182,6 +182,12 @@ type Engine struct {
 	// forked counts the conversations started from another's shared prefix
 	// (startFromShared).
 	forked int
+	// readTogether counts the prompts BeginChats read in one forward with
+	// others (qwen.BeginLateRows).
+	readTogether int
+	// promptHalvings is how many times the budget of prompts read together
+	// was halved for room (promptBudget).
+	promptHalvings int
 	// slotPrompt is the prompt each busy slot's reply answers: until the
 	// reply ends its session's IDs are still the turn before.
 	slotPrompt [][]int32

@@ -28,6 +28,10 @@ var prefillTrace = envvar.Getenv("MEMDOORLLM_PREFILL_TRACE") == "1"
 // at and brought back to when prompts part (MEMDOORLLM_MARK_MIN_TOKENS,
 // default 256): a mark of the 27B's states took ~27 ms to bring back from
 // host memory where a token of prompt reads in ~0.3 ms on an RTX 5090.
+// MarkMinTokens is the shortest prefix a session marks and returns to: a
+// prompt sharing less with a conversation is read from its start.
+func MarkMinTokens() int { return markMinTokens }
+
 var markMinTokens = func() int {
 	if n, err := strconv.Atoi(envvar.Getenv("MEMDOORLLM_MARK_MIN_TOKENS")); err == nil && n >= 0 {
 		return n
