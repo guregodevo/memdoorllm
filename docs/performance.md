@@ -464,6 +464,7 @@ What each flag did is in #113 and findings 42–54.
 | 179 | A steady decode of 40 rows on main 554077e: 37.6 ms a step, about 30 ms of it on the GPU in about 4,650 kernels; the NVFP4 expert GEMMs are 9.2 ms, the f16 dense GEMMs 5.4, and about 1,100 adds take 1.9 | RTX 5090 at 400 W, 40 prompts of 100 tokens and 1,500 out, nsys over 3 s of the steady phase (about 80 steps; batch stats 266 steps of 37.6 ms in 10 s, 1,062 tok/s). By kernel, a step: `mul_mat_q` NVFP4 (type 40) 9.2 ms in 82 launches; `mul_mat_f` half2 5.4 ms in 90; `k_bin_bcast` add 1.9 ms in 1,103 (1.7 µs each); cutlass TF32 GEMMs 1.9 ms in 200; `mul_mat_q` Q8_0 1.3 ms in 7; `depth_mix_f32` 0.5 ms in 89; mul 0.9 ms in 418; transposing copies 0.8 ms in 194; concats 0.9 ms in 282. vLLM took 20.5 ms a step at 40 rows in about 1,140 kernels (finding 170). The server stopped answering once the capture ended; its log stopped with it | — |
 | 180 | 64 rows a step on main 554077e run out of room on a 32 GB card: 64 short prompts read and decoded at 351.7, 330.6 tok/s against 689.0, 665.2 with the default 40, 61 conversations dropped and read again, a burst of 64 does not finish. A step of the rows that fit is faster (19.8–22.4 ms against 30.6–39.3): capacity, not compute, bounds the rows | RTX 5090 at 400 W, `MEMDOORLLM_PARALLEL` 40 (the default the host resolves) against 64, alternated twice: 64 prompts of 100 tokens and 500 out, then a burst of 64 (1,100 in, 512 out), batch stats. With 64: first token p50 45.6, 49.1 s against 6.89, 7.18; ~7 rows decoding when a late prompt began; the burst of 64 returned no result in either round; device memory 29,952–29,954 MiB. With 40: the burst of 64 at 541.1, 537.5 tok/s, first token p50 14.26, 14.67 s; 20 conversations dropped for room in each round; 30,878–31,098 MiB. A row's pool has room for the longest conversation of the stack and the spare (`inkling2/rows.go`, `room`), whatever its own length. vLLM ran this model with `--max-num-seqs 64` in 28.6 GB (finding 170) | — |
 | 181 | A sliding visit's ring on fixed rows has room for what its rows reach by the ends of their replies when that is less than the window, and the pools' estimate counts the same: 64 short prompts at 64 rows 351.7, 364.9 → 938.1, 900.3 tok/s, none dropped; at the default 40 rows no change | RTX 5090 at 400 W, main 554077e against `MEMDOORLLM_INKLING_RING_FIT` on, alternated twice; 64 prompts of 100 tokens and 500 out, then at 40 rows a burst of 40 (1,100 in, 512 out). 64 rows: first token p50 43.31, 43.22 → 5.89, 6.58 s; conversations dropped 15, 15 → 0, 0; a step 19.3–21.3 ms over the rows that fit → 45.3–45.6 ms over all 64. 40 rows: 636.4, 704.4 → 713.0, 712.0 tok/s; the burst of 40 535.2, 576.5 → 576.5, 584.8 (its replies pass the window: its rings are the window's). A ring of the 1,024-token window is 160 MiB a row on Inkling 2 Mini (40 sliding visits); 600 tokens take 608 slots. The drops at 40 rows (20 → 32) are a 1.87 GB prompt graph that cudaMalloc refuses beside the pools, not a pool | — |
+| 182 | Why ring fit gained 2.5–2.7× at 64 rows: not a faster step (40 rows 1,358 tok/s while every row decodes, 64 rows 1,408, +3.7%) but one wave instead of two, and none dropped. Before it, 64 rows' pools did not fit beside the weights, so 64 rows ran worse than 40 | finding 181's runs. A step by replay 29.3, 29.6 ms at 40 rows and 45.6, 45.3 ms at 64 (ring fit). 64 prompts at 40 rows: 24 wait for the first 40 to end, two waves of 500 steps. Main 554077e at 64 rows: rings of 1,024 slots in 40 visits, 160 MiB a row, and the full visits' room, about 200 MiB a row, 12.8 GB for 64; past the pools' budget prompts waited and 15 conversations were dropped and read again; about 7 rows decoded when a late prompt began; first token p50 43 s. With ring fit a 600-token conversation's rings are 608 slots, 95 MiB a row: 64 rows fit. Section "Ring fit: why" | — |
 ## Fixed rows (Qwen3.8-27B 4-bit, RTX 5090, 2026-12-02)
 
 Fixed rows on the 27B (`MEMDOORLLM_FIXED_ROWS=1`), with a held row blended as on main and kept by its gates (`MEMDOORLLM_HOLD_BY_GATE=1`), against moving rows; one host, branch 89b815d (r51):
@@ -569,3 +570,32 @@ Measured on 1× RTX 5090, ~1,400-token prompts (2026-11-29):
 | nsys on a vast host | not in the image: `apt-get install -y cuda-nsight-systems-12-9`; `nsys launch --cuda-graph-trace=node` then `nsys start`/`stop` around the requests; `nsys stats --report cuda_gpu_kern_sum` |
 | A host's power cap | `nvidia-smi --query-gpu=power.limit,power.default_limit --format=csv` before a comparison: one RTX 5090 host ran at 400 W of 600, and a full load sat at the cap with the clock 25% under an isolated kernel's (finding 138); of four hosts rented on 2026-12-05 the limits were 400, 480 and 575 W, and one never started ssh |
 | Stopping a measuring loop | `kill -9` the loop's bash first: a SIGTERM'd bash waits for its child, and the loop runs on |
+
+## Ring fit: why
+
+Ring fit (#244, findings 181 and 182) took 64 short prompts at 64 rows from
+351.7 and 364.9 tok/s to 938.1 and 900.3 on an RTX 5090. The step did not get
+much faster. More conversations fit on the card at once.
+
+| | Main 554077e, 64 rows | Ring fit, 40 rows | Ring fit, 64 rows |
+|---|---|---|---|
+| A sliding visit's ring a row | 1,024 slots | 608 slots | 608 slots |
+| Pools a row (40 sliding visits, 8 full) | ~200 MiB | ~135 MiB | ~135 MiB |
+| Pools for the rows | ~12.8 GB, past the budget | ~5.4 GB | ~8.6 GB |
+| Conversations dropped and read again | 15, 15 | 32, 32 (a prompt graph, not a pool) | 0, 0 |
+| Waves for 64 prompts | many: ~7 rows decoding when a late prompt began | 2: 24 wait for the first 40 | 1 |
+| A step by replay | 19.3–21.3 ms (the rows that fit) | 29.3, 29.6 ms | 45.6, 45.3 ms |
+| Tokens a second while every row decodes | — | 1,358 | 1,408 |
+| The run, tok/s | 351.7, 364.9 | 713.0, 712.0 | 938.1, 900.3 |
+
+| Cause | What it did |
+|---|---|
+| A window is the most a row reads, not what it holds | A conversation of 600 tokens never fills a ring of 1,024 slots. Before ring fit every row had one in each of 40 sliding visits: 160 MiB a row, 40% of it never written |
+| The rows a step can hold are set by memory | Main at 64 rows asked for more pool than the card had beside the weights. Admission held prompts and conversations were dropped and read again. 64 rows ran slower than 40 |
+| One wave beats two | With 40 rows, 24 of the 64 prompts wait for the first 40 replies to end: two waves of 500 steps. With 64 rows that fit, one wave |
+| The step costs about the same a token | Decode reads the weights once a step for every row (playbook 1.2), but Inkling 2 is a mixture of experts: more rows touch more experts. 40 → 64 rows took the step from 29.5 to 45.5 ms, 3.7% more tokens a second. The gain is the wave, not the step |
+
+The default stays 40 rows. A burst of 64 prompts of 1,100 tokens did not
+finish at 64 rows on main 554077e (finding 180), and those prompts pass the
+window, so ring fit does not shrink their rings. That run has not been
+repeated with ring fit.

@@ -57,6 +57,9 @@ Each row is one host, one server at a time, 4-bit weights. Every row, the versio
 | Qwen3.8-27B, RTX 5090: one stream (v0.1.30) | 78.0 tok/s | vLLM 0.34.0: 75.7 tok/s |
 | Inkling 2 Mini, RTX 5090: one stream (main 554077e) | 101.8 tok/s | vLLM 0.34.1rc0: 172.8 tok/s |
 | Inkling 2 Mini, RTX 5090: a burst of 40, 512 tokens out (main 554077e) | 589.1 tok/s | vLLM 0.34.1rc0: 1,133.7 tok/s |
+| Inkling 2 Mini, RTX 5090: 64 prompts of 100 tokens, 500 out, `MEMDOORLLM_PARALLEL=64` (main 0bd7d82) | 938.1 / 900.3 tok/s | memdoorllm main 554077e: 351.7 / 364.9 tok/s; vLLM not run |
+
+The last row is ring fit (#244): a sliding-window cache is sized for what its conversation will hold, not for the whole window. The step got 3.7% faster a token; the 2.5–2.7× comes from every conversation fitting on the card at once ([why](docs/performance.md#ring-fit-why)).
 
 Where llama.cpp, Ollama or vLLM is the better choice: [docs/benchmarks.md](docs/benchmarks.md#when-to-use-something-else).
 
