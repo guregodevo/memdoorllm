@@ -273,8 +273,9 @@ type Backend struct {
 // step is one graph, and a graph is one blocking compute with the GPU idle
 // while the next is recorded. At 512 a step of the Qwen3.8-27B hybrid
 // (about 2,600 results, 5,200 nodes) was six graphs: 13.5 tok/s steady on an
-// A6000, 17.5 as one graph (2026-11-24). MEMDOORLLM_GGML_FLUSH overrides, for
-// measuring.
+// A6000, 17.5 as one graph (2026-11-24). MEMDOORLLM_GGML_FLUSH overrides; 8,192
+// on Inkling 2 on CUDA (memdoorllm's defaults.go), where each flush of a
+// prompt is also a collection (reuseAbove).
 var flushEvery = func() int {
 	if n, err := strconv.Atoi(envvar.Getenv("MEMDOORLLM_GGML_FLUSH")); err == nil && n > 0 {
 		return n
