@@ -119,6 +119,16 @@ func (e *expertStack) matmul(c *ctx, x, w, scales, biases, idx engine.Tensor) en
 	return c.ops.GatherModeMatmul(x, w, scales, idx, e.GroupSize, e.Bits, e.Mode)
 }
 
+// scaledMatmul is the resident stack's matmul with each expert's Global
+// applied in the product -> [.., 1, out] float32; nil where the backend
+// cannot, or the stack has no Global.
+func (e *expertStack) scaledMatmul(c *ctx, x, idx engine.Tensor) engine.Tensor {
+	if c.scaled == nil || e.Global == nil || e.stream != nil || e.Mode == "affine" {
+		return nil
+	}
+	return c.scaled.GatherModeMatmulScaled(x, e.W, e.Scales, e.Global, idx, e.GroupSize, e.Bits, e.Mode)
+}
+
 // expertCache keeps the experts read from disk on the device, the least
 // recently used going first once they pass its budget. Without it every
 // step read its experts again: 1.84 GB a token on the published model,
@@ -245,6 +255,9 @@ const expertReads = 8
 // forward applies to each row of x [1, L, k, 1, in] the expert r routes it
 // to -> [1, L, k, 1, out], in the model dtype.
 func (e *expertStack) forward(c *ctx, x engine.Tensor, r routed) engine.Tensor {
+	if y := e.scaledMatmul(c, x, r.idx); y != nil {
+		return c.model(y)
+	}
 	var y engine.Tensor
 	if e.stream == nil {
 		y = e.matmul(c, x, e.W, e.Scales, e.Biases, r.idx)
@@ -404,10 +417,14 @@ func (m *MoE) Forward(c *ctx, x engine.Tensor) engine.Tensor {
 	}
 
 	if fused && m.Down.stream == nil {
-		if g := m.Down.Global; g != nil {
-			weights = c.Mul(weights, c.Reshape(c.TakeAxis(g, idx, 0), 1, L, k))
+		y := m.Down.scaledMatmul(c, c.model(act), idx)
+		if y == nil {
+			if g := m.Down.Global; g != nil {
+				weights = c.Mul(weights, c.Reshape(c.TakeAxis(g, idx, 0), 1, L, k))
+			}
+			y = m.Down.matmul(c, c.model(act), m.Down.W, m.Down.Scales, m.Down.Biases, idx)
 		}
-		out := c.f32(c.Reshape(m.Down.matmul(c, c.model(act), m.Down.W, m.Down.Scales, m.Down.Biases, idx), 1, L, k, hidden))
+		out := c.f32(c.Reshape(y, 1, L, k, hidden))
 		return c.model(c.rel.WeightedSum(out, weights))
 	}
 	out := c.f32(c.Reshape(m.Down.forward(c, c.model(act), r), 1, L, k, hidden))
