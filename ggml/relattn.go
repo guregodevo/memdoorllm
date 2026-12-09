@@ -1328,8 +1328,9 @@ const freshIdxEntries = 16 << 20
 // attention with the conversations as its fourth axis, the keys and values
 // read from the forward itself, one mask for all, the bias of every query
 // from one product with the sink in it (relFlashParts' sink row), indexed
-// by distance. MEMDOORLLM_INKLING_PROMPT_ROWS=0 turns it off; off on the
-// CPU, for heads not of 64 or 128, and under MEMDOORLLM_GGML_REL_F32.
+// by distance. On with MEMDOORLLM_INKLING_PROMPT_ROWS=1, which the server
+// sets for Inkling 2 on CUDA (defaults.go); off on the CPU, for heads not of
+// 64 or 128, and under MEMDOORLLM_GGML_REL_F32.
 func (b *Backend) RelAttendFresh(q, k, v, rel, relProj, sinks engine.Tensor, B, window int, scale, relScale float32) engine.Tensor {
 	tq, tk, tv, tr, tsk, tp := as(q), as(k), as(v), as(rel), as(sinks), as(relProj)
 	L, H, D := tq.shape[1], tq.shape[2], tq.shape[3]
@@ -1337,7 +1338,7 @@ func (b *Backend) RelAttendFresh(q, k, v, rel, relProj, sinks engine.Tensor, B, 
 	dr, R1 := tp.shape[0], tp.shape[1]
 	extent := R1 - 1
 	if B < 2 || L%B != 0 || b.cpu || (D != 64 && D != 128) || envvar.Getenv("MEMDOORLLM_GGML_REL_F32") == "1" ||
-		envvar.Getenv("MEMDOORLLM_INKLING_PROMPT_ROWS") == "0" {
+		envvar.Getenv("MEMDOORLLM_INKLING_PROMPT_ROWS") != "1" {
 		return nil
 	}
 	n := L / B

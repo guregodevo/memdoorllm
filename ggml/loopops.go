@@ -306,9 +306,10 @@ func (b *Backend) GatherModeMatmul(x, w, scales, rhsIndices engine.Tensor, group
 // GatherModeMatmulScaled is GatherModeMatmul with each expert's scale given
 // to the matmul, which applies it in its epilogue: no pass of its own over
 // the product, and none multiplying the product by 1. Nil for a format ggml
-// does not scale (anything but NVFP4) or with MEMDOORLLM_GGML_EXPERT_SCALE=0.
+// does not scale (anything but NVFP4), and unless MEMDOORLLM_GGML_EXPERT_SCALE=1,
+// which the server sets for Inkling 2 on CUDA (defaults.go).
 func (b *Backend) GatherModeMatmulScaled(x, w, scales, expertScale, rhsIndices engine.Tensor, groupSize, bits int, mode string) engine.Tensor {
-	if envvar.Getenv("MEMDOORLLM_GGML_EXPERT_SCALE") == "0" {
+	if envvar.Getenv("MEMDOORLLM_GGML_EXPERT_SCALE") != "1" {
 		return nil
 	}
 	if q := b.modeStack(as(w), as(scales), groupSize, bits, mode); !bool(C.ggml_needs_scale(q.t._type)) {

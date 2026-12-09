@@ -115,6 +115,14 @@ var fastPaths = func() []fastPath {
 		// 169, 171, 172).
 		fastPath{"MEMDOORLLM_GGML_REL_FA", "1", relAttn},
 		fastPath{"MEMDOORLLM_GGML_MXFP8", "q8_0", relAttn},
+		// Each expert's scale applied in the NVFP4 expert matmul's
+		// epilogue: an 800-token prompt 126.8 -> 116.7 ms of GPU, the
+		// server 5-7% on agents and short prompts (finding 187).
+		fastPath{"MEMDOORLLM_GGML_EXPERT_SCALE", "1", relAttn},
+		// The prompts of several conversations in one forward take one
+		// flash attention over the conversations: 8 to 32 prompts of 100
+		// tokens 2.6-3.2x faster than one at a time (finding 185).
+		fastPath{"MEMDOORLLM_INKLING_PROMPT_ROWS", "1", relAttn},
 		fastPath{"MEMDOORLLM_INKLING_ROWS", "1", relAttnFrom2},
 		// The pooled rows' decode attention as ggml's flash attention over
 		// the pool in place, the scores in shared memory: a step at 40 rows
@@ -219,7 +227,8 @@ func applyFastPath(k, v string, n int) {
 		fixedRows = true
 	case "MEMDOORLLM_INKLING_HOST_MARKS":
 		inkling2.SetHostMarks(true)
-	case "MEMDOORLLM_GGML_FLATCONV", "MEMDOORLLM_GGML_SHORTDOTS", "MEMDOORLLM_GGML_MXFP8", "MEMDOORLLM_INKLING_ROWS", "MEMDOORLLM_GGML_REL_FA", "MEMDOORLLM_GGML_REL_FA_POOL":
+	case "MEMDOORLLM_GGML_FLATCONV", "MEMDOORLLM_GGML_SHORTDOTS", "MEMDOORLLM_GGML_MXFP8", "MEMDOORLLM_INKLING_ROWS", "MEMDOORLLM_GGML_REL_FA", "MEMDOORLLM_GGML_REL_FA_POOL",
+		"MEMDOORLLM_GGML_EXPERT_SCALE", "MEMDOORLLM_INKLING_PROMPT_ROWS":
 		// Read where they act, at each call.
 		os.Setenv(k, v)
 	case "MEMDOORLLM_PASS_MARK":
