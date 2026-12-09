@@ -5,6 +5,7 @@
 | # | Principle | Evidence |
 |---|---|---|
 | 64 rows a step (`MEMDOORLLM_PARALLEL=64`) on a 32 GB card, Inkling 2 | 64 short prompts 689.0 → 351.7 tok/s; 61 conversations dropped for room; the burst of 64 did not finish | finding 180 |
+| A prompt's own caches reserving the prompt alone, not its reply (which decodes in the pool on fixed rows) | the caches' peak unchanged, 1,920–2,040 MiB; tok/s inside the day's spread | finding 184 |
 | One free of a slot's old cache tensors after the loop over the layers, not one a layer (`HoldFrees`) | a relend 2.47 → 2.29–2.38 s over 79, the burst 2–3% slower; the flushes were not the cost | finding 178 |
 | 4.1 | Run every token-wise operation (projections, MLP, experts, norms) once on B rows, and every sequence operation once over a pool of the B rows. A step's node count must not grow with B. | `AGENTS.md` rule 3; findings 2, 3 (6,409 nodes at 4 rows and 36,886 at 32 before pooling; ~2,990 at any B after) |
 | 4.2 | Record the batched step and replay it (a CUDA graph); record again only when a reply joins or ends. Keep the recording when the batch changes: it reads the stacks' first rows and takes tokens and positions as inputs, so it is valid again whenever that many rows decode in the same stacks, whoever they are. | `AGENTS.md` rule 3a: Inkling at 8 streams 48 → 196 tok/s, finding 153 (`MEMDOORLLM_KEEP_STEPS`) |

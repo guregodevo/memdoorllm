@@ -114,7 +114,18 @@ in a burst of 8, 475.2–484.1 in a burst of 40 (first token 11.8–12.3 s), 691
 with 40 short prompts and 280.5–288.1 one a second (0.86–0.93 s); its server
 ran out of device memory before the agents cell. Main 0bd7d82 (ring fit, #244, finding 181) with
 `MEMDOORLLM_PARALLEL=64`: 64 prompts of 100 tokens and 500 out at 938.1 and 900.3 tok/s,
-against 351.7 and 364.9 on main 554077e; vLLM was not run on 64 short prompts. Main a21c758 (r12) was at
+against 351.7 and 364.9 on main 554077e. Next to vLLM on the same host, one server at a time, the
+same clients and seeds (finding 184):
+
+| Inkling 2 Mini, RTX 5090, 64 rows | memdoorllm main c895942 | vLLM 0.34.1rc0 |
+|---|---:|---:|
+| 64 prompts of 100 tokens, 500 out | 934.2 / 929.7 tok/s | 586.4 (its first 64-row batch) / **2,453.3 tok/s** |
+| The same: first token, median | 5.86 / 5.83 s | 3.50 / **0.57 s** |
+| A burst of 64, 1,100 in, 512 out | 320.2 / 319.3 tok/s, 16 dropped each | **1,218.8 / 1,216.6 tok/s** |
+| The same: first token, median | 52.31 / 51.92 s | **12.13 / 12.15 s** |
+| GPU memory | 31,012–31,066 MiB | 28,604 MiB |
+
+memdoorllm runs `MEMDOORLLM_PARALLEL=64`; its default is 40 rows. Main a21c758 (r12) was at
 81–83 tok/s one stream, 406–410 in a burst of 40 and 256 one a second.
 
 ## When to use something else
