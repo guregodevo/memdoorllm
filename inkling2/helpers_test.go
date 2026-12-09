@@ -14,6 +14,14 @@ import (
 // reference implementation on b, and what the reference computed on it.
 func loadTiny(t *testing.T, b engine.Backend, name string, stream bool) (*Model, *safetensors.File) {
 	t.Helper()
+	return loadTinyWindow(t, b, name, stream, 0)
+}
+
+// loadTinyWindow is loadTiny with the sliding layers' window set to
+// window, when not 0 (its bias table's rows unchanged): the fixture's
+// expected outputs are then not its.
+func loadTinyWindow(t *testing.T, b engine.Backend, name string, stream bool, window int) (*Model, *safetensors.File) {
+	t.Helper()
 	dir := filepath.Join("testdata", "tiny-"+name)
 	cfg, err := LoadConfig(dir)
 	if err != nil {
@@ -31,6 +39,16 @@ func loadTiny(t *testing.T, b engine.Backend, name string, stream bool) (*Model,
 	want, err := safetensors.Open(filepath.Join(dir, "expected.safetensors"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if window > 0 {
+		// The window the sliding layers read; their bias table keeps the
+		// fixture's rel_extent rows.
+		m.Cfg.Window = window
+		for _, l := range m.Layers {
+			if l.Sliding {
+				l.Attn.Window = window
+			}
+		}
 	}
 	return m, want
 }

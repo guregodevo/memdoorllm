@@ -100,6 +100,12 @@ func decodeOnFixedRows(t *testing.T, b *ggml.Backend, m *Model, slots int, cases
 		if d.rows != nil && d.rows != pool {
 			pool = d.rows
 			ran["pooled"]++
+			for _, vr := range pool.visits {
+				if vr.window > 0 {
+					ran[fmt.Sprintf("ring of %d", vr.room)]++
+					break
+				}
+			}
 		}
 		for s, g := range gens {
 			if g != nil && g.Done() {
@@ -229,6 +235,44 @@ func TestGGMLOnFixedRowsARingHoldsTheRepliesToTheirEnd(t *testing.T) {
 	t.Logf("%v", ran)
 	if ran["pooled"] != 2 || ran["relend failed"] != 2 || ran["record"] != 2 {
 		t.Errorf("the steps ran %v, want one pool at the start and one for the reply that does not fit, each recorded once", ran)
+	}
+}
+
+// A sliding visit's ring on fixed rows has room for what its rows reach by
+// the ends of their replies when that is less than the window
+// (MEMDOORLLM_INKLING_RING_FIT): the replies are the replies alone, a
+// reply that fits joins in place, and one that would pass the ring is
+// pooled again with a larger one.
+func TestGGMLOnFixedRowsASlidingRingHasRoomForItsRepliesOnly(t *testing.T) {
+	for _, fit := range []string{"0", "1"} {
+		t.Run("fit "+fit, func(t *testing.T) {
+			t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+			t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+			t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
+			t.Setenv("MEMDOORLLM_POOL_SPARE", "4")
+			t.Setenv("MEMDOORLLM_INKLING_RING_FIT", fit)
+			b := ggml.New()
+			defer b.Close()
+			m, _ := loadTinyWindow(t, b, "f32", false, 128)
+			b.PinAll()
+			cases := []fixedCase{
+				{slot: 0, prompt: promptOf(20, 7), gen: 12, after: -1},
+				{slot: 1, prompt: promptOf(15, 8), gen: 12, join: 1, after: -1},
+				{slot: 2, prompt: promptOf(18, 9), gen: 6, join: 3, after: -1},
+				{slot: 2, prompt: promptOf(60, 10), gen: 10, after: 2},
+			}
+			ran := decodeOnFixedRows(t, b, m, 3, cases)
+			t.Logf("%v", ran)
+			if fit == "0" {
+				if ran["ring of 128"] != ran["pooled"] {
+					t.Errorf("the steps ran %v, want every ring of the window", ran)
+				}
+				return
+			}
+			if ran["ring of 64"] != 1 || ran["ring of 96"] != 1 || ran["pooled"] != 2 {
+				t.Errorf("the steps ran %v, want a ring of 64 for the first replies (33 slots) and one of 96 when the long reply does not fit", ran)
+			}
+		})
 	}
 }
 

@@ -49,6 +49,32 @@ func rowSpare() int {
 	return 512
 }
 
+// ringFit is MEMDOORLLM_INKLING_RING_FIT, on unless 0: a sliding visit's
+// ring on fixed rows has room for what its rows reach by the ends of their
+// replies when that is less than the window, not for the window.
+func ringFit() bool { return envvar.Getenv("MEMDOORLLM_INKLING_RING_FIT") != "0" }
+
+// ringNeed is the slots a ring of rb's rows needs (ringFit): the most
+// tokens a row holds by the end of its reply, plus one. 0 when ringFit is
+// off or a row's end is not known.
+func ringNeed(rb *rowBatch) int {
+	if !ringFit() {
+		return 0
+	}
+	need := 0
+	for _, cs := range rb.rows {
+		if cs == nil {
+			continue
+		}
+		x := cs[0].(*VisitCache)
+		if x.upTo <= 0 {
+			return 0
+		}
+		need = max(need, x.upTo+1)
+	}
+	return need
+}
+
 // rowBatch is B conversations decoding together on pooled rows.
 type rowBatch struct {
 	c      *ctx
@@ -152,7 +178,9 @@ type rowLent struct {
 // (poolRows) while the longest reply ends at longest tokens: in each
 // sliding visit a ring of the window a row, in each full visit room for
 // longest tokens and the pool's spare, by rowBucket, a row; f16 keys and
-// values. Inkling 2 Mini: 160 MiB of rings and 32 KiB a token a row.
+// values. Inkling 2 Mini: 160 MiB of rings and 32 KiB a token a row. A
+// ring has room for longest tokens and one when that is less than the
+// window (ringFit).
 func (m *Model) PoolBytes(rows, longest int) int64 {
 	cfg := m.Cfg
 	var full, sliding int64
@@ -164,6 +192,9 @@ func (m *Model) PoolBytes(rows, longest int) int64 {
 		}
 	}
 	ring := int64((cfg.Window + ringPad - 1) / ringPad * ringPad)
+	if ringFit() && longest > 0 && longest+1 < cfg.Window {
+		ring = int64((longest + 1 + ringPad - 1) / ringPad * ringPad)
+	}
 	room := int64((longest + rowSpare() + rowBucket - 1) / rowBucket * rowBucket)
 	swaToken := 2 * int64(cfg.SWAKVHeads) * int64(cfg.SWAHeadDim) * 2
 	fullToken := 2 * int64(cfg.KVHeads) * int64(cfg.HeadDim) * 2
@@ -277,6 +308,9 @@ func (m *Model) poolRows(caches [][]qwen.LayerCache, on []bool) *rowBatch {
 		if l.Sliding {
 			vr.room = (m.Cfg.Window + ringPad - 1) / ringPad * ringPad
 			vr.window = m.Cfg.Window
+			if need := ringNeed(rb); rb.fixed && need > 0 && need < m.Cfg.Window {
+				vr.room = (need + ringPad - 1) / ringPad * ringPad
+			}
 		}
 		vr.kp, vr.vp = c.rows.RelPool(ks, vs, at, vr.room)
 		for j := range caches {
@@ -524,7 +558,8 @@ func (rb *rowBatch) full() bool {
 			if s >= vr.room {
 				return true
 			}
-		case vr.window == 0:
+		case vr.window == 0 || vr.room < vr.window:
+			// A ring short of the window (ringFit) aliases a row that passes it.
 			for j, cs := range rb.rows {
 				if cs != nil && s-vr.starts[j] >= vr.room {
 					return true
