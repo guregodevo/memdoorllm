@@ -121,6 +121,7 @@ func LoadModel(b engine.Backend, st *safetensors.File, cfg Config) (*Model, erro
 			c.rows, _ = b.(engine.RelRows)
 		}
 	}
+	c.scaled, _ = b.(engine.ScaledExperts)
 	c.one = b.FromFloats([]float32{1}, 1)
 	if cfg.StreamExperts {
 		c.experts = &expertCache{budget: cfg.ExpertCacheBytes, lru: list.New()}

@@ -300,6 +300,27 @@ func f16bits(v float32) uint16 {
 
 // GatherModeMatmul is GatherQuantMatmul for experts with no zero points.
 func (b *Backend) GatherModeMatmul(x, w, scales, rhsIndices engine.Tensor, groupSize, bits int, mode string) engine.Tensor {
+	return b.gatherMode(x, w, scales, nil, rhsIndices, groupSize, bits, mode)
+}
+
+// GatherModeMatmulScaled is GatherModeMatmul with each expert's scale given
+// to the matmul, which applies it in its epilogue: no pass of its own over
+// the product, and none multiplying the product by 1. Nil for a format ggml
+// does not scale (anything but NVFP4) or with MEMDOORLLM_GGML_EXPERT_SCALE=0.
+func (b *Backend) GatherModeMatmulScaled(x, w, scales, expertScale, rhsIndices engine.Tensor, groupSize, bits int, mode string) engine.Tensor {
+	if envvar.Getenv("MEMDOORLLM_GGML_EXPERT_SCALE") == "0" {
+		return nil
+	}
+	if q := b.modeStack(as(w), as(scales), groupSize, bits, mode); !bool(C.ggml_needs_scale(q.t._type)) {
+		return nil
+	}
+	return b.gatherMode(x, w, scales, as(expertScale), rhsIndices, groupSize, bits, mode)
+}
+
+var _ engine.ScaledExperts = (*Backend)(nil)
+
+// gatherMode is the expert matmul; expertScale, float32 [E], or nil.
+func (b *Backend) gatherMode(x, w, scales engine.Tensor, expertScale *tensor, rhsIndices engine.Tensor, groupSize, bits int, mode string) engine.Tensor {
 	tx, ti := as(x), as(rhsIndices)
 	q := b.modeStack(as(w), as(scales), groupSize, bits, mode)
 	xs, rs := tx.shape, ti.shape
@@ -309,7 +330,11 @@ func (b *Backend) GatherModeMatmul(x, w, scales, rhsIndices engine.Tensor, group
 	shape := append(append([]int(nil), rs...), 1, q.shape[1])
 	srcs := []*tensor{tx, ti, q, as(w)}
 	var unit *tensor
-	if C.ggml_needs_scale(q.t._type) {
+	switch {
+	case expertScale != nil:
+		unit = expertScale
+		srcs = append(srcs, unit)
+	case bool(C.ggml_needs_scale(q.t._type)):
 		unit = b.unitScale()
 		srcs = append(srcs, unit)
 	}
@@ -318,7 +343,11 @@ func (b *Backend) GatherModeMatmul(x, w, scales, rhsIndices engine.Tensor, group
 		ids := C.ggml_reshape_2d(ctx, contig(ctx, ti.t), C.int64_t(K), C.int64_t(nTok))
 		var r *C.struct_ggml_tensor // ne (out, K, nTok)
 		if unit != nil {
-			r = C.ggml_mul_mat_id_ext(ctx, q.t, xb, ids, unit.t, nil)
+			sc := unit.t
+			if expertScale != nil {
+				sc = C.ggml_reshape_1d(ctx, contig(ctx, f32(ctx, expertScale)), C.int64_t(numel(expertScale.shape)))
+			}
+			r = C.ggml_mul_mat_id_ext(ctx, q.t, xb, ids, sc, nil)
 		} else {
 			r = C.ggml_mul_mat_id(ctx, q.t, xb, ids)
 		}

@@ -535,6 +535,14 @@ type LoopOps interface {
 	GatherModeMatmul(x, w, scales, rhsIndices Tensor, groupSize, bits int, mode string) Tensor
 }
 
+// ScaledExperts is GatherModeMatmul with each expert's own scale applied in
+// the product: expertScale is float32 [E], the row routed to expert e is
+// multiplied by expertScale[e]. Nil where the backend's format takes no
+// such scale.
+type ScaledExperts interface {
+	GatherModeMatmulScaled(x, w, scales, expertScale, rhsIndices Tensor, groupSize, bits int, mode string) Tensor
+}
+
 // Backend records a tensor graph and evaluates it. Implementations wrap a
 // kernel library; model code depends only on this interface.
 //

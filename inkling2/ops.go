@@ -10,12 +10,15 @@ import (
 // operations, the dtype the residual stream is kept in and a few constants.
 type ctx struct {
 	engine.Backend
-	ops   engine.LoopOps
-	rel   engine.RelAttention // nil on a backend without it
-	rows  engine.RelRows      // nil on a backend that does not pool a batch's rows
-	dtype engine.DType
-	one   engine.Tensor // [1] float32
-	ones  map[int]engine.Tensor
+	ops  engine.LoopOps
+	rel  engine.RelAttention // nil on a backend without it
+	rows engine.RelRows      // nil on a backend that does not pool a batch's rows
+	// scaled applies each expert's own scale in the expert matmul; nil on a
+	// backend without it.
+	scaled engine.ScaledExperts
+	dtype  engine.DType
+	one    engine.Tensor // [1] float32
+	ones   map[int]engine.Tensor
 
 	experts *expertCache // nil when the experts are resident
 
