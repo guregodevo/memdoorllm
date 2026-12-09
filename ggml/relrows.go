@@ -45,7 +45,9 @@ func (b *Backend) RelPool(ks, vs []engine.Tensor, at, room int) (engine.Tensor, 
 	}
 	shape := []int{B, G, room, D}
 	kp := b.poolBuffer(shape, false, b.cacheType(shape, false))
-	vp := b.poolBuffer(shape, true, C.GGML_TYPE_F16)
+	// Under flash attention the values are kept as the keys, a row of D a
+	// token, so that its kernel reads them in place (RelAttendPool).
+	vp := b.poolBuffer(shape, !b.relFlashPool(D, kp.grp.base._type), C.GGML_TYPE_F16)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.rec0 != nil {
@@ -91,6 +93,18 @@ func (b *Backend) RelPoolWrite(kp, vp, k, v, slot, cols engine.Tensor) {
 		C.ggml_backend_view_init(kb)
 	}
 	b.extra = append(b.extra, C.ggml_set_rows(ctx, kb, src, C.ggml_reshape_3d(ctx, ts.t, 1, 1, 1)))
+	if !tvp.grp.vt {
+		// Values kept as the keys: one set_rows at the slot as well.
+		vb := tvp.grp.base
+		if int(vb.ne[3]) > B {
+			vb = C.ggml_view_4d(ctx, vb, vb.ne[0], vb.ne[1], vb.ne[2], cB, vb.nb[1], vb.nb[2], vb.nb[3], 0)
+			C.ggml_backend_view_init(vb)
+		}
+		vsrc := C.ggml_reshape_4d(ctx, C.ggml_cont(ctx, f32(ctx, tv)), cD, 1, cG, cB)
+		b.extra = append(b.extra, C.ggml_set_rows(ctx, vb, vsrc, C.ggml_reshape_3d(ctx, ts.t, 1, 1, 1)))
+		b.extraDeps = append(b.extraDeps, tk, tv, ts, tc, tkp, tvp)
+		return
+	}
 	// Values, tokens innermost: element (slot, d, g, j) is
 	// slot + room*(d + D*(g + G*j)), the i-th of v's in order at slot + room*i.
 	base := tvp.grp.base
@@ -124,6 +138,9 @@ func (b *Backend) RelAttendPool(q, kp, vp, rel, relProj, sinks, idx, hidden engi
 	n := to - from
 	zero := b.zeroSinks(H)
 	f32read := envvar.Getenv("MEMDOORLLM_GGML_REL_F32") == "1"
+	if !tvp.grp.vt {
+		return b.relFlashPoolAttend(tq, tkp, tvp, tr, tp, proj, tsk, ti, th, zero, from, n, scale, relScale)
+	}
 	return b.op(engine.F32, []int{B, H, 1, D}, []*tensor{tq, tkp, tvp, tr, tp, proj, tsk, ti, th, zero}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		cn, cH, cG, cper, cD, cB := C.int64_t(n), C.int64_t(H), C.int64_t(G), C.int64_t(per), C.int64_t(D), C.int64_t(B)
 		// The slots from.. of every row: the keys ne (D, n, G, B), the
@@ -330,3 +347,52 @@ func (in rowInput) fill(rs *recording, offs []int) {
 }
 
 var _ engine.RelRows = (*Backend)(nil)
+
+// relFlashPool is MEMDOORLLM_GGML_REL_FA_POOL=1 (a default on CUDA from two
+// streams on, defaults.go; 0 turns it off) for heads of D: a pool's
+// values are kept a row of D a token and its rows' attention is ggml's
+// flash attention over the pool in place, one query a row, with the bias
+// indexed by each slot's distance (RelAttendPool). On CUDA heads of 64 or
+// 128, the sizes its kernels with a bias are built for; f16 keys (not
+// MEMDOORLLM_KV=q8_0), and not under MEMDOORLLM_GGML_REL_F32.
+func (b *Backend) relFlashPool(D int, keys C.enum_ggml_type) bool {
+	return envvar.Getenv("MEMDOORLLM_GGML_REL_FA_POOL") == "1" && keys == C.GGML_TYPE_F16 &&
+		envvar.Getenv("MEMDOORLLM_GGML_REL_F32") != "1" && (b.cpu || D == 64 || D == 128)
+}
+
+// relFlashPoolAttend is RelAttendPool by flash attention: the queries ne
+// (D, 1, H, B), the pool's keys and values ne (D, n, G, B) read where they
+// lie, each row's bias of each head at each distance ne (extent+1, H, B)
+// less its sink logit, indexed by the slots' distances (the same in every
+// row, taken B times by a gather on the device) and each row's mask.
+func (b *Backend) relFlashPoolAttend(tq, tkp, tvp, tr, tp, proj, tsk, ti, th, zero *tensor, from, n int, scale, relScale float32) engine.Tensor {
+	B, H, D := tq.shape[0], tq.shape[1], tq.shape[3]
+	G := tkp.shape[1]
+	dr, R1 := tp.shape[0], tp.shape[1]
+	rowsOf := b.zeroRows(B)
+	return b.op(engine.F32, []int{B, H, 1, D}, []*tensor{tq, tkp, tvp, tr, tp, proj, tsk, ti, th, zero, rowsOf}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		cn, cH, cG, cD, cB := C.int64_t(n), C.int64_t(H), C.int64_t(G), C.int64_t(D), C.int64_t(B)
+		kb, vb := tkp.grp.base, tvp.grp.base
+		kk := C.ggml_view_4d(ctx, kb, cD, cn, cG, cB, kb.nb[1], kb.nb[2], kb.nb[3], C.size_t(from)*C.size_t(kb.nb[1]))
+		C.ggml_backend_view_init(kk)
+		vv := C.ggml_view_4d(ctx, vb, cD, cn, cG, cB, vb.nb[1], vb.nb[2], vb.nb[3], C.size_t(from)*C.size_t(vb.nb[1]))
+		C.ggml_backend_view_init(vv)
+		var pT *C.struct_ggml_tensor
+		if proj != nil {
+			pT = proj.t
+		} else {
+			pT = C.ggml_scale(ctx, C.ggml_cont(ctx, C.ggml_transpose(ctx, f32(ctx, tp))), C.float(relScale))
+		}
+		bias := C.ggml_mul_mat(ctx, pT, C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tr)), C.int64_t(dr), cH*cB)) // ne (extent+1, H*B)
+		bias = C.ggml_sub(ctx, bias, C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tsk)), 1, cH*cB))
+		bias = C.ggml_reshape_3d(ctx, bias, C.int64_t(R1), cH, cB)
+		bins := C.ggml_get_rows(ctx, C.ggml_reshape_2d(ctx, ti.t, cn, 1), rowsOf.t) // ne (n, B)
+		mask := C.ggml_cast(ctx, C.ggml_reshape_4d(ctx, th.t, cn, 1, 1, cB), C.GGML_TYPE_F16)
+		q := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tq)), cD, 1, cH, cB)
+		r := C.ggml_flash_attn_ext(ctx, q, kk, vv, mask, C.float(scale), 0, 0) // ne (D, H, 1, B)
+		C.ggml_prec_set_acc(r, C.GGML_PREC_F32)
+		C.ggml_flash_attn_ext_set_sinks(r, zero.t)
+		C.ggml_flash_attn_ext_set_bias(r, bias, bins)
+		return C.ggml_reshape_4d(ctx, r, cD, 1, cH, cB)
+	})
+}

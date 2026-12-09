@@ -281,6 +281,24 @@ func (b *Backend) minusOnesRow(n int) *tensor {
 // over the bias.
 func relSinkRow() bool { return envvar.Getenv("MEMDOORLLM_GGML_REL_SINKROW") != "0" }
 
+// zeroRows is B zeros, I32, kept: a gather by them takes its source's
+// first row B times.
+func (b *Backend) zeroRows(B int) *tensor {
+	b.mu.Lock()
+	z := b.zeroIdx[B]
+	b.mu.Unlock()
+	if z == nil {
+		z = b.kept(as(b.FromInt32(make([]int32, B), B)))
+		b.mu.Lock()
+		if b.zeroIdx == nil {
+			b.zeroIdx = map[int]*tensor{}
+		}
+		b.zeroIdx[B] = z
+		b.mu.Unlock()
+	}
+	return z
+}
+
 // relInputsFor is the distances and the mask of a query at pos over the n
 // cache slots from base: inputs of the step being recorded when the caches are its
 // padded views, tensors made for this call otherwise.

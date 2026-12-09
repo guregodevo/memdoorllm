@@ -116,6 +116,11 @@ var fastPaths = func() []fastPath {
 		fastPath{"MEMDOORLLM_GGML_REL_FA", "1", relAttn},
 		fastPath{"MEMDOORLLM_GGML_MXFP8", "q8_0", relAttn},
 		fastPath{"MEMDOORLLM_INKLING_ROWS", "1", relAttnFrom2},
+		// The pooled rows' decode attention as ggml's flash attention over
+		// the pool in place, the scores in shared memory: a step at 40 rows
+		// 35.1-36.4 ms for 36.0-39.2, a burst of 40 600.7, 604.1 tok/s for
+		// 546.8, 581.3 (finding 183).
+		fastPath{"MEMDOORLLM_GGML_REL_FA_POOL", "1", relAttnFrom2},
 		fastPath{"MEMDOORLLM_FIXED_ROWS", "1", relAttnFrom2},
 		fastPath{"MEMDOORLLM_INKLING_HOST_MARKS", "1", relAttnFrom2},
 		// A row's token from 256 candidates and their share of the softmax,
@@ -214,7 +219,7 @@ func applyFastPath(k, v string, n int) {
 		fixedRows = true
 	case "MEMDOORLLM_INKLING_HOST_MARKS":
 		inkling2.SetHostMarks(true)
-	case "MEMDOORLLM_GGML_FLATCONV", "MEMDOORLLM_GGML_SHORTDOTS", "MEMDOORLLM_GGML_MXFP8", "MEMDOORLLM_INKLING_ROWS", "MEMDOORLLM_GGML_REL_FA":
+	case "MEMDOORLLM_GGML_FLATCONV", "MEMDOORLLM_GGML_SHORTDOTS", "MEMDOORLLM_GGML_MXFP8", "MEMDOORLLM_INKLING_ROWS", "MEMDOORLLM_GGML_REL_FA", "MEMDOORLLM_GGML_REL_FA_POOL":
 		// Read where they act, at each call.
 		os.Setenv(k, v)
 	case "MEMDOORLLM_PASS_MARK":
