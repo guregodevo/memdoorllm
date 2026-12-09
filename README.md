@@ -56,7 +56,7 @@ Each row is one host, one server at a time, 4-bit weights. Every row, the versio
 | Qwen3.8-27B, RTX 5090: 20 streams, 1,024 tokens out (v0.1.30) | 707.0 tok/s | vLLM 0.34.0: 776.4 tok/s |
 | Qwen3.8-27B, RTX 5090: one stream (v0.1.30) | 78.0 tok/s | vLLM 0.34.0: 75.7 tok/s |
 | Inkling 2 Mini, RTX 5090: one stream (main 554077e) | 101.8 tok/s | vLLM 0.34.1rc0: 172.8 tok/s |
-| Inkling 2 Mini, RTX 5090: a burst of 40, 512 tokens out (main 554077e) | 589.1 tok/s | vLLM 0.34.1rc0: 1,133.7 tok/s |
+| Inkling 2 Mini, RTX 5090: a burst of 40, 512 tokens out | 907.1 / 878.8 tok/s, last first token 3.46 / 3.91 s | vLLM 0.34.1rc0: 1,133.7 tok/s; memdoorllm main aa8eafe: 803.2 / 817.7 tok/s, 7.08 / 6.84 s |
 | Inkling 2 Mini, RTX 5090: 16 agents after a burst of 40, chunks/s | 214.1 / 205.3 | vLLM 0.34.1rc0: 483.7; memdoorllm main df2aaa6: 32.7 / 37.6 |
 | Inkling 2 Mini, RTX 5090: 64 prompts of 100 tokens, 500 out, `MEMDOORLLM_PARALLEL=64` (main c895942) | 934.2 / 929.7 tok/s | vLLM 0.34.1rc0: 2,453.3 tok/s; memdoorllm main 554077e: 351.7 / 364.9 |
 

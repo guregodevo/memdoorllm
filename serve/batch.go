@@ -149,13 +149,14 @@ func (s *Server) runBatch(b Batcher) {
 	var replies []llm.Reply
 	var owners []*pendingChat
 	var starting *pendingChat
+	var startingMany []*pendingChat
 	// full is how many replies decoded when a prompt last found no room
 	// (0: none did): nothing begins until fewer than that decode.
 	full := 0
 	defer func() { s.batch.decoding = 0; s.metrics.decoding.Store(0) }()
 	defer func() {
 		if r := recover(); r != nil {
-			s.engineFailed(b, r, append(owners, starting))
+			s.engineFailed(b, r, append(append(owners, starting), startingMany...))
 		}
 	}()
 	finish := func(i int) {
@@ -172,7 +173,26 @@ func (s *Server) runBatch(b Batcher) {
 		s.batch.decoding = len(replies)
 		s.runQueued()
 		if len(replies) < b.Slots() && (full == 0 || len(replies) < full) {
-			if pc := s.nextWaiting(len(replies) == 0); pc != nil {
+			if rb, ok := b.(rowsBatcher); ok && rb.PromptRows() {
+				var pcs []*pendingChat
+				for len(replies)+len(pcs) < b.Slots() {
+					pc := s.nextWaiting(len(replies) == 0 && len(pcs) == 0)
+					if pc == nil {
+						break
+					}
+					pcs = append(pcs, pc)
+				}
+				if len(pcs) > 0 {
+					full = 0
+					starting = nil
+					if !s.startMany(rb, pcs, &replies, &owners, &startingMany) {
+						full = len(replies)
+					}
+					startingMany = nil
+				} else if len(replies) == 0 {
+					return
+				}
+			} else if pc := s.nextWaiting(len(replies) == 0); pc != nil {
 				full = 0
 				starting = pc
 				if !s.start(b, pc, &replies, &owners) {
@@ -213,6 +233,81 @@ func (s *Server) runBatch(b Batcher) {
 			}
 		}
 	}
+}
+
+// rowsBatcher is a Batcher that begins several requests at once, reading
+// the prompts it can in one forward (llm.Engine.BeginChats), when
+// PromptRows reports it does.
+type rowsBatcher interface {
+	Batcher
+	PromptRows() bool
+	BeginChats(reqs []llm.ChatRequest) ([]llm.Reply, []error)
+}
+
+// startMany is start for several requests begun at once (rowsBatcher): every
+// request a free slot takes, as vLLM schedules every waiting prompt that
+// fits a step. The requests that found no room, and those after them, go
+// back to the front of the queue in order, and startMany returns false,
+// when replies decode; when none does, the first is begun alone (start).
+func (s *Server) startMany(b rowsBatcher, pcs []*pendingChat, replies *[]llm.Reply, owners *[]*pendingChat, starting *[]*pendingChat) bool {
+	*starting = pcs
+	reqs := make([]llm.ChatRequest, len(pcs))
+	for i, pc := range pcs {
+		pc.started, pc.decodingAtStart = time.Now(), len(*replies)
+		if pc.began != nil {
+			pc.began()
+		}
+		reqs[i] = llm.ChatRequest{Msgs: pc.msgs, Opts: pc.opts, OnDelta: pc.onDelta}
+	}
+	if h, ok := b.(interface{ PromptsWaiting(int) }); ok {
+		s.batch.mu.Lock()
+		n := len(s.batch.waiting) + len(pcs)
+		s.batch.mu.Unlock()
+		h.PromptsWaiting(n)
+	}
+	rs, errs := b.BeginChats(reqs)
+	var back []*pendingChat
+	for i, pc := range pcs {
+		pc.begun = time.Now()
+		r, err := rs[i], errs[i]
+		switch {
+		case errors.Is(err, llm.ErrNotBegun) || errors.Is(err, llm.ErrNoRoom):
+			back = append(back, pc)
+			continue
+		case err != nil:
+			pc.err = err
+		case r == nil:
+			pc.err = context.Canceled // cancelled during the prefill
+			if e := pc.ctx.Err(); e != nil {
+				pc.err = e
+			}
+		case r.Done():
+			pc.reply = b.FinishChat(r)
+		default:
+			*replies = append(*replies, r)
+			*owners = append(*owners, pc)
+			continue
+		}
+		close(pc.done)
+	}
+	*starting = nil // each one answered, decoding, or going back to the queue
+	if len(back) == 0 {
+		return true
+	}
+	if len(*replies) == 0 {
+		// Nothing decodes for them to wait on: the first is begun alone,
+		// and answered with no room if it finds none alone either.
+		s.batch.mu.Lock()
+		s.batch.waiting = append(back[1:], s.batch.waiting...)
+		s.batch.mu.Unlock()
+		*starting = back[:1]
+		return s.start(b, back[0], replies, owners)
+	}
+	s.logf("%d prompts found no room; they wait for one of %d replies to end", len(back), len(*replies))
+	s.batch.mu.Lock()
+	s.batch.waiting = append(back, s.batch.waiting...)
+	s.batch.mu.Unlock()
+	return false
 }
 
 // engineFailed answers the requests an engine call failed under (a panic:

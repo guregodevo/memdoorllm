@@ -10,4 +10,11 @@ func TestInklingRowsAreAFewThenEverySlot(t *testing.T) {
 			t.Errorf("%d in use among 40 slots: %d rows, want %d", c.n, got, c.want)
 		}
 	}
+	// Never more rows than slots: 3 in use of 3 slots stacked 4 rows and the
+	// step sliced past the slots (MEMDOORLLM_PARALLEL=3, 5 of 6 likewise).
+	for _, c := range []struct{ n, slots, want int }{{3, 3, 3}, {5, 6, 6}, {7, 7, 7}, {3, 6, 4}} {
+		if got := inklingRows(c.n, c.slots); got != c.want {
+			t.Errorf("%d in use among %d slots: %d rows, want %d", c.n, c.slots, got, c.want)
+		}
+	}
 }

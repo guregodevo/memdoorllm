@@ -770,22 +770,53 @@ func sharedPrefix(a, b []int32) int {
 // every slot is busy, and a nil Reply when opts.Cancel fired during the
 // prefill. A message with images is refused: the slots read text only.
 func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (Reply, error) {
-	for _, m := range msgs {
-		if len(m.Images) > 0 {
-			return nil, errors.New("llm: a batched reply reads text only")
-		}
+	q, err := e.encodeChat(ChatRequest{Msgs: msgs, Opts: opts, OnDelta: onDelta})
+	if err != nil {
+		return nil, err
 	}
-	te := time.Now()
-	ids := e.tok.Encode(e.prompt(msgs, opts))
-	p, maxTok := e.sampleParams(opts, onDelta)
-	maxTok = e.replyBudget(opts, maxTok, len(ids))
-	encoded := time.Since(te)
-
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
 	e.drainSteps()
 	e.slotSessions()
-	e.slotStats.add("encode", encoded)
+	return e.beginEncoded(q, nil)
+}
+
+// ChatRequest is one request of BeginChats: BeginChat's arguments.
+type ChatRequest struct {
+	Msgs    []Message
+	Opts    Options
+	OnDelta func(string)
+}
+
+// encodedChat is a request's prompt encoded, its sampling and its budget.
+type encodedChat struct {
+	ids     []int32
+	p       qwen.SampleParams
+	maxTok  int
+	opts    Options
+	encoded time.Duration
+}
+
+// encodeChat encodes a request's prompt, outside the engine's lock.
+func (e *Engine) encodeChat(r ChatRequest) (encodedChat, error) {
+	for _, m := range r.Msgs {
+		if len(m.Images) > 0 {
+			return encodedChat{}, errors.New("llm: a batched reply reads text only")
+		}
+	}
+	te := time.Now()
+	ids := e.tok.Encode(e.prompt(r.Msgs, r.Opts))
+	p, maxTok := e.sampleParams(r.Opts, r.OnDelta)
+	maxTok = e.replyBudget(r.Opts, maxTok, len(ids))
+	return encodedChat{ids: ids, p: p, maxTok: maxTok, opts: r.Opts, encoded: time.Since(te)}, nil
+}
+
+// beginEncoded is BeginChat with the prompt encoded and the engine's lock
+// held. With grp, a prompt it takes (promptGroup.takes) is set aside on its
+// slot and read with the group's (beginGroup); its reply is nil until then.
+func (e *Engine) beginEncoded(q encodedChat, grp *promptGroup) (Reply, error) {
+	ids, p, maxTok, opts := q.ids, q.p, q.maxTok, q.opts
+	e.slotStats.add("encode", q.encoded)
 	slot := e.pickSlot(ids)
 	if slot < 0 {
 		return nil, ErrNoSlot
@@ -808,6 +839,19 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 	}
 	if err := e.poolRoom(slot, need); err != nil {
 		return nil, err
+	}
+	if grp != nil && !grp.takes(e, slot, ids, maxTok) {
+		grp.flush() // the prompts set aside are read before this one
+	} else if grp != nil {
+		c := &chatGen{slot: slot, opened: e.opensThinking(opts)}
+		e.setAside(slot, ids)
+		e.slotTokens[slot] = need
+		e.slotPrompt[slot] = ids
+		if began {
+			e.slotFirst[slot] = len(ids)
+		}
+		grp.add(c, ids, maxTok, p)
+		return c, nil
 	}
 	g, err := e.beginSlotOrNoRoom(slot, ids, maxTok, p)
 	if err == nil && g != nil {
@@ -969,14 +1013,26 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 	}
 	e.slotStats.add("prefill", time.Since(t)-e.stepsBetween)
 	e.stepsBetween = 0
+	e.joinSlot(slot, len(ids))
+	if g == nil {
+		return nil
+	}
+	e.markBegun(slot)
+	return g
+}
+
+// joinSlot is what follows a slot's prefill: on fixed rows the pools given
+// room for the replies and the slot's conversation written into its row
+// (or every row stacked again).
+func (e *Engine) joinSlot(slot, prompt int) {
 	memLog, _ := e.bk.(residentLogger)
 	if memLog != nil {
-		memLog.LogResident(fmt.Sprintf("slot %d prefill of %d tokens", slot, len(ids)))
+		memLog.LogResident(fmt.Sprintf("slot %d prefill of %d tokens", slot, prompt))
 	}
 	if e.fixedRowsOn() {
+		t := time.Now()
 		if qwen.PoolsShort(e.slots) {
 			// The reply reaches past the pools' room: more room before it joins.
-			t = time.Now()
 			e.growPools()
 			e.slotStats.add("grow", time.Since(t))
 		}
@@ -991,13 +1047,14 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 			memLog.LogResident(fmt.Sprintf("slot %d join", slot))
 		}
 	}
-	if g == nil {
-		return nil
-	}
+}
+
+// markBegun marks a slot's reply begun: the slot busy and the most
+// recently used.
+func (e *Engine) markBegun(slot int) {
 	e.slotBusy[slot] = true
 	e.slotClock++
 	e.slotUsed[slot] = e.slotClock
-	return g
 }
 
 // StepChats decodes one token of every reply not done, in one forward. Keep
@@ -1210,7 +1267,7 @@ func inklingRows(n, slots int) int {
 	case n > rowsFew:
 		return slots
 	case n > 2:
-		return (n + 3) / 4 * 4
+		return min((n+3)/4*4, slots) // 3 slots in use of 3 are 3 rows, not 4
 	}
 	return n
 }

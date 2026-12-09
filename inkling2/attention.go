@@ -221,8 +221,9 @@ func scaledRows(c *ctx, p projection, scale engine.Tensor) (projection, bool) {
 // dynamicConv is the full layers' short convolution: the filter of each
 // position is a static weight plus one its own input chooses, per head.
 // x is [1, L, C]; chosen [1, L, H*K] float32 is the dynamic part, the
-// projection of the layer input x was made from.
-func (a *Attention) dynamicConv(c *ctx, x, chosen, static engine.Tensor, cache *VisitCache, slot int) engine.Tensor {
+// projection of the layer input x was made from. own is the tokens of x
+// the cache keeps: L, or fewer for a prompt padded past its end.
+func (a *Attention) dynamicConv(c *ctx, x, chosen, static engine.Tensor, cache *VisitCache, slot, own int) engine.Tensor {
 	L, K, H, D := x.Shape()[1], a.Kernel, a.KVHeads, a.HeadDim
 	if window := c.tapWindow(x, cache.Conv[slot]); window != nil {
 		if out := c.rel.ConvTapsDyn(window, static, chosen); out != nil {
@@ -246,7 +247,7 @@ func (a *Attention) dynamicConv(c *ctx, x, chosen, static engine.Tensor, cache *
 	}
 	out = c.Add(c.Reshape(out, 1, L, H*D), c.f32(x))
 	out = c.ScalarMul(out, float32(1/math.Sqrt(float64(2*K+1))))
-	cache.slide(c, slot, window, K)
+	cache.slide(c, slot, c.Slice(window, 1, 0, K-1+own), K)
 	return c.model(out)
 }
 
@@ -301,7 +302,7 @@ func (a *Attention) forwardRows(c *ctx, qIn, kIn, vIn engine.Tensor, caches []*V
 				return a.dynamicConvPool(c, rb, pool, x, chosen, static, slot)
 			}
 			return each(func(j int) engine.Tensor {
-				return a.dynamicConv(c, c.row(x, j, rows), c.row(chosen, j, rows), static, caches[j], slot)
+				return a.dynamicConv(c, c.row(x, j, rows), c.row(chosen, j, rows), static, caches[j], slot, c.rowLen(j, n))
 			})
 		}
 		keys = dyn(a.K.Forward(c, kIn), kIn, a.KStatic, a.KDyn, 0)
@@ -341,14 +342,25 @@ func (a *Attention) forwardRows(c *ctx, qIn, kIn, vIn engine.Tensor, caches []*V
 	if fresh {
 		if out := a.attendFresh(c, cfg, masks[0], qUnit, relUnit, k, v, sinks, rows, n); out != nil {
 			for j := range caches {
-				caches[j].updateFresh(c, c.Transpose(c.row(k, j, rows), 0, 2, 1, 3), c.Transpose(c.row(v, j, rows), 0, 2, 1, 3))
+				l := c.rowLen(j, n)
+				caches[j].updateFresh(c, c.Slice(c.Transpose(c.row(k, j, rows), 0, 2, 1, 3), 2, 0, l), c.Slice(c.Transpose(c.row(v, j, rows), 0, 2, 1, 3), 2, 0, l))
 			}
 			out = c.Mul(out, c.Sigmoid(c.f32(gate)))
 			return a.O.Forward(c, c.model(out))
 		}
 	}
 	out := each(func(j int) engine.Tensor {
-		kj, vj := caches[j].update(c, c.Transpose(c.row(k, j, rows), 0, 2, 1, 3), c.Transpose(c.row(v, j, rows), 0, 2, 1, 3), max(a.Window-1, 0))
+		kr, vr := c.Transpose(c.row(k, j, rows), 0, 2, 1, 3), c.Transpose(c.row(v, j, rows), 0, 2, 1, 3)
+		var kj, vj engine.Tensor
+		if l := c.rowLen(j, n); l < n {
+			// A prompt padded to the forward's longest (PrefillRows), on a
+			// cache with no keys: it reads this forward's keys, and its
+			// cache keeps its own.
+			kj, vj = (&VisitCache{rel: caches[j].rel}).update(c, kr, vr, 0)
+			caches[j].update(c, c.Slice(kr, 2, 0, l), c.Slice(vr, 2, 0, l), max(a.Window-1, 0))
+		} else {
+			kj, vj = caches[j].update(c, kr, vr, max(a.Window-1, 0))
+		}
 		sinksJ := c.row(sinks, j, rows)
 		if fused {
 			q, rel := c.row(qUnit, j, rows), c.row(relUnit, j, rows)

@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -178,6 +179,7 @@ func (noDrafts) Propose(engine.Backend, int32, []qwen.LayerCache) []int32 { retu
 // the attention read in f32.
 func TestOnFixedRowsInklingRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.T) {
 	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+	t.Setenv("MEMDOORLLM_ROWS_IN_USE", "0") // every slot a row: one recording (rows in use grow 1, 2, 3, a recording each)
 	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
 	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
 	e, m := inklingEngine(t)
@@ -221,7 +223,9 @@ func TestOnFixedRowsInklingRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.
 		if next < len(prompts) && !e.slotBusy[prompts[next].slot] {
 			p := prompts[next]
 			mlxComputeMu.Lock()
+			e.beginning = p.slot // as BeginChat sets it: the rows count the slot joining
 			g := e.beginSlot(p.slot, p.ids, p.gen, qwen.SampleParams{})
+			e.beginning = -1
 			mlxComputeMu.Unlock()
 			if g == nil {
 				t.Fatalf("reply %d did not begin", next)
@@ -256,5 +260,116 @@ func TestOnFixedRowsInklingRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.
 		if fmt.Sprint(got[i]) != fmt.Sprint(want) {
 			t.Errorf("reply %d: on fixed rows %v, alone %v", i, got[i], want)
 		}
+	}
+}
+
+// PROMPTS BEGUN TOGETHER ARE THE PROMPTS BEGUN ONE AT A TIME.
+//
+// Three requests begun at once on fixed rows (Engine.BeginChats with
+// MEMDOORLLM_INKLING_PROMPT_ROWS=1: their prompts, of 12, 7 and 10 tokens,
+// read in one forward) and stepped to their end give the replies the same
+// requests give begun one at a time and stepped the same way. A fourth,
+// begun with them, finds every slot busy and is not begun. Again with a
+// budget of 25 tokens a forward: the first two prompts are read together,
+// the third alone.
+func TestOnFixedRowsInklingPromptsBegunTogetherAreThePromptsBegunOneAtATime(t *testing.T) {
+	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+	e, m := inklingEngine(t)
+	if !m.PoolsRows() {
+		t.Skip("the backend does not pool rows: MEMDOORLLM_BACKEND=ggml with -tags ggml")
+	}
+	if c, ok := e.bk.(interface{ IsCUDA() bool }); ok && c.IsCUDA() {
+		t.Skip("ggml-cuda's ssm_conv wants a multiple of 128 channels; the tiny model has 32 (#148)")
+	}
+	withParallel(t, 3)
+	old := fixedRows
+	fixedRows = true
+	t.Cleanup(func() { fixedRows = old })
+	mlxComputeMu.Lock()
+	e.slotSessions()
+	mlxComputeMu.Unlock()
+	promptOf := func(n, seed int) []int32 {
+		ids := make([]int32, n)
+		for i := range ids {
+			ids[i] = int32((i*seed + 3) % 120)
+		}
+		return ids
+	}
+	qs := []encodedChat{
+		{ids: promptOf(12, 7), maxTok: 9},
+		{ids: promptOf(7, 8), maxTok: 14},
+		{ids: promptOf(10, 9), maxTok: 11},
+		{ids: promptOf(9, 5), maxTok: 4},
+	}
+	decode := func(together string, budget int) ([][]int32, []error, int) {
+		t.Setenv("MEMDOORLLM_INKLING_PROMPT_ROWS", together)
+		oldBudget := promptRowsTokens
+		promptRowsTokens = budget
+		defer func() { promptRowsTokens = oldBudget }()
+		read := e.readTogether
+		mlxComputeMu.Lock()
+		var rs []Reply
+		errs := make([]error, len(qs))
+		if together == "1" {
+			rs, errs = e.beginAll(qs, errs)
+		} else {
+			rs = make([]Reply, len(qs))
+			for i, q := range qs {
+				if rs[i], errs[i] = e.beginEncoded(q, nil); errs[i] != nil {
+					for j := i + 1; j < len(qs); j++ {
+						errs[j] = ErrNotBegun
+					}
+					break
+				}
+			}
+		}
+		mlxComputeMu.Unlock()
+		got := make([][]int32, len(qs))
+		var live []Reply
+		at := map[Reply]int{}
+		for i, r := range rs {
+			if errs[i] == nil && r != nil {
+				live = append(live, r)
+				at[r] = i
+			}
+		}
+		for steps := 0; len(live) > 0; steps++ {
+			if steps > 100 {
+				t.Fatal("the replies do not end")
+			}
+			e.StepChats(live)
+			for i := len(live) - 1; i >= 0; i-- {
+				if c := live[i].(*chatGen); c.Done() {
+					got[at[live[i]]] = e.finishSlot(c)
+					live = append(live[:i], live[i+1:]...)
+				}
+			}
+		}
+		return got, errs, e.readTogether - read
+	}
+	want, wantErrs, _ := decode("0", 2048)
+	for _, c := range []struct {
+		budget, together int
+	}{{2048, 3}, {25, 2}} {
+		got, errs, n := decode("1", c.budget)
+		if n != c.together {
+			t.Errorf("a budget of %d: %d prompts read together, want %d", c.budget, n, c.together)
+		}
+		for i := range qs {
+			if !errors.Is(errs[i], ErrNoSlot) && !errors.Is(errs[i], ErrNotBegun) && errs[i] != nil {
+				t.Errorf("a budget of %d: request %d: %v", c.budget, i, errs[i])
+			}
+			if (errs[i] == nil) != (wantErrs[i] == nil) {
+				t.Errorf("a budget of %d: request %d: begun together %v, one at a time %v", c.budget, i, errs[i], wantErrs[i])
+			}
+			if fmt.Sprint(got[i]) != fmt.Sprint(want[i]) {
+				t.Errorf("a budget of %d: reply %d: begun together %v\none at a time %v", c.budget, i, got[i], want[i])
+			}
+		}
+	}
+	if wantErrs[3] == nil {
+		t.Error("the fourth request was begun beside three replies on three slots")
 	}
 }
