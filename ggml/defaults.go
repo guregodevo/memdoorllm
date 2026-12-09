@@ -47,5 +47,9 @@ func SetFastPath(name string, on bool, n int) {
 		SetMMQFew(on)
 	case "MEMDOORLLM_GGML_REPLAY_AHEAD":
 		replayAhead = aheadTokens(n)
+	case "MEMDOORLLM_GGML_FLUSH":
+		if n > 0 && n <= maxNodes/2 {
+			flushEvery = n
+		}
 	}
 }

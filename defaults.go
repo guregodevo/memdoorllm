@@ -119,6 +119,12 @@ var fastPaths = func() []fastPath {
 		// epilogue: an 800-token prompt 126.8 -> 116.7 ms of GPU, the
 		// server 5-7% on agents and short prompts (finding 187).
 		fastPath{"MEMDOORLLM_GGML_EXPERT_SCALE", "1", relAttn},
+		// 8,192 results recorded before a flush computes them, not 4,096:
+		// each flush is a forced collection (2.4 ms median) and a blocking
+		// compute. 64 short prompts 389.6-434.7 -> 451.2-482.6 tok/s, a burst
+		// of 40 834.4-843.8 -> 854.7-886.7, peak memory 32.0 -> 31.1 GB
+		// (finding 191).
+		fastPath{"MEMDOORLLM_GGML_FLUSH", "8192", relAttn},
 		// The prompts of several conversations in one forward take one
 		// flash attention over the conversations: 8 to 32 prompts of 100
 		// tokens 2.6-3.2x faster than one at a time (finding 185).
