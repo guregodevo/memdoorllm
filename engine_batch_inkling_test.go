@@ -362,8 +362,9 @@ func TestOnFixedRowsAPromptWhosePoolsWouldNotFitWaitsForTheStep(t *testing.T) {
 //
 // A group of prompts whose forward finds no room halves the prompt budget
 // and each of its requests is ErrNoRoomUntilStep: the server reads them
-// again after the next step, in smaller groups, not after a reply ends. A
-// prompt read alone that finds no room is ErrNoRoom alone.
+// again after the next step, in smaller groups, not after a reply ends,
+// and they are counted among the prompts waiting for that step. A prompt
+// read alone that finds no room is ErrNoRoom alone.
 func TestPromptsReadTogetherWithNoRoomAreReadAgainAfterTheNextStep(t *testing.T) {
 	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
 	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
@@ -400,6 +401,9 @@ func TestPromptsReadTogetherWithNoRoomAreReadAgainAfterTheNextStep(t *testing.T)
 		if !errors.Is(err, ErrNoRoomUntilStep) {
 			t.Errorf("prompt %d read together with no room: %v, want ErrNoRoomUntilStep", i, err)
 		}
+	}
+	if e.promptsWaiting != len(qs) {
+		t.Errorf("%d prompts waiting once the group went back to the queue, want %d", e.promptsWaiting, len(qs))
 	}
 	if e.promptBudget() >= budget {
 		t.Errorf("the prompt budget %d after a group found no room, want less than %d", e.promptBudget(), budget)
