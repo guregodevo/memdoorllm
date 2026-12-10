@@ -1357,7 +1357,7 @@ func (e *Engine) stackRoom(slot, need, reading int) error {
 		}
 		if b && i != slot {
 			hi, busy, longest = max(hi, i+1), busy+1, max(longest, e.slotTokens[i])
-			own += len(e.slots[i].IDs)
+			own += len(e.slotPrompt[i]) // a session's IDs are the turn before until its reply ends
 		}
 	}
 	rows := e.rowsToStack(hi, busy, func() int { return longest })

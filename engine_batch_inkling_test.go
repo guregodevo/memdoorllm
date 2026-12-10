@@ -358,6 +358,57 @@ func TestOnFixedRowsAPromptWhosePoolsWouldNotFitWaitsForTheStep(t *testing.T) {
 	}
 }
 
+// PROMPTS READ TOGETHER WITH NO ROOM ARE READ AGAIN AFTER THE NEXT STEP.
+//
+// A group of prompts whose forward finds no room halves the prompt budget
+// and each of its requests is ErrNoRoomUntilStep: the server reads them
+// again after the next step, in smaller groups, not after a reply ends. A
+// prompt read alone that finds no room is ErrNoRoom alone.
+func TestPromptsReadTogetherWithNoRoomAreReadAgainAfterTheNextStep(t *testing.T) {
+	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+	t.Setenv("MEMDOORLLM_INKLING_PROMPT_ROWS", "1")
+	e, m := inklingEngine(t)
+	if !m.PoolsRows() {
+		t.Skip("the backend does not pool rows: MEMDOORLLM_BACKEND=ggml with -tags ggml")
+	}
+	fail, ok := e.bk.(interface{ FailAllocs(int) })
+	if !ok {
+		t.Skip("the backend's layouts cannot be failed")
+	}
+	withParallel(t, 12)
+	old := fixedRows
+	fixedRows = true
+	t.Cleanup(func() { fixedRows = old; fail.FailAllocs(0) })
+	mlxComputeMu.Lock()
+	defer mlxComputeMu.Unlock()
+	e.slotSessions()
+	q := func(k int) encodedChat {
+		ids := make([]int32, 9)
+		for j := range ids {
+			ids[j] = int32((j*(k+3) + 5) % 120)
+		}
+		return encodedChat{ids: ids, maxTok: 4}
+	}
+	budget := e.promptBudget()
+	fail.FailAllocs(1 << 20)
+	qs := []encodedChat{q(0), q(1), q(2)}
+	e.PromptsWaiting(len(qs))
+	_, errs := e.beginAll(qs, make([]error, len(qs)))
+	for i, err := range errs {
+		if !errors.Is(err, ErrNoRoomUntilStep) {
+			t.Errorf("prompt %d read together with no room: %v, want ErrNoRoomUntilStep", i, err)
+		}
+	}
+	if e.promptBudget() >= budget {
+		t.Errorf("the prompt budget %d after a group found no room, want less than %d", e.promptBudget(), budget)
+	}
+	if _, err := e.beginEncoded(q(3), nil); !errors.Is(err, ErrNoRoom) || errors.Is(err, ErrNoRoomUntilStep) {
+		t.Errorf("a prompt read alone with no room: %v, want ErrNoRoom alone", err)
+	}
+}
+
 // PROMPTS BEGUN TOGETHER ARE THE PROMPTS BEGUN ONE AT A TIME.
 //
 // Three requests begun at once on fixed rows (Engine.BeginChats with
