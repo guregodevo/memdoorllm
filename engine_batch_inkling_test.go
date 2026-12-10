@@ -409,6 +409,34 @@ func TestPromptsReadTogetherWithNoRoomAreReadAgainAfterTheNextStep(t *testing.T)
 	}
 }
 
+// A NEW CONVERSATION PAST THE FEW ROWS TAKES AN IDLE ROW BELOW THEM WHEN EVERY SLOT WOULD NOT FIT.
+//
+// A prompt for a new conversation given slot 9 of 12, with slot 0 free and
+// its idle conversation a row of the pools, takes slot 0 when every slot's
+// pools would pass the budget: on slot 9 every step stacks every slot. With
+// room for every slot, it stays where it was given, as before.
+func TestANewConversationPastTheFewRowsTakesAnIdleRowBelowThem(t *testing.T) {
+	e, m := inklingEngine(t)
+	withParallel(t, 12)
+	old := fixedRows
+	fixedRows = true
+	t.Cleanup(func() { fixedRows = old })
+	e.slotSessions()
+	for i := 1; i < rowsFew; i++ {
+		e.slotBusy[i] = true
+	}
+	e.slots[0].Caches = []qwen.LayerCache{&oneCache{lent: true}} // an idle conversation's row
+	e.beginNeed = 1651
+	e.poolBudget = m.PoolBytes(len(e.slots), 1651) - 1
+	if got := e.firstFree(9); got != 0 {
+		t.Errorf("every slot's pools past the budget: the prompt given slot 9 is on slot %d, want 0", got)
+	}
+	e.poolBudget = m.PoolBytes(len(e.slots), 1651)
+	if got := e.firstFree(9); got != 9 {
+		t.Errorf("room for every slot: the prompt given slot 9 is on slot %d, want 9", got)
+	}
+}
+
 // PROMPTS BEGUN TOGETHER ARE THE PROMPTS BEGUN ONE AT A TIME.
 //
 // Three requests begun at once on fixed rows (Engine.BeginChats with
