@@ -68,3 +68,5 @@ A scheduling block lives in the engine and asks what a decoder can do. A new mod
 | A floor of free device memory, conversations given up to hold it | burst of 40 564.1 → 456.9 tok/s, peak unchanged | finding 172 |
 | Device top-k sampling candidates | `ggml_top_k` over 248k logits cost 1.6 ms, saved 0.9 | #113 (reverted) |
 | Logits into page-locked memory | no change | finding 28 |
+| Admitting prompts before the first step by the pool budget, not the device's free memory | never refused: the budget held about 35 conversations' caches, the device 33 | finding 197 |
+| Checking the steps that stack more rows (8 → 40, 8 → 64) as the first step is checked | the burst of 40 at 435 tok/s and 28 s to a first token against 640 and 13, 216 refusals; the burst of 64 at 64 rows failed as before. Checking each prompt that joins a pooled row refused 15 agents' prompts step after step: 35 chunks/s | finding 197 |

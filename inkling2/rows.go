@@ -211,8 +211,22 @@ type rowLent struct {
 // ring has room for longest tokens and one when that is less than the
 // window (ringFit).
 func (m *Model) PoolBytes(rows, longest int) int64 {
+	sliding, full, ring, room := m.poolShape(longest)
+	return int64(rows) * (sliding*ring + full*room)
+}
+
+// VisitPoolBytes is the largest of PoolBytes' pools of one visit: poolRows
+// makes a visit's pool, copies the rows into it and frees their caches,
+// visit by visit.
+func (m *Model) VisitPoolBytes(rows, longest int) int64 {
+	_, _, ring, room := m.poolShape(longest)
+	return int64(rows) * max(ring, room)
+}
+
+// poolShape is PoolBytes' visits and the bytes a row of each takes: the
+// sliding visits and a ring's, the full visits and a room's.
+func (m *Model) poolShape(longest int) (sliding, full, ring, room int64) {
 	cfg := m.Cfg
-	var full, sliding int64
 	for _, li := range cfg.visitLayers() {
 		if m.Layers[li].Sliding {
 			sliding++
@@ -220,15 +234,20 @@ func (m *Model) PoolBytes(rows, longest int) int64 {
 			full++
 		}
 	}
-	ring := int64((cfg.Window + ringPad - 1) / ringPad * ringPad)
+	slots := int64((cfg.Window + ringPad - 1) / ringPad * ringPad)
 	if ringFit() && longest > 0 && longest+1 < cfg.Window {
-		ring = int64((longest + 1 + ringPad - 1) / ringPad * ringPad)
+		slots = int64((longest + 1 + ringPad - 1) / ringPad * ringPad)
 	}
-	room := int64((longest + rowSpare() + rowBucket - 1) / rowBucket * rowBucket)
-	swaToken := 2 * int64(cfg.SWAKVHeads) * int64(cfg.SWAHeadDim) * 2
-	fullToken := 2 * int64(cfg.KVHeads) * int64(cfg.HeadDim) * 2
-	return int64(rows) * (sliding*ring*swaToken + full*room*fullToken)
+	tokens := int64((longest + rowSpare() + rowBucket - 1) / rowBucket * rowBucket)
+	ring = slots * 2 * int64(cfg.SWAKVHeads) * int64(cfg.SWAHeadDim) * 2
+	room = tokens * 2 * int64(cfg.KVHeads) * int64(cfg.HeadDim) * 2
+	return sliding, full, ring, room
 }
+
+// CacheBytes is the device memory a conversation's own caches take after
+// a prompt of tokens is read, before it joins a batch's rows (each visit's
+// keys and values whole, f16).
+func (m *Model) CacheBytes(tokens int) int64 { return int64(tokens) * m.cachedBytes() }
 
 // visitLayers is the layer of each visit, in the order of the visits.
 func (cfg Config) visitLayers() []int {

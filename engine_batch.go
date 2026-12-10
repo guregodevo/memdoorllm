@@ -253,6 +253,11 @@ func (e *Engine) tokensHeld() int {
 // room failed the three replies decoding beside it as well (#141).
 var ErrNoRoom = errors.New("llm: no room on the device for this prompt")
 
+// ErrNoRoomUntilStep is ErrNoRoom for a prompt that has room once the next
+// step pools the conversations begun (Engine.stackRoom): the server
+// begins it after that step, not after a reply ends.
+var ErrNoRoomUntilStep = fmt.Errorf("%w until the next step", ErrNoRoom)
+
 // A Reply is a chat reply in progress: BeginChat makes one, StepChats
 // advances it a token, FinishChat ends it.
 type Reply interface{ Done() bool }
@@ -840,6 +845,9 @@ func (e *Engine) beginEncoded(q encodedChat, grp *promptGroup) (Reply, error) {
 	if err := e.poolRoom(slot, need); err != nil {
 		return nil, err
 	}
+	if err := e.stackRoom(slot, need, len(ids)+grp.tokens()); err != nil {
+		return nil, err
+	}
 	if grp != nil && !grp.takes(e, slot, ids, maxTok) {
 		grp.flush() // the prompts set aside are read before this one
 	} else if grp != nil {
@@ -1230,14 +1238,7 @@ func (e *Engine) rowsOfReplies() int {
 	// A prompt waiting takes the first free slot, one below hi while there
 	// is one. Counted past hi, 8 agents with one prompt waiting were 9 rows
 	// and went to every slot: 166 tok/s to 114 (RTX 5090, 2026-12-07).
-	need := inklingRows(min(len(e.slots), max(hi, busy+e.promptsWaiting)), len(e.slots))
-	if e.promptsWaiting > 0 && e.poolBudget > 0 && e.ink2.PoolBytes(need, e.inklingLongest()) > e.poolBudget {
-		// The prompts waiting are counted in so that they join rows already
-		// pooled; rows for them that would not fit beside these replies'
-		// failed the step that pooled them: 20 prompts of up to 16,384
-		// tokens, the first step's pools 13.4 GiB with 14.8 free.
-		need = inklingRows(min(len(e.slots), hi), len(e.slots))
-	}
+	need := e.rowsToStack(hi, busy, e.inklingLongest)
 	switch {
 	case need > e.rowsHeld:
 		e.rowsHeld = need
@@ -1245,6 +1246,21 @@ func (e *Engine) rowsOfReplies() int {
 		e.rowsHeld = max(need, 1)
 	}
 	return e.rowsHeld
+}
+
+// rowsToStack is the rows a step stacks for the slots up to hi, busy of
+// them, the longest conversation at longest() tokens: the prompts waiting
+// counted in, unless their pools would pass the budget.
+func (e *Engine) rowsToStack(hi, busy int, longest func() int) int {
+	need := inklingRows(min(len(e.slots), max(hi, busy+e.promptsWaiting)), len(e.slots))
+	if e.promptsWaiting > 0 && e.poolBudget > 0 && e.ink2.PoolBytes(need, longest()) > e.poolBudget {
+		// The prompts waiting are counted in so that they join rows already
+		// pooled; rows for them that would not fit beside these replies'
+		// failed the step that pooled them: 20 prompts of up to 16,384
+		// tokens, the first step's pools 13.4 GiB with 14.8 free.
+		need = inklingRows(min(len(e.slots), hi), len(e.slots))
+	}
+	return need
 }
 
 // rowsFew is the most rows an Inkling 2 step stacks short of every slot
@@ -1303,6 +1319,59 @@ func (e *Engine) poolRoom(slot, need int) error {
 			ErrNoRoom, rows, longest, float64(b)/(1<<30), float64(e.poolBudget)/(1<<30))
 	}
 	return nil
+}
+
+// stackFree is the backend's free device memory, -1 unknown
+// (engine.DeviceMemory); a test sets another.
+var stackFree = func(b engine.Backend) int64 {
+	if dm, ok := b.(engine.DeviceMemory); ok {
+		return dm.DeviceFree()
+	}
+	return -1
+}
+
+// stackRoom: on Inkling 2's fixed rows before the first step, an error
+// wrapping ErrNoRoomUntilStep when that step could not pool the rows beside
+// the caches the conversations begun hold. vLLM admits a prompt only when
+// its KV blocks can be allocated. Here a conversation read keeps caches of
+// its own, every token of every visit, until the first step copies it into
+// its row of the pools. That step makes the pools visit by visit and frees
+// each visit's caches once copied, so the caches to read, and then the
+// pools, must each fit in the device's free memory with one visit's pool
+// beside them. 33 prompts of 1,139 tokens held 10.7 GB of caches before the
+// first step, the device was full, and the step's first pool failed every
+// reply (a burst of 40 on Inkling 2 Mini, RTX 5090). The prompt waits for
+// that step, not for a reply to end. Once rows are pooled nothing is
+// checked: the device's free memory counts the tensors the collector has
+// not finalized as held, and checking the steps that stack more rows
+// refused one prompt in 25 steps (a burst of 40: 435 tok/s, 640 without).
+func (e *Engine) stackRoom(slot, need, reading int) error {
+	if e.ink2 == nil || e.poolBudget <= 0 || !e.fixedRowsOn() || e.tokensHeld() == 0 {
+		return nil
+	}
+	own := 0 // tokens the conversations begun hold in caches of their own
+	hi, busy, longest := slot+1, 1, need
+	for i, b := range e.slotBusy {
+		if s := e.slots[i]; s != nil && s.Lent() {
+			return nil // rows are pooled
+		}
+		if b && i != slot {
+			hi, busy, longest = max(hi, i+1), busy+1, max(longest, e.slotTokens[i])
+			own += len(e.slots[i].IDs)
+		}
+	}
+	rows := e.rowsToStack(hi, busy, func() int { return longest })
+	free := stackFree(e.bk)
+	if free < 0 {
+		return nil
+	}
+	pools, toRead, holds := e.ink2.PoolBytes(rows, longest), e.ink2.CacheBytes(reading), e.ink2.CacheBytes(own)
+	margin := e.ink2.VisitPoolBytes(rows, longest) + int64(workingBytes)
+	if toRead+margin <= free && pools+margin <= free+holds {
+		return nil
+	}
+	return fmt.Errorf("%w: pools of %d rows, %.1f GiB, beside %.1f GiB of caches held and %.1f to read, %.1f GiB free",
+		ErrNoRoomUntilStep, rows, float64(pools)/(1<<30), float64(holds)/(1<<30), float64(toRead)/(1<<30), float64(free)/(1<<30))
 }
 
 // promptPieces is the chunk a prompt read with no step between its pieces

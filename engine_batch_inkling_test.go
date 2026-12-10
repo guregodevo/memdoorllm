@@ -314,6 +314,50 @@ func TestOnFixedRowsAGroupOfPromptsIsCountedOnce(t *testing.T) {
 	}
 }
 
+// ON FIXED ROWS A PROMPT WHOSE POOLS WOULD NOT FIT WAITS FOR THE STEP.
+//
+// Beside a conversation read and not pooled yet, a prompt whose caches and
+// the first step's pools would not fit in the device's free memory is
+// refused with ErrNoRoomUntilStep (an ErrNoRoom): the server begins it after
+// the next step, not after a reply ends. With room it is read. Alone,
+// nothing is held and nothing is checked.
+func TestOnFixedRowsAPromptWhosePoolsWouldNotFitWaitsForTheStep(t *testing.T) {
+	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+	e, m := inklingEngine(t)
+	if !m.PoolsRows() {
+		t.Skip("the backend does not pool rows: MEMDOORLLM_BACKEND=ggml with -tags ggml")
+	}
+	withParallel(t, 12)
+	old, oldFree := fixedRows, stackFree
+	fixedRows = true
+	free := int64(1 << 20)
+	stackFree = func(engine.Backend) int64 { return free }
+	t.Cleanup(func() { fixedRows, stackFree = old, oldFree })
+	mlxComputeMu.Lock()
+	defer mlxComputeMu.Unlock()
+	e.slotSessions()
+	e.poolBudget = 1 << 40
+	q := func(k int) encodedChat {
+		ids := make([]int32, 9)
+		for j := range ids {
+			ids[j] = int32((j*(k+3) + 5) % 120)
+		}
+		return encodedChat{ids: ids, maxTok: 4}
+	}
+	if _, err := e.beginEncoded(q(0), nil); err != nil {
+		t.Fatalf("the first prompt, alone: %v", err)
+	}
+	if _, err := e.beginEncoded(q(1), nil); !errors.Is(err, ErrNoRoomUntilStep) || !errors.Is(err, ErrNoRoom) {
+		t.Errorf("a prompt with 1 MiB free: %v, want ErrNoRoomUntilStep", err)
+	}
+	free = 1 << 40
+	if _, err := e.beginEncoded(q(2), nil); err != nil {
+		t.Errorf("a prompt with room: %v", err)
+	}
+}
+
 // PROMPTS BEGUN TOGETHER ARE THE PROMPTS BEGUN ONE AT A TIME.
 //
 // Three requests begun at once on fixed rows (Engine.BeginChats with

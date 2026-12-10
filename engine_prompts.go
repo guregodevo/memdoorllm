@@ -132,6 +132,18 @@ type promptGroup struct {
 	ps      []qwen.SampleParams
 }
 
+// tokens is the tokens of the prompts set aside, not read yet; 0 for nil.
+func (g *promptGroup) tokens() int {
+	if g == nil {
+		return 0
+	}
+	n := 0
+	for _, p := range g.prompts {
+		n += len(p)
+	}
+	return n
+}
+
 // full reports whether a prompt of n tokens would pass the group's budget,
 // every prompt padded to the longest.
 func (g *promptGroup) full(n int) bool {
