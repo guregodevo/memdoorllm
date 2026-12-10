@@ -267,9 +267,13 @@ func (s *Server) startMany(b rowsBatcher, pcs []*pendingChat, replies *[]llm.Rep
 	}
 	rs, errs := b.BeginChats(reqs)
 	var back []*pendingChat
+	untilStep := false // the first prompt with no room has room after the next step
 	for i, pc := range pcs {
 		pc.begun = time.Now()
 		r, err := rs[i], errs[i]
+		if len(back) == 0 && errors.Is(err, llm.ErrNoRoomUntilStep) {
+			untilStep = true
+		}
 		switch {
 		case errors.Is(err, llm.ErrNotBegun) || errors.Is(err, llm.ErrNoRoom):
 			back = append(back, pc)
@@ -303,11 +307,15 @@ func (s *Server) startMany(b rowsBatcher, pcs []*pendingChat, replies *[]llm.Rep
 		*starting = back[:1]
 		return s.start(b, back[0], replies, owners)
 	}
-	s.logf("%d prompts found no room; they wait for one of %d replies to end", len(back), len(*replies))
+	if untilStep {
+		s.logf("%d prompts found no room until the next step pools %d replies", len(back), len(*replies))
+	} else {
+		s.logf("%d prompts found no room; they wait for one of %d replies to end", len(back), len(*replies))
+	}
 	s.batch.mu.Lock()
 	s.batch.waiting = append(back, s.batch.waiting...)
 	s.batch.mu.Unlock()
-	return false
+	return untilStep // a step pools the replies begun, and they begin after
 }
 
 // engineFailed answers the requests an engine call failed under (a panic:
@@ -403,11 +411,16 @@ func (s *Server) start(b Batcher, pc *pendingChat, replies *[]llm.Reply, owners 
 	pc.begun = time.Now()
 	switch {
 	case errors.Is(err, llm.ErrNoRoom) && len(*replies) > 0:
-		s.logf("%v; it waits for one of %d replies to end", err, len(*replies))
+		untilStep := errors.Is(err, llm.ErrNoRoomUntilStep)
+		if untilStep {
+			s.logf("%v; it waits for the next step", err)
+		} else {
+			s.logf("%v; it waits for one of %d replies to end", err, len(*replies))
+		}
 		s.batch.mu.Lock()
 		s.batch.waiting = append([]*pendingChat{pc}, s.batch.waiting...)
 		s.batch.mu.Unlock()
-		return false
+		return untilStep // a step pools the replies begun, and it begins after
 	case err != nil:
 		pc.err = err
 	case r == nil:

@@ -193,6 +193,7 @@ type roomBatcher struct {
 	decodingNow atomic.Int32
 	refused     atomic.Int32
 	resets      atomic.Int32
+	steps       atomic.Int32
 }
 
 func (f *roomBatcher) BeginChat(msgs []llm.Message, opts llm.Options, onDelta func(string)) (llm.Reply, error) {
@@ -200,11 +201,15 @@ func (f *roomBatcher) BeginChat(msgs []llm.Message, opts llm.Options, onDelta fu
 	case last == "never fits", last == "needs room" && f.decodingNow.Load() > 0:
 		f.refused.Add(1)
 		return nil, fmt.Errorf("%w: ggml: no room on the device for a batch of 1815 results", llm.ErrNoRoom)
+	case last == "after a step" && f.steps.Load() == 0:
+		f.refused.Add(1)
+		return nil, fmt.Errorf("%w: pools of 40 rows", llm.ErrNoRoomUntilStep)
 	}
 	return f.fakeBatcher.BeginChat(msgs, opts, onDelta)
 }
 
 func (f *roomBatcher) StepChats(rs []llm.Reply) {
+	f.steps.Add(1)
 	f.fakeBatcher.StepChats(rs)
 	n := int32(0)
 	for _, r := range rs {
@@ -299,6 +304,39 @@ func (f *rowsRoomBatcher) BeginChats(reqs []llm.ChatRequest) ([]llm.Reply, []err
 	}
 	f.calls = append(f.calls, call)
 	return rs, errs
+}
+
+// A PROMPT WITH NO ROOM UNTIL THE NEXT STEP WAITS FOR THAT STEP.
+//
+// Before the first step the replies begun hold caches of their own beside
+// the pools the step makes (llm.ErrNoRoomUntilStep): the prompt goes back to
+// the front of the queue, and the server does not wait for a reply to end,
+// begun alone or with others.
+func TestAPromptWithNoRoomUntilTheNextStepWaitsForThatStep(t *testing.T) {
+	eng := &rowsRoomBatcher{roomBatcher: roomBatcher{fakeBatcher: fakeBatcher{slots: 8}}}
+	s := &Server{logf: func(string, ...any) {}, metrics: newMetrics()}
+	pending := func(q string) *pendingChat {
+		return &pendingChat{ctx: context.Background(), msgs: []llm.Message{{Role: "user", Content: q}}, done: make(chan struct{})}
+	}
+	var replies []llm.Reply
+	var owners, starting []*pendingChat
+	pcs := []*pendingChat{pending("first"), pending("after a step"), pending("third")}
+	if !s.startMany(eng, pcs, &replies, &owners, &starting) {
+		t.Error("startMany waits for a reply to end, want the next step")
+	}
+	if len(replies) != 1 || len(s.batch.waiting) != 2 || s.batch.waiting[0] != pcs[1] {
+		t.Errorf("%d replies and %d waiting, want the first begun and the other two at the front", len(replies), len(s.batch.waiting))
+	}
+	pc := s.batch.waiting[0]
+	s.batch.waiting = s.batch.waiting[1:]
+	if !s.start(eng, pc, &replies, &owners) {
+		t.Error("start waits for a reply to end, want the next step")
+	}
+	eng.StepChats(replies)
+	pcs, s.batch.waiting = s.batch.waiting, nil
+	if !s.startMany(eng, pcs, &replies, &owners, &starting) || len(replies) != 3 {
+		t.Errorf("after the step: %d replies, want 3", len(replies))
+	}
 }
 
 // REQUESTS BEGUN TOGETHER: ONE WITH NO ROOM WAITS IN ITS PLACE.
