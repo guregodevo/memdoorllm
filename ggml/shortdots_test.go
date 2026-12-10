@@ -152,3 +152,57 @@ func TestTheShortDotsGiveATokenTheSameBitsAloneAndInABatch(t *testing.T) {
 		}
 	}
 }
+
+// THE EXPERTS' SUM ADDS THEIR ROWS IN TURN, THE SAME ALONE AND IN A BATCH.
+//
+// MEMDOORLLM_GGML_MOE_REDUCE=1 with the short dots: WeightedSum is row 0's
+// product plus row 1's, plus row 2's, in llama.cpp's node order for a
+// mixture of experts, which ggml-cuda runs as one kernel. Each product and
+// add rounded on the CPU, to the bit; within rounding of the terms where
+// the fused kernel may fuse a product into its add. A token's sum is the
+// same bits alone and among others. Past 15 rows, laneDot as before.
+func TestTheExpertsSumAddsTheirRowsInTurn(t *testing.T) {
+	t.Setenv("MEMDOORLLM_GGML_SHORTDOTS", "1")
+	t.Setenv("MEMDOORLLM_GGML_MOE_REDUCE", "1")
+	const L, D = 6, 64
+	g := New()
+	defer g.Close()
+	for _, K := range []int{2, 3, 8, 15, 16} {
+		t.Run(fmt.Sprintf("K=%d", K), func(t *testing.T) {
+			y := rnd(L*K*D, int64(5+K))
+			for i := range y {
+				y[i] *= float32(math.Pow(10, float64(i%7-3)))
+			}
+			w := rnd(L*K, int64(13+K))
+			sum := g.Floats(g.WeightedSum(g.FromFloats(y, 1, L, K, D), g.FromFloats(w, 1, L, K)))
+			for l := 0; l < L; l++ {
+				one := g.Floats(g.WeightedSum(g.FromFloats(y[l*K*D:(l+1)*K*D], 1, 1, K, D), g.FromFloats(w[l*K:(l+1)*K], 1, 1, K)))
+				for d := 0; d < D; d++ {
+					i := l*D + d
+					if math.Float32bits(sum[i]) != math.Float32bits(one[d]) {
+						t.Fatalf("token %d element %d: among %d %g, alone %g", l, d, L, sum[i], one[d])
+					}
+					term := func(k int) float32 { return float32(y[(l*K+k)*D+d] * w[l*K+k]) }
+					want := laneOrder(K, term)
+					if K <= moeReduceMax {
+						want = term(0) + term(1)
+						for k := 2; k < K; k++ {
+							want += term(k)
+						}
+					}
+					var mag float64
+					for k := 0; k < K; k++ {
+						mag += math.Abs(float64(term(k)))
+					}
+					if g.cpu || K > moeReduceMax {
+						if math.Float32bits(sum[i]) != math.Float32bits(want) {
+							t.Fatalf("token %d element %d: %g, rows in turn %g", l, d, sum[i], want)
+						}
+					} else if diff := math.Abs(float64(sum[i] - want)); diff > 1e-6*mag {
+						t.Fatalf("token %d element %d: %g, rows in turn %g", l, d, sum[i], want)
+					}
+				}
+			}
+		})
+	}
+}

@@ -130,6 +130,10 @@ var fastPaths = func() []fastPath {
 		// cudaMalloc and cudaFree; a burst of 40 661.3, 666.5 -> 706.0,
 		// 705.3 tok/s, first token 11.24, 11.10 -> 9.36, 9.38 s (finding 201).
 		fastPath{"MEMDOORLLM_GGML_CACHE_POOL", "1", relAttn},
+		// The experts' weighted sum in llama.cpp's node order, which ggml-cuda
+		// runs as one kernel: a prompt of 1,138 tokens 141.9 -> 136.1 ms of
+		// kernels, one stream +2%, 40 prompts read 3% sooner (finding 203).
+		fastPath{"MEMDOORLLM_GGML_MOE_REDUCE", "1", relAttn},
 		// The prompts of several conversations in one forward take one
 		// flash attention over the conversations: 8 to 32 prompts of 100
 		// tokens 2.6-3.2x faster than one at a time (finding 185).
@@ -239,7 +243,8 @@ func applyFastPath(k, v string, n int) {
 	case "MEMDOORLLM_INKLING_HOST_MARKS":
 		inkling2.SetHostMarks(true)
 	case "MEMDOORLLM_GGML_FLATCONV", "MEMDOORLLM_GGML_SHORTDOTS", "MEMDOORLLM_GGML_MXFP8", "MEMDOORLLM_INKLING_ROWS", "MEMDOORLLM_GGML_REL_FA", "MEMDOORLLM_GGML_REL_FA_POOL",
-		"MEMDOORLLM_GGML_EXPERT_SCALE", "MEMDOORLLM_INKLING_PROMPT_ROWS", "MEMDOORLLM_GGML_CACHE_POOL":
+		"MEMDOORLLM_GGML_EXPERT_SCALE", "MEMDOORLLM_INKLING_PROMPT_ROWS", "MEMDOORLLM_GGML_CACHE_POOL",
+		"MEMDOORLLM_GGML_MOE_REDUCE":
 		// Read where they act, at each call.
 		os.Setenv(k, v)
 	case "MEMDOORLLM_PASS_MARK":
