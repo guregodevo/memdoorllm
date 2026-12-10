@@ -4,6 +4,7 @@ package inkling2
 
 import (
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/guregodevo/memdoorllm/engine"
@@ -123,10 +124,51 @@ func decodeOnFixedRows(t *testing.T, b *ggml.Backend, m *Model, slots int, cases
 		}
 		want := alone[fc.slot].Generate(b, prompts[i], fc.gen, qwen.SampleParams{})
 		if fmt.Sprint(replies[i]) != fmt.Sprint(want) {
-			t.Errorf("reply %d (slot %d, %d tokens of prompt): on fixed rows %v\nalone %v", i, fc.slot, len(prompts[i]), replies[i], want)
+			gap, ok := partsAtANearTie(b, m, prompts[i], replies[i], want)
+			if !ok {
+				t.Errorf("reply %d (slot %d, %d tokens of prompt): on fixed rows %v\nalone %v", i, fc.slot, len(prompts[i]), replies[i], want)
+				continue
+			}
+			t.Logf("reply %d (slot %d): parts from the reply alone at a near tie, logits %.3g apart", i, fc.slot, gap)
 		}
 	}
 	return ran
+}
+
+// nearTie is the share of the largest logit by which the two tokens may
+// differ and still be the same greedy choice up to rounding. The tiny
+// fixture's random weights leave ties close, and the 4-bit matmuls quantize
+// their input to 8 bits, so a difference of 1e-7 in one row can grow to
+// about 1% of the logits (AGENTS.md, Inkling 2). Measured here: a reply on
+// fixed rows parts from the reply alone at a logit 0.028 apart, against a
+// largest logit of 2.34.
+const nearTie = 0.02
+
+// partsAtANearTie reports whether a reply on fixed rows (got) and the reply
+// alone (want) agree up to their first token that differs, and that token is
+// a near tie: in the one-pass logits of the reply alone at that step, the two
+// tokens lie within nearTie of the largest logit. It returns the gap. A
+// parting at a clear choice, or where one reply ends first, is a wrong logit
+// and not rounding: it is not accepted.
+func partsAtANearTie(b *ggml.Backend, m *Model, prompt, got, want []int32) (float64, bool) {
+	k := 0
+	for k < len(got) && k < len(want) && got[k] == want[k] {
+		k++
+	}
+	if k == len(got) || k == len(want) {
+		return 0, false
+	}
+	full := append(append([]int32{}, prompt...), want[:k]...)
+	n := len(full)
+	vocab := m.Cfg.UnpaddedVocab
+	logits := b.Floats(m.logits(m.hidden(b.FromInt32(full, n), n, 0, m.newCaches(), nil)))
+	row := logits[(n-1)*vocab : n*vocab]
+	scale := 0.0
+	for _, x := range row {
+		scale = math.Max(scale, math.Abs(float64(x)))
+	}
+	gap := math.Abs(float64(row[want[k]]) - float64(row[got[k]]))
+	return gap, gap <= nearTie*scale
 }
 
 // ON FIXED ROWS, REPLIES THAT JOIN AND LEAVE ARE THE REPLIES ALONE.

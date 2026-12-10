@@ -24,3 +24,24 @@ jobs:
           go-version-file: go.mod
       - run: go vet ./...
       - run: go test ./...
+
+  # The ggml tests of the Inkling 2 fixed rows (memdoorllm#253): the CPU
+  # backend on ggml's own libraries, built from the pinned tag by
+  # scripts/fetch-ggml.sh (cmake on the runner, cached on the script).
+  ggml:
+    name: ggml fixed rows (CPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MEMDOORLLM_GGML_DEVICE: cpu
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/cache@v4
+        with:
+          path: ggml/third_party
+          key: ggml-cpu-${{ hashFiles('scripts/fetch-ggml.sh') }}
+      - run: bash scripts/fetch-ggml.sh
+      - run: go test -tags ggml -count=1 -run GGMLOnFixedRows ./inkling2
