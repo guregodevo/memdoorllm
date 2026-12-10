@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"github.com/guregodevo/memdoorllm/ggml"
 )
 
@@ -81,6 +82,9 @@ func TestOnRowsInPlaceTwentyRepliesLaunchedAheadFinishAsTheHostsDo(t *testing.T)
 // tests above say.
 func compareLaunched(t *testing.T, prompts [][]Message, opts Options) {
 	t.Helper()
+	if envvar.Getenv("MEMDOORLLM_BATCH_E2E") != "1" {
+		t.Skip("set MEMDOORLLM_BATCH_E2E=1 to run") // as batchEngine: the arms below would skip, and their replies not be compared
+	}
 	arms := []struct {
 		name         string
 		sample, pipe bool

@@ -237,6 +237,10 @@ func TestGGMLMatchesCPU(t *testing.T) {
 func TestValueCacheMatchesConcat(t *testing.T) {
 	for _, flash := range []bool{false, true} {
 		g := New()
+		if flash && !g.cpu {
+			g.Close()
+			continue // a GPU backend reads attention without flash (flashOnCPU)
+		}
 		g.flash = flash
 		c := cpu.New()
 		const H, Hk, D = 4, 2, 8

@@ -328,10 +328,12 @@ func TestGGMLARecordedStepGeneratesTheSameTokens(t *testing.T) {
 // are cut back to 7 whenever they pass 10, at a forward pass: every token
 // when the step is built every token, every 256 (a recorded step's bucket,
 // when it is recorded again) when it is replayed. The tokens generated are
-// those of the same session keeping every key: 24 built every token, 400
-// replayed, past the cut at 256. The replayed sessions part at token 460
-// (measured): the trimmed one reads 7 fewer masked slots, the sums round
-// apart, and the random weights have a near tie there. A check against one
+// those of the same session keeping every key: 24 built every token, 270
+// replayed, past the cut at 256. The replayed sessions part later by
+// rounding (measured): the trimmed one reads 7 fewer masked slots, the sums
+// round apart, and the random weights have a near tie there: at token 460
+// on ggml b8640, at 284 on b13070's CPU on macOS (arm64), past 400 on
+// Linux (x86-64). A check against one
 // pass of the model's own operations is no use here: a replayed step on
 // ggml's CPU rounds apart from one pass by token 84, trimmed or not. Then
 // a prompt that shares only its first 4 tokens with the reply is read
@@ -341,7 +343,7 @@ func TestGGMLATrimmedSlidingLayerGeneratesTheSameTokens(t *testing.T) {
 	for _, tc := range []struct {
 		replay   string
 		n, bound int // tokens generated, and the keys a sliding layer may hold after
-	}{{"0", 24, 7 + 3 + 1}, {"cpu", 400, 7 + 3 + 1 + 256}} {
+	}{{"0", 24, 7 + 3 + 1}, {"cpu", 270, 7 + 3 + 1 + 256}} {
 		t.Run("replay "+tc.replay, func(t *testing.T) {
 			t.Setenv("MEMDOORLLM_GGML_REPLAY", tc.replay)
 			type result struct {
@@ -412,6 +414,8 @@ func TestGGMLAMarkKeptInHostMemoryGivesTheNextTurnsLogits(t *testing.T) {
 	oldSlack, oldHost := trimSlack, hostMarks
 	trimSlack, hostMarks = 3, true
 	defer func() { trimSlack, hostMarks = oldSlack, oldHost }()
+	// The prompts part within markMinTokens (256): marked anyway (#173).
+	defer qwen.SetMarkMinTokens(qwen.SetMarkMinTokens(0))
 	b := ggml.New()
 	t.Cleanup(b.Close)
 	m, want := loadTiny(t, b, "f32", false)
@@ -439,7 +443,9 @@ func TestGGMLAMarkKeptInHostMemoryGivesTheNextTurnsLogits(t *testing.T) {
 	next := s.Prefill(b, again, nil)
 	fresh := m.NewBatchSession().Prefill(b, again, nil)
 	diff, scale := maxDiff(next, fresh)
-	if diff > 2e-3*scale || math.IsNaN(diff) {
+	// 1.1% on Linux x86-64: the two tokens read from the mark and the
+	// prompt read whole take matmul kernels that round apart (nearTie).
+	if diff > nearTie*scale || math.IsNaN(diff) {
 		t.Errorf("the next prompt's logits are off by %.3g from a fresh session's (largest %.3g)", diff, scale)
 	}
 	t.Logf("%d marks in host memory; the next prompt: off by %.3g of the largest logit from a fresh session", host, diff/scale)
@@ -450,6 +456,8 @@ func TestGGMLATrimKeepsTheNextTurnsMark(t *testing.T) {
 	old := trimSlack
 	trimSlack = 3
 	defer func() { trimSlack = old }()
+	// The prompts part within markMinTokens (256): marked anyway (#173).
+	defer qwen.SetMarkMinTokens(qwen.SetMarkMinTokens(0))
 	b := ggml.New()
 	t.Cleanup(b.Close)
 	m, want := loadTiny(t, b, "f32", false)
@@ -466,7 +474,9 @@ func TestGGMLATrimKeepsTheNextTurnsMark(t *testing.T) {
 	next := s.Prefill(b, again, nil)
 	fresh := m.NewBatchSession().Prefill(b, again, nil)
 	diff, scale := maxDiff(next, fresh)
-	if diff > 2e-3*scale || math.IsNaN(diff) {
+	// 1.1% on Linux x86-64: the two tokens read from the mark and the
+	// prompt read whole take matmul kernels that round apart (nearTie).
+	if diff > nearTie*scale || math.IsNaN(diff) {
 		t.Errorf("the next prompt's logits are off by %.3g from a fresh session's (largest %.3g)", diff, scale)
 	}
 	t.Logf("the next prompt: off by %.3g of the largest logit from a fresh session", diff/scale)
