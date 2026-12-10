@@ -315,6 +315,9 @@ func Open(modelDir string) (*Engine, error) {
 	if w, ok := sm.(interface{ Warm() }); ok {
 		w.Warm()
 	}
+	if w, ok := sm.(interface{ WarmRows(tokens int) }); ok {
+		w.WarmRows(promptRowsTokens)
+	}
 	e.session = sm.NewSession()
 	e.utilSession = sm.NewSession()
 	e.decideSession = sm.NewSession()

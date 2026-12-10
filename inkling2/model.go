@@ -446,6 +446,34 @@ func (m *Model) Warm() {
 	}
 }
 
+// WarmRows reads two prompts of tokens/2 together and drops them, on a
+// device: ggml-cuda's memory pool, which flash attention and the quantized
+// matmuls take their scratch from, grows to a prompt read's peak now and
+// keeps it (it is never unmapped). Grown later, on a full device, the pool
+// cannot fail softly as a graph's buffers do: ggml aborts the process. A
+// burst of 40 prompts then 16 agents grew it 6 times after the load (4 to
+// 32 MiB, Inkling 2 Mini on an RTX 5090) and aborted 2 runs in 7; read at
+// the load at the prompt budget, it grew 0 times. vLLM reads a forward of
+// max_num_batched_tokens at its start for the same reason (profile_run).
+// Nothing on the CPU, or where PrefillRows reads nothing.
+func (m *Model) WarmRows(tokens int) {
+	b := m.c.Backend
+	if dm, ok := b.(engine.DeviceMemory); !ok || dm.DeviceFree() < 0 || m.c.rel == nil || m.Cfg.StreamExperts || tokens < 2 {
+		return
+	}
+	caches := [][]qwen.LayerCache{m.newCaches(), m.newCaches()}
+	prompts := [][]int32{make([]int32, tokens/2), make([]int32, tokens/2)}
+	m.PrefillRows(b, caches, prompts)
+	for _, cs := range caches {
+		for _, x := range cs {
+			x.Truncate(b, 0)
+		}
+	}
+	if sw, ok := b.(engine.Sweeper); ok {
+		sw.Sweep()
+	}
+}
+
 // ExpertIO is what reading experts from disk has cost so far: bytes read
 // and the time spent waiting for them. Zero when the experts are resident.
 func (m *Model) ExpertIO() (bytes int64, dur time.Duration) {
