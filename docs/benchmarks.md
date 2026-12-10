@@ -84,48 +84,52 @@ inside its decode steps, so a stream stops 0.17 s for a new prompt where
 memdoorllm's stops 0.45 s.
 
 Inkling 2 Mini next to vLLM 0.34.1rc0 on the same RTX 5090 host (400 W,
-Threadripper PRO 5965WX), one server at a time, one round each: vLLM on
-2026-12-08, memdoorllm main 554077e on 2026-12-09 ([performance.md](performance.md),
-findings 170, 171 and 176). memdoorllm with no flag set runs
-`mlx-community/Inkling-2-Mini-4bit`; vLLM runs
+Threadripper PRO 5965WX), one server at a time: vLLM on 2026-12-08, one round;
+memdoorllm main b59e18d on 2026-12-10, two rounds, a fresh server for each
+round's cells ([performance.md](performance.md), findings 170, 184 and 198).
+memdoorllm with no flag set runs `mlx-community/Inkling-2-Mini-4bit`; vLLM runs
 `thinkingmachines/Inkling-2-Mini`, its own checkpoint (NVFP4 experts, FP8,
 BF16 attention), `--max-model-len 4096 --gpu-memory-utilization 0.92
 --max-num-seqs 64`. Prompts of ~1,100 tokens and 512 out unless said,
-temperature 1.0.
+temperature 1.0. The cells run in this order on one server.
 
-| Inkling 2 Mini, RTX 5090 | memdoorllm main 554077e | vLLM 0.34.1rc0 |
+| Inkling 2 Mini, RTX 5090 | memdoorllm main b59e18d | vLLM 0.34.1rc0 |
 |---|---:|---:|
-| One stream | 101.8 tok/s | **172.8 tok/s** |
-| 4 streams | 219.5 tok/s | **447.0 tok/s** |
-| A burst of 8 | 312.4 tok/s | **718.9 tok/s** |
-| A burst of 40 | 589.1 tok/s | **1,133.7 tok/s** |
-| The same: first token, median | 8.77 s | **1.65 s** |
-| 40 short prompts (100 tokens, 500 out) | 763.5 tok/s | **2,123.5 tok/s** |
-| 12 short prompts | 423.8 tok/s | not run |
-| 20 requests, one a second | 296.2 tok/s | **445.2 tok/s** |
-| The same: first token, median | 0.70 s | **0.11 s** |
-| 8 agents, 6 turns of 96 tokens | 196.7 tok/s | **378.3 tok/s** |
-| GPU memory | 22,338 MiB (nvidia-smi, after the run) | 28.6 GB |
+| One stream | 85.3 / 84.4 tok/s | **172.8 tok/s** |
+| 4 streams | 235.3 / 229.7 tok/s | **447.0 tok/s** |
+| A burst of 8 | 338.5 / 349.6 tok/s | **718.9 tok/s** |
+| A burst of 40 | 639.6 / 632.2 tok/s | **1,133.7 tok/s** |
+| The same: first token, median | 13.15 / 13.43 s | **1.65 s** |
+| 40 short prompts (100 tokens, 500 out), after the burst | 842.1 / 537.3 tok/s | **2,123.5 tok/s** |
+| 12 short prompts | 422.8 / 407.2 tok/s | not run |
+| 20 requests, one a second | 298.8 / 297.2 tok/s | **445.2 tok/s** |
+| The same: first token, median | 0.40 / 0.61 s | **0.11 s** |
+| 8 agents, 6 turns of 96 tokens | 221.1 / 212.8 tok/s | **378.3 tok/s** |
+| GPU memory | 32,110 MiB, the peak (nvidia-smi every 200 ms) | 28.6 GB |
 
-vLLM leads every cell, by 1.5 to 2.8 times. memdoorllm is one round; its
-server stayed up through every cell. Main 23b7529, the day before (findings 172
-to 175 since), was at 88.8–89.0 tok/s one stream, 197.8 with 4 streams, 278.6
-in a burst of 8, 475.2–484.1 in a burst of 40 (first token 11.8–12.3 s), 691.9–729.7
-with 40 short prompts and 280.5–288.1 one a second (0.86–0.93 s); its server
-ran out of device memory before the agents cell. Main 0bd7d82 (ring fit, #244, finding 181) with
-`MEMDOORLLM_PARALLEL=64`: 64 prompts of 100 tokens and 500 out at 938.1 and 900.3 tok/s,
-against 351.7 and 364.9 on main 554077e. Next to vLLM on the same host, one server at a time, the
-same clients and seeds (finding 184):
+vLLM leads every cell, by 1.5 to 2.5 times; the 40 short prompts' second
+round by 4.0. Those prompts follow the burst, whose 40 conversations of 1,648
+tokens stay held: each short prompt finds the device full, and a conversation
+is given up only after an allocation fails and a reclaim, 94 and 102 times a
+round (Open, 13f). On main a693bf5 the burst failed (finding 197) and its
+reset left the card empty: 934.4 / 909.4 tok/s there. The burst of 40 on main
+554077e, re-run in this session: 606.4 tok/s; its one stream with this cell's
+prompt 79.7 tok/s (the 101.8 published before was another prompt). A burst of
+40 prompts of 150 words, then 16 agents (3 turns of 256), on another fresh
+server: 888.2 / 843.7 tok/s and 276.3 / 241.0 chunks/s; vLLM 483.7 chunks/s
+in the agents.
 
-| Inkling 2 Mini, RTX 5090, 64 rows | memdoorllm main c895942 | vLLM 0.34.1rc0 |
+| Inkling 2 Mini, RTX 5090, 64 rows | memdoorllm main b59e18d | vLLM 0.34.1rc0 |
 |---|---:|---:|
-| 64 prompts of 100 tokens, 500 out | 934.2 / 929.7 tok/s | 586.4 (its first 64-row batch) / **2,453.3 tok/s** |
-| The same: first token, median | 5.86 / 5.83 s | 3.50 / **0.57 s** |
-| A burst of 64, 1,100 in, 512 out | 320.2 / 319.3 tok/s, 16 dropped each | **1,218.8 / 1,216.6 tok/s** |
-| The same: first token, median | 52.31 / 51.92 s | **12.13 / 12.15 s** |
-| GPU memory | 31,012–31,066 MiB | 28,604 MiB |
+| 64 prompts of 100 tokens, 500 out | 1,083.9 / 1,021.2 tok/s | 586.4 (its first 64-row batch) / **2,453.3 tok/s** |
+| The same: first token, median | 3.81 / 3.93 s | 3.50 / **0.57 s** |
+| A burst of 64, 1,100 in, 512 out | fails 14 of 64 replies, 120 conversations dropped | **1,218.8 / 1,216.6 tok/s** |
+| The same: first token, median | — | **12.13 / 12.15 s** |
+| GPU memory | 32,080–32,110 MiB | 28,604 MiB |
 
-memdoorllm runs `MEMDOORLLM_PARALLEL=64`; its default is 40 rows. Main a21c758 (r12) was at
+memdoorllm runs `MEMDOORLLM_PARALLEL=64`; its default is 40 rows. Main c895942
+ran the burst of 64 at 320.2 / 319.3 tok/s, 16 conversations dropped each
+(finding 184); it fails on main since (Open, 13e). Main a21c758 (r12) was at
 81–83 tok/s one stream, 406–410 in a burst of 40 and 256 one a second.
 
 ## When to use something else
@@ -138,4 +142,4 @@ an A100: 39.6 against 33.3), or the fastest prompt reading of Inkling 2 Mini
 (Ollama's 1,219 tok/s against 1,041). Use vLLM for the most tokens a second
 from a burst of requests on NVIDIA: on the 27B at 20 streams on an RTX
 5090 it did 776.4 tok/s, memdoorllm v0.1.30 707.0 (the mean of four runs each, finding 127). On Inkling 2 Mini it leads every cell: a burst of 40 1,133.7
-tok/s against 451.9 (finding 170).
+tok/s against 639.6 and 632.2 (finding 198).
