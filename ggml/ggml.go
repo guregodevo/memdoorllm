@@ -498,6 +498,7 @@ type quantCall struct{ groupSize, bits int }
 type batch struct {
 	ctx    *C.struct_ggml_context
 	buf    C.ggml_backend_buffer_t // a cache's or a pool's buffer
+	pooled bool                    // buf is given back to ownPool, not freed (cachePool)
 	galloc C.ggml_gallocr_t        // the graph allocator that laid the batch out, owning its buffer
 	refs   int
 	// A cache buffer: base is the f16 tensor holding the whole capacity,
@@ -543,7 +544,12 @@ type ownBuf struct {
 	at  int64
 }
 
-const ownPoolMax = 1 << 30
+func ownPoolMax() C.size_t {
+	if cachePool() {
+		return 4 << 30 // a prompt's caches, freed while the next prompts are read
+	}
+	return 1 << 30
+}
 
 // ownPoolAge is how many graphs (flushes and runs of a recorded step) a
 // kept buffer waits to be taken again before it is freed: a decode step's
@@ -573,7 +579,7 @@ func (b *Backend) takeOwned(buft C.ggml_backend_buffer_type_t, size C.size_t) C.
 // giveOwned puts a freed survivor's buffer back. Called with memMu held.
 func giveOwned(buf C.ggml_backend_buffer_t) {
 	size := C.ggml_backend_buffer_get_size(buf)
-	if ownPool.bytes+size > ownPoolMax {
+	if ownPool.bytes+size > ownPoolMax() {
 		freeBuf(buf)
 		return
 	}
@@ -630,7 +636,11 @@ func (g *batch) release() {
 		return
 	}
 	if g.buf != nil {
-		freeBuf(g.buf)
+		if g.pooled {
+			giveOwned(g.buf)
+		} else {
+			freeBuf(g.buf)
+		}
 	}
 	if g.galloc != nil {
 		freeGalloc(g.galloc)
@@ -2142,7 +2152,13 @@ func (b *Backend) newCacheBufferSpare(shape []int, axis int, vt bool, off, spare
 		cne[0], cne[1] = cne[1], cne[0]
 	}
 	base := C.memdoorllm_new(ctx, typ, cne[0], cne[1], cne[2], cne[3])
-	buf := b.allocCtx(ctx)
+	pooled := cachePool()
+	var buf C.ggml_backend_buffer_t
+	if pooled {
+		buf = b.takeCacheBuffer(base)
+	} else {
+		buf = b.allocCtx(ctx)
+	}
 	if buf == nil {
 		C.ggml_free(ctx)
 		panic("ggml: no room on the device for the cache")
@@ -2150,9 +2166,47 @@ func (b *Backend) newCacheBufferSpare(shape []int, axis int, vt bool, off, spare
 	// Zeros past the cache: a prompt chunk reads up to kvPad of them,
 	// masked, and a masked garbage NaN would still poison the sum.
 	C.ggml_backend_buffer_clear(buf, 0)
-	b.noteBuf(buf, heldCaches)
+	if !pooled {
+		b.noteBuf(buf, heldCaches)
+	}
 	logAlloc("cache "+typeName(typ), C.ggml_nbytes(base), capShape)
-	return &batch{ctx: ctx, buf: buf, base: base, cap: capShape[axis], vt: vt, off: off}
+	return &batch{ctx: ctx, buf: buf, base: base, cap: capShape[axis], vt: vt, off: off, pooled: pooled}
+}
+
+// cachePool (MEMDOORLLM_GGML_CACHE_POOL=1) takes a cache buffer from the
+// kept buffers (ownPool) and gives it back there when the cache is freed,
+// its size rounded up to a MiB so that the next prompt's fits. A prompt
+// read on Inkling 2 makes caches of its own for every visit, copied into
+// the pools when it joins and freed: a burst of 40 prompts of 1,100 words
+// made 11,136 of them, and the GPU waited for their cudaMalloc and
+// cudaFree, 9,235 calls of 0.1 to 10 ms, 1.7 s of 7.1 idle. vLLM takes
+// a request's blocks from a pool made once. Read at each call.
+func cachePool() bool { return envvar.Getenv("MEMDOORLLM_GGML_CACHE_POOL") == "1" }
+
+// takeCacheBuffer is a kept buffer for base, laid out at its start, else a
+// new one; nil when the device has no room. Called with b.mu held.
+func (b *Backend) takeCacheBuffer(base *C.struct_ggml_tensor) C.ggml_backend_buffer_t {
+	size := (C.ggml_backend_buft_get_alloc_size(b.buft, base) + 1<<20 - 1) &^ (1<<20 - 1)
+	take := func() C.ggml_backend_buffer_t {
+		memMu.Lock()
+		defer memMu.Unlock()
+		return b.takeOwned(b.buft, size)
+	}
+	buf := take()
+	for buf == nil && b.moreRoom() {
+		buf = take()
+	}
+	if buf == nil {
+		return nil
+	}
+	if C.ggml_backend_tensor_alloc(buf, base, C.ggml_backend_buffer_get_base(buf)) != C.GGML_STATUS_SUCCESS {
+		memMu.Lock()
+		giveOwned(buf)
+		memMu.Unlock()
+		return nil
+	}
+	b.relabel(buf, heldCaches)
+	return buf
 }
 
 // poolBuffer is a cleared cache buffer of shape [B, H, room, D], of type

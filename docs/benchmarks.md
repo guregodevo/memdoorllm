@@ -98,8 +98,8 @@ temperature 1.0. The cells run in this order on one server.
 | One stream | 85.3 / 84.4 tok/s | **172.8 tok/s** |
 | 4 streams | 235.3 / 229.7 tok/s | **447.0 tok/s** |
 | A burst of 8 | 338.5 / 349.6 tok/s | **718.9 tok/s** |
-| A burst of 40 | 639.6 / 632.2 tok/s | **1,133.7 tok/s** |
-| The same: first token, median | 13.15 / 13.43 s | **1.65 s** |
+| A burst of 40 | 639.6 / 632.2 tok/s; 701.7 / 699.2 with finding 201 (main a2cbad0, the same day) | **1,133.7 tok/s** |
+| The same: first token, median | 13.15 / 13.43 s; 10.72 / 10.71 s with finding 201 | **1.65 s** |
 | 40 short prompts (100 tokens, 500 out), after the burst | 842.1 / 537.3 tok/s | **2,123.5 tok/s** |
 | 12 short prompts | 422.8 / 407.2 tok/s | not run |
 | 20 requests, one a second | 298.8 / 297.2 tok/s | **445.2 tok/s** |
@@ -145,4 +145,4 @@ an A100: 39.6 against 33.3), or the fastest prompt reading of Inkling 2 Mini
 (Ollama's 1,219 tok/s against 1,041). Use vLLM for the most tokens a second
 from a burst of requests on NVIDIA: on the 27B at 20 streams on an RTX
 5090 it did 776.4 tok/s, memdoorllm v0.1.30 707.0 (the mean of four runs each, finding 127). On Inkling 2 Mini it leads every cell: a burst of 40 1,133.7
-tok/s against 639.6 and 632.2 (finding 198).
+tok/s against 701.7 and 699.2 (findings 198, 201).

@@ -89,3 +89,44 @@ func TestAKeptBufferNotTakenAgainIsFreed(t *testing.T) {
 		t.Errorf("%d bytes of survivor buffers are kept after %d graphs that took none", kept, 2*ownPoolAge)
 	}
 }
+
+// A FREED CACHE BUFFER IS TAKEN AGAIN WITH THE CACHE POOL.
+//
+// With MEMDOORLLM_GGML_CACHE_POOL=1 a cache's buffer goes back to the kept
+// buffers when the cache is freed, and the next cache of that size takes
+// it, cleared, without a new allocation. Without the switch each cache has
+// a buffer of its own, freed with it.
+func TestAFreedCacheBufferIsTakenAgainWithTheCachePool(t *testing.T) {
+	b := New()
+	defer b.Close()
+	shape := []int{1, 2, 40, 64}
+	make2 := func() *batch {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.newCacheBuffer(shape, 2, false, 0)
+	}
+	release := func(g *batch) {
+		memMu.Lock()
+		g.refs = 1
+		g.release()
+		memMu.Unlock()
+	}
+	t.Setenv("MEMDOORLLM_GGML_CACHE_POOL", "1")
+	g := make2()
+	if !g.pooled {
+		t.Fatal("a cache buffer with the cache pool is not given back to it")
+	}
+	first := g.buf
+	release(g)
+	again := make2()
+	if again.buf != first {
+		t.Errorf("a cache of the same size did not take the freed buffer")
+	}
+	release(again)
+	t.Setenv("MEMDOORLLM_GGML_CACHE_POOL", "0")
+	if own := make2(); own.pooled {
+		t.Errorf("a cache buffer without the cache pool is given back to it")
+	} else {
+		release(own)
+	}
+}
