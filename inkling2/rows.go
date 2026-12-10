@@ -75,8 +75,37 @@ func ringNeed(rb *rowBatch) int {
 	return need
 }
 
+// ringGrow is MEMDOORLLM_INKLING_RING_GROW, 1.5 unless set (0 or 1 turns
+// it off): a fitted ring that outgrows the last one fitted gets this many
+// times that one's room, at most the window, as a growing array doubles. A
+// conversation's next turn reaches a little past the ring its last turn
+// fitted, and every row was taken back and stacked again: 16 agents grew
+// rings 608, 736, 768, 800, 832 slots, each time ~0.55 s with the step
+// recorded again; with 1.5, 247.6 → 291.0 chunks/s (Inkling 2 Mini, RTX
+// 5090). A first fit stays tight: 64 short prompts at 64 rows need it.
+var ringGrow = func() float64 {
+	v, set := envvar.Lookup("MEMDOORLLM_INKLING_RING_GROW")
+	if !set {
+		return 1.5
+	}
+	f, _ := strconv.ParseFloat(v, 64)
+	return f
+}()
+
+// fitRing is the room of the sliding visits' rings for rows that reach
+// need, at most window (ringGrow).
+func (c *ctx) fitRing(need, window int) int {
+	room := (need + ringPad - 1) / ringPad * ringPad
+	if ringGrow > 1 && c.lastRing > 0 && room > c.lastRing {
+		room = min(window, max(room, (int(float64(c.lastRing)*ringGrow)+ringPad-1)/ringPad*ringPad))
+	}
+	c.lastRing = room
+	return room
+}
+
 // rowBatch is B conversations decoding together on pooled rows.
 type rowBatch struct {
+	ring   int // the sliding visits' fitted ring (fitRing), 0 before
 	c      *ctx
 	rows   [][]qwen.LayerCache // each conversation's caches, in the batch's order
 	visits []*visitRows
@@ -309,7 +338,10 @@ func (m *Model) poolRows(caches [][]qwen.LayerCache, on []bool) *rowBatch {
 			vr.room = (m.Cfg.Window + ringPad - 1) / ringPad * ringPad
 			vr.window = m.Cfg.Window
 			if need := ringNeed(rb); rb.fixed && need > 0 && need < m.Cfg.Window {
-				vr.room = (need + ringPad - 1) / ringPad * ringPad
+				if rb.ring == 0 {
+					rb.ring = c.fitRing(need, vr.room)
+				}
+				vr.room = rb.ring
 			}
 		}
 		vr.kp, vr.vp = c.rows.RelPool(ks, vs, at, vr.room)
