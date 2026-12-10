@@ -89,9 +89,14 @@ func (e *Engine) beginAll(qs []encodedChat, errs []error) ([]Reply, []error) {
 	// (PromptsWaiting); a prompt begun or set aside is busy, and counted
 	// again as waiting it made 8 prompts 15 in use, a step over every
 	// slot's row: 9.3 GB of pools for 8 conversations, and the device full
-	// (Inkling 2 Mini, RTX 5090).
+	// (Inkling 2 Mini, RTX 5090). A prompt that found no room, or was not
+	// begun after one that did, goes back to the server's queue and waits
+	// still: counted out, the step before it is read again stacked only the
+	// replies' rows, and every prompt after it could not join them. A burst
+	// of 40 stacked 1, 2, 4 and 8 rows, every row stacked again at each of
+	// the first 9 joins, 2.3 s of 11 (RTX 5090).
 	waiting := e.promptsWaiting
-	defer func() { e.promptsWaiting = max(waiting-len(qs), 0) }()
+	defer func() { e.promptsWaiting = max(waiting-len(qs), 0) + sentBack(errs) }()
 	for i, q := range qs {
 		e.promptsWaiting = max(waiting-i-1, 0)
 		if errs[i] != nil {
@@ -118,6 +123,18 @@ func (e *Engine) beginAll(qs []encodedChat, errs []error) ([]Reply, []error) {
 		grp.flush()
 	}
 	return rs, errs
+}
+
+// sentBack is how many of a group's prompts go back to the server's queue:
+// not begun, or with no room (serve.startMany).
+func sentBack(errs []error) int {
+	n := 0
+	for _, err := range errs {
+		if errors.Is(err, ErrNotBegun) || errors.Is(err, ErrNoRoom) {
+			n++
+		}
+	}
+	return n
 }
 
 // promptGroup is the prompts set aside on their slots to be read in one
