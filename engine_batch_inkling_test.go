@@ -31,6 +31,12 @@ func inklingEngine(t *testing.T) (*Engine, *inkling2.Model) {
 	if c, ok := b.(interface{ Close() }); ok {
 		t.Cleanup(c.Close)
 	}
+	// ggml-cuda's ssm_conv asserts a channel count that is a multiple of 128
+	// (ssm-conv.cu: nr % threads == 0), and aborts the test binary; the tiny
+	// model's 32 is not (#148). Inkling 2 Mini's width is.
+	if c, ok := b.(interface{ IsCUDA() bool }); ok && c.IsCUDA() {
+		t.Skip("ggml-cuda's ssm_conv wants a multiple of 128 channels; the tiny model has 32 (#148)")
+	}
 	m, err := inkling2.LoadModel(b, st, cfg)
 	if err != nil {
 		t.Skip(err)
@@ -59,7 +65,8 @@ func withParallel(t *testing.T, n int) {
 // backend that pools them (ggml): each change of the replies takes them
 // back from the batch (Engine.settleSlots); and with the steps recorded
 // as well (MEMDOORLLM_GGML_REPLAY=cpu), where the backend records them: each
-// set of replies records its step and runs it again.
+// set of replies records its step and runs it again, a reply alone too
+// (#224).
 func TestInklingDecodesItsSlotsTogether(t *testing.T) {
 	for _, tc := range []struct{ rows, replay string }{{"", ""}, {"1", ""}, {"1", "cpu"}} {
 		t.Run("MEMDOORLLM_INKLING_ROWS="+tc.rows+",MEMDOORLLM_GGML_REPLAY="+tc.replay, func(t *testing.T) {
@@ -71,7 +78,7 @@ func TestInklingDecodesItsSlotsTogether(t *testing.T) {
 }
 
 // inklingSlotsTogether is TestInklingDecodesItsSlotsTogether's check; with
-// replay a step of several replies may be recorded and run again.
+// replay a step may be recorded and run again.
 func inklingSlotsTogether(t *testing.T, replay bool) {
 	e, m := inklingEngine(t)
 	if got := e.Slots(); got != 1 {
@@ -120,7 +127,7 @@ func inklingSlotsTogether(t *testing.T, replay bool) {
 		}
 		e.StepChats(live)
 		got := e.slotDecoder.Ran()
-		if got != "plain" && !(replay && len(live) > 1 && (got == "record" || got == "replay")) {
+		if got != "plain" && !(replay && (got == "record" || got == "replay")) {
 			t.Errorf("a step of %d replies ran %q", len(live), got)
 		}
 		ran[got]++
@@ -185,12 +192,6 @@ func TestOnFixedRowsInklingRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.
 	e, m := inklingEngine(t)
 	if !m.PoolsRows() {
 		t.Skip("the backend does not pool rows: MEMDOORLLM_BACKEND=ggml with -tags ggml")
-	}
-	// ggml-cuda's ssm_conv asserts a channel count that is a multiple of 128
-	// (ssm-conv.cu: nr % threads == 0), and aborts the test binary; the tiny
-	// model's 32 is not (#148). Inkling 2 Mini's width is.
-	if c, ok := e.bk.(interface{ IsCUDA() bool }); ok && c.IsCUDA() {
-		t.Skip("ggml-cuda's ssm_conv wants a multiple of 128 channels; the tiny model has 32 (#148)")
 	}
 	withParallel(t, 3)
 	old := fixedRows
@@ -279,9 +280,6 @@ func TestOnFixedRowsInklingPromptsBegunTogetherAreThePromptsBegunOneAtATime(t *t
 	e, m := inklingEngine(t)
 	if !m.PoolsRows() {
 		t.Skip("the backend does not pool rows: MEMDOORLLM_BACKEND=ggml with -tags ggml")
-	}
-	if c, ok := e.bk.(interface{ IsCUDA() bool }); ok && c.IsCUDA() {
-		t.Skip("ggml-cuda's ssm_conv wants a multiple of 128 channels; the tiny model has 32 (#148)")
 	}
 	withParallel(t, 3)
 	old := fixedRows

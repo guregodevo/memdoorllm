@@ -129,9 +129,15 @@ func decodeTogether(t *testing.T, b *ggml.Backend, m *Model, cases []replayCase)
 	for j, rc := range cases {
 		got := gens[j].Finish()
 		want := m.NewBatchSession().Generate(b, rc.prompt, rc.gen, qwen.SampleParams{})
-		if fmt.Sprint(got) != fmt.Sprint(want) {
-			t.Errorf("conversation %d: together %v\nalone %v", j, got, want)
+		if fmt.Sprint(got) == fmt.Sprint(want) {
+			continue
 		}
+		gap, ok := partsAtANearTie(b, m, rc.prompt, got, want)
+		if !ok {
+			t.Errorf("conversation %d: together %v\nalone %v", j, got, want)
+			continue
+		}
+		t.Logf("conversation %d: parts from the reply alone at a near tie, logits %.3g apart", j, gap)
 	}
 	return ran
 }

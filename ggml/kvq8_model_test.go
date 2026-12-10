@@ -141,7 +141,13 @@ func TestATinyModelGeneratesTheSameTokensOverQ8Caches(t *testing.T) {
 	for i := range prompt {
 		prompt[i] = int32(r.Intn(64))
 	}
+	probe := New()
+	onCPU := probe.cpu
+	probe.Close()
 	for _, flash := range []bool{false, true} {
+		if flash && !onCPU {
+			continue // a GPU backend reads attention without flash (flashOnCPU)
+		}
 		name := map[bool]string{false: "transposed V", true: "flash"}[flash]
 		run := func(kv string, force []int32) ([][]float32, []int32, *tinyLM) {
 			t.Setenv(kvEnv, kv)

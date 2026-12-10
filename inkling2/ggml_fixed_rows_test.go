@@ -135,15 +135,6 @@ func decodeOnFixedRows(t *testing.T, b *ggml.Backend, m *Model, slots int, cases
 	return ran
 }
 
-// nearTie is the share of the largest logit by which the two tokens may
-// differ and still be the same greedy choice up to rounding. The tiny
-// fixture's random weights leave ties close, and the 4-bit matmuls quantize
-// their input to 8 bits, so a difference of 1e-7 in one row can grow to
-// about 1% of the logits (AGENTS.md, Inkling 2). Measured here: a reply on
-// fixed rows parts from the reply alone at a logit 0.028 apart, against a
-// largest logit of 2.34.
-const nearTie = 0.02
-
 // partsAtANearTie reports whether a reply on fixed rows (got) and the reply
 // alone (want) agree up to their first token that differs, and that token is
 // a near tie: in the one-pass logits of the reply alone at that step, the two

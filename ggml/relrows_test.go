@@ -39,6 +39,15 @@ func TestARelPoolReadsAsEachConversationsOwn(t *testing.T) {
 					t.Setenv("MEMDOORLLM_GGML_REL_FA_POOL", fa)
 					g := New()
 					defer g.Close()
+					tol := tol
+					if !g.cpu {
+						// ggml-cuda multiplies f16 values in f16 (cuBLAS's
+						// CUBLAS_COMPUTE_16F), its output f16's 11 bits: the
+						// window of a row alone (a view at an odd slot) and
+						// the pool's take other kernels and round apart, by
+						// 3.9e-4 at most of 0.46 (RTX 5090, ggml b13070).
+						tol = max(tol, 2e-3)
+					}
 					g.ReserveCache(128)
 					pj := g.FromFloats(rnd(dr*(R+1), 70), dr, R+1)
 					var ks, vs, kNew, vNew, qs, rels, sinks []engine.Tensor

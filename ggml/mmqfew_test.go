@@ -22,8 +22,8 @@ import (
 func TestAFewRowMatmulOfQ41WeightsIsTheCPUs(t *testing.T) {
 	g := New()
 	defer g.Close()
-	if !MMQFewPatched() {
-		t.Skip("ggml-cuda without scripts/ggml-patches/mmq-few.py")
+	if g.cpu || !MMQFewPatched() {
+		t.Skip("the few-row kernel is ggml-cuda's (scripts/ggml-patches/mmq-few.py)")
 	}
 	defer SetMMQFew(SetMMQFew(true))
 	c := cpu.New()

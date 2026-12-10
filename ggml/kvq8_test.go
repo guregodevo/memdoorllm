@@ -99,6 +99,10 @@ func TestQ8CachesReadAsF16Caches(t *testing.T) {
 			for _, kv := range []string{"f16", "q8_0"} {
 				t.Setenv(kvEnv, kv)
 				g := New()
+				if flash && !g.cpu {
+					g.Close()
+					continue // a GPU backend reads attention without flash (flashOnCPU)
+				}
 				g.flash = flash
 				gk, gv := kvCaches(g, k, v, Hk, D, steps)
 				kt, kb := as(gk).cacheLayout()
@@ -164,6 +168,10 @@ func TestAQ8PoolReadsAsEachConversationsOwn(t *testing.T) {
 	scale := float32(1.0 / math.Sqrt(D))
 	for _, flash := range []bool{false, true} {
 		g := New()
+		if flash && !g.cpu {
+			g.Close()
+			continue // a GPU backend reads attention without flash (flashOnCPU)
+		}
 		g.flash = flash
 		c := cpu.New()
 		var ks, vs []engine.Tensor
