@@ -111,8 +111,27 @@ func (s *Session) BeginLate(b engine.Backend, newIDs []int32, nGen int, p Sample
 	if !canTruncate(s.Caches, 1) {
 		s.mark(b, n-1, true) // the end of the prompt but its last token, as Begin's prefill marks
 	}
+	dropSpans(s.Caches)
 	return &Gen{S: s, p: p, rng: rand.New(rand.NewSource(int64(p.Seed))), newIDs: newIDs, nGen: nGen,
 		valid: n - 1, tok: newIDs[n-1], late: true}
+}
+
+// spanDropper is a cache that keeps its last forward whole, to be cut
+// back inside it (inkling2.VisitCache: each convolution's input).
+type spanDropper interface{ DropSpan() }
+
+// dropSpans lets go of what the prefill's forward kept whole: the step that
+// follows a late begin reads one token and drops it anyway, and until then
+// a burst holds one a prompt. Inkling 2 Mini kept 1,883 MiB for a prompt of
+// 1,539 tokens against 438 of caches, and 8 such prompts failed every reply
+// for want of room for the pools (RTX 5090). A cache that could be cut
+// back inside the prompt only through it can be cut back to its marks.
+func dropSpans(caches []LayerCache) {
+	for _, c := range caches {
+		if d, ok := c.(spanDropper); ok {
+			d.DropSpan()
+		}
+	}
 }
 
 // RowsPrefiller reads the prompts of several conversations, none of which

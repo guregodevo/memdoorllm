@@ -64,9 +64,18 @@ func decodeOnFixedRows(t *testing.T, b *ggml.Backend, m *Model, slots int, cases
 				prompts[i] = append(append(append([]int32{}, prompts[fc.after]...), replies[fc.after]...), fc.prompt...)
 			}
 			qwen.Reclaim(b, sessions, fc.slot)
+			held := 0 // a prompt the slot holds all but its last token of begins as Begin does
+			for held < min(len(sessions[fc.slot].IDs), len(prompts[i])) && sessions[fc.slot].IDs[held] == prompts[i][held] {
+				held++
+			}
 			g := sessions[fc.slot].BeginLate(b, prompts[i], fc.gen, qwen.SampleParams{})
 			if g == nil {
 				t.Fatalf("reply %d did not begin", i)
+			}
+			for _, c := range sessions[fc.slot].Caches {
+				if s := c.(*VisitCache).last; s != nil && held <= len(prompts[i])-2 {
+					t.Fatalf("reply %d: the late begin kept its prompt's forward of %d tokens whole (qwen.dropSpans)", i, s.n)
+				}
 			}
 			if fc.unsure {
 				for _, c := range sessions[fc.slot].Caches {
