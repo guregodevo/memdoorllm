@@ -55,12 +55,12 @@ Each row is one host, one server at a time, 4-bit weights. Every row, the versio
 | Qwen3.8-27B, RTX 5090: 8 coding agents, 300 s, calls (v0.1.30) | 144, 149, 149 | vLLM 0.34.0: 80, 80, 83 |
 | Qwen3.8-27B, RTX 5090: 20 streams, 1,024 tokens out (v0.1.30) | 707.0 tok/s | vLLM 0.34.0: 776.4 tok/s |
 | Qwen3.8-27B, RTX 5090: one stream (v0.1.30) | 78.0 tok/s | vLLM 0.34.0: 75.7 tok/s |
-| Inkling 2 Mini, RTX 5090: one stream (main 554077e) | 101.8 tok/s | vLLM 0.34.1rc0: 172.8 tok/s |
-| Inkling 2 Mini, RTX 5090: a burst of 40, 512 tokens out | 907.1 / 878.8 tok/s, last first token 3.46 / 3.91 s | vLLM 0.34.1rc0: 1,133.7 tok/s; memdoorllm main aa8eafe: 803.2 / 817.7 tok/s, 7.08 / 6.84 s |
-| Inkling 2 Mini, RTX 5090: 16 agents after a burst of 40, chunks/s | 273.1 / 261.0 | vLLM 0.34.1rc0: 483.7; memdoorllm main a7d2c87: 221.4 / 221.1 |
-| Inkling 2 Mini, RTX 5090: 64 prompts of 100 tokens, 500 out, `MEMDOORLLM_PARALLEL=64` (main c895942) | 934.2 / 929.7 tok/s | vLLM 0.34.1rc0: 2,453.3 tok/s; memdoorllm main 554077e: 351.7 / 364.9 |
+| Inkling 2 Mini, RTX 5090: one stream, 1,100 in, 512 out (main b59e18d) | 85.3 / 84.4 tok/s | vLLM 0.34.1rc0: 172.8 tok/s |
+| Inkling 2 Mini, RTX 5090: a burst of 40, 1,100 in, 512 out (main b59e18d) | 639.6 / 632.2 tok/s, first token median 13.15 / 13.43 s | vLLM 0.34.1rc0: 1,133.7 tok/s, 1.65 s |
+| Inkling 2 Mini, RTX 5090: 16 agents after a burst of 40, chunks/s (main b59e18d) | 276.3 / 241.0 | vLLM 0.34.1rc0: 483.7 |
+| Inkling 2 Mini, RTX 5090: 64 prompts of 100 tokens, 500 out, `MEMDOORLLM_PARALLEL=64` (main b59e18d) | 1,083.9 / 1,021.2 tok/s | vLLM 0.34.1rc0: 2,453.3 tok/s |
 
-The last row is main c895942 next to vLLM on the same host (finding 184). Against main 554077e it is ring fit (#244): a sliding-window cache is sized for what its conversation will hold, not for the whole window. The step got 3.7% faster a token; the 2.5–2.7× comes from every conversation fitting on the card at once ([why](docs/performance.md#ring-fit-why)). vLLM is still 2.6× ahead here: it reads the 64 prompts in one batch (first token 0.57 s against 5.8).
+The Inkling 2 rows are main b59e18d, two rounds in one session on 2026-12-10, next to vLLM on the same host ([benchmarks](docs/benchmarks.md), finding 198). vLLM leads each of these rows by 1.7 to 2.4 times. It reads prompt chunks inside its decode steps and gives a conversation KV blocks as it grows; memdoorllm reads prompts between steps into fixed rows. The burst row is the same prompts as vLLM's. The 907.1 tok/s published here before was a burst of 150-word prompts (888.2 / 843.7 on b59e18d).
 
 Where llama.cpp, Ollama or vLLM is the better choice: [docs/benchmarks.md](docs/benchmarks.md#when-to-use-something-else).
 
