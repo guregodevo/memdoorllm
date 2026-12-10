@@ -1,7 +1,9 @@
 package llm
 
 import (
+	"fmt"
 	"github.com/guregodevo/memdoorllm/envvar"
+	"math"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -72,7 +74,15 @@ func batchEngine(t *testing.T, n int) *Engine {
 // finished once done, the way the server's batch loop does.
 func decodeTogether(t *testing.T, e *Engine, prompts [][]Message, opts Options) []string {
 	t.Helper()
-	out := make([]string, len(prompts))
+	out, _ := decodeTogetherIDs(t, e, prompts, opts)
+	return out
+}
+
+// decodeTogetherIDs is decodeTogether, with each conversation's tokens once
+// its reply is finished (finishWithIDs).
+func decodeTogetherIDs(t *testing.T, e *Engine, prompts [][]Message, opts Options) ([]string, [][]int32) {
+	t.Helper()
+	out, ids := make([]string, len(prompts)), make([][]int32, len(prompts))
 	var live []Reply
 	var at []int
 	for i, p := range prompts {
@@ -81,7 +91,7 @@ func decodeTogether(t *testing.T, e *Engine, prompts [][]Message, opts Options) 
 			t.Fatalf("BeginChat %d: %v %v", i, r, err)
 		}
 		if r.Done() {
-			out[i] = e.FinishChat(r)
+			out[i], ids[i] = finishWithIDs(e, r)
 			continue
 		}
 		live, at = append(live, r), append(at, i)
@@ -90,12 +100,56 @@ func decodeTogether(t *testing.T, e *Engine, prompts [][]Message, opts Options) 
 		e.StepChats(live)
 		for j := len(live) - 1; j >= 0; j-- {
 			if live[j].Done() {
-				out[at[j]] = e.FinishChat(live[j])
+				out[at[j]], ids[at[j]] = finishWithIDs(e, live[j])
 				live, at = slices.Delete(live, j, j+1), slices.Delete(at, j, j+1)
 			}
 		}
 	}
-	return out
+	return out, ids
+}
+
+// finishWithIDs finishes a reply and gives its text and its conversation's
+// tokens, prompt and reply, as its slot's session holds them.
+func finishWithIDs(e *Engine, r Reply) (string, []int32) {
+	text := e.FinishChat(r)
+	return text, slices.Clone(e.slots[r.(*chatGen).slot].IDs)
+}
+
+// tieShare bounds a parting at a near tie: the share of the largest logit
+// by which the two tokens may differ in one pass and still be the same
+// greedy choice up to the GPU's rounding. Measured on an RTX 5090,
+// Qwen3.5-0.8B-MLX-4bit (memdoorllm#213): every parting of a reply decoded
+// together from the reply alone lay within 0.83% (the token one pass
+// prefers was together's in three of five), where the model's clear
+// choices are 10% to 45% apart.
+const tieShare = 0.02
+
+// partedAtATie reports whether one conversation's tokens decoded alone and
+// together (prompt and reply) agree up to their first token that differs,
+// and that token is a near tie: in one pass of the model over the tokens
+// before it, the two lie within tieShare of the largest logit. It says
+// where. A parting at a clear choice, where one reply ends first, or of
+// conversations not read, is a wrong logit and not rounding: not accepted.
+func partedAtATie(e *Engine, alone, together []int32) (string, bool) {
+	if e.q35 == nil || len(alone) == 0 || len(together) == 0 {
+		return "", false
+	}
+	k := 0
+	for k < len(alone) && k < len(together) && alone[k] == together[k] {
+		k++
+	}
+	if k == len(alone) || k == len(together) {
+		return "", false
+	}
+	logits := e.q35.NewSession().Prefill(e.bk, slices.Clone(alone[:k]), nil)
+	largest := float32(0)
+	for _, x := range logits {
+		largest = max(largest, float32(math.Abs(float64(x))))
+	}
+	a, b := logits[alone[k]], logits[together[k]]
+	gap := math.Abs(float64(a - b))
+	return fmt.Sprintf("parts at token %d, a near tie: alone %q %.3f, together %q %.3f, %.2f%% of the largest logit",
+		k, e.tok.Decode(alone[k:k+1]), a, e.tok.Decode(together[k:k+1]), b, 100*gap/float64(largest)), gap <= tieShare*float64(largest)
 }
 
 func userPrompt(text string) []Message { return []Message{{Role: "user", Content: text}} }
@@ -673,22 +727,30 @@ func TestMovingRowsRepliesThatAllEndOnOneStepAreTheRepliesAlone(t *testing.T) {
 		e.session, e.slots = e.q35.NewSession(), nil
 	}
 	var alone [][]string
+	var aloneIDs [][][]int32
 	for _, prompts := range batches {
 		var a []string
+		var aIDs [][]int32
 		for _, p := range prompts {
 			fresh()
 			a = append(a, e.Chat(p, opts))
+			aIDs = append(aIDs, slices.Clone(e.session.IDs))
 		}
-		alone = append(alone, a)
+		alone, aloneIDs = append(alone, a), append(aloneIDs, aIDs)
 	}
 	fresh()
 	for b, prompts := range batches {
-		together := decodeTogether(t, e, prompts, opts)
+		together, ids := decodeTogetherIDs(t, e, prompts, opts)
 		if !e.allReleased {
 			t.Errorf("batch %d: the rows were not taken back at once", b)
 		}
 		for i := range prompts {
-			if together[i] != alone[b][i] {
+			if together[i] == alone[b][i] {
+				continue
+			}
+			if why, ok := partedAtATie(e, aloneIDs[b][i], ids[i]); ok {
+				t.Logf("batch %d prompt %d: %s", b, i, why)
+			} else {
 				t.Errorf("batch %d prompt %d:\n alone    %q\n together %q", b, i, alone[b][i], together[i])
 			}
 		}
@@ -828,10 +890,14 @@ func joinAndLeave(t *testing.T, maxTokens int, fixed bool) map[string]int {
 		return append(append([]Message{}, a...), Message{Role: "assistant", Content: reply}, Message{Role: "user", Content: "Now name three more."})
 	}
 	fresh()
+	ids := map[string][]int32{}
 	aloneA := e.Chat(a, opts)
+	ids["a alone"] = slices.Clone(e.session.IDs)
 	aloneA2 := e.Chat(followUp(aloneA), opts)
+	ids["a's follow-up alone"] = slices.Clone(e.session.IDs)
 	fresh()
 	aloneB := e.Chat(b, opts)
+	ids["b alone"] = slices.Clone(e.session.IDs)
 	fresh()
 
 	kinds := map[string]int{}
@@ -858,11 +924,12 @@ func joinAndLeave(t *testing.T, maxTokens int, fixed bool) map[string]int {
 		if !fixed && rb.Done() && slices.Contains(live, rb) {
 			// Off fixed rows a reply is finished once it is done, as the
 			// server does: the next step leaves its row out of the stacks.
-			out[rb] = e.FinishChat(rb)
+			out[rb], ids["b together"] = finishWithIDs(e, rb)
 			live = slices.DeleteFunc(live, func(r Reply) bool { return r == rb })
 		}
 	}
-	togetherA := e.FinishChat(ra) // a's row is held from here
+	togetherA, idsA := finishWithIDs(e, ra) // a's row is held from here
+	ids["a together"] = idsA
 	ra2 := begin(followUp(togetherA))
 	if engine.RowPrefix == 0 && ra2.(*chatGen).slot != ra.(*chatGen).slot { // packed slots move a conversation
 		t.Errorf("the follow-up is on slot %d, the first turn was on %d", ra2.(*chatGen).slot, ra.(*chatGen).slot)
@@ -875,7 +942,8 @@ func joinAndLeave(t *testing.T, maxTokens int, fixed bool) map[string]int {
 		step(live)
 		for j := len(live) - 1; j >= 0; j-- {
 			if live[j].Done() {
-				out[live[j]] = e.FinishChat(live[j])
+				name := map[Reply]string{rb: "b together", ra2: "a's follow-up together"}[live[j]]
+				out[live[j]], ids[name] = finishWithIDs(e, live[j])
 				live = slices.Delete(live, j, j+1)
 			}
 		}
@@ -890,6 +958,10 @@ func joinAndLeave(t *testing.T, maxTokens int, fixed bool) map[string]int {
 			t.Errorf("%s: no text", c.name)
 		}
 		if maxTokens <= 100 && c.alone != c.together {
+			if why, ok := partedAtATie(e, ids[c.name+" alone"], ids[c.name+" together"]); ok {
+				t.Logf("%s: %s", c.name, why)
+				continue
+			}
 			t.Errorf("%s:\n alone    %q\n together %q", c.name, c.alone, c.together)
 		}
 	}
