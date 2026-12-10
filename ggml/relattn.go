@@ -735,8 +735,32 @@ func (b *Backend) DepthMixRMS(blocks, x engine.Tensor, eps float32, queryT engin
 	})
 }
 
+// moeReduce is MEMDOORLLM_GGML_MOE_REDUCE=1: WeightedSum, with shortDots,
+// adds the products one row after another, in llama.cpp's node order for a
+// mixture of experts' sum (build_moe_ffn), which ggml-cuda runs as one
+// kernel (moe_weighted_reduction_f32), not 8.
+func moeReduce() bool { return envvar.Getenv("MEMDOORLLM_GGML_MOE_REDUCE") == "1" }
+
+// moeReduceMax is MOE_WEIGHTED_REDUCTION_MAX_EXPERTS in ggml b13070: the
+// most rows ggml-cuda's fused sum takes.
+const moeReduceMax = 15
+
+// rowChain is the sum over the rows of prod ne (D, K, L), ne (D, L): row 0
+// plus row 1, plus row 2, and so on, each a view of prod.
+func rowChain(ctx *C.struct_ggml_context, prod *C.struct_ggml_tensor) *C.struct_ggml_tensor {
+	row := func(k int) *C.struct_ggml_tensor {
+		return C.ggml_view_2d(ctx, prod, prod.ne[0], prod.ne[2], prod.nb[2], C.size_t(k)*prod.nb[1])
+	}
+	sum := C.ggml_add(ctx, row(0), row(1))
+	for k := 2; k < int(prod.ne[1]); k++ {
+		sum = C.ggml_add(ctx, sum, row(k))
+	}
+	return sum
+}
+
 // WeightedSum is y's k rows summed by w (engine.RelAttention): the rows
-// copied transposed, then one matmul; with shortDots, laneDot.
+// copied transposed, then one matmul; with shortDots, laneDot, or the rows
+// added in turn (moeReduce).
 func (b *Backend) WeightedSum(y, w engine.Tensor) engine.Tensor {
 	ty, tw := as(y), as(w)
 	L, K, D := ty.shape[1], ty.shape[2], ty.shape[3]
@@ -745,6 +769,9 @@ func (b *Backend) WeightedSum(y, w engine.Tensor) engine.Tensor {
 		if shortDots() {
 			yy := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, ty)), cD, cK, cL)
 			ww := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tw)), 1, cK, cL)
+			if moeReduce() && K >= 2 && K <= moeReduceMax {
+				return C.ggml_reshape_3d(ctx, rowChain(ctx, C.ggml_mul(ctx, yy, ww)), cD, cL, 1)
+			}
 			return C.ggml_reshape_3d(ctx, laneDot(ctx, yy, ww), cD, cL, 1)
 		}
 		yT := C.ggml_cont(ctx, C.ggml_permute(ctx, C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, ty)), cD, cK, cL), 1, 0, 2, 3)) // ne (K, D, L)
