@@ -362,7 +362,9 @@ func (b *Backend) WriteRow(dst engine.Tensor, j int, src engine.Tensor) {
 }
 
 // WriteRowsTogether runs f with the row writes it makes (WriteRow, a
-// pool's SetRow) left to one flush after it, in the order f made them
+// pool's SetRow, RelPoolSetRow) left to one flush after it, in the order f
+// made them, the copies to host memory it asks for made after that flush,
+// and the tensors it frees freed after them
 // (engine.RowBatcher): a conversation joining a batch wrote ~110 rows, a
 // flush each.
 func (b *Backend) WriteRowsTogether(f func()) {
@@ -372,10 +374,38 @@ func (b *Backend) WriteRowsTogether(f func()) {
 	defer func() {
 		b.mu.Lock()
 		b.rowsHeld--
+		var freed []*tensor
+		var toHost []hostAfterRows
 		if b.rowsHeld == 0 {
+			freed, b.rowsFreed = b.rowsFreed, nil
+			toHost, b.rowsToHost = b.rowsToHost, nil
 			b.flushLocked()
 		}
 		b.mu.Unlock()
+		for _, c := range toHost {
+			b.fillHost(c.h, c.x)
+		}
+		for _, t := range freed {
+			t.free()
+		}
 	}()
 	f()
+}
+
+// freeAfterRows keeps ts to be freed after the flush of the
+// WriteRowsTogether open, if one is (Free): the writes it holds may read
+// them, and a flush of its own for each Free was two blocking computes a
+// layer of a conversation joining Inkling 2's fixed rows (finding 192).
+func (b *Backend) freeAfterRows(ts []engine.Tensor) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.rowsHeld == 0 {
+		return false
+	}
+	for _, t := range ts {
+		if t != nil {
+			b.rowsFreed = append(b.rowsFreed, as(t))
+		}
+	}
+	return true
 }

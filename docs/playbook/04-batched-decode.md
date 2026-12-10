@@ -28,6 +28,7 @@
 | 4.19 | What a row's draw needs from the vocabulary is a sum and a few candidates: take both where the logits are and read those, not every logit. A model whose config has no top-k still gets candidates, with their share of the softmax; the draw that falls past them reads its row. | findings 75, 164 |
 | 4.20 | A batch that grows by making its pools again fails when the device is full, which is when it grows. Keep the pools at every slot and change what a step computes: a recorded step for the first rows in use reads and writes the same buffers. Tried both ways on Inkling 2: pooling again 397 → 184 tok/s and no room; first rows 388 → 392 with 12 streams among 40 slots 232 → 319. | findings 155–157, 159, 165 |
 | 4.21 | Do what must be recorded again before it must: between a prompt's slices only a replay runs, so a step that reaches its bucket's end there leaves every reply waiting for the whole prompt. Record it a few tokens early, at a step of its own. | finding 167 |
+| 4.22 | Inside a "write together" block, leave every flush to the block: a row write, a copy to host memory, a free of what was written. Count the graphs a join computes before and after: a version that deferred two of them still computed one graph a layer. | finding 192: a join of Inkling 2 Mini 40 → 0 graphs, a relend 28.5–31.7 → 11.5–14.0 ms |
 
 ## Common blocks
 

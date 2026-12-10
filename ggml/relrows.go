@@ -291,7 +291,9 @@ func (b *Backend) RelPoolSetRow(kp, vp, k, v engine.Tensor, j, end int) {
 		b.writeCacheRowAt(tkp.grp, p.k, j, p.at)
 		b.writeCacheRowAt(tvp.grp, p.v, j, p.at)
 	}
-	b.flushLocked()
+	if b.rowsHeld == 0 {
+		b.flushLocked()
+	}
 }
 
 // PadRows is padDecode (engine.RelRows): on where steps are recorded.
