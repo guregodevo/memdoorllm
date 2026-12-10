@@ -680,17 +680,63 @@ func (e *Engine) chat(msgs []Message, opts Options, onDelta func(string), sess *
 	p, maxTok := e.sampleParams(opts, onDelta)
 	maxTok = e.replyBudget(opts, maxTok, len(ids))
 
-	out := e.generate(sess, ids, images, maxTok, p)
+	out := e.generate(sess, ids, e.systemMark(msgs, opts, ids), images, maxTok, p)
 	text, _ := e.reply(out, e.opensThinking(opts))
 	return text
 }
 
+// systemMark is the token count of the prompt's leading system messages: the
+// part every conversation with the same system prompt shares. The session
+// marks there when it is first read, so the next conversation that starts
+// with that system prompt reads only its own messages instead of the whole
+// system prompt again (a cold 14.7K-token system prompt was 44 s to its first
+// token on Qwen3.5-4B, MLX on an M4; a second conversation's first token was
+// 0.19 s once it had a mark). The boundary is where the template's rendering
+// of two different first user messages parts; it counts only if the prompt's
+// own tokens start with the same ids, else 0 (no mark). It is the same
+// rule as startFromShared on the slot path, and MEMDOORLLM_FORK_PREFIX=0
+// turns both off.
+func (e *Engine) systemMark(msgs []Message, opts Options, ids []int32) int {
+	if !forkPrefix {
+		return 0
+	}
+	n := 0
+	for n < len(msgs) && msgs[n].Role == "system" {
+		n++
+	}
+	if n == 0 || n == len(msgs) {
+		return 0
+	}
+	render := func(user string) string {
+		m := append(append([]Message{}, msgs[:n]...), Message{Role: "user", Content: user})
+		return chat.ApplyTemplateEffort(e.mtype, m, opts.ReasoningEffort)
+	}
+	a, b := render("\x00a"), render("\x00b")
+	k := 0
+	for k < len(a) && k < len(b) && a[k] == b[k] {
+		k++
+	}
+	head := e.tok.Encode(a[:k])
+	if len(head) == 0 || len(head) >= len(ids)-1 {
+		return 0
+	}
+	for i, t := range head {
+		if ids[i] != t {
+			return 0
+		}
+	}
+	return len(head)
+}
+
 // generate prefills ids on sess and decodes the reply, under the compute
 // lock; a panic (out of device memory) releases the lock with it.
-func (e *Engine) generate(sess *qwen.Session, ids []int32, images [][]byte, maxTok int, p qwen.SampleParams) []int32 {
+func (e *Engine) generate(sess *qwen.Session, ids []int32, mark int, images [][]byte, maxTok int, p qwen.SampleParams) []int32 {
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
 	e.drainSteps()
+	if sess == e.session {
+		sess.MarkAt = mark
+	}
 	if e.fixedRowsOn() && e.slots != nil && sess == e.session {
 		e.settleSlots() // slot 0 decodes alone: every row back from the batch
 	}
