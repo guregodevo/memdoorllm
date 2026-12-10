@@ -125,6 +125,11 @@ var fastPaths = func() []fastPath {
 		// of 40 834.4-843.8 -> 854.7-886.7, peak memory 32.0 -> 31.1 GB
 		// (finding 191).
 		fastPath{"MEMDOORLLM_GGML_FLUSH", "8192", relAttn},
+		// A prompt's caches in buffers kept and taken again, not allocated
+		// and freed: the GPU waited 1.7 s of a burst of 40 prompts for
+		// cudaMalloc and cudaFree; a burst of 40 661.3, 666.5 -> 706.0,
+		// 705.3 tok/s, first token 11.24, 11.10 -> 9.36, 9.38 s (finding 201).
+		fastPath{"MEMDOORLLM_GGML_CACHE_POOL", "1", relAttn},
 		// The prompts of several conversations in one forward take one
 		// flash attention over the conversations: 8 to 32 prompts of 100
 		// tokens 2.6-3.2x faster than one at a time (finding 185).
@@ -234,7 +239,7 @@ func applyFastPath(k, v string, n int) {
 	case "MEMDOORLLM_INKLING_HOST_MARKS":
 		inkling2.SetHostMarks(true)
 	case "MEMDOORLLM_GGML_FLATCONV", "MEMDOORLLM_GGML_SHORTDOTS", "MEMDOORLLM_GGML_MXFP8", "MEMDOORLLM_INKLING_ROWS", "MEMDOORLLM_GGML_REL_FA", "MEMDOORLLM_GGML_REL_FA_POOL",
-		"MEMDOORLLM_GGML_EXPERT_SCALE", "MEMDOORLLM_INKLING_PROMPT_ROWS":
+		"MEMDOORLLM_GGML_EXPERT_SCALE", "MEMDOORLLM_INKLING_PROMPT_ROWS", "MEMDOORLLM_GGML_CACHE_POOL":
 		// Read where they act, at each call.
 		os.Setenv(k, v)
 	case "MEMDOORLLM_PASS_MARK":
