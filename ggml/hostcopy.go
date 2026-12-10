@@ -38,13 +38,17 @@ type hostCopy struct {
 	dt    engine.DType
 	shape []int
 	off   int
+	n     int // the bytes copied, or to be copied after a WriteRowsTogether
 }
 
 func (h *hostCopy) Size() int {
 	if h.span != nil {
 		return h.span.n
 	}
-	return len(h.raw)
+	if h.raw != nil {
+		return len(h.raw)
+	}
+	return h.n
 }
 
 // ToHost copies t to host memory (engine.HostKeeper), or returns nil for
@@ -54,23 +58,67 @@ func (h *hostCopy) Size() int {
 // (96 tensors, 150 MiB) took 57-68 ms copied synchronously, a prompt
 // 354-362 ms against 295-300 with the copy left for later (finding 114).
 // Without pinned memory to hand it is the synchronous copy.
+//
+// Inside a WriteRowsTogether the copy is made after its one flush: a
+// conversation joining Inkling 2's fixed rows copied each sliding visit's
+// mark to host memory, a flush each, 40 blocking computes a join
+// (finding 192). Nothing reads the copy before the block ends.
 func (b *Backend) ToHost(t engine.Tensor) engine.HostCopy {
-	b.flush()
 	x := as(t)
+	if h, held := b.toHostAfterRows(x); held {
+		if h == nil {
+			return nil
+		}
+		return h
+	}
+	b.flush()
 	if x.kv8() || !bool(C.ggml_is_contiguous(x.t)) {
 		return nil
 	}
-	h := &hostCopy{dt: x.dt, shape: append([]int(nil), x.shape...), off: x.firstPos()}
+	h := b.newHostCopy(x)
+	b.fillHost(h, x)
+	return h
+}
+
+func (b *Backend) newHostCopy(x *tensor) *hostCopy {
+	return &hostCopy{dt: x.dt, shape: append([]int(nil), x.shape...), off: x.firstPos(), n: int(C.ggml_nbytes(x.t))}
+}
+
+// fillHost copies x, computed, into h: queued on the copy stream into
+// pinned memory, else synchronously.
+func (b *Backend) fillHost(h *hostCopy, x *tensor) {
 	if cp := b.copier(); cp != nil {
 		if sp := cp.queue(b, x); sp != nil {
 			h.span = sp
 			runtime.SetFinalizer(h, func(h *hostCopy) { h.span.release() })
-			return h
+			return
 		}
 	}
 	h.raw = b.Bytes(x)
 	runtime.KeepAlive(x)
-	return h
+}
+
+// hostAfterRows is a copy to host memory ToHost left to the end of a
+// WriteRowsTogether.
+type hostAfterRows struct {
+	h *hostCopy
+	x *tensor
+}
+
+// toHostAfterRows is ToHost inside a WriteRowsTogether: the handle now, its
+// bytes after the block's flush; held false outside one.
+func (b *Backend) toHostAfterRows(x *tensor) (h *hostCopy, held bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.rowsHeld == 0 {
+		return nil, false
+	}
+	if x.kv8() || !bool(C.ggml_is_contiguous(x.t)) {
+		return nil, true
+	}
+	h = b.newHostCopy(x)
+	b.rowsToHost = append(b.rowsToHost, hostAfterRows{h, x})
+	return h, true
 }
 
 // ToHostNow is ToHost from inside OnNoRoom's function (engine.HostNower): the

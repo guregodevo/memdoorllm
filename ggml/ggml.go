@@ -197,6 +197,8 @@ type Backend struct {
 	gdnMMAPatched    bool                   // scripts/ggml-patches/gdn-mma.py is in
 	samplePatched    bool                   // scripts/ggml-patches/sample.py is in
 	rowsHeld         int                    // WriteRowsTogether: row writes wait for one flush
+	rowsFreed        []*tensor              // WriteRowsTogether: freed after its flush
+	rowsToHost       []hostAfterRows        // WriteRowsTogether: copied to host after its flush
 	noRoom           func() []engine.Tensor // OnNoRoom
 	convSkips        bool                   // the patch skips rows (memdoorllm_conv_update_v2)
 	gdnInPlaceOK     bool
@@ -1781,6 +1783,9 @@ func (b *Backend) Bytes(t engine.Tensor) []byte {
 
 // Free releases tensors early (engine.Freer); the finalizer covers the rest.
 func (b *Backend) Free(ts ...engine.Tensor) {
+	if b.freeAfterRows(ts) {
+		return
+	}
 	b.flush() // a recorded node may still read what is being freed
 	for _, t := range ts {
 		if t != nil {

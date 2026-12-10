@@ -126,3 +126,100 @@ func TestARelPoolReadsAsEachConversationsOwn(t *testing.T) {
 		}
 	}
 }
+
+// A CONVERSATION JOINS THE POOLS' ROWS IN ONE FLUSH, ITS CACHES FREED AFTER.
+//
+// Inside WriteRowsTogether, the keys and values of a conversation of 5
+// tokens are written into row 1 of two pools (two layers, RelPoolSetRow, as
+// inkling2's VisitCache.Join), each layer's mark (its keys past the first)
+// copied to host memory and its caches freed, as VisitCache.keepMarks and
+// Join do: one graph computes it all, the rows hold what the same writes
+// made one at a time hold, and the host copies hold the marks. With f16 and
+// Q8_0 keys, ending at slot 8 (one run) and at 18 of 16 (a ring gone round,
+// two runs). A flush for each write, each copy to host and each Free was
+// three blocking computes a layer of a conversation joining Inkling 2's
+// fixed rows (finding 192).
+func TestAConversationJoinsThePoolsRowsInOneFlushItsCachesFreedAfter(t *testing.T) {
+	const G, D, n, room, layers = 2, 32, 5, 16, 2
+	for _, kv := range []string{"f16", "q8_0"} {
+		for _, end := range []int{8, room + 2} {
+			t.Run(fmt.Sprintf("MEMDOORLLM_KV=%s,end=%d", kv, end), func(t *testing.T) {
+				t.Setenv(kvEnv, kv)
+				g := New()
+				defer g.Close()
+				g.ReserveCache(128)
+				pools := func() [][2]engine.Tensor {
+					var ps [][2]engine.Tensor
+					for l := 0; l < layers; l++ {
+						k := g.Cast(g.FromFloats(rnd(G*8*D, int64(1+l)), 1, G, 8, D), engine.F16)
+						v := g.Cast(g.FromFloats(rnd(G*8*D, int64(11+l)), 1, G, 8, D), engine.F16)
+						kp, vp := g.RelPool([]engine.Tensor{k, nil}, []engine.Tensor{v, nil}, 8, room)
+						ps = append(ps, [2]engine.Tensor{kp, vp})
+					}
+					g.Floats(ps[0][0])
+					return ps
+				}
+				joining := func() [][2]engine.Tensor {
+					var cs [][2]engine.Tensor
+					for l := 0; l < layers; l++ {
+						k := g.Cast(g.FromFloats(rnd(G*n*D, int64(21+l)), 1, G, n, D), engine.F16)
+						v := g.Cast(g.FromFloats(rnd(G*n*D, int64(31+l)), 1, G, n, D), engine.F16)
+						g.Floats(k)
+						g.Floats(v)
+						cs = append(cs, [2]engine.Tensor{k, v})
+					}
+					return cs
+				}
+				read := func(ps [][2]engine.Tensor) (out [][]float32) {
+					for _, p := range ps {
+						k, v := g.RelPoolRow(p[0], p[1], 1, end-n, end, end-n)
+						out = append(out, g.Floats(k), g.Floats(v))
+					}
+					return out
+				}
+				alone, cs := pools(), joining()
+				for l, p := range alone {
+					g.RelPoolSetRow(p[0], p[1], cs[l][0], cs[l][1], 1, end)
+				}
+				want := read(alone)
+				together, cs := pools(), joining()
+				var marks [][]float32
+				for _, c := range cs {
+					marks = append(marks, g.Floats(g.TrimFront(c[1], 1)))
+				}
+				hosts := make([]engine.HostCopy, layers)
+				g.TakeStats()
+				g.WriteRowsTogether(func() {
+					for l, p := range together {
+						m := g.TrimFront(cs[l][1], 1)
+						if hosts[l] = g.ToHost(m); hosts[l] == nil {
+							t.Fatalf("layer %d: its mark has no host copy", l)
+						}
+						g.Free(m)
+						g.RelPoolSetRow(p[0], p[1], cs[l][0], cs[l][1], 1, end)
+						g.Free(cs[l][0], cs[l][1])
+					}
+				})
+				if s := g.TakeStats(); s.Graphs != 1 {
+					t.Errorf("%d graphs computed the writes of %d layers, want 1", s.Graphs, layers)
+				}
+				for l, h := range hosts {
+					if got := g.Floats(g.FromHost(h)); fmt.Sprint(got) != fmt.Sprint(marks[l]) {
+						t.Errorf("layer %d: the mark copied to host memory holds %v, want %v", l, got[:4], marks[l][:4])
+					}
+				}
+				got := read(together)
+				for i := range want {
+					if len(got[i]) != len(want[i]) {
+						t.Fatalf("cache %d: %d values, want %d", i, len(got[i]), len(want[i]))
+					}
+					for x := range want[i] {
+						if got[i][x] != want[i][x] {
+							t.Fatalf("cache %d, value %d: %v written together, %v one at a time", i, x, got[i][x], want[i][x])
+						}
+					}
+				}
+			})
+		}
+	}
+}
