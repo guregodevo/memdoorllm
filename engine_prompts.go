@@ -84,7 +84,15 @@ func (e *Engine) beginAll(qs []encodedChat, errs []error) ([]Reply, []error) {
 			*grp = promptGroup{budget: e.promptBudget(), flush: grp.flush, noRoom: noRoom}
 		}
 	}
+	// The server counts the whole group among the prompts waiting
+	// (PromptsWaiting); a prompt begun or set aside is busy, and counted
+	// again as waiting it made 8 prompts 15 in use, a step over every
+	// slot's row: 9.3 GB of pools for 8 conversations, and the device full
+	// (Inkling 2 Mini, RTX 5090).
+	waiting := e.promptsWaiting
+	defer func() { e.promptsWaiting = max(waiting-len(qs), 0) }()
 	for i, q := range qs {
+		e.promptsWaiting = max(waiting-i-1, 0)
 		if errs[i] != nil {
 			continue
 		}
@@ -105,6 +113,7 @@ func (e *Engine) beginAll(qs []encodedChat, errs []error) ([]Reply, []error) {
 		}
 	}
 	if grp != nil {
+		e.promptsWaiting = max(waiting-len(qs), 0)
 		grp.flush()
 	}
 	return rs, errs

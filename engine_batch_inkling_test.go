@@ -264,6 +264,56 @@ func TestOnFixedRowsInklingRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.
 	}
 }
 
+// A GROUP OF PROMPTS IS COUNTED ONCE.
+//
+// The server counts a group it begins among the prompts waiting
+// (PromptsWaiting); a prompt begun is busy. 8 prompts begun on 12 slots,
+// each read alone, are 8 rows at the first step. Counted as busy and as
+// waiting they were more than 8, and so every slot: 40 rows' pools for 8
+// conversations of 1,539 tokens failed every reply (Inkling 2 Mini, RTX
+// 5090).
+func TestOnFixedRowsAGroupOfPromptsIsCountedOnce(t *testing.T) {
+	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+	t.Setenv("MEMDOORLLM_INKLING_PROMPT_ROWS", "0")
+	e, m := inklingEngine(t)
+	if !m.PoolsRows() {
+		t.Skip("the backend does not pool rows: MEMDOORLLM_BACKEND=ggml with -tags ggml")
+	}
+	withParallel(t, 12)
+	old := fixedRows
+	fixedRows = true
+	t.Cleanup(func() { fixedRows = old })
+	mlxComputeMu.Lock()
+	e.slotSessions()
+	qs := make([]encodedChat, 8)
+	for i := range qs {
+		ids := make([]int32, 9)
+		for j := range ids {
+			ids[j] = int32((j*(i+3) + 5) % 120)
+		}
+		qs[i] = encodedChat{ids: ids, maxTok: 4}
+	}
+	e.PromptsWaiting(len(qs))
+	rs, errs := e.beginAll(qs, make([]error, len(qs)))
+	mlxComputeMu.Unlock()
+	var live []Reply
+	for i, r := range rs {
+		if errs[i] != nil || r == nil {
+			t.Fatalf("request %d not begun: %v", i, errs[i])
+		}
+		live = append(live, r)
+	}
+	e.StepChats(live)
+	if e.rowsHeld != 8 {
+		t.Errorf("the first step over 8 replies stacked %d rows, want 8", e.rowsHeld)
+	}
+	if e.promptsWaiting != 0 {
+		t.Errorf("%d prompts waiting once the group is begun, want 0", e.promptsWaiting)
+	}
+}
+
 // PROMPTS BEGUN TOGETHER ARE THE PROMPTS BEGUN ONE AT A TIME.
 //
 // Three requests begun at once on fixed rows (Engine.BeginChats with

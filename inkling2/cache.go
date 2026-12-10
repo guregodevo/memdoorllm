@@ -369,6 +369,10 @@ func (c *VisitCache) keepMarks(first int) {
 	}
 }
 
+// DropSpan lets go of the last forward's span: the cache is then cut back
+// only to its marks (qwen's late begin).
+func (c *VisitCache) DropSpan() { c.last = nil }
+
 // begin opens a forward of n tokens: one of several is kept whole, to be
 // cut back into.
 func (c *VisitCache) begin(n int) {

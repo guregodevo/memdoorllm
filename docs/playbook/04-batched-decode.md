@@ -29,6 +29,7 @@
 | 4.20 | A batch that grows by making its pools again fails when the device is full, which is when it grows. Keep the pools at every slot and change what a step computes: a recorded step for the first rows in use reads and writes the same buffers. Tried both ways on Inkling 2: pooling again 397 → 184 tok/s and no room; first rows 388 → 392 with 12 streams among 40 slots 232 → 319. | findings 155–157, 159, 165 |
 | 4.21 | Do what must be recorded again before it must: between a prompt's slices only a replay runs, so a step that reaches its bucket's end there leaves every reply waiting for the whole prompt. Record it a few tokens early, at a step of its own. | finding 167 |
 | 4.22 | Inside a "write together" block, leave every flush to the block: a row write, a copy to host memory, a free of what was written. Count the graphs a join computes before and after: a version that deferred two of them still computed one graph a layer. | finding 192: a join of Inkling 2 Mini 40 → 0 graphs, a relend 28.5–31.7 → 11.5–14.0 ms |
+| 4.23 | Count each conversation once when sizing the rows of a step: a prompt begun is busy, so the prompts waiting behind it are the group's later ones and the queue, not the whole group. A count passed in for a group has to be lowered as the engine begins each prompt of it. Test it at the threshold where the row count jumps (8 rows, then every slot). | finding 195: 8 prompts counted as more than 8, 40 rows for 8 conversations; 8 agents +25% once counted once |
 
 ## Common blocks
 
