@@ -594,6 +594,9 @@ func (e *Engine) firstFree(slot int) int {
 			continue
 		}
 		if e.slots[f].Lent() || e.slots[slot].Lent() {
+			if e.lateSlotTooWide(slot, f) {
+				return f
+			}
 			return slot
 		}
 		e.slots[f], e.slots[slot] = e.slots[slot], e.slots[f]
@@ -604,6 +607,21 @@ func (e *Engine) firstFree(slot int) int {
 		return f
 	}
 	return slot
+}
+
+// lateSlotTooWide reports whether a new conversation given slot, past the
+// few rows an Inkling 2 step stacks (rowsFew), takes slot f below it, whose
+// idle conversation is a row of the pools: there the prompt replaces that
+// conversation, as on any idle slot, instead of the conversations being
+// swapped. Only when every slot's pools would pass the budget: one reply on
+// slot 8 of 64 made every step stack 64 rows, 14.5 GiB against 11.3, and
+// the step's pool failed every reply (a burst of 64 prompts of 1,100 words
+// after its first 8 replies ended, Inkling 2 Mini, RTX 5090).
+func (e *Engine) lateSlotTooWide(slot, f int) bool {
+	s := e.slots[slot]
+	return e.ink2 != nil && e.poolBudget > 0 && slot >= rowsFew && f < rowsFew &&
+		s != nil && len(s.IDs) == 0 && !s.Lent() &&
+		e.ink2.PoolBytes(len(e.slots), e.inklingLongest()) > e.poolBudget
 }
 
 // giveUpWaiting gives the backend, out of room in the middle of an
@@ -826,13 +844,13 @@ func (e *Engine) beginEncoded(q encodedChat, grp *promptGroup) (Reply, error) {
 	if slot < 0 {
 		return nil, ErrNoSlot
 	}
+	need := len(ids) + maxTok
+	e.beginNeed = need // toFirstFree counts it among the rows' longest
+	defer func() { e.beginNeed = 0 }()
 	slot = e.toFirstFree(slot)
 	began := !e.sameConversation(slot, sharedPrefix(e.slots[slot].IDs, ids))
 	e.beginning = slot
 	defer func() { e.beginning, e.startsFrom = -1, nil }()
-	need := len(ids) + maxTok
-	e.beginNeed = need
-	defer func() { e.beginNeed = 0 }()
 	if held := e.tokensHeld(); tokenBudget > 0 && held > 0 && held+need > tokenBudget {
 		// Beside the replies decoding, this one's tokens would pass what
 		// the device holds: it waits for one of them to end, as a prompt

@@ -126,13 +126,13 @@ in the agents.
 |---|---:|---:|
 | 64 prompts of 100 tokens, 500 out | 1,083.9 / 1,021.2 tok/s | 586.4 (its first 64-row batch) / **2,453.3 tok/s** |
 | The same: first token, median | 3.81 / 3.93 s | 3.50 / **0.57 s** |
-| A burst of 64, 1,100 in, 512 out | fails 14 of 64 replies, 120 conversations dropped | **1,218.8 / 1,216.6 tok/s** |
-| The same: first token, median | — | **12.13 / 12.15 s** |
+| A burst of 64, 1,100 in, 512 out | fails 14 of 64 replies, 120 conversations dropped; 347.2 / 349.0 tok/s since finding 200 (fresh server, main e6ac7eb against the change) | **1,218.8 / 1,216.6 tok/s** |
+| The same: first token, median | — ; 43.42 / 43.47 s since finding 200 | **12.13 / 12.15 s** |
 | GPU memory | 32,080–32,110 MiB | 28,604 MiB |
 
 memdoorllm runs `MEMDOORLLM_PARALLEL=64`; its default is 40 rows. Main c895942
 ran the burst of 64 at 320.2 / 319.3 tok/s, 16 conversations dropped each
-(finding 184); it fails on main since (Open, 13e). Main a21c758 (r12) was at
+(finding 184); it failed on main from finding 197 until finding 200 (Open, 13e). Main a21c758 (r12) was at
 81–83 tok/s one stream, 406–410 in a burst of 40 and 256 one a second.
 
 ## When to use something else
