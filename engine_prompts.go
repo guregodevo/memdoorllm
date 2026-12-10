@@ -2,6 +2,7 @@ package llm
 
 import (
 	"errors"
+	"fmt"
 	"log"
 	"strconv"
 	"time"
@@ -221,26 +222,33 @@ func (e *Engine) beginGroup(g *promptGroup, rs []Reply, errs []error, at map[*ch
 	} else {
 		e.slotStats.add("prefill", time.Since(t))
 	}
-	for j, c := range g.replies {
-		i := at[c]
-		if err != nil {
+	if err != nil {
+		for _, c := range g.replies {
 			e.slots[c.slot].Reset(e.bk)
 			e.slotBusy[c.slot], e.slotFirst[c.slot], e.slotTokens[c.slot], e.slotPrompt[c.slot] = false, 0, 0, nil
-			rs[i], errs[i] = nil, err
-			continue
 		}
-		e.joinSlot(c.slot, len(g.prompts[j]))
-		e.markBegun(c.slot)
-		c.g = gens[j]
-	}
-	if err != nil {
 		if sw, ok := e.bk.(engine.Sweeper); ok {
 			sweepAfterNoRoom(sw)
 		}
 		if together := len(g.replies) > 1; together && e.promptBudget() > 1 {
 			e.promptHalvings++
 			log.Printf("memdoorllm: no room on the device for %d prompts of up to %d tokens read together: %d tokens a forward from now on (MEMDOORLLM_PROMPT_ROWS_TOKENS)", len(g.replies), g.longest, e.promptBudget())
+			// Read again after the next step, in smaller groups, not after a
+			// reply ends: 18 short prompts after a burst of 40 long ones,
+			// whose pools still held 8,640 MiB, waited 15–19 s for 500
+			// tokens of the replies decoding (Inkling 2 Mini, RTX 5090).
+			err = fmt.Errorf("%w: %w", ErrNoRoomUntilStep, err)
 		}
+	}
+	for j, c := range g.replies {
+		i := at[c]
+		if err != nil {
+			rs[i], errs[i] = nil, err
+			continue
+		}
+		e.joinSlot(c.slot, len(g.prompts[j]))
+		e.markBegun(c.slot)
+		c.g = gens[j]
 	}
 	return err != nil
 }

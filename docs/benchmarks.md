@@ -112,7 +112,10 @@ round by 4.0. Those prompts follow the burst, whose 40 conversations of 1,648
 tokens stay held: each short prompt finds the device full, and a conversation
 is given up only after an allocation fails and a reclaim, 94 and 102 times a
 round (Open, 13f). On main a693bf5 the burst failed (finding 197) and its
-reset left the card empty: 934.4 / 909.4 tok/s there. The burst of 40 on main
+reset left the card empty: 934.4 / 909.4 tok/s there. Since finding 199 the
+prompts that find no room are read again after the next step, not after a
+reply ends: 842.8 / 845.7 tok/s in the same session as 537.9 / 539.9 on
+b59e18d. The burst of 40 on main
 554077e, re-run in this session: 606.4 tok/s; its one stream with this cell's
 prompt 79.7 tok/s (the 101.8 published before was another prompt). A burst of
 40 prompts of 150 words, then 16 agents (3 turns of 256), on another fresh
