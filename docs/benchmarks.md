@@ -83,6 +83,28 @@ at 91%) and where prompts arrive while others decode: it reads prompt chunks
 inside its decode steps, so a stream stops 0.17 s for a new prompt where
 memdoorllm's stops 0.45 s.
 
+Inkling 2 Mini next to vLLM 0.34.1rc0 on the same host later on 2026-12-11,
+memdoorllm main 49a0d2d (findings 215–220) with no flag set, alternated twice,
+the same procedure (finding 221). Both of vLLM's rounds ran with a warm compile
+cache. Its 8-agent cell moved from 259.2 to 361.5 tok/s between the rounds (and
+was 505.6 earlier the same day): the row gives both.
+
+| Inkling 2 Mini, RTX 5090, 2026-12-11 | memdoorllm main 49a0d2d | vLLM 0.34.1rc0 | memdoorllm / vLLM |
+|---|---:|---:|---:|
+| One stream | 133.8 / 130.4 tok/s | **171.2 / 171.3 tok/s** | 77% |
+| 4 streams | 332.4 / 329.6 tok/s | **445.7 / 441.9 tok/s** | 75% |
+| A burst of 8 | 460.4 / 449.8 tok/s | **678.9 / 679.5 tok/s** | 67% |
+| A burst of 40 | 879.2 / 881.4 tok/s | **1,152.5 / 1,153.5 tok/s** | 76% |
+| The same: first token, median | 7.26 / 7.16 s | **1.48 / 1.49 s** | |
+| 40 short prompts (100 tokens, 500 out) | 1,070.8 / 1,067.8 tok/s | **2,151.6 / 2,129.3 tok/s** | 50% |
+| 12 short prompts | 524.8 / 529.7 tok/s | **1,027.6 / 1,039.0 tok/s** | 51% |
+| 20 requests, one a second | 338.9 / 338.4 tok/s | **445.6 / 445.3 tok/s** | 76% |
+| The same: first token, median | 0.28 / 0.28 s | **0.10 / 0.10 s** | |
+| 8 agents, 6 turns of 96 tokens | 326.6 / 330.0 tok/s | 259.2 / 361.5 tok/s | 106% of the mean |
+| GPU memory at the end | **23.4 GB** | 28.6 GB | |
+
+The same cells earlier that day, main 2774ff5:
+
 Inkling 2 Mini next to vLLM 0.34.1rc0 on one RTX 5090 host (550 W, Ryzen 9
 9950X) on 2026-12-11, memdoorllm main 2774ff5 (findings 205–212) with no flag
 set, alternated twice, a fresh server for each round, the same clients and
