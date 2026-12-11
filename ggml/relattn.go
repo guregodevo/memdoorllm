@@ -1117,6 +1117,11 @@ func (b *Backend) GateMix(h, message, downT, forgetT, admitT engine.Tensor, eps 
 		return nil
 	}
 	rank := down.shape[0]
+	if loopCtrl() {
+		if out := b.loopCtrl(th, tm, down, tf, ta, D, eps); out != nil {
+			return out
+		}
+	}
 	// Both gates as one matrix [2D, rank]: -forget's columns, then admit's.
 	gates := b.madeOf(tf, "gates", func(f []float32) ([]float32, []int) {
 		a := weightFloats(ta)
@@ -1144,6 +1149,32 @@ func (b *Backend) GateMix(h, message, downT, forgetT, admitT engine.Tensor, eps 
 		prod := C.ggml_mul(ctx, g, both)
 		out := C.ggml_add(ctx, hh, C.ggml_view_2d(ctx, prod, cD, 1, prod.nb[1], 0))
 		out = C.ggml_add(ctx, out, C.ggml_view_2d(ctx, prod, cD, 1, prod.nb[1], prod.nb[1]))
+		return C.ggml_reshape_3d(ctx, out, cD, 1, 1)
+	})
+}
+
+// loopCtrl (MEMDOORLLM_GGML_LOOP_CTRL=1) is GateMix in llama.cpp's nodes
+// (src/models/inkling2.cpp control), in their order: ggml-cuda computes
+// the twelve as two kernels, loop_ctrl_down and loop_ctrl_up, in f32. The
+// weights are the checkpoint's orientation: down [rank, 2D], forget and
+// admit [D, rank]. Nil where its operands are not weights.
+func loopCtrl() bool { return envvar.Getenv("MEMDOORLLM_GGML_LOOP_CTRL") == "1" }
+
+func (b *Backend) loopCtrl(th, tm, down, tf, ta *tensor, D int, eps float32) engine.Tensor {
+	wf, wg := b.transposedWeight(tf), b.transposedWeight(ta)
+	if wf == nil || wg == nil {
+		return nil
+	}
+	return b.op(engine.F32, []int{1, 1, D}, []*tensor{th, tm, down, wf, wg}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		cD := C.int64_t(D)
+		cur := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, th)), cD, 1)
+		msg := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tm)), cD, 1)
+		gate := C.ggml_concat(ctx, C.ggml_reshape_3d(ctx, cur, cD, 1, 1), C.ggml_reshape_3d(ctx, msg, cD, 1, 1), 1)
+		gate = C.ggml_reshape_2d(ctx, C.ggml_rms_norm(ctx, gate, C.float(eps)), 2*cD, 1)
+		gate = C.ggml_mul_mat(ctx, down.t, gate)
+		gain := C.ggml_tanh(ctx, C.ggml_mul_mat(ctx, wg.t, gate))
+		forget := C.ggml_tanh(ctx, C.ggml_mul_mat(ctx, wf.t, gate))
+		out := C.ggml_add(ctx, C.ggml_sub(ctx, cur, C.ggml_mul(ctx, forget, cur)), C.ggml_mul(ctx, gain, msg))
 		return C.ggml_reshape_3d(ctx, out, cD, 1, 1)
 	})
 }
