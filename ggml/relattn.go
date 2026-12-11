@@ -1140,7 +1140,7 @@ func (b *Backend) GateMix(h, message, downT, forgetT, admitT engine.Tensor, eps 
 		hh := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, th)), cD, 1)
 		both := C.ggml_concat(ctx, hh, C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tm)), cD, 1), 1) // ne (D, 2)
 		s := C.ggml_mul_mat(ctx, down.t, C.ggml_reshape_2d(ctx, C.ggml_rms_norm(ctx, both, C.float(eps)), 2*cD, 1))
-		g := C.ggml_reshape_2d(ctx, C.ggml_tanh(ctx, C.ggml_mul_mat(ctx, gates.t, s)), cD, 2) // -forget, admit
+		g := C.ggml_reshape_2d(ctx, C.ggml_tanh(ctx, gatesTimes(ctx, gates.t, s, 1)), cD, 2) // -forget, admit
 		prod := C.ggml_mul(ctx, g, both)
 		out := C.ggml_add(ctx, hh, C.ggml_view_2d(ctx, prod, cD, 1, prod.nb[1], 0))
 		out = C.ggml_add(ctx, out, C.ggml_view_2d(ctx, prod, cD, 1, prod.nb[1], prod.nb[1]))
@@ -1228,7 +1228,7 @@ func (b *Backend) GateMixRows(h, messages engine.Tensor, downT, forgetT, admitT 
 		mm := rows(contig(ctx, f32(ctx, tm)))
 		both := C.ggml_concat(ctx, hh, mm, 1) // ne (D, 2, L, n)
 		s := C.ggml_mul_mat(ctx, down.t, C.ggml_reshape_3d(ctx, C.ggml_rms_norm(ctx, both, C.float(eps)), 2*cD, cL, cn))
-		g := C.ggml_reshape_4d(ctx, C.ggml_tanh(ctx, C.ggml_mul_mat(ctx, gates.t, s)), cD, 2, cL, cn) // -forget, admit
+		g := C.ggml_reshape_4d(ctx, C.ggml_tanh(ctx, gatesTimes(ctx, gates.t, s, L)), cD, 2, cL, cn) // -forget, admit
 		prod := C.ggml_mul(ctx, g, both)
 		out := C.ggml_add(ctx, hh, C.ggml_view_4d(ctx, prod, cD, 1, cL, cn, prod.nb[1], prod.nb[2], prod.nb[3], 0))
 		out = C.ggml_add(ctx, out, C.ggml_view_4d(ctx, prod, cD, 1, cL, cn, prod.nb[1], prod.nb[2], prod.nb[3], prod.nb[1]))
@@ -1238,6 +1238,25 @@ func (b *Backend) GateMixRows(h, messages engine.Tensor, downT, forgetT, admitT 
 		// Back to each token's n rows together: ne (D, n, L).
 		return C.ggml_cont(ctx, C.ggml_permute(ctx, C.ggml_reshape_3d(ctx, out, cD, cL, cn), 0, 2, 1, 3))
 	})
+}
+
+// gatesTimes is the gates ne (rank, 2D, n) times s ne (rank, L, n): ne
+// (2D, L, n). With MEMDOORLLM_GGML_GATES_SWAP=1 and one token, the operands
+// swapped: ne (1, 2D, n) is the same memory, and ggml-cuda computes the
+// 2D rows of 64 as a matrix product, not one warp a row (13,824 blocks
+// of 32 threads for the q, k and v gates).
+func gatesTimes(ctx *C.struct_ggml_context, gates, s *C.struct_ggml_tensor, L int) *C.struct_ggml_tensor {
+	if L != 1 || envvar.Getenv("MEMDOORLLM_GGML_GATES_SWAP") != "1" {
+		return C.ggml_mul_mat(ctx, gates, s)
+	}
+	w := gates
+	if w.ne[2] == 1 {
+		// One gate: its halves (-forget, admit) as two batches, s for both.
+		// ggml-cuda gives one batch of one row back to the vector kernel.
+		w = C.ggml_reshape_3d(ctx, gates, gates.ne[0], gates.ne[1]/2, 2)
+	}
+	out := C.ggml_mul_mat(ctx, s, w)
+	return C.ggml_reshape_3d(ctx, out, gates.ne[1], 1, gates.ne[2])
 }
 
 // transposed is matrix w transposed: made, its copy made once, else a
@@ -1509,7 +1528,7 @@ func (b *Backend) gateMixInPlace(th, tm *tensor, downT []engine.Tensor, gates *t
 		} else {
 			sh = C.ggml_mul_mat(ctx, dh.t, C.ggml_rms_norm(ctx, C.ggml_permute(ctx, h, 0, 2, 1, 3), C.float(eps)))
 		}
-		g := C.ggml_tanh(ctx, C.ggml_mul_mat(ctx, gates.t, C.ggml_add(ctx, sh, sm))) // ne (2D, L, n)
+		g := C.ggml_tanh(ctx, gatesTimes(ctx, gates.t, C.ggml_add(ctx, sh, sm), L)) // ne (2D, L, n)
 		// The gates' halves in the tokens' order: ne (D, n, L).
 		forget := C.ggml_view_3d(ctx, g, cD, cn, cL, g.nb[2], g.nb[1], 0)
 		admit := C.ggml_view_3d(ctx, g, cD, cn, cL, g.nb[2], g.nb[1], g.nb[0]*C.size_t(D))

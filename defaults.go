@@ -171,6 +171,10 @@ var fastPaths = func() []fastPath {
 		// product and a sum: 136 kernels a step fewer, one stream
 		// 124.6-125.9 -> 128.1-128.5 tok/s, every cell +2% (finding 216).
 		fastPath{"MEMDOORLLM_GGML_CONV_SSM", "1", relAttn},
+		// One token's message gates [2D, 64] times s with the operands
+		// swapped: cuBLAS, not one warp a row. One stream 128.4-128.6 ->
+		// 132.4-133.1 tok/s (finding 217).
+		fastPath{"MEMDOORLLM_GGML_GATES_SWAP", "1", relAttn},
 		// The prompts of several conversations in one forward take one
 		// flash attention over the conversations: 8 to 32 prompts of 100
 		// tokens 2.6-3.2x faster than one at a time (finding 185).
@@ -281,7 +285,7 @@ func applyFastPath(k, v string, n int) {
 		inkling2.SetHostMarks(true)
 	case "MEMDOORLLM_GGML_FLATCONV", "MEMDOORLLM_GGML_SHORTDOTS", "MEMDOORLLM_GGML_MXFP8", "MEMDOORLLM_INKLING_ROWS", "MEMDOORLLM_GGML_REL_FA", "MEMDOORLLM_GGML_REL_FA_POOL",
 		"MEMDOORLLM_GGML_EXPERT_SCALE", "MEMDOORLLM_INKLING_PROMPT_ROWS", "MEMDOORLLM_GGML_CACHE_POOL",
-		"MEMDOORLLM_GGML_MOE_REDUCE", "MEMDOORLLM_GGML_GATES_IN_PLACE", "MEMDOORLLM_GGML_REL_TOKENS", "MEMDOORLLM_INKLING_MESSAGE_MIX", "MEMDOORLLM_GGML_SLICE_VIEWS", "MEMDOORLLM_GGML_GRAPH_ZEROS", "MEMDOORLLM_GGML_HOST_ROWS", "MEMDOORLLM_GGML_FAST_FREE", "MEMDOORLLM_IDLE_ROWS_BACK", "MEMDOORLLM_INKLING_FIRST_POW2", "MEMDOORLLM_GGML_CONV_SSM":
+		"MEMDOORLLM_GGML_MOE_REDUCE", "MEMDOORLLM_GGML_GATES_IN_PLACE", "MEMDOORLLM_GGML_REL_TOKENS", "MEMDOORLLM_INKLING_MESSAGE_MIX", "MEMDOORLLM_GGML_SLICE_VIEWS", "MEMDOORLLM_GGML_GRAPH_ZEROS", "MEMDOORLLM_GGML_HOST_ROWS", "MEMDOORLLM_GGML_FAST_FREE", "MEMDOORLLM_IDLE_ROWS_BACK", "MEMDOORLLM_INKLING_FIRST_POW2", "MEMDOORLLM_GGML_CONV_SSM", "MEMDOORLLM_GGML_GATES_SWAP":
 		// Read where they act, at each call.
 		os.Setenv(k, v)
 	case "MEMDOORLLM_PASS_MARK":
