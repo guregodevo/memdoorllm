@@ -3,6 +3,7 @@ package inkling2
 import (
 	"container/list"
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"sort"
 	"time"
 
@@ -41,6 +42,14 @@ type Model struct {
 // SetImages gives the rows [n, hidden] to read in place of the embeddings
 // of the tokens at positions (ascending, n of them) of the prompts read
 // from now on; nil rows clears them. The rows live until the next call.
+// messageMix is MEMDOORLLM_INKLING_MESSAGE_MIX=1 (a default for Inkling 2 on
+// CUDA, finding 207): a looped layer's message
+// is depthAttentionRMS of the pass before's bank and final state, the mix
+// llama.cpp builds (src/models/inkling2-loop.cpp, mix(bank, bank_out,
+// msg_query)) and ggml-cuda runs as one kernel, not depthAttention of the
+// state normed apart: on a prompt, a product, adds and a concat a query.
+func messageMix() bool { return envvar.Getenv("MEMDOORLLM_INKLING_MESSAGE_MIX") == "1" }
+
 func (m *Model) SetImages(rows engine.Tensor, positions []int) {
 	sw, _ := m.c.Backend.(engine.Sweeper)
 	if sw != nil && m.images != nil {
@@ -223,11 +232,15 @@ func (m *Model) hiddenRows(ids engine.Tensor, L int, pos []int, caches [][]qwen.
 
 	visit := 0
 	var blocks []engine.Tensor
-	run := func(from, to int, bank []engine.Tensor, last engine.Tensor) {
+	run := func(from, to int, bank []engine.Tensor, last, lastNormed engine.Tensor) {
 		for i := from; i < to; i++ {
 			var messages engine.Tensor
 			if last != nil {
-				messages = c.depthAttention(bank, last, m.MessageQueryT[i-from])
+				if messageMix() {
+					messages = c.depthAttentionRMS(bank, last, m.MessageQueryT[i-from])
+				} else {
+					messages = c.depthAttention(bank, lastNormed, m.MessageQueryT[i-from])
+				}
 			}
 			tap(visit, h)
 			vcs := make([]*VisitCache, rows)
@@ -242,24 +255,27 @@ func (m *Model) hiddenRows(ids engine.Tensor, L int, pos []int, caches [][]qwen.
 		}
 	}
 
-	run(0, cfg.CoreStart, nil, nil)
+	run(0, cfg.CoreStart, nil, nil, nil)
 	// Every pass starts from the prelude's output. From the second on, each
 	// core layer also reads a message: its own mix of the blocks the pass
 	// before closed inside the core and of that pass's final state.
 	preH, preBlocks := h, blocks
 	for pass := 0; pass < cfg.Passes; pass++ {
 		var bank []engine.Tensor
-		var last engine.Tensor
+		var last, lastNormed engine.Tensor
 		if pass > 0 {
 			if from := len(preBlocks) + 1; from < len(blocks) {
 				bank = blocks[from:]
 			}
-			last = c.rms(c.f32(h), defaultEps)
+			last = c.f32(h)
+			if !messageMix() {
+				lastNormed = c.rms(last, defaultEps)
+			}
 			h, blocks = preH, preBlocks
 		}
-		run(cfg.CoreStart, cfg.CoreEnd, bank, last)
+		run(cfg.CoreStart, cfg.CoreEnd, bank, last, lastNormed)
 	}
-	run(cfg.CoreEnd, cfg.Layers, nil, nil)
+	run(cfg.CoreEnd, cfg.Layers, nil, nil, nil)
 
 	out := c.pick(c.depthAttentionRMS(blocks, c.f32(h), m.FinalQueryT), 0)
 	final := c.model(m.Norm.Forward(c, out))
