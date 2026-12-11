@@ -475,6 +475,37 @@ type RowCandidateStepper interface {
 	StepRowsCandidates(b engine.Backend, toks []int32, offsets []int, caches [][]LayerCache, on []bool, k int) (ids []int32, vals []float32, n, rows int, ok bool)
 }
 
+// CacheKeeper is a RowStepper whose candidate steps (StepRowsCandidates,
+// StepRowsProbs) change no cache tensor: they run a recorded step again
+// over rows the batch holds, written in place (inkling2.BatchDecoder's
+// pools and windows). StepRows then pins and unpins nothing after one.
+// Listing every row's cache tensors before the step, pinning them and
+// listing them again to compare was 1.1 ms of a 28.9 ms step at 40 rows
+// of Inkling 2 Mini, 15,696 tensors (RTX 5090, 2026-12-11).
+type CacheKeeper interface {
+	KeepsCaches() bool
+}
+
+// pinRows pins the sessions' cache tensors after a step, unpins those of
+// prev (the list before it) they no longer hold, and sweeps the step's
+// temporaries. kept: the step changed no cache tensor (CacheKeeper), and
+// only sweeps.
+func pinRows(b engine.Backend, sessions []*Session, prev []engine.Tensor, kept bool) {
+	sw, ok := b.(engine.Sweeper)
+	if !ok {
+		return
+	}
+	if !kept {
+		var now []engine.Tensor
+		for _, s := range sessions {
+			pinCaches(sw, s.Caches)
+			now = append(now, cacheTensors(s.Caches)...)
+		}
+		unpinGone(sw, prev, now)
+	}
+	sw.Sweep()
+}
+
 // RowProbStepper is a RowCandidateStepper whose replayed steps can also
 // read each candidate's probability among every token, at the rows'
 // 1/temperature invT (inkling2.BatchDecoder with
@@ -575,6 +606,12 @@ func StepRows(b engine.Backend, st RowStepper, sessions []*Session, gens []*Gen)
 	caches := make([][]LayerCache, n)
 	on := make([]bool, n)
 	any := false
+	// keeps: a candidate step of st changes no cache tensor (CacheKeeper),
+	// so the tensors before it are listed only for a step computed in full.
+	keeps := false
+	if ck, ok := st.(CacheKeeper); ok {
+		keeps = ck.KeepsCaches()
+	}
 	var prev []engine.Tensor
 	for i, s := range sessions {
 		if s.Caches == nil {
@@ -589,7 +626,9 @@ func StepRows(b engine.Backend, st RowStepper, sessions []*Session, gens []*Gen)
 			offsets[i] = cachedLen(s.Caches)
 		}
 		caches[i] = s.Caches
-		prev = append(prev, cacheTensors(s.Caches)...)
+		if !keeps {
+			prev = append(prev, cacheTensors(s.Caches)...)
+		}
 	}
 	if !any {
 		return
@@ -637,15 +676,7 @@ func StepRows(b engine.Backend, st RowStepper, sessions []*Session, gens []*Gen)
 				}
 			}
 			if cands, vals, probs, m, row, ok := ps.StepRowsProbs(b, ids, offsets, caches, on, k, invT); ok {
-				if sw, ok := b.(engine.Sweeper); ok {
-					var kept []engine.Tensor
-					for _, s := range sessions {
-						pinCaches(sw, s.Caches)
-						kept = append(kept, cacheTensors(s.Caches)...)
-					}
-					unpinGone(sw, prev, kept)
-					sw.Sweep()
-				}
+				pinRows(b, sessions, prev, keeps)
 				for i, g := range gens {
 					if !on[i] {
 						continue
@@ -669,15 +700,7 @@ func StepRows(b engine.Backend, st RowStepper, sessions []*Session, gens []*Gen)
 		}
 		if k := candidatesFor(live); k > 0 {
 			if cands, vals, m, _, ok := cs.StepRowsCandidates(b, ids, offsets, caches, on, k); ok {
-				if sw, ok := b.(engine.Sweeper); ok {
-					var kept []engine.Tensor
-					for _, s := range sessions {
-						pinCaches(sw, s.Caches)
-						kept = append(kept, cacheTensors(s.Caches)...)
-					}
-					unpinGone(sw, prev, kept)
-					sw.Sweep()
-				}
+				pinRows(b, sessions, prev, keeps)
 				for i, g := range gens {
 					if !on[i] {
 						continue
@@ -690,20 +713,17 @@ func StepRows(b engine.Backend, st RowStepper, sessions []*Session, gens []*Gen)
 			}
 		}
 	}
+	if keeps {
+		for _, s := range sessions {
+			prev = append(prev, cacheTensors(s.Caches)...)
+		}
+	}
 	if fs, ok := st.(FirstRowsStepper); ok && (engine.RowPrefix > 0 || stepsFirstRows(st)) {
 		all, computed = fs.StepFirst(b, ids, offsets, caches, on)
 	} else {
 		all = st.StepOn(b, ids, offsets, caches, on)
 	}
-	if sw, ok := b.(engine.Sweeper); ok {
-		var kept []engine.Tensor
-		for _, s := range sessions {
-			pinCaches(sw, s.Caches)
-			kept = append(kept, cacheTensors(s.Caches)...)
-		}
-		unpinGone(sw, prev, kept)
-		sw.Sweep()
-	}
+	pinRows(b, sessions, prev, false)
 	width := len(all) / computed
 	var rows []*Gen
 	var at []int

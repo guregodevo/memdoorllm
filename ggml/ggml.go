@@ -228,6 +228,11 @@ type Backend struct {
 	// tracked is every tensor made since Open, weakly: Sweep frees the ones
 	// that are alive and not pinned; a collected one needs nothing.
 	tracked map[weak.Pointer[tensor]]struct{}
+	// loose is whether a tensor was made, or unpinned, since the last
+	// Sweep: with none, a Sweep has nothing to free and walks no tracked
+	// tensor (0.37 ms a step with 15,696 pinned, 40 rows of Inkling 2 Mini,
+	// RTX 5090, 2026-12-11).
+	loose atomic.Bool
 	// sweeping is set while Sweep flushes: the batch holds only the pinned
 	// results, Sweep frees the others after it. Without it, a flush over
 	// reuseAbove ran the collector to learn the same: 7 ms a flush with 20
@@ -890,6 +895,7 @@ func (b *Backend) track(t *tensor) {
 	b.mu.Lock()
 	b.tracked[weak.Make(t)] = struct{}{}
 	b.mu.Unlock()
+	b.loose.Store(true)
 }
 
 func (b *Backend) FromFloats(data []float32, shape ...int) engine.Tensor {
@@ -1736,6 +1742,7 @@ func (b *Backend) Unpin(ts ...engine.Tensor) {
 	for _, t := range ts {
 		if t != nil {
 			as(t).pin = false
+			b.loose.Store(true)
 		}
 	}
 }
@@ -1750,6 +1757,9 @@ func (b *Backend) Sweep() {
 	}()
 	if prof {
 		profPrint()
+	}
+	if !b.loose.Swap(false) {
+		return // nothing made or unpinned since the last Sweep
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()

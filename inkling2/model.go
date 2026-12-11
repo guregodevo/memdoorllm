@@ -347,6 +347,8 @@ func (m *Model) PrefillRows(b engine.Backend, caches [][]qwen.LayerCache, prompt
 
 var _ qwen.RowsPrefiller = (*Model)(nil)
 
+var _ qwen.CacheKeeper = (*BatchDecoder)(nil)
+
 func (m *Model) logits(h engine.Tensor) engine.Tensor {
 	c := m.c
 	out := c.f32(m.Head.Forward(c, h))

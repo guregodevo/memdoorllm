@@ -318,6 +318,12 @@ func (d *BatchDecoder) replaysCandidates(caches [][]qwen.LayerCache, offsets []i
 	return true
 }
 
+// KeepsCaches reports that a candidate step changes no cache tensor
+// (qwen.CacheKeeper): it runs only as a recorded step over rows the batch
+// holds (replaysCandidates), which writes the batch's pools and windows in
+// place, and every row lists those.
+func (d *BatchDecoder) KeepsCaches() bool { return true }
+
 // StepRowsProbs is StepRowsCandidates reading the candidates'
 // probabilities among every token as well (qwen.RowProbStepper), when the
 // step was recorded with them (MEMDOORLLM_GGML_TOPK_PROBS).
