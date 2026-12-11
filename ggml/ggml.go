@@ -2828,14 +2828,20 @@ func (b *Backend) MatMul(a, bb engine.Tensor) engine.Tensor {
 }
 
 // thinMul is ggml_mul_mat(w, x). With MEMDOORLLM_GGML_THIN_ROWS=1, for an f32
-// w of at most 2,048 rows and a contiguous x of 4 to 8 columns, x's columns
+// w of at most 2,048 rows and a contiguous x of 4 to 16 columns, x's columns
 // go as batches of one column: ggml-cuda takes f32 weights by its vector
-// kernel up to 3 columns only (Ampere and newer), and past them by
+// kernel up to 3 columns only (Ampere and newer), and from 4 to 16 by
 // mul_mat_f, 32 rows a block: 4 blocks for 128 rows, 11.5 µs where the
-// vector kernel takes 2.4. The out is the same memory, ne (rows, L, ...).
+// vector kernel takes 2.4 (14.2 µs at 12 columns, the vector kernel 6.2).
+// Past 16 columns ggml-cuda takes cuBLAS, which the batches do not beat.
+// The out is the same memory, ne (rows, L, ...).
+// thinRowsMax is the most columns thinMul gives as batches: ggml-cuda's
+// mul_mat_f takes an f32 product up to 16 (ggml_cuda_should_use_mmf).
+const thinRowsMax = 16
+
 func thinMul(ctx *C.struct_ggml_context, w, x *C.struct_ggml_tensor) *C.struct_ggml_tensor {
 	L := x.ne[1]
-	if w._type != C.GGML_TYPE_F32 || L < 4 || L > 8 || w.ne[1] > 2048 || x.ne[3] != 1 || w.ne[3] != 1 ||
+	if w._type != C.GGML_TYPE_F32 || L < 4 || L > thinRowsMax || w.ne[1] > 2048 || x.ne[3] != 1 || w.ne[3] != 1 ||
 		!bool(C.ggml_is_contiguous(x)) || !bool(C.ggml_is_contiguous(w)) || envvar.Getenv("MEMDOORLLM_GGML_THIN_ROWS") != "1" {
 		return C.ggml_mul_mat(ctx, w, x)
 	}

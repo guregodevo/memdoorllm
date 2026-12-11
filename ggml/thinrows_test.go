@@ -11,7 +11,7 @@ import (
 // A THIN WEIGHT TIMES A FEW COLUMNS AS BATCHES OF ONE IS THE PRODUCT.
 //
 // MEMDOORLLM_GGML_THIN_ROWS=1 gives a weight of few rows (the router, a
-// gate's down) times 4 to 8 columns its columns as batches of one column.
+// gate's down) times 4 to 16 columns its columns as batches of one column.
 // The vector kernel adds in f32; past 3 columns ggml-cuda's mul_mat_f
 // rounds the f32 products as TF32 (0.3% here). Both are held to the
 // product in float64: the thin path to f32 rounding.
@@ -22,7 +22,7 @@ func TestAThinWeightTimesAFewColumnsAsBatchesOfOneIsTheProduct(t *testing.T) {
 	wv := rnd(K*R, 5)
 	w := g.FromFloats(wv, K, R)
 	g.Pin(w)
-	for _, L := range []int{3, 4, 8} {
+	for _, L := range []int{3, 4, 8, 12, 16} {
 		t.Run(fmt.Sprintf("L=%d", L), func(t *testing.T) {
 			xv := rnd(L*K, int64(9+L))
 			x := g.FromFloats(xv, 1, L, K)
