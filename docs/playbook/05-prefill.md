@@ -27,6 +27,20 @@ Prefill reads a prompt in a few large forwards. It sets the time to first token 
 | 5.19 | Begin waiting requests as vLLM schedules them: every request a slot takes in one round, and their prompts in one forward up to a token budget. Reading them one by one left the forward's fixed cost (5.12) on each: 64 short prompts 314–328 → 445–447 tok/s, a burst's last first token 6.8–7.1 → 3.5–3.9 s | finding 189 |
 | 5.20 | Size the budget of prompts read together by memory, not by speed, and shrink it when it finds none. 2,048 tokens beat 1,024; 4,096 lost 6× on a burst, each group that found no room read again whole and failing again | finding 189 (`MEMDOORLLM_PROMPT_ROWS_TOKENS`) |
 
+| 5.21 | Time each node of a prompt's graph by the model line that recorded it before choosing what to cut: name the nodes at record time, synchronize around each in a throwaway ggml-cuda build, and subtract the per-node floor. Inkling 2's 133 ms split 55 matmul, 18 attention, 60 glue, with the largest glue group one function. | finding 204 |
+| 5.22 | Sample the engine thread's stacks when the host's time is a wait. A wait in cgo shows the call that blocks, not the work it waits for: a full launcher queue, a settle before a read, an allocator freeing with `cudaFree`. | finding 204 |
+| 5.23 | A copy removed by doing more arithmetic gains only where the arithmetic stays small: block-diagonal weights for three gates removed three copies a layer and gained on long single prompts, then lost 3–8% on bursts of 8 and on agents, where the weights' bytes dominate. | finding 204 |
+
+## What did not work
+
+| Tried | Result | Why |
+|---|---|---|
+| Inkling 2: a launcher thread with async compute, the frees queued behind the graphs | 6–8% on 40 prompts read one by one | the engine still waits for the GPU before each prompt's embedding rows; without that wait it runs a prompt ahead and the device fills, since a queued free still holds its memory (finding 204) |
+| Inkling 2: one kept arena for prompt graphs | no change | the frees it saves are not where the engine waits (finding 204) |
+| Inkling 2: the message gates folded into block-diagonal matmuls | +4.5% on 40 prompts, −3% a burst of 8, −8% agents | three times the weights read; vLLM stores the messages by stream instead (finding 204) |
+| Inkling 2: relative attention with q and its output in token order | within noise | the three copies are ~6 ms of 133; flash on a strided q takes another kernel (finding 204) |
+| Inkling 2: `MEMDOORLLM_EMBED_ROWS`, prompt budgets of 2,400 and 4,096 tokens | slower | finding 204 |
+
 ## The 27B's prefill, one ~1,150-token prompt (nsys, RTX 5090)
 
 | Kind | memdoorllm (r21) | vLLM 0.34.0 (r18) | Lever |
