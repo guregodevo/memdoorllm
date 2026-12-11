@@ -144,6 +144,10 @@ var fastPaths = func() []fastPath {
 		// prompts of 1,100 words 7.11-7.16 -> 6.86-6.88 s, the burst of 8
 		// the same, 8 agents +1% (finding 206).
 		fastPath{"MEMDOORLLM_GGML_REL_TOKENS", "1", relAttn},
+		// A looped layer's message is llama.cpp's mix, which ggml-cuda runs
+		// as one kernel: 40 prompts 6.85-6.88 -> 6.66-6.71 s, a burst of 8
+		// and 8 agents +2% (finding 207).
+		fastPath{"MEMDOORLLM_INKLING_MESSAGE_MIX", "1", relAttn},
 		// The prompts of several conversations in one forward take one
 		// flash attention over the conversations: 8 to 32 prompts of 100
 		// tokens 2.6-3.2x faster than one at a time (finding 185).
@@ -254,7 +258,7 @@ func applyFastPath(k, v string, n int) {
 		inkling2.SetHostMarks(true)
 	case "MEMDOORLLM_GGML_FLATCONV", "MEMDOORLLM_GGML_SHORTDOTS", "MEMDOORLLM_GGML_MXFP8", "MEMDOORLLM_INKLING_ROWS", "MEMDOORLLM_GGML_REL_FA", "MEMDOORLLM_GGML_REL_FA_POOL",
 		"MEMDOORLLM_GGML_EXPERT_SCALE", "MEMDOORLLM_INKLING_PROMPT_ROWS", "MEMDOORLLM_GGML_CACHE_POOL",
-		"MEMDOORLLM_GGML_MOE_REDUCE", "MEMDOORLLM_GGML_GATES_IN_PLACE", "MEMDOORLLM_GGML_REL_TOKENS":
+		"MEMDOORLLM_GGML_MOE_REDUCE", "MEMDOORLLM_GGML_GATES_IN_PLACE", "MEMDOORLLM_GGML_REL_TOKENS", "MEMDOORLLM_INKLING_MESSAGE_MIX":
 		// Read where they act, at each call.
 		os.Setenv(k, v)
 	case "MEMDOORLLM_PASS_MARK":
