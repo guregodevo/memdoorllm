@@ -189,7 +189,7 @@ func (c *ctx) tapWindow(x, last engine.Tensor) engine.Tensor {
 func (c *ctx) convWindow(x, tail engine.Tensor, k int) engine.Tensor {
 	if tail == nil {
 		ch := x.Shape()[2]
-		tail = c.FromFloats(make([]float32, (k-1)*ch), 1, k-1, ch)
+		tail = zeros(c, 1, k-1, ch)
 	}
 	return c.Concat(tail, c.f32(x), 1)
 }
@@ -252,7 +252,7 @@ func (c *ctx) shortConvFresh(x, w engine.Tensor, caches []*VisitCache, slot int)
 		}
 	}
 	xb := c.Reshape(c.f32(x), B, n, ch)
-	window := c.Concat(c.FromFloats(make([]float32, B*(k-1)*ch), B, k-1, ch), xb, 1)
+	window := c.Concat(zeros(c, B, k-1, ch), xb, 1)
 	out := c.f32(c.Conv1dDepthwise(c.model(window), w))
 	out = c.ScalarMul(c.Add(out, xb), float32(1/math.Sqrt(float64(k+1))))
 	for j, cache := range caches {

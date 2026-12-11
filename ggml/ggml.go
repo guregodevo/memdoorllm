@@ -1996,6 +1996,26 @@ func reshaped(ctx *C.struct_ggml_context, t *C.struct_ggml_tensor, shape []int) 
 // CUDA, finding 208): SliceView gives a strided
 // view of a result's last axis, and a reshape that splits a strided view's
 // rows is a view.
+// graphZeros is MEMDOORLLM_GGML_GRAPH_ZEROS=1 (a default for Inkling 2 on
+// CUDA, finding 210): ZerosNode makes zeros as a
+// fill node of the graph that reads them, not a leaf with a buffer of its own
+// and an upload the host waits for.
+func graphZeros() bool { return envvar.Getenv("MEMDOORLLM_GGML_GRAPH_ZEROS") == "1" }
+
+// ZerosNode is f32 zeros of shape made by the graph (engine.NodeZeroer); nil
+// when graphZeros is off.
+func (b *Backend) ZerosNode(shape ...int) engine.Tensor {
+	if !graphZeros() || len(shape) > 4 {
+		return nil
+	}
+	n := ne(shape)
+	return b.op(engine.F32, shape, nil, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		return C.ggml_fill(ctx, C.ggml_new_tensor_4d(ctx, C.GGML_TYPE_F32, n[0], n[1], n[2], n[3]), 0)
+	})
+}
+
+var _ engine.NodeZeroer = (*Backend)(nil)
+
 func sliceViews() bool { return envvar.Getenv("MEMDOORLLM_GGML_SLICE_VIEWS") == "1" }
 
 // viewStrides are the strides of a tensor ne, nb read in shape m without a

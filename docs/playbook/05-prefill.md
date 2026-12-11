@@ -33,6 +33,7 @@ Prefill reads a prompt in a few large forwards. It sets the time to first token 
 | 5.24 | Remove a copy by reading in place, not by reshaping the arithmetic: norms through permuted views, matmuls batched over the axis the copy moved, the output written through views in the order its reader wants. The same three gates' copies removed this way gained 5.6% on 40 prompts and lost nowhere. | finding 205 |
 | 5.25 | Measure a change worth a few percent on a host where one arm's runs agree within 1%: three alternated rounds, the host's load recorded. Token-order attention read as noise on a loaded host and as 3.6% on a quiet one. | findings 204, 206 |
 | 5.26 | Check that a change reaches the code it changes before measuring it: an interface asserted on the model's context, not on the backend inside it, was never taken, and a run of three rounds measured nothing (greedy replies the same as main's). Count the copies by model line after the build. | finding 208 |
+| 5.27 | Attribute the GPU's idle time before guessing at it: take the gaps over 1 ms in nsys and sum the CUDA calls inside them by name, and the uploads by size. A size that is a multiple of a model dimension names its site (9,216 bytes = 3 × 768 floats: a conv tail of zeros). Zeros a graph reads are a fill node, never an upload. | finding 210 |
 
 ## What did not work
 

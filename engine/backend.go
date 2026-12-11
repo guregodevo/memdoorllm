@@ -415,6 +415,13 @@ type Freer interface {
 // ViewSlicer is a backend whose slice of a result it computes can stay a
 // strided view when the values are not together: a cut of a joint
 // projection's last axis, read by operations that take strides.
+// NodeZeroer makes zeros as a node of the graph that reads them: no
+// buffer of their own and no upload. Nil where the backend does not; the
+// caller then makes them as a leaf.
+type NodeZeroer interface {
+	ZerosNode(shape ...int) Tensor
+}
+
 type ViewSlicer interface {
 	// SliceView is Slice, a view where it can be; nil where it cannot,
 	// and the caller calls Slice.
