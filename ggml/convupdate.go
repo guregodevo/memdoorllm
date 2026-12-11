@@ -35,6 +35,10 @@ static int memdoorllm_conv_update_skips(void) { return memdoorllm_conv_update_ma
 // memdoorllm_conv_update_windows reports whether the patch shifts a window of
 // K inputs, its channels and taps at any stride.
 static int memdoorllm_conv_update_windows(void) { return memdoorllm_conv_update_marker("memdoorllm_conv_update_v3"); }
+
+// memdoorllm_fattn_live_patched reports whether the library has
+// scripts/ggml-patches/fattn-live.py.
+static int memdoorllm_fattn_live_patched(void) { return memdoorllm_conv_update_marker("memdoorllm_fattn_live_v1"); }
 */
 import "C"
 
@@ -178,4 +182,11 @@ func (b *Backend) ShiftConvTaps(window, x, taps engine.Tensor) engine.Tensor {
 		r.op_params[0] = C.int32_t(convUpdateOp)
 		return C.ggml_reshape_3d(ctx, r, C.int64_t(C_), C.int64_t(rows), 1)
 	})
+}
+
+// fattnLivePatched reports whether this backend's ggml skips the blocks of
+// keys a flash attention's mask hides (scripts/ggml-patches/fattn-live.py):
+// for tests; a ggml without it reads every key of a node that asks.
+func (b *Backend) fattnLivePatched() bool {
+	return !b.cpu && C.memdoorllm_fattn_live_patched() == 1
 }
