@@ -362,6 +362,23 @@ func (b *Backend) relFlashPool(D int, keys C.enum_ggml_type) bool {
 		envvar.Getenv("MEMDOORLLM_GGML_REL_F32") != "1" && (b.cpu || D == 64 || D == 128)
 }
 
+// fattnLiveOp in op_params[fattnLiveParam] of a FLASH_ATTN_EXT node has
+// ggml-cuda read each sequence's keys and values up to its last column the
+// mask leaves visible (MEMDOORLLM_FATTN_LIVE in
+// scripts/ggml-patches/fattn-live.py). A ggml without the patch ignores it.
+const (
+	fattnLiveOp    = 0x4c495645
+	fattnLiveParam = 15
+)
+
+// faLive is MEMDOORLLM_GGML_FA_LIVE=1: a pool's flash attention
+// (relFlashPoolAttend) reads each row's slots up to the last one its mask
+// leaves visible, not the whole pool or ring. The slots left out are
+// masked with -inf and add nothing: the result's bits are unchanged.
+// From two rows a step: one row's 48 scans of its masks cost what they
+// save (one stream of 1,100 in, 155.9 → 153.6 tok/s, RTX 5090, 2026-12-11).
+func faLive() bool { return envvar.Getenv("MEMDOORLLM_GGML_FA_LIVE") == "1" }
+
 // relFlashPoolAttend is RelAttendPool by flash attention: the queries ne
 // (D, 1, H, B), the pool's keys and values ne (D, n, G, B) read where they
 // lie, each row's bias of each head at each distance ne (extent+1, H, B)
@@ -395,6 +412,9 @@ func (b *Backend) relFlashPoolAttend(tq, tkp, tvp, tr, tp, proj, tsk, ti, th, ze
 		C.ggml_prec_set_acc(r, C.GGML_PREC_F32)
 		C.ggml_flash_attn_ext_set_sinks(r, zero.t)
 		C.ggml_flash_attn_ext_set_bias(r, bias, bins)
+		if faLive() && B >= 2 {
+			r.op_params[fattnLiveParam] = C.int32_t(fattnLiveOp)
+		}
 		return C.ggml_reshape_4d(ctx, r, cD, 1, cH, cB)
 	})
 }
