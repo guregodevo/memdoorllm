@@ -1,7 +1,6 @@
 package qwen
 
 import (
-	"cmp"
 	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
 	"math/rand"
@@ -330,25 +329,54 @@ func sampleCandidateProbs(ids []int32, vals, probs []float32, p SampleParams, rn
 		u, all = rng.Float64(), true
 		need = u
 	}
-	ord := make([]int, len(ids))
-	for i := range ord {
-		ord[i] = i
+	// The candidates in order, the next one found when the walk reaches it
+	// (a heap, the first before the others): a draw stops within the first
+	// few of 256, so sorting them all was most of what it cost (finding 229).
+	n := len(ids)
+	heap := make([]int, n)
+	for i := range heap {
+		heap[i] = i
 	}
-	slices.SortFunc(ord, func(a, b int) int {
-		if vals[a] != vals[b] {
-			if vals[a] > vals[b] {
-				return -1
+	before := func(a, b int) bool {
+		return vals[a] > vals[b] || (vals[a] == vals[b] && ids[a] < ids[b])
+	}
+	down := func(i, n int) {
+		for {
+			c := 2*i + 1
+			if c >= n {
+				return
 			}
-			return 1
+			if c+1 < n && before(heap[c+1], heap[c]) {
+				c++
+			}
+			if !before(heap[c], heap[i]) {
+				return
+			}
+			heap[i], heap[c] = heap[c], heap[i]
+			i = c
 		}
-		return cmp.Compare(ids[a], ids[b])
-	})
+	}
+	for i := n/2 - 1; i >= 0; i-- {
+		down(i, n)
+	}
+	// ord[:taken] are the candidates walked so far, in order; the heap
+	// holds the rest in heap[:n-taken].
+	ord := make([]int, 0, 16)
+	rank := func(r int) int {
+		for len(ord) <= r {
+			left := n - len(ord)
+			ord = append(ord, heap[0])
+			heap[0] = heap[left-1]
+			down(0, left-1)
+		}
+		return ord[r]
+	}
 	var cum float64
 	cut := 0
-	for rank, o := range ord {
-		cum += float64(probs[o])
+	for r := range n {
+		cum += float64(probs[rank(r)])
 		if cum >= need {
-			cut = rank + 1
+			cut = r + 1
 			break
 		}
 	}
@@ -360,10 +388,10 @@ func sampleCandidateProbs(ids []int32, vals, probs []float32, p SampleParams, rn
 		r = rng.Float64() * cum
 	}
 	var acc float64
-	for rank := 0; rank < cut; rank++ {
-		acc += float64(probs[ord[rank]])
+	for k := 0; k < cut; k++ {
+		acc += float64(probs[ord[k]])
 		if r <= acc {
-			return ids[ord[rank]]
+			return ids[ord[k]]
 		}
 	}
 	return ids[ord[cut-1]]
