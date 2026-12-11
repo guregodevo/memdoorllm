@@ -32,6 +32,7 @@ Prefill reads a prompt in a few large forwards. It sets the time to first token 
 | 5.23 | A copy removed by doing more arithmetic gains only where the arithmetic stays small: block-diagonal weights for three gates removed three copies a layer and gained on long single prompts, then lost 3–8% on bursts of 8 and on agents, where the weights' bytes dominate. | finding 204 |
 | 5.24 | Remove a copy by reading in place, not by reshaping the arithmetic: norms through permuted views, matmuls batched over the axis the copy moved, the output written through views in the order its reader wants. The same three gates' copies removed this way gained 5.6% on 40 prompts and lost nowhere. | finding 205 |
 | 5.25 | Measure a change worth a few percent on a host where one arm's runs agree within 1%: three alternated rounds, the host's load recorded. Token-order attention read as noise on a loaded host and as 3.6% on a quiet one. | findings 204, 206 |
+| 5.26 | Check that a change reaches the code it changes before measuring it: an interface asserted on the model's context, not on the backend inside it, was never taken, and a run of three rounds measured nothing (greedy replies the same as main's). Count the copies by model line after the build. | finding 208 |
 
 ## What did not work
 
@@ -42,6 +43,7 @@ Prefill reads a prompt in a few large forwards. It sets the time to first token 
 | Inkling 2: the message gates folded into block-diagonal matmuls | +4.5% on 40 prompts, −3% a burst of 8, −8% agents | three times the weights read; vLLM stores the messages by stream instead (finding 204) |
 | Inkling 2: relative attention with q and its output in token order, on a loaded host | within noise | the arms' spread was 8%; on a quiet host it gained 3.6% and is the default (finding 206) |
 | Inkling 2: `MEMDOORLLM_EMBED_ROWS`, prompt budgets of 2,400 and 4,096 tokens | slower | finding 204 |
+| Inkling 2: a prompt's relative attention in one piece, not pieces of 128 queries a sliding layer | within spread, agents −1% | the whole chunk reads twice the keys a piece reads; the pieces' concats cost about that (finding 208) |
 
 ## The 27B's prefill, one ~1,150-token prompt (nsys, RTX 5090)
 

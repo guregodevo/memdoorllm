@@ -412,6 +412,15 @@ type Freer interface {
 // scatter per tensor instead of per-row updates or concat chains, which is
 // what keeps the op count flat as the cache fills. Optional; callers fall back
 // to rebuilding transient stacks per token.
+// ViewSlicer is a backend whose slice of a result it computes can stay a
+// strided view when the values are not together: a cut of a joint
+// projection's last axis, read by operations that take strides.
+type ViewSlicer interface {
+	// SliceView is Slice, a view where it can be; nil where it cannot,
+	// and the caller calls Slice.
+	SliceView(x Tensor, axis, start, end int) Tensor
+}
+
 type RowScatterer interface {
 	// ScatterRows returns dst with dst[indices[i]] = updates[i] along axis 0.
 	// updates is [len(indices), ...] with trailing dims equal to dst's.

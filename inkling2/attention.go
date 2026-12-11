@@ -189,6 +189,14 @@ func (p joinedPart) Forward(b engine.Backend, x engine.Tensor) engine.Tensor {
 	if p.i > 0 {
 		from = j.ends[p.i-1]
 	}
+	if c, ok := b.(*ctx); ok {
+		b = c.Backend
+	}
+	if vs, ok := b.(engine.ViewSlicer); ok {
+		if out := vs.SliceView(j.out, len(x.Shape())-1, from, j.ends[p.i]); out != nil {
+			return out
+		}
+	}
 	return b.Slice(j.out, len(x.Shape())-1, from, j.ends[p.i])
 }
 

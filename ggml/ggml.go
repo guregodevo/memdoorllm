@@ -1974,12 +1974,127 @@ func (b *Backend) Reshape(x engine.Tensor, shape ...int) engine.Tensor {
 // access, and other text on the CPU).
 func reshaped(ctx *C.struct_ggml_context, t *C.struct_ggml_tensor, shape []int) *C.struct_ggml_tensor {
 	m := ne(shape)
+	if sliceViews() && t.op != C.GGML_OP_NONE && !bool(C.ggml_is_contiguous(t)) {
+		// A strided view (SliceView's cut) read in another shape its
+		// strides allow: a view too.
+		var oldNe, oldNb [4]int64
+		for i := 0; i < 4; i++ {
+			oldNe[i], oldNb[i] = int64(t.ne[i]), int64(t.nb[i])
+		}
+		if nb, ok := viewStrides(oldNe, oldNb, [4]int64{int64(m[0]), int64(m[1]), int64(m[2]), int64(m[3])}, int64(C.ggml_type_size(t._type))); ok {
+			return C.ggml_view_4d(ctx, t, m[0], m[1], m[2], m[3], C.size_t(nb[1]), C.size_t(nb[2]), C.size_t(nb[3]), 0)
+		}
+	}
 	v := C.ggml_reshape_4d(ctx, contig(ctx, t), m[0], m[1], m[2], m[3])
 	if t.op != C.GGML_OP_NONE {
 		return v
 	}
 	return C.ggml_cont(ctx, v)
 }
+
+// sliceViews is MEMDOORLLM_GGML_SLICE_VIEWS=1 (a default for Inkling 2 on
+// CUDA, finding 208): SliceView gives a strided
+// view of a result's last axis, and a reshape that splits a strided view's
+// rows is a view.
+func sliceViews() bool { return envvar.Getenv("MEMDOORLLM_GGML_SLICE_VIEWS") == "1" }
+
+// viewStrides are the strides of a tensor ne, nb read in shape m without a
+// copy, as numpy reshapes without one: the axes of more than one element
+// are grouped where the old and the new products meet, each old group must
+// lie together (an axis's stride the one below it times its extent), and
+// its new axes take the group's innermost stride and grow from it. The
+// element's own axis must be dense. ok false where a copy is needed.
+func viewStrides(ne, nb, m [4]int64, elem int64) (out [4]int64, ok bool) {
+	if nb[0] != elem {
+		return out, false
+	}
+	type dim struct{ n, s int64 }
+	var old []dim
+	for i := 0; i < 4; i++ {
+		if ne[i] != 1 {
+			old = append(old, dim{ne[i], nb[i]})
+		}
+	}
+	var newIdx []int
+	for i := 0; i < 4; i++ {
+		if m[i] != 1 {
+			newIdx = append(newIdx, i)
+		}
+	}
+	oi, ni := 0, 0
+	for oi < len(old) && ni < len(newIdx) {
+		o0, n0 := oi, ni
+		op, np := old[oi].n, m[newIdx[ni]]
+		for op != np {
+			if op < np {
+				oi++
+				if oi >= len(old) {
+					return out, false
+				}
+				op *= old[oi].n
+			} else {
+				ni++
+				if ni >= len(newIdx) {
+					return out, false
+				}
+				np *= m[newIdx[ni]]
+			}
+		}
+		for k := o0; k < oi; k++ {
+			if old[k+1].s != old[k].s*old[k].n {
+				return out, false
+			}
+		}
+		s := old[o0].s
+		for k := n0; k <= ni; k++ {
+			out[newIdx[k]] = s
+			s *= m[newIdx[k]]
+		}
+		oi++
+		ni++
+	}
+	if oi != len(old) || ni != len(newIdx) {
+		return out, false
+	}
+	// An axis of one element takes the stride its place would have.
+	s := elem
+	for i := 0; i < 4; i++ {
+		if m[i] == 1 {
+			out[i] = s
+		} else {
+			s = out[i] * m[i]
+		}
+	}
+	out[0] = elem
+	return out, true
+}
+
+// SliceView is Slice of a result this graph computes as a strided view
+// (engine.ViewSlicer), with sliceViews; nil else.
+func (b *Backend) SliceView(x engine.Tensor, axis, start, end int) engine.Tensor {
+	tx := as(x)
+	nd := len(tx.shape)
+	if axis < 0 {
+		axis += nd
+	}
+	if !sliceViews() || tx.kv8() || nd > 4 {
+		return nil
+	}
+	shape := append([]int(nil), tx.shape...)
+	shape[axis] = end - start
+	return b.op(tx.dt, shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		t := tx.t
+		m := ne(shape)
+		g := nd - 1 - axis
+		v := C.ggml_view_4d(ctx, t, m[0], m[1], m[2], m[3], t.nb[1], t.nb[2], t.nb[3], C.size_t(start)*t.nb[g])
+		if t.op == C.GGML_OP_NONE || C.ggml_is_transposed(t) {
+			return C.ggml_cont(ctx, v)
+		}
+		return v
+	})
+}
+
+var _ engine.ViewSlicer = (*Backend)(nil)
 
 func (b *Backend) ExpandDims(x engine.Tensor, axis int) engine.Tensor {
 	tx := as(x)
