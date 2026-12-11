@@ -161,8 +161,12 @@ type recording struct {
 	// be is the backend the step runs on; pipe, when a run is launched
 	// ahead (LaunchRows), stages the inputs' writes in pinned memory and
 	// queues them on its stream rather than waiting for each.
-	be     C.ggml_backend_t
-	pipe   *stepPipe
+	be   C.ggml_backend_t
+	pipe *stepPipe
+	// sync stages a run's input writes when the run is waited for
+	// (stageInputs): one slot, free again once the run's results are read.
+	sync   *stepPipe
+	noSync bool // the device has no pinned memory or events
 	offset int
 	ok     bool // false once the step cannot be replayed
 	pos    *tensor
@@ -275,7 +279,7 @@ func (b *Backend) replayInput(dt engine.DType, shape ...int) *tensor {
 // queued on the step's stream while a run is being launched ahead
 // (stepPipe), else written and waited for (setInt32, setFloat32).
 func (rs *recording) setI(t *tensor, v []int32) {
-	if p := rs.pipe; p != nil && p.staging && len(v) > 0 {
+	if p := rs.stager(); p != nil && len(v) > 0 {
 		if at := p.stage(unsafe.Pointer(&v[0]), 4*len(v)); at != nil {
 			C.ggml_backend_tensor_set_async(rs.be, t.t, at, 0, C.size_t(4*len(v)))
 			return
@@ -286,7 +290,7 @@ func (rs *recording) setI(t *tensor, v []int32) {
 }
 
 func (rs *recording) setF(t *tensor, v []float32) {
-	if p := rs.pipe; p != nil && p.staging && len(v) > 0 {
+	if p := rs.stager(); p != nil && len(v) > 0 {
 		if at := p.stage(unsafe.Pointer(&v[0]), 4*len(v)); at != nil {
 			C.ggml_backend_tensor_set_async(rs.be, t.t, at, 0, C.size_t(4*len(v)))
 			return
@@ -294,6 +298,56 @@ func (rs *recording) setF(t *tensor, v []float32) {
 		p.fallbacks++
 	}
 	setFloat32(t, v)
+}
+
+// stager is the pipe staging this run's writes: the launch's, or the
+// synchronous run's (stageInputs); nil when the writes are waited for.
+func (rs *recording) stager() *stepPipe {
+	if p := rs.pipe; p != nil && p.staging {
+		return p
+	}
+	if p := rs.sync; p != nil && p.staging {
+		return p
+	}
+	return nil
+}
+
+// stageInputs is MEMDOORLLM_GGML_STAGE_INPUTS=1: a replayed step that is
+// waited for stages its input writes in pinned memory and queues them on
+// its stream before the graph, as a run launched ahead does (stepPipe), not
+// each written and waited for: 65 writes, each a copy and a synchronize, a
+// step of Inkling 2 Mini at 40 rows (RTX 5090, 2026-12-11).
+func stageInputs() bool { return envvar.Getenv("MEMDOORLLM_GGML_STAGE_INPUTS") == "1" }
+
+// fillRun writes a waited-for run's inputs: the tokens, their embeddings
+// read on the host, and the rows' inputs at offs. With stageInputs, and no
+// run launched ahead, they are staged in the recording's one slot and
+// queued on the step's stream: the run reads its results after, which
+// waits for the copies, so the slot is free again for the next run.
+func (s *step) fillRun(toks []int32, offs []int) {
+	rs := s.rs
+	fill := func() {
+		rs.setI(s.ids, toks)
+		for _, e := range rs.embeds {
+			rs.setF(e.out, dequantRows(e.w, e.s, e.b, toks, e.groupSize, e.bits))
+		}
+		rs.fillRows(offs)
+	}
+	s.ids.host = append([]int32(nil), toks...)
+	if !stageInputs() || rs.noSync || (rs.pipe != nil && len(rs.pipe.queue) > 0) {
+		fill()
+		return
+	}
+	if rs.sync == nil {
+		if rs.sync = s.b.newPipe(0); rs.sync == nil {
+			rs.noSync = true
+			fill()
+			return
+		}
+	}
+	rs.sync.used, rs.sync.staging = 0, true
+	fill()
+	rs.sync.staging, rs.sync.fallbacks = false, 0
 }
 
 // stepPipe is what a step launched ahead needs (engine.PipeStep): two
@@ -1235,12 +1289,7 @@ func (s *step) RunRowsSampled(toks []int32, offs []int, set, ring []int32) ([]in
 	if s.sampled == nil || len(set) != 8*len(toks) || len(ring) != SampleWindow*len(toks) {
 		return nil, false
 	}
-	setInt32(s.ids, toks)
-	s.ids.host = append([]int32(nil), toks...)
-	for _, e := range s.rs.embeds {
-		setFloat32(e.out, dequantRows(e.w, e.s, e.b, toks, e.groupSize, e.bits))
-	}
-	s.rs.fillRows(offs)
+	s.fillRun(toks, offs)
 	setInt32(s.sampleSet, set)
 	setInt32(s.sampleRing, ring)
 	s.readSampled = true
@@ -1346,12 +1395,7 @@ func (s *step) RunRowsCandidates(toks []int32, offs []int) (ids []int32, vals []
 	if s.candIdx == nil {
 		return nil, nil, 0, false
 	}
-	setInt32(s.ids, toks)
-	s.ids.host = append([]int32(nil), toks...)
-	for _, e := range s.rs.embeds {
-		setFloat32(e.out, dequantRows(e.w, e.s, e.b, toks, e.groupSize, e.bits))
-	}
-	s.rs.fillRows(offs)
+	s.fillRun(toks, offs)
 	s.readCands = true
 	s.computeInto(nil)
 	s.readCands = false
@@ -1361,12 +1405,7 @@ func (s *step) RunRowsCandidates(toks []int32, offs []int) (ids []int32, vals []
 
 // RunRows computes the batched step for toks[j] at offs[j] (engine.BatchStep).
 func (s *step) RunRows(toks []int32, offs []int) []float32 {
-	setInt32(s.ids, toks)
-	s.ids.host = append([]int32(nil), toks...)
-	for _, e := range s.rs.embeds {
-		setFloat32(e.out, dequantRows(e.w, e.s, e.b, toks, e.groupSize, e.bits))
-	}
-	s.rs.fillRows(offs)
+	s.fillRun(toks, offs)
 	if keepRowLogits {
 		// The rows' logits are sampled before the next step reads them
 		// again (qwen.ParallelSample): 25.7 MB a step at 32 rows of
@@ -1450,6 +1489,10 @@ func (s *step) Close() {
 	if p := s.rs.pipe; p != nil {
 		p.free() // waits for a run still on the device
 		s.rs.pipe = nil
+	}
+	if p := s.rs.sync; p != nil {
+		p.free()
+		s.rs.sync = nil
 	}
 	if s.sampleSet != nil {
 		s.sampleSet.pin, s.sampleRing.pin = false, false
