@@ -1,9 +1,11 @@
 package qwen
 
 import (
+	"cmp"
 	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
 	"math/rand"
+	"slices"
 	"sort"
 	"strconv"
 
@@ -332,11 +334,14 @@ func sampleCandidateProbs(ids []int32, vals, probs []float32, p SampleParams, rn
 	for i := range ord {
 		ord[i] = i
 	}
-	sort.Slice(ord, func(a, b int) bool {
-		if vals[ord[a]] != vals[ord[b]] {
-			return vals[ord[a]] > vals[ord[b]]
+	slices.SortFunc(ord, func(a, b int) int {
+		if vals[a] != vals[b] {
+			if vals[a] > vals[b] {
+				return -1
+			}
+			return 1
 		}
-		return ids[ord[a]] < ids[ord[b]]
+		return cmp.Compare(ids[a], ids[b])
 	})
 	var cum float64
 	cut := 0
@@ -705,11 +710,27 @@ func pinCaches(sw engine.Sweeper, caches []LayerCache) {
 	}
 }
 
+// repin pins the live replies' cache tensors after a step, unpins those of
+// prev (the list before it) they no longer hold, and sweeps the step's
+// temporaries.
+func repin(sw engine.Sweeper, live []*Gen, prev []engine.Tensor) {
+	kept := make([]engine.Tensor, 0, len(prev))
+	for _, g := range live {
+		kept = append(kept, cacheTensors(g.S.Caches)...)
+	}
+	sw.Pin(kept...)
+	unpinGone(sw, prev, kept)
+	sw.Sweep()
+}
+
 // unpinGone unpins the tensors of old that kept no longer holds. Pins are
 // flags, not counts: a tensor a cache keeps across steps (a recurrent
 // layer's mark, or the state the mark restored) is in both lists, and an
 // unpin of all of old would hand it to the next sweep.
 func unpinGone(sw engine.Sweeper, old, kept []engine.Tensor) {
+	if slices.Equal(old, kept) {
+		return // a step that changed no cache: every tensor of old is kept
+	}
 	live := make(map[engine.Tensor]bool, len(kept))
 	for _, t := range kept {
 		live[t] = true
