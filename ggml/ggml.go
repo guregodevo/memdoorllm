@@ -201,6 +201,7 @@ type Backend struct {
 	rowsToHost       []hostAfterRows        // WriteRowsTogether: copied to host after its flush
 	noRoom           func() []engine.Tensor // OnNoRoom
 	convSkips        bool                   // the patch skips rows (memdoorllm_conv_update_v2)
+	convWindows      bool                   // the patch shifts windows of K inputs (memdoorllm_conv_update_v3)
 	gdnInPlaceOK     bool
 	// kvQ8 is MEMDOORLLM_KV=q8_0, read at New: the caches that can be are Q8_0
 	// (cacheType).
