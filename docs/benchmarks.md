@@ -83,6 +83,30 @@ at 91%) and where prompts arrive while others decode: it reads prompt chunks
 inside its decode steps, so a stream stops 0.17 s for a new prompt where
 memdoorllm's stops 0.45 s.
 
+Inkling 2 Mini next to vLLM 0.34.1rc0 on one RTX 5090 host (550 W, Ryzen 9
+9950X) on 2026-12-11, memdoorllm main 2774ff5 (findings 205–212) with no flag
+set, alternated twice, a fresh server for each round, the same clients and
+seeds for both in a round (finding 214). vLLM's first round ran with a cold
+compile cache (4 streams 309.3, a burst of 8 523.7, 8 agents 152.7 tok/s);
+its second round is the one below. Checkpoints and vLLM's flags as on
+2026-12-10, below.
+
+| Inkling 2 Mini, RTX 5090, 2026-12-11 | memdoorllm main 2774ff5 | vLLM 0.34.1rc0 | memdoorllm / vLLM |
+|---|---:|---:|---:|
+| One stream | 123.0 / 122.6 tok/s | **171.3 tok/s** | 72% |
+| 4 streams | 223.8 / 219.7 tok/s | **439.5 tok/s** | 50% |
+| A burst of 8 | 332.6 / 332.6 tok/s | **682.4 tok/s** | 49% |
+| A burst of 40 | 855.7 / 852.9 tok/s | **1,151.7 tok/s** | 74% |
+| The same: first token, median | 7.14 / 7.21 s | **1.48 s** | |
+| 40 short prompts (100 tokens, 500 out) | 1,078.6 / 1,069.4 tok/s | **2,140.7 tok/s** | 50% |
+| 12 short prompts | 514.7 / 521.2 tok/s | **1,044.9 tok/s** | 50% |
+| 20 requests, one a second | 335.1 / 334.2 tok/s | **445.3 tok/s** | 75% |
+| The same: first token, median | 0.28 / 0.28 s | **0.10 s** | |
+| 8 agents, 6 turns of 96 tokens | 287.1 / 284.5 tok/s | **505.6 tok/s** | 57% |
+| GPU memory at the end | **23.4 GB** | 28.6 GB | |
+
+The same cells on 2026-12-10, on another RTX 5090 host:
+
 Inkling 2 Mini next to vLLM 0.34.1rc0 on the same RTX 5090 host (400 W,
 Threadripper PRO 5965WX), one server at a time: vLLM on 2026-12-08, one round;
 memdoorllm main b59e18d on 2026-12-10, two rounds, a fresh server for each
@@ -144,5 +168,5 @@ llama.cpp's 47.0 tok/s against 43.2), 8-bit weights there (the 27B on
 an A100: 39.6 against 33.3), or the fastest prompt reading of Inkling 2 Mini
 (Ollama's 1,219 tok/s against 1,041). Use vLLM for the most tokens a second
 from a burst of requests on NVIDIA: on the 27B at 20 streams on an RTX
-5090 it did 776.4 tok/s, memdoorllm v0.1.30 707.0 (the mean of four runs each, finding 127). On Inkling 2 Mini it leads every cell: a burst of 40 1,133.7
-tok/s against 701.7 and 699.2 (findings 198, 201).
+5090 it did 776.4 tok/s, memdoorllm v0.1.30 707.0 (the mean of four runs each, finding 127). On Inkling 2 Mini it leads every cell: a burst of 40 1,151.7
+tok/s against 855.7 and 852.9, one stream 171.3 against 123.0 (finding 214).

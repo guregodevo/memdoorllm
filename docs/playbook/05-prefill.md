@@ -46,6 +46,8 @@ Prefill reads a prompt in a few large forwards. It sets the time to first token 
 | Inkling 2: relative attention with q and its output in token order, on a loaded host | within noise | the arms' spread was 8%; on a quiet host it gained 3.6% and is the default (finding 206) |
 | Inkling 2: `MEMDOORLLM_EMBED_ROWS`, prompt budgets of 2,400 and 4,096 tokens | slower | finding 204 |
 | Inkling 2: a prompt's relative attention in one piece, not pieces of 128 queries a sliding layer | within spread, agents −1% | the whole chunk reads twice the keys a piece reads; the pieces' concats cost about that (finding 208) |
+| Inkling 2: a short convolution's input in one concat, the window a transposed view (llama.cpp's ssm_conv input) | 40 prompts +2.7% | the window the cache keeps is then strided and copied again where it is sliced (finding 213) |
+| `GOGC=400`; no forced collection before a large flush | within spread; the second fails the cell (out of room 158 times) | the collection is 2.2 ms a prompt flush and finds the temporaries (finding 213) |
 
 ## The 27B's prefill, one ~1,150-token prompt (nsys, RTX 5090)
 
