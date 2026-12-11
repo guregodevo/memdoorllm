@@ -1462,6 +1462,7 @@ func (s *step) Close() {
 	for _, l := range s.rs.leaves {
 		l.pin = false
 	}
+	s.b.loose.Store(true) // the next Sweep frees them
 	s.rs.free()
 }
 
