@@ -899,8 +899,11 @@ type step struct {
 	ids    *tensor
 	logits *tensor
 	vocab  int
-	held   []*tensor
-	out    []float32 // Run's logits, read into the same slice every step
+	// uid: the graph has a uid of its own, so ggml-cuda launches its CUDA
+	// graph without comparing its nodes first (staticGraph).
+	uid  bool
+	held []*tensor
+	out  []float32 // Run's logits, read into the same slice every step
 	// candIdx, candVal: each row's candN most likely tokens and their
 	// logits, nodes of the step (MEMDOORLLM_GGML_TOPK); readCands has a run read
 	// them, not the logits, into candIDs and candVals.
@@ -1071,6 +1074,7 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 	}
 	b.noteGalloc(galloc, heldSteps)
 	s := &step{b: b, rs: rs, ctx: ctx, g: g, galloc: galloc, ids: as(ids), logits: tl, vocab: numel(tl.shape)}
+	s.uid = b.staticGraph(g)
 	if candIdx != nil {
 		s.candIdx, s.candVal, s.candN = candIdx, candVal, candN
 	}
