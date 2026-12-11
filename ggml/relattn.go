@@ -355,7 +355,7 @@ func (b *Backend) RelAttend(q, k, v, rel, relProj, sinks engine.Tensor, pos, win
 	G, S := tk.shape[1], tk.shape[2]
 	extent := tp.shape[1] - 1
 	if tq.shape[2] > 1 {
-		return b.relAttendRows(tq, tk, tv, tr, tp, proj, tsk, pos, window, scale, relScale)
+		return b.relAttendRows(tq, tk, tv, tr, tp, proj, tsk, pos, window, scale, relScale, false)
 	}
 	replay := tk.replay && tv.replay
 	// The keys' and the values' buffers are sized apart, from the memory
@@ -515,8 +515,11 @@ func (b *Backend) relRowsFor(pass [2]int, qpos, ql, window, extent, base, n int)
 // the scores, the weights), which are the graph's to reuse inside one
 // operation. Nil when the caches are not buffers it can read in place (the
 // first chunk of a prompt), which the model's own operations compute.
-func (b *Backend) relAttendRows(tq, tk, tv, tr, tp, proj, tsk *tensor, pos, window int, scale, relScale float32) engine.Tensor {
+func (b *Backend) relAttendRows(tq, tk, tv, tr, tp, proj, tsk *tensor, pos, window int, scale, relScale float32, tokens bool) engine.Tensor {
 	H, L, D := tq.shape[1], tq.shape[2], tq.shape[3]
+	if tokens {
+		H, L = tq.shape[2], tq.shape[1]
+	}
 	G, S := tk.shape[1], tk.shape[2]
 	dr, extent := tp.shape[0], tp.shape[1]-1
 	if tk.replay || tv.replay || tk.grp == nil || tv.grp == nil || tk.grp.base == nil || tv.grp.base == nil ||
@@ -557,6 +560,13 @@ func (b *Backend) relAttendRows(tq, tk, tv, tr, tp, proj, tsk *tensor, pos, wind
 		inputs = append(inputs, pt.idx, pt.hidden)
 	}
 	f32read := envvar.Getenv("MEMDOORLLM_GGML_REL_F32") == "1"
+	outShape := []int{1, H, L, D}
+	if tokens {
+		if !relFlash(f32read, tk.grp.base, tv.grp.base) || !(b.cpu || D == 64 || D == 128) {
+			return nil
+		}
+		outShape = []int{1, L, H * D}
+	}
 	zero := b.zeroSinks(H)
 	inputs = append(inputs, zero)
 	var minus *tensor
@@ -564,7 +574,7 @@ func (b *Backend) relAttendRows(tq, tk, tv, tr, tp, proj, tsk *tensor, pos, wind
 		minus = b.minusOnesRow(extent + 1)
 		inputs = append(inputs, minus)
 	}
-	return b.op(engine.F32, []int{1, H, L, D}, inputs, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+	return b.op(engine.F32, outShape, inputs, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		cL, cH, cG, cD, cper := C.int64_t(L), C.int64_t(H), C.int64_t(G), C.int64_t(D), C.int64_t(per)
 		kb, vb := tk.grp.base, tv.grp.base
 		var pT *C.struct_ggml_tensor
@@ -582,7 +592,17 @@ func (b *Backend) relAttendRows(tq, tk, tv, tr, tp, proj, tsk *tensor, pos, wind
 			if minus != nil {
 				m = minus.t
 			}
-			return relFlashParts(ctx, tq, tr, tsk, pT, m, kb, vb, zero.t, fp, off, H, L, D, G, dr, extent, scale)
+			if tokens {
+				// The queries read where they are, ne (D, L, H) through a
+				// permuted view; ggml's flash attention writes the heads of
+				// each token together, the projection's order.
+				q := C.ggml_permute(ctx, C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tq)), cD, cH, cL), 0, 2, 1, 3)
+				out := relFlashParts(ctx, q, tr, tsk, pT, m, kb, vb, zero.t, fp, off, H, L, D, G, dr, extent, scale)
+				return C.ggml_reshape_3d(ctx, contig(ctx, out), cD*cH, cL, 1)
+			}
+			q := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tq)), cD, cL, cH)
+			out := relFlashParts(ctx, q, tr, tsk, pT, m, kb, vb, zero.t, fp, off, H, L, D, G, dr, extent, scale)
+			return C.ggml_reshape_4d(ctx, C.ggml_cont(ctx, C.ggml_permute(ctx, out, 0, 2, 1, 3)), cD, cL, cH, 1)
 		}
 		// Each head's bias at each distance for each query, ne (H, L,
 		// extent+1), turned to (H, extent+1, L).
@@ -1241,8 +1261,9 @@ type flashPart struct {
 // (extent+1, H, L), less the query's sink logit, indexed per slot by the
 // piece's bins; the values copied untransposed once for the chunk. With
 // minus, a row of extent+1 -1s, the sink is one more term of the product
-// (relSinkRow). Out ne (D, L, H).
-func relFlashParts(ctx *C.struct_ggml_context, tq, tr, tsk *tensor, pT, minus, kb, vb, zero *C.struct_ggml_tensor, parts []flashPart, off, H, L, D, G, dr, extent int, scale float32) *C.struct_ggml_tensor {
+// (relSinkRow). q is ne (D, L, H), of any strides; out ne (D, H, L), each
+// token's heads together, as ggml's flash attention writes them.
+func relFlashParts(ctx *C.struct_ggml_context, q *C.struct_ggml_tensor, tr, tsk *tensor, pT, minus, kb, vb, zero *C.struct_ggml_tensor, parts []flashPart, off, H, L, D, G, dr, extent int, scale float32) *C.struct_ggml_tensor {
 	cL, cH, cG, cD, cE := C.int64_t(L), C.int64_t(H), C.int64_t(G), C.int64_t(D), C.int64_t(extent+1)
 	rows := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tr)), C.int64_t(dr), cH*cL) // ne (dr, H*L)
 	sinks := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tsk)), 1, cH*cL)
@@ -1261,7 +1282,6 @@ func relFlashParts(ctx *C.struct_ggml_context, tq, tr, tsk *tensor, pT, minus, k
 	vT := C.ggml_view_3d(ctx, vb, cS, cD, cG, vb.nb[1], vb.nb[2], C.size_t(first-off)*C.size_t(vb.nb[0]))
 	C.ggml_backend_view_init(vT)
 	vv := C.ggml_cont(ctx, C.ggml_transpose(ctx, vT)) // ne (D, S, G)
-	q := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tq)), cD, cL, cH)
 	var out *C.struct_ggml_tensor
 	for _, pt := range parts {
 		cn, ql, o := C.int64_t(pt.n), C.int64_t(pt.ql), C.size_t(pt.l0)
@@ -1280,7 +1300,7 @@ func relFlashParts(ctx *C.struct_ggml_context, tq, tr, tsk *tensor, pT, minus, k
 			out = C.ggml_concat(ctx, out, r, 2)
 		}
 	}
-	return C.ggml_reshape_4d(ctx, C.ggml_cont(ctx, C.ggml_permute(ctx, out, 0, 2, 1, 3)), cD, cL, cH, 1)
+	return out
 }
 
 // freshIdx is the bias index of B conversations' n queries over their own
@@ -1483,3 +1503,33 @@ func (b *Backend) gateMixInPlace(th, tm *tensor, downT []engine.Tensor, gates *t
 		return C.ggml_add(ctx, out, C.ggml_mul(ctx, admit, m))
 	})
 }
+
+// RelAttendTokens is RelAttend for a prompt's queries in the tokens' order
+// (engine.RelTokensAttention), MEMDOORLLM_GGML_REL_TOKENS=1 (a default for
+// Inkling 2 on CUDA, finding 206): the rows by
+// flash attention, q read through a view and the output left as ggml's
+// flash attention writes it, each token's heads together. vLLM's attention
+// takes and gives (T, H, D) the same way. RelAttend's rows copy q into the
+// heads' order, and the output out of it and back (three copies a layer).
+func (b *Backend) RelAttendTokens(q, k, v, rel, relProj, sinks engine.Tensor, pos, window int, scale, relScale float32) engine.Tensor {
+	if envvar.Getenv("MEMDOORLLM_GGML_REL_TOKENS") != "1" {
+		return nil
+	}
+	tq, tp := as(q), as(relProj)
+	if len(tq.shape) != 4 || tq.shape[1] < 2 {
+		return nil
+	}
+	dr, R1 := tp.shape[0], tp.shape[1]
+	proj := b.madeOf(tp, fmt.Sprintf("T*%g", relScale), func(v []float32) ([]float32, []int) {
+		out := make([]float32, len(v))
+		for k := 0; k < dr; k++ {
+			for n := 0; n < R1; n++ {
+				out[n*dr+k] = v[k*R1+n] * relScale
+			}
+		}
+		return out, []int{R1, dr}
+	})
+	return b.relAttendRows(tq, as(k), as(v), as(rel), tp, proj, as(sinks), pos, window, scale, relScale, true)
+}
+
+var _ engine.RelTokensAttention = (*Backend)(nil)

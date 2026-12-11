@@ -418,6 +418,16 @@ type RowScatterer interface {
 	ScatterRows(dst Tensor, indices []int32, updates Tensor) Tensor
 }
 
+// RelTokensAttention is a RelAttention that reads a prompt's queries and
+// writes its output token by token, the layout the projections around the
+// attention use: RelAttend's rows with no copy into the heads' order and
+// back.
+type RelTokensAttention interface {
+	// RelAttendTokens is RelAttend for q [1, L, H, D], L > 1, returning
+	// [1, L, H*D]; nil where it cannot, and the caller calls RelAttend.
+	RelAttendTokens(q, k, v, rel, relProj, sinks Tensor, pos, window int, scale, relScale float32) Tensor
+}
+
 // RelAttention is a backend that runs a one-token decode step of Inkling 2's
 // attention as one operation over caches it reads in place, so that the
 // step can be recorded once and run again (StepReplayer): what moves with
