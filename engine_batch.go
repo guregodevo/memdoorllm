@@ -597,7 +597,22 @@ func (e *Engine) firstFree(slot int) int {
 			if e.lateSlotTooWide(slot, f) {
 				return f
 			}
-			return slot
+			if !idleRowsBack() {
+				return slot
+			}
+			// The idle conversation's row comes back to its own caches,
+			// the other rows staying where they are (as for a prefill,
+			// setAside), and the two conversations swap: the new reply
+			// decodes in the first free row, not past rows that only wait
+			// for a follow-up, which every step would compute.
+			for _, i := range []int{f, slot} {
+				if e.slots[i].Lent() {
+					qwen.Reclaim(e.bk, e.slots, i)
+				}
+			}
+			if e.slots[f].Lent() || e.slots[slot].Lent() {
+				return slot
+			}
 		}
 		e.slots[f], e.slots[slot] = e.slots[slot], e.slots[f]
 		e.slotUsed[f], e.slotUsed[slot] = e.slotUsed[slot], e.slotUsed[f]
@@ -608,6 +623,15 @@ func (e *Engine) firstFree(slot int) int {
 	}
 	return slot
 }
+
+// idleRowsBack is MEMDOORLLM_IDLE_ROWS_BACK=1: a prompt that would take a
+// slot past an idle conversation still a row of the pools takes that row
+// back (qwen.Reclaim) and moves to the first free slot (firstFree).
+// Otherwise every step of its reply also computes the rows before it: one
+// stream after one other request 9.6 ms a step where alone it is 7.5, 4
+// streams behind idle conversations 8 rows where 4 hold the replies
+// (Inkling 2 Mini, RTX 5090, 2026-12-11).
+func idleRowsBack() bool { return envvar.Getenv("MEMDOORLLM_IDLE_ROWS_BACK") == "1" }
 
 // lateSlotTooWide reports whether a new conversation given slot, past the
 // few rows an Inkling 2 step stacks (rowsFew), takes slot f below it, whose
