@@ -43,11 +43,25 @@ func (b *Backend) Minimum(x, y engine.Tensor) engine.Tensor {
 
 // TopK is a descending argsort of each row cut at k, as llama.cpp picks a
 // MoE layer's experts.
+// topKWarp is MEMDOORLLM_GGML_TOPK_WARP=1: on a GPU, rows of at most 1,024
+// values take TOP_K with op_params[1] 2, one warp a row
+// (scripts/ggml-patches/topk-warp.py): the k largest, largest first, ties
+// to the lowest index, as the argsort's first k. Without the patch, ggml's
+// TOP_K: the same set, in an order it does not promise.
+func topKWarp() bool { return envvar.Getenv("MEMDOORLLM_GGML_TOPK_WARP") == "1" }
+
 func (b *Backend) TopK(x engine.Tensor, k int) engine.Tensor {
 	tx := as(x)
 	shape := append([]int(nil), tx.shape...)
 	shape[len(shape)-1] = k
+	warp := topKWarp() && !b.cpu && tx.shape[len(tx.shape)-1] <= 1024
 	return b.op(engine.I32, shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		if warp {
+			n := C.ggml_top_k(ctx, contig(ctx, f32(ctx, tx)), C.int(k))
+			n.op_params[1] = 2
+			m := ne(shape)
+			return C.ggml_reshape_4d(ctx, n, m[0], m[1], m[2], m[3])
+		}
 		top := C.ggml_argsort_top_k(ctx, contig(ctx, f32(ctx, tx)), C.int(k))
 		if C.ggml_is_contiguous(top) { // one row: its first k lie together
 			m := ne(shape)
