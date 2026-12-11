@@ -184,6 +184,11 @@ var fastPaths = func() []fastPath {
 		// mul_mat_f's 32 rows a block. 4 streams 280.7-284.9 -> 309.6-314.2
 		// tok/s, a burst of 8 +6%, 8 agents +5% (finding 219).
 		fastPath{"MEMDOORLLM_GGML_THIN_ROWS", "1", relAttn},
+		// Under 9 rows a decode step's convolution windows shift as one
+		// concat with the taps innermost, not flat (a concat with the
+		// channels innermost and a transposed copy back): the same bits,
+		// 4 streams 310.8-313.5 -> 332.8-336.1 tok/s (finding 220).
+		fastPath{"MEMDOORLLM_GGML_FLAT_SHIFT_ROWS", "9", relAttn},
 		// The prompts of several conversations in one forward take one
 		// flash attention over the conversations: 8 to 32 prompts of 100
 		// tokens 2.6-3.2x faster than one at a time (finding 185).
@@ -294,7 +299,7 @@ func applyFastPath(k, v string, n int) {
 		inkling2.SetHostMarks(true)
 	case "MEMDOORLLM_GGML_FLATCONV", "MEMDOORLLM_GGML_SHORTDOTS", "MEMDOORLLM_GGML_MXFP8", "MEMDOORLLM_INKLING_ROWS", "MEMDOORLLM_GGML_REL_FA", "MEMDOORLLM_GGML_REL_FA_POOL",
 		"MEMDOORLLM_GGML_EXPERT_SCALE", "MEMDOORLLM_INKLING_PROMPT_ROWS", "MEMDOORLLM_GGML_CACHE_POOL",
-		"MEMDOORLLM_GGML_MOE_REDUCE", "MEMDOORLLM_GGML_GATES_IN_PLACE", "MEMDOORLLM_GGML_REL_TOKENS", "MEMDOORLLM_INKLING_MESSAGE_MIX", "MEMDOORLLM_GGML_SLICE_VIEWS", "MEMDOORLLM_GGML_GRAPH_ZEROS", "MEMDOORLLM_GGML_HOST_ROWS", "MEMDOORLLM_GGML_FAST_FREE", "MEMDOORLLM_IDLE_ROWS_BACK", "MEMDOORLLM_INKLING_FIRST_POW2", "MEMDOORLLM_GGML_CONV_SSM", "MEMDOORLLM_GGML_GATES_SWAP", "MEMDOORLLM_GGML_LOOP_CTRL", "MEMDOORLLM_GGML_THIN_ROWS":
+		"MEMDOORLLM_GGML_MOE_REDUCE", "MEMDOORLLM_GGML_GATES_IN_PLACE", "MEMDOORLLM_GGML_REL_TOKENS", "MEMDOORLLM_INKLING_MESSAGE_MIX", "MEMDOORLLM_GGML_SLICE_VIEWS", "MEMDOORLLM_GGML_GRAPH_ZEROS", "MEMDOORLLM_GGML_HOST_ROWS", "MEMDOORLLM_GGML_FAST_FREE", "MEMDOORLLM_IDLE_ROWS_BACK", "MEMDOORLLM_INKLING_FIRST_POW2", "MEMDOORLLM_GGML_CONV_SSM", "MEMDOORLLM_GGML_GATES_SWAP", "MEMDOORLLM_GGML_LOOP_CTRL", "MEMDOORLLM_GGML_THIN_ROWS", "MEMDOORLLM_GGML_FLAT_SHIFT_ROWS":
 		// Read where they act, at each call.
 		os.Setenv(k, v)
 	case "MEMDOORLLM_PASS_MARK":

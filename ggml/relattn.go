@@ -843,6 +843,16 @@ func (b *Backend) ConvTaps(window, taps engine.Tensor) engine.Tensor {
 	})
 }
 
+// flatShiftRows is the fewest rows ShiftIn shifts flat (flatConv), from
+// MEMDOORLLM_GGML_FLAT_SHIFT_ROWS: 2 when not set. Under it the rows'
+// windows are one concat with the taps innermost.
+func flatShiftRows() int {
+	if n, err := strconv.Atoi(envvar.Getenv("MEMDOORLLM_GGML_FLAT_SHIFT_ROWS")); err == nil && n >= 2 {
+		return n
+	}
+	return 2
+}
+
 // convSSM is MEMDOORLLM_GGML_CONV_SSM=1: ConvTaps as one ssm_conv over the
 // rows' windows, as a prompt's convolution is computed, not a product and
 // a sum over the taps (two kernels a convolution, 136 a decode step of
@@ -977,7 +987,7 @@ func (b *Backend) ShiftIn(window, x engine.Tensor) engine.Tensor {
 	// x of fewer rows than the windows: their first rows, the rows a step
 	// over a batch's first rows computes (engine.PrefixWriter).
 	B = min(B, numel(tx.shape)/C_)
-	if B > 1 && flatConv() {
+	if B >= flatShiftRows() && flatConv() {
 		// The concat with the channels innermost, a block of threads a
 		// tap and row over the channels, then the taps put back innermost:
 		// copies both.
