@@ -479,9 +479,13 @@ type tensor struct {
 	// its words stay after the repack; a weight only ever multiplied keeps
 	// the Q4_1 copy alone.
 	gathered bool
-	dropped  bool // the words are gone: only QuantMatmul may use it now
-	pooled   bool // buf came from ownPool and goes back to it
-	replay   bool // a cache view a recorded step reads, padded to its bucket
+	// hostRows are rows of a gathered weight read to the host, kept when
+	// rowsKept (MEMDOORLLM_GGML_HOST_ROWS): row id -> words, scales, biases.
+	hostRows   map[int32]*hostRow
+	hostRowsMu sync.Mutex
+	dropped    bool // the words are gone: only QuantMatmul may use it now
+	pooled     bool // buf came from ownPool and goes back to it
+	replay     bool // a cache view a recorded step reads, padded to its bucket
 	// host holds a small I32 leaf's values (token ids, made from Go), and
 	// gather marks rows taken from a leaf at such ids: Dequantize reads
 	// those rows of the weight itself instead of reading the graph back.
@@ -963,6 +967,10 @@ func dequantRows(w, sc, bi *tensor, rows []int32, groupSize, bits int) []float32
 		}
 		first[r] = i
 		uniq = append(uniq, i)
+		if hr := w.keptRow(sc, bi, r); hr != nil {
+			srcs[i] = src{hr.words, hr.s, hr.b}
+			continue
+		}
 		srcs[i] = src{leafRow(w, int(r)), leafRow(sc, int(r)), leafRow(bi, int(r))}
 	}
 	one := func(i int) {
@@ -991,6 +999,34 @@ func dequantRows(w, sc, bi *tensor, rows []int32, groupSize, bits int) []float32
 		}
 	}
 	return out
+}
+
+// rowsKept is MEMDOORLLM_GGML_HOST_ROWS=1: an embedding row read to the host
+// stays there, and the next prompt with that token reads nothing from the
+// device. Each read waited for the GPU to finish the prompt before: the next
+// prompt's graph was not built beside it (finding 211).
+func rowsKept() bool { return envvar.Getenv("MEMDOORLLM_GGML_HOST_ROWS") == "1" }
+
+// hostRow is a quantized row as dequantRows reads it.
+type hostRow struct{ words, s, b []float32 }
+
+// keptRow is row r of the weight w with its scales and biases, read from the
+// device once and kept on w; nil when rowsKept is off.
+func (w *tensor) keptRow(sc, bi *tensor, r int32) *hostRow {
+	if !rowsKept() {
+		return nil
+	}
+	w.hostRowsMu.Lock()
+	defer w.hostRowsMu.Unlock()
+	if hr := w.hostRows[r]; hr != nil {
+		return hr
+	}
+	if w.hostRows == nil {
+		w.hostRows = map[int32]*hostRow{}
+	}
+	hr := &hostRow{leafRow(w, int(r)), leafRow(sc, int(r)), leafRow(bi, int(r))}
+	w.hostRows[r] = hr
+	return hr
 }
 
 // dequantRow is one row's values, q*scale + bias a group: out has a value
@@ -1508,7 +1544,12 @@ var (
 
 // devFree is the free memory of the backend's device in bytes, 0 when it
 // names none.
-func (b *Backend) devFree() int64 { return int64(C.memdoorllm_dev_free(b.be)) }
+func (b *Backend) devFree() int64 {
+	if free, ok := b.cudaFree(); ok {
+		return free
+	}
+	return int64(C.memdoorllm_dev_free(b.be))
+}
 
 // DeviceTotal is the device's memory in bytes, -1 on the CPU.
 func (b *Backend) DeviceTotal() int64 {
