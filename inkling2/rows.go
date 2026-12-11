@@ -759,6 +759,12 @@ func pooledRows(caches []*VisitCache) (*rowBatch, *visitRows) {
 // shortConvPool is shortConv for the rows of a batch: one shift of the B
 // windows and one filter.
 func (c *ctx) shortConvPool(rb *rowBatch, vr *visitRows, x, w engine.Tensor, slot int) engine.Tensor {
+	if sc, ok := c.rel.(windowShifter); ok {
+		// The windows shifted in place: vr.conv[slot] is this step's.
+		if out := sc.ShiftConvTaps(vr.conv[slot], c.f32(x), w); out != nil {
+			return c.model(out)
+		}
+	}
 	window := c.rel.ShiftIn(vr.conv[slot], c.f32(x))
 	rb.shifted(vr, slot, window)
 	out := c.rel.ConvTaps(window, w)
@@ -766,6 +772,12 @@ func (c *ctx) shortConvPool(rb *rowBatch, vr *visitRows, x, w engine.Tensor, slo
 		panic("inkling2: a pooled convolution whose filter is not a weight")
 	}
 	return c.model(out)
+}
+
+// windowShifter shifts the convolution windows of a batch's rows in place
+// and convolves them in one op (ggml's ShiftConvTaps).
+type windowShifter interface {
+	ShiftConvTaps(window, x, taps engine.Tensor) engine.Tensor
 }
 
 // dynamicConvPool is dynamicConv for the rows of a batch.

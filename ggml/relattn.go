@@ -807,17 +807,7 @@ func (b *Backend) WeightedSum(y, w engine.Tensor) engine.Tensor {
 func (b *Backend) ConvTaps(window, taps engine.Tensor) engine.Tensor {
 	tw := as(window)
 	C_, K := tw.shape[1], tw.shape[2]
-	w := b.madeOf(as(taps), "taps", func(v []float32) ([]float32, []int) {
-		s := float32(1 / math.Sqrt(float64(K+1)))
-		out := make([]float32, len(v))
-		for c := 0; c < C_; c++ {
-			for k := 0; k < K; k++ {
-				out[c*K+k] = v[c*K+k] * s
-			}
-			out[c*K+K-1] += s
-		}
-		return out, []int{1, C_, K}
-	})
+	w := b.convTapsWeight(as(taps), C_, K)
 	if w == nil {
 		return nil
 	}
@@ -840,6 +830,23 @@ func (b *Backend) ConvTaps(window, taps engine.Tensor) engine.Tensor {
 			sum = C.ggml_sum_rows(ctx, prod)
 		}
 		return C.ggml_reshape_3d(ctx, sum, C.int64_t(C_), C.int64_t(B), 1)
+	})
+}
+
+// convTapsWeight is ConvTaps' filter [1, C, K]: the taps scaled by
+// 1/sqrt(K+1), the newest tap with the residual in it. nil when taps is not
+// a weight.
+func (b *Backend) convTapsWeight(taps *tensor, C_, K int) *tensor {
+	return b.madeOf(taps, "taps", func(v []float32) ([]float32, []int) {
+		s := float32(1 / math.Sqrt(float64(K+1)))
+		out := make([]float32, len(v))
+		for c := 0; c < C_; c++ {
+			for k := 0; k < K; k++ {
+				out[c*K+k] = v[c*K+k] * s
+			}
+			out[c*K+K-1] += s
+		}
+		return out, []int{1, C_, K}
 	})
 }
 

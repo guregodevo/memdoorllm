@@ -31,6 +31,10 @@ static int memdoorllm_conv_update_patched(void) { return memdoorllm_conv_update_
 // memdoorllm_conv_update_skips reports whether the patch skips rows: a negative
 // slot, or a row off in an f32 mask.
 static int memdoorllm_conv_update_skips(void) { return memdoorllm_conv_update_marker("memdoorllm_conv_update_v2"); }
+
+// memdoorllm_conv_update_windows reports whether the patch shifts a window of
+// K inputs, its channels and taps at any stride.
+static int memdoorllm_conv_update_windows(void) { return memdoorllm_conv_update_marker("memdoorllm_conv_update_v3"); }
 */
 import "C"
 
@@ -65,6 +69,7 @@ func (b *Backend) convUpdatePatched() bool {
 	b.convOnce.Do(func() {
 		b.convPatched = !b.cpu && C.memdoorllm_conv_update_patched() == 1
 		b.convSkips = b.convPatched && C.memdoorllm_conv_update_skips() == 1
+		b.convWindows = b.convPatched && C.memdoorllm_conv_update_windows() == 1
 	})
 	return b.convPatched
 }
@@ -131,5 +136,46 @@ func (b *Backend) ConvUpdate(pool, x engine.Tensor, off, width int, w, slots eng
 		r.op_params[0] = C.int32_t(convUpdateOp)
 		r.op_params[1] = C.int32_t(off)
 		return r
+	})
+}
+
+// convWindow is MEMDOORLLM_GGML_CONV_WINDOW=1: a decode step of a batch's
+// rows shifts each row's convolution window in place and convolves it in
+// one kernel (ShiftConvTaps), as vLLM's short convolution, where the
+// backend's ggml has the patch's window mode.
+func convWindow() bool { return envvar.Getenv("MEMDOORLLM_GGML_CONV_WINDOW") == "1" }
+
+// ShiftConvTaps is ShiftIn then ConvTaps in one kernel: window [B, C, K]
+// holds each row's last K inputs (newest last), x the new input of its
+// first rows ([1, rows, C] or [rows, 1, C], rows <= B). The windows of
+// those rows are shifted in place, the oldest input dropped and x's
+// appended, and the result is [1, rows, C], ConvTaps of the shifted
+// windows. nil when MEMDOORLLM_GGML_CONV_WINDOW is off, the backend has no
+// window mode, or window is not a buffer of its own to write into.
+func (b *Backend) ShiftConvTaps(window, x, taps engine.Tensor) engine.Tensor {
+	if !convWindow() || !b.convUpdatePatched() || !b.convWindows {
+		return nil
+	}
+	tw, tx := as(window), as(x)
+	if tw.dt != engine.F32 || !ownsBuffer(tw) || len(tw.shape) != 3 {
+		return nil
+	}
+	B, C_, K := tw.shape[0], tw.shape[1], tw.shape[2]
+	rows := numel(tx.shape) / C_
+	if (K != 3 && K != 4) || tx.shape[len(tx.shape)-1] != C_ || rows > B {
+		return nil
+	}
+	w := b.convTapsWeight(as(taps), C_, K)
+	if w == nil {
+		return nil
+	}
+	return b.op(engine.F32, []int{1, rows, C_}, []*tensor{tw, tx, w}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		r := C.ggml_new_tensor_3d(ctx, C.GGML_TYPE_F32, C.int64_t(C_), 1, C.int64_t(rows))
+		r.op = C.GGML_OP_SSM_CONV
+		r.src[0] = C.ggml_permute(ctx, tw.t, 1, 0, 2, 3) // ne (C, K, B): the taps by nb[1]
+		r.src[1] = C.ggml_reshape_2d(ctx, w.t, C.int64_t(K), C.int64_t(C_))
+		r.src[2] = C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tx)), C.int64_t(C_), C.int64_t(rows))
+		r.op_params[0] = C.int32_t(convUpdateOp)
+		return C.ggml_reshape_3d(ctx, r, C.int64_t(C_), C.int64_t(rows), 1)
 	})
 }

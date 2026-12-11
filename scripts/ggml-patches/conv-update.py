@@ -11,7 +11,9 @@ and the input, transposed them, convolved and cut the new state out again: ~5 ke
 20 rows on an RTX 5090, where vLLM's causal_conv1d_update took 0.15 ms (2026-11-30). The products are summed in the
 order ssm_conv sums them, oldest first, so the outputs are its bits. memdoorllm_conv_update_v1, exported, tells memdoorllm
 the patch is in: an unpatched SSM_CONV asserts on such a node. op_params[0] 0, the default, leaves the op as it
-was. Idempotent."""
+was. A src0 of K inputs a row [C, K, slots], not K-1, is a window (memdoorllm_conv_update_v3): its last K-1 inputs
+and the new one are convolved, and it is shifted in place, the new input last; its channels and inputs may lie at any
+stride (Inkling's windows [B, C, K], taps innermost, read through a permuted view). Idempotent."""
 import pathlib, sys
 
 root = pathlib.Path(sys.argv[1]) / "ggml/src/ggml-cuda"
@@ -48,7 +50,8 @@ static __global__ void memdoorllm_conv_update_f32(float * __restrict__ pool, con
                                              const float * __restrict__ on,
                                              float * __restrict__ y, const int C, const int64_t pool_nb1,
                                              const int64_t pool_nb2, const int64_t w_nb1, const int64_t x_nb1,
-                                             const int64_t x_off, const int64_t y_nb2, const bool apply_silu) {
+                                             const int64_t x_off, const int64_t y_nb2, const bool apply_silu,
+                                             const int64_t pool_nb0, const bool window) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int b = blockIdx.y;
     if (c >= C) {
@@ -59,13 +62,14 @@ static __global__ void memdoorllm_conv_update_f32(float * __restrict__ pool, con
         ((float *) ((char *) y + (int64_t) b * y_nb2))[c] = 0.0f;
         return;
     }
-    char *        st = (char *) pool + s * pool_nb2 + (int64_t) c * sizeof(float);
+    char *        st = (char *) pool + s * pool_nb2 + (int64_t) c * pool_nb0;
+    const int     r  = window ? 1 : 0; // a window holds the row's last K inputs: its oldest is dropped
     const float * wc = (const float *) ((const char *) w + (int64_t) c * w_nb1);
 
     float v[K];
 #pragma unroll
     for (int j = 0; j < K - 1; j++) {
-        v[j] = *(const float *) (st + j * pool_nb1);
+        v[j] = *(const float *) (st + (j + r) * pool_nb1);
     }
     v[K - 1] = ((const float *) (x + (int64_t) b * x_nb1))[x_off + c];
 
@@ -79,7 +83,10 @@ static __global__ void memdoorllm_conv_update_f32(float * __restrict__ pool, con
 
 #pragma unroll
     for (int j = 0; j < K - 1; j++) {
-        *(float *) (st + j * pool_nb1) = v[j + 1];
+        *(float *) (st + j * pool_nb1) = v[j + 1 - r];
+    }
+    if (window) {
+        *(float *) (st + (K - 1) * pool_nb1) = v[K - 1];
     }
 }
 
@@ -97,7 +104,8 @@ static void memdoorllm_conv_update(ggml_backend_cuda_context & ctx, ggml_tensor 
 
     GGML_ASSERT(pool->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32);
     GGML_ASSERT(out->type == GGML_TYPE_F32 && out->ne[0] == C && out->ne[1] == 1);
-    GGML_ASSERT(pool->ne[0] == C && pool->ne[1] == K - 1 && pool->nb[0] == sizeof(float));
+    const bool window = pool->ne[1] == K; // a window of K inputs, its taps by pool->nb[1], channels by pool->nb[0]
+    GGML_ASSERT(pool->ne[0] == C && (pool->ne[1] == K - 1 || window));
     GGML_ASSERT(w->nb[0] == sizeof(float) && x->nb[0] == sizeof(float) && x->ne[0] >= x_off + C && x->ne[1] == B);
     const bool by_mask = slots != nullptr && slots->type == GGML_TYPE_F32;
     GGML_ASSERT(slots == nullptr || ((slots->type == GGML_TYPE_I32 || by_mask) && ggml_nelements(slots) == B));
@@ -116,11 +124,13 @@ static void memdoorllm_conv_update(ggml_backend_cuda_context & ctx, ggml_tensor 
     switch (K) {
         case 3:
             memdoorllm_conv_update_f32<3><<<blocks, threads, 0, stream>>>(pd, wd, xd, sd, od, yd, C, pool->nb[1], pool->nb[2],
-                                                                     w->nb[1], x->nb[1], x_off, out->nb[2], silu);
+                                                                     w->nb[1], x->nb[1], x_off, out->nb[2], silu,
+                                                                     pool->nb[0], window);
             break;
         case 4:
             memdoorllm_conv_update_f32<4><<<blocks, threads, 0, stream>>>(pd, wd, xd, sd, od, yd, C, pool->nb[1], pool->nb[2],
-                                                                     w->nb[1], x->nb[1], x_off, out->nb[2], silu);
+                                                                     w->nb[1], x->nb[1], x_off, out->nb[2], silu,
+                                                                     pool->nb[0], window);
             break;
         default:
             GGML_ABORT("memdoorllm conv-update: kernel size %d", K);
@@ -132,6 +142,10 @@ extern "C" __attribute__((visibility("default"))) int memdoorllm_conv_update_v1(
 }
 
 extern "C" __attribute__((visibility("default"))) int memdoorllm_conv_update_v2(void) {
+    return 1;
+}
+
+extern "C" __attribute__((visibility("default"))) int memdoorllm_conv_update_v3(void) {
     return 1;
 }
 
