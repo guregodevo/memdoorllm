@@ -117,6 +117,11 @@ func (c *ctx) l2unit(x, scale engine.Tensor, threshold float32) engine.Tensor {
 // [1, L, Q, D] -> [1, L, D].
 func (c *ctx) pick(x engine.Tensor, i int) engine.Tensor {
 	s := x.Shape()
+	if vs, ok := c.Backend.(engine.ViewSlicer); ok {
+		if row := vs.SliceView(x, 2, i, i+1); row != nil {
+			return c.Reshape(row, s[0], s[1], s[3])
+		}
+	}
 	return c.Reshape(c.Slice(x, 2, i, i+1), s[0], s[1], s[3])
 }
 
