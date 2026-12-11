@@ -31,6 +31,7 @@ Prefill reads a prompt in a few large forwards. It sets the time to first token 
 | 5.22 | Sample the engine thread's stacks when the host's time is a wait. A wait in cgo shows the call that blocks, not the work it waits for: a full launcher queue, a settle before a read, an allocator freeing with `cudaFree`. | finding 204 |
 | 5.23 | A copy removed by doing more arithmetic gains only where the arithmetic stays small: block-diagonal weights for three gates removed three copies a layer and gained on long single prompts, then lost 3–8% on bursts of 8 and on agents, where the weights' bytes dominate. | finding 204 |
 | 5.24 | Remove a copy by reading in place, not by reshaping the arithmetic: norms through permuted views, matmuls batched over the axis the copy moved, the output written through views in the order its reader wants. The same three gates' copies removed this way gained 5.6% on 40 prompts and lost nowhere. | finding 205 |
+| 5.25 | Measure a change worth a few percent on a host where one arm's runs agree within 1%: three alternated rounds, the host's load recorded. Token-order attention read as noise on a loaded host and as 3.6% on a quiet one. | findings 204, 206 |
 
 ## What did not work
 
@@ -39,7 +40,7 @@ Prefill reads a prompt in a few large forwards. It sets the time to first token 
 | Inkling 2: a launcher thread with async compute, the frees queued behind the graphs | 6–8% on 40 prompts read one by one | the engine still waits for the GPU before each prompt's embedding rows; without that wait it runs a prompt ahead and the device fills, since a queued free still holds its memory (finding 204) |
 | Inkling 2: one kept arena for prompt graphs | no change | the frees it saves are not where the engine waits (finding 204) |
 | Inkling 2: the message gates folded into block-diagonal matmuls | +4.5% on 40 prompts, −3% a burst of 8, −8% agents | three times the weights read; vLLM stores the messages by stream instead (finding 204) |
-| Inkling 2: relative attention with q and its output in token order | within noise | the three copies are ~6 ms of 133; flash on a strided q takes another kernel (finding 204) |
+| Inkling 2: relative attention with q and its output in token order, on a loaded host | within noise | the arms' spread was 8%; on a quiet host it gained 3.6% and is the default (finding 206) |
 | Inkling 2: `MEMDOORLLM_EMBED_ROWS`, prompt budgets of 2,400 and 4,096 tokens | slower | finding 204 |
 
 ## The 27B's prefill, one ~1,150-token prompt (nsys, RTX 5090)

@@ -368,6 +368,11 @@ func (a *Attention) forwardRows(c *ctx, qIn, kIn, vIn engine.Tensor, caches []*V
 				tau := masks[j].tau(pos[j], n)
 				q, rel = c.Mul(q, tau), c.Mul(rel, tau)
 			}
+			if rt, ok := c.rel.(engine.RelTokensAttention); ok && n > 1 {
+				if out := rt.RelAttendTokens(q, kj, vj, rel, a.RelProjFar, c.f32(sinksJ), pos[j], a.Window, a.scale()*cfg.QKClip, cfg.RelClip); out != nil {
+					return out
+				}
+			}
 			q = c.Transpose(q, 0, 2, 1, 3)
 			if out := c.rel.RelAttend(q, kj, vj, rel, a.RelProjFar, c.f32(sinksJ), pos[j], a.Window, a.scale()*cfg.QKClip, cfg.RelClip); out != nil {
 				return c.Reshape(c.Transpose(out, 0, 2, 1, 3), 1, n, H*D)
