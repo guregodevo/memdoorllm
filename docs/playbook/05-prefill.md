@@ -30,6 +30,7 @@ Prefill reads a prompt in a few large forwards. It sets the time to first token 
 | 5.21 | Time each node of a prompt's graph by the model line that recorded it before choosing what to cut: name the nodes at record time, synchronize around each in a throwaway ggml-cuda build, and subtract the per-node floor. Inkling 2's 133 ms split 55 matmul, 18 attention, 60 glue, with the largest glue group one function. | finding 204 |
 | 5.22 | Sample the engine thread's stacks when the host's time is a wait. A wait in cgo shows the call that blocks, not the work it waits for: a full launcher queue, a settle before a read, an allocator freeing with `cudaFree`. | finding 204 |
 | 5.23 | A copy removed by doing more arithmetic gains only where the arithmetic stays small: block-diagonal weights for three gates removed three copies a layer and gained on long single prompts, then lost 3–8% on bursts of 8 and on agents, where the weights' bytes dominate. | finding 204 |
+| 5.24 | Remove a copy by reading in place, not by reshaping the arithmetic: norms through permuted views, matmuls batched over the axis the copy moved, the output written through views in the order its reader wants. The same three gates' copies removed this way gained 5.6% on 40 prompts and lost nowhere. | finding 205 |
 
 ## What did not work
 

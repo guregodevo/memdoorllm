@@ -134,6 +134,11 @@ var fastPaths = func() []fastPath {
 		// runs as one kernel: a prompt of 1,138 tokens 141.9 -> 136.1 ms of
 		// kernels, one stream +2%, 40 prompts read 3% sooner (finding 203).
 		fastPath{"MEMDOORLLM_GGML_MOE_REDUCE", "1", relAttn},
+		// The message gates of a prompt mixed where h and the messages lie,
+		// none of the three copies a layer between the tokens' order and
+		// the gates': 40 prompts of 1,100 words 7.57-7.60 -> 7.16-7.18 s,
+		// the burst of 8 and 8 agents the same (finding 205).
+		fastPath{"MEMDOORLLM_GGML_GATES_IN_PLACE", "1", relAttn},
 		// The prompts of several conversations in one forward take one
 		// flash attention over the conversations: 8 to 32 prompts of 100
 		// tokens 2.6-3.2x faster than one at a time (finding 185).
@@ -244,7 +249,7 @@ func applyFastPath(k, v string, n int) {
 		inkling2.SetHostMarks(true)
 	case "MEMDOORLLM_GGML_FLATCONV", "MEMDOORLLM_GGML_SHORTDOTS", "MEMDOORLLM_GGML_MXFP8", "MEMDOORLLM_INKLING_ROWS", "MEMDOORLLM_GGML_REL_FA", "MEMDOORLLM_GGML_REL_FA_POOL",
 		"MEMDOORLLM_GGML_EXPERT_SCALE", "MEMDOORLLM_INKLING_PROMPT_ROWS", "MEMDOORLLM_GGML_CACHE_POOL",
-		"MEMDOORLLM_GGML_MOE_REDUCE":
+		"MEMDOORLLM_GGML_MOE_REDUCE", "MEMDOORLLM_GGML_GATES_IN_PLACE":
 		// Read where they act, at each call.
 		os.Setenv(k, v)
 	case "MEMDOORLLM_PASS_MARK":
