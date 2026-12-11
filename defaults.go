@@ -188,11 +188,12 @@ var fastPaths = func() []fastPath {
 		// argsort: 6.96 -> 1.97 us, 48 a step. One stream 132.8-134.6 ->
 		// 139.9-140.4 tok/s, 4 streams +2.2% (finding 222).
 		fastPath{"MEMDOORLLM_GGML_TOPK_WARP", "1", relAttn},
-		// Under 9 rows a decode step's convolution windows shift as one
+		// Under 17 rows a decode step's convolution windows shift as one
 		// concat with the taps innermost, not flat (a concat with the
 		// channels innermost and a transposed copy back): the same bits,
-		// 4 streams 310.8-313.5 -> 332.8-336.1 tok/s (finding 220).
-		fastPath{"MEMDOORLLM_GGML_FLAT_SHIFT_ROWS", "9", relAttn},
+		// 4 streams 310.8-313.5 -> 332.8-336.1 tok/s (finding 220), a
+		// 12-row step 17.79 -> 17.14 ms; even at 24 rows (finding 223).
+		fastPath{"MEMDOORLLM_GGML_FLAT_SHIFT_ROWS", "17", relAttn},
 		// The prompts of several conversations in one forward take one
 		// flash attention over the conversations: 8 to 32 prompts of 100
 		// tokens 2.6-3.2x faster than one at a time (finding 185).
