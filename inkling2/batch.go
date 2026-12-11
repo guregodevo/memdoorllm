@@ -82,6 +82,12 @@ func (d *BatchDecoder) StepOn(b engine.Backend, toks []int32, offsets []int, cac
 // they are fewer than the batch's (StepFirst).
 var firstRows = envvar.Getenv("MEMDOORLLM_INKLING_FIRST_ROWS") != "0"
 
+// firstPow2 is MEMDOORLLM_INKLING_FIRST_POW2=1: on fixed rows, fewer than
+// four rows up to the last with a reply are stepped as 1 or 2, not 4: one
+// reply in the first row of a batch of 4 computed all 4, 12.3 ms a step
+// where alone it is 7.5 (Inkling 2 Mini, RTX 5090, 2026-12-11).
+func firstPow2() bool { return envvar.Getenv("MEMDOORLLM_INKLING_FIRST_POW2") == "1" }
+
 // FirstRowSteps counts the steps recorded over a batch's first rows: for tests.
 var FirstRowSteps int
 
@@ -121,6 +127,12 @@ func (d *BatchDecoder) stepOver(on []bool, n int) (engine.BatchStep, int) {
 		}
 	}
 	p := max(4, (last+3)/4*4)
+	if last < 4 && firstPow2() {
+		p = 1
+		for p < last {
+			p *= 2
+		}
+	}
 	if p >= n {
 		return d.step, n
 	}

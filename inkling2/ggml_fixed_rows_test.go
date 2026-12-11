@@ -194,6 +194,7 @@ func TestGGMLOnFixedRowsRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.T) 
 	for _, replay := range []string{"cpu", ""} {
 		t.Run("MEMDOORLLM_GGML_REPLAY="+replay, func(t *testing.T) {
 			t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+			t.Setenv("MEMDOORLLM_INKLING_FIRST_POW2", "0") // one recording: the rows stepped by fours
 			t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
 			t.Setenv("MEMDOORLLM_GGML_REPLAY", replay)
 			b := ggml.New()
@@ -236,6 +237,7 @@ func TestGGMLOnFixedRowsRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.T) 
 // reply of 600 tokens does not fit the new ring, of 512 slots, and stacks every row again.
 // The replies are the ones fresh sessions generate alone.
 func TestGGMLOnFixedRowsAFullRingThatFillsIsPooledAgain(t *testing.T) {
+	t.Setenv("MEMDOORLLM_INKLING_FIRST_POW2", "0") // its recordings counted: the rows stepped by fours
 	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
 	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
 	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
@@ -260,6 +262,7 @@ func TestGGMLOnFixedRowsAFullRingThatFillsIsPooledAgain(t *testing.T) {
 // every reply to its end and are made again only for the reply that
 // does not fit.
 func TestGGMLOnFixedRowsARingHoldsTheRepliesToTheirEnd(t *testing.T) {
+	t.Setenv("MEMDOORLLM_INKLING_FIRST_POW2", "0") // its recordings counted: the rows stepped by fours
 	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
 	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
 	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
@@ -419,6 +422,7 @@ func TestGGMLOnFixedRowsAReplyTakenBackWithNoRoomKeepsItsConversation(t *testing
 // that end are dropped, not copied out of the pool, and the replies after
 // them are still the replies alone.
 func TestGGMLOnFixedRowsARowWithNoRoomToGiveBackIsDropped(t *testing.T) {
+	t.Setenv("MEMDOORLLM_INKLING_FIRST_POW2", "0") // its recordings counted: the rows stepped by fours
 	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
 	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
 	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")

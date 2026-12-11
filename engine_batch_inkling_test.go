@@ -186,7 +186,8 @@ func (noDrafts) Propose(engine.Backend, int32, []qwen.LayerCache) []int32 { retu
 // the attention read in f32.
 func TestOnFixedRowsInklingRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.T) {
 	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
-	t.Setenv("MEMDOORLLM_ROWS_IN_USE", "0") // every slot a row: one recording (rows in use grow 1, 2, 3, a recording each)
+	t.Setenv("MEMDOORLLM_INKLING_FIRST_POW2", "0") // one recording: the rows stepped by fours
+	t.Setenv("MEMDOORLLM_ROWS_IN_USE", "0")        // every slot a row: one recording (rows in use grow 1, 2, 3, a recording each)
 	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
 	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
 	e, m := inklingEngine(t)
@@ -546,5 +547,75 @@ func TestOnFixedRowsInklingPromptsBegunTogetherAreThePromptsBegunOneAtATime(t *t
 	}
 	if wantErrs[3] == nil {
 		t.Error("the fourth request was begun beside three replies on three slots")
+	}
+}
+
+// ON FIXED ROWS, A PROMPT PAST AN IDLE ROW TAKES THE FIRST SLOT.
+//
+// MEMDOORLLM_IDLE_ROWS_BACK=1, rows in use, the step recorded: a's reply
+// ends on slot 0, its conversation a row of the pools. A prompt given slot
+// 1 takes slot 0 (toFirstFree): a's row comes back to its own caches
+// (qwen.Reclaim) and its conversation moves to slot 1. b's reply on slot
+// 0 is the one a session generates alone, and a's follow-up on slot 1
+// reads the state a's conversation kept: the reply alone to the whole
+// conversation.
+func TestOnFixedRowsAPromptPastAnIdleRowTakesTheFirstSlot(t *testing.T) {
+	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+	t.Setenv("MEMDOORLLM_IDLE_ROWS_BACK", "1")
+	t.Setenv("MEMDOORLLM_INKLING_FIRST_POW2", "1")
+	e, m := inklingEngine(t)
+	if !m.PoolsRows() {
+		t.Skip("the backend does not pool rows: MEMDOORLLM_BACKEND=ggml with -tags ggml")
+	}
+	withParallel(t, 4)
+	old := fixedRows
+	fixedRows = true
+	t.Cleanup(func() { fixedRows = old })
+	mlxComputeMu.Lock()
+	e.slotSessions()
+	mlxComputeMu.Unlock()
+	run := func(slot int, ids []int32, gen int) []int32 {
+		mlxComputeMu.Lock()
+		e.beginning = slot
+		g := e.beginSlot(slot, ids, gen, qwen.SampleParams{})
+		e.beginning = -1
+		mlxComputeMu.Unlock()
+		if g == nil {
+			t.Fatalf("the reply on slot %d did not begin", slot)
+		}
+		c := &chatGen{slot: slot, g: g}
+		for steps := 0; !c.Done(); steps++ {
+			if steps > 40 {
+				t.Fatal("the reply does not end")
+			}
+			e.StepChats([]Reply{c})
+		}
+		return e.finishSlot(c)
+	}
+	a, b := []int32{5, 17, 3, 9}, []int32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
+	gotA := run(0, a, 6)
+	if !e.slots[0].Lent() {
+		t.Fatal("a's conversation is not a row of the pools: nothing to take back")
+	}
+	kept := append([]int32(nil), e.slots[0].IDs...)
+	mlxComputeMu.Lock()
+	slot := e.toFirstFree(1)
+	mlxComputeMu.Unlock()
+	if slot != 0 {
+		t.Fatalf("a prompt given slot 1 stays on slot %d, slot 0 holding a's idle conversation", slot)
+	}
+	if fmt.Sprint(e.slots[1].IDs) != fmt.Sprint(kept) || e.slots[1].Lent() {
+		t.Fatalf("slot 1 holds %v (a row %v), want a's conversation %v in its own caches", e.slots[1].IDs, e.slots[1].Lent(), kept)
+	}
+	gotB := run(0, b, 9)
+	if want := m.NewBatchSession().Generate(e.bk, b, 9, qwen.SampleParams{}); fmt.Sprint(gotB) != fmt.Sprint(want) {
+		t.Errorf("b's reply on slot 0: %v, alone %v", gotB, want)
+	}
+	more := append(append([]int32(nil), kept...), 7, 8, 2)
+	gotA2 := run(1, more, 5)
+	if want := m.NewBatchSession().Generate(e.bk, more, 5, qwen.SampleParams{}); fmt.Sprint(gotA2) != fmt.Sprint(want) {
+		t.Errorf("a's follow-up on slot 1: %v, alone %v (a's reply was %v)", gotA2, want, gotA)
 	}
 }
