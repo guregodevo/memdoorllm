@@ -1191,7 +1191,7 @@ func (b *Backend) GateMixRows(h, messages engine.Tensor, downT, forgetT, admitT 
 	// h is [1, L, n, D], or [1, L, D] for one input shared by the n gates.
 	shared := len(th.shape) == 3
 	L := th.shape[1]
-	if L > 1 && gatesInPlace() {
+	if gatesInPlace() {
 		if out := b.gateMixInPlace(th, tm, downT, gates, n, D, rank, L, shared, eps); out != nil {
 			return out
 		}
@@ -1437,8 +1437,8 @@ func (b *Backend) RelAttendFresh(q, k, v, rel, relProj, sinks engine.Tensor, B, 
 }
 
 // gatesInPlace is MEMDOORLLM_GGML_GATES_IN_PLACE=1 (a default for Inkling 2 on
-// CUDA, finding 205): GateMixRows on a prompt
-// reads h and the messages where they are, as vLLM's controllers read
+// CUDA, finding 205): GateMixRows reads h and
+// the messages where they are, a prompt's tokens or one row's (finding 209), as vLLM's controllers read
 // theirs stored by gate: the norms through views in the gates' order, the
 // matmuls batched over the gates, and the mix written in the tokens' order
 // from views of the gates' values. The batched form copied h, the messages
@@ -1446,7 +1446,7 @@ func (b *Backend) RelAttendFresh(q, k, v, rel, relProj, sinks engine.Tensor, B, 
 // layer) and concatenated h with the messages.
 func gatesInPlace() bool { return envvar.Getenv("MEMDOORLLM_GGML_GATES_IN_PLACE") == "1" }
 
-// gateMixInPlace is GateMixRows for L > 1 tokens with nothing moved
+// gateMixInPlace is GateMixRows with nothing moved
 // (gatesInPlace); nil where a weight is not one. gates is GateMixRows'
 // [n, 2D, rank] of -forget and admit.
 func (b *Backend) gateMixInPlace(th, tm *tensor, downT []engine.Tensor, gates *tensor, n, D, rank, L int, shared bool, eps float32) engine.Tensor {
