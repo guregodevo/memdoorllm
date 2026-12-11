@@ -398,7 +398,25 @@ func (c *VisitCache) kept(b engine.Backend, tail engine.Tensor) engine.Tensor {
 		return tail
 	}
 	ch := tail.Shape()[2]
-	return b.Concat(b.FromFloats(make([]float32, ch), 1, ch, 1), b.Transpose(tail, 0, 2, 1), 2)
+	return b.Concat(zeros(b, 1, ch, 1), b.Transpose(tail, 0, 2, 1), 2)
+}
+
+// zeros is f32 zeros of shape: a node of the graph where the backend makes
+// them so (engine.NodeZeroer), else a leaf.
+func zeros(b engine.Backend, shape ...int) engine.Tensor {
+	if c, ok := b.(*ctx); ok {
+		b = c.Backend
+	}
+	if z, ok := b.(engine.NodeZeroer); ok {
+		if t := z.ZerosNode(shape...); t != nil {
+			return t
+		}
+	}
+	n := 1
+	for _, d := range shape {
+		n *= d
+	}
+	return b.FromFloats(make([]float32, n), shape...)
 }
 
 // tail is slot's tail as [1, kernel-1, channels], nil at the start.
