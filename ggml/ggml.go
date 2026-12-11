@@ -2818,13 +2818,30 @@ func (b *Backend) MatMul(a, bb engine.Tensor) engine.Tensor {
 	if wT := b.transposedWeight(tb); wT != nil {
 		// A weight: its transpose was made once, not copied every step.
 		return b.op(engine.F32, shape, []*tensor{ta, tb, wT}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
-			return C.ggml_mul_mat(ctx, wT.t, f32(ctx, ta))
+			return thinMul(ctx, wT.t, f32(ctx, ta))
 		})
 	}
 	return b.op(engine.F32, shape, []*tensor{ta, tb}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		wT := C.ggml_cont(ctx, C.ggml_transpose(ctx, f32(ctx, tb)))
 		return C.ggml_mul_mat(ctx, wT, f32(ctx, ta))
 	})
+}
+
+// thinMul is ggml_mul_mat(w, x). With MEMDOORLLM_GGML_THIN_ROWS=1, for an f32
+// w of at most 2,048 rows and a contiguous x of 4 to 8 columns, x's columns
+// go as batches of one column: ggml-cuda takes f32 weights by its vector
+// kernel up to 3 columns only (Ampere and newer), and past them by
+// mul_mat_f, 32 rows a block: 4 blocks for 128 rows, 11.5 µs where the
+// vector kernel takes 2.4. The out is the same memory, ne (rows, L, ...).
+func thinMul(ctx *C.struct_ggml_context, w, x *C.struct_ggml_tensor) *C.struct_ggml_tensor {
+	L := x.ne[1]
+	if w._type != C.GGML_TYPE_F32 || L < 4 || L > 8 || w.ne[1] > 2048 || x.ne[3] != 1 || w.ne[3] != 1 ||
+		!bool(C.ggml_is_contiguous(x)) || !bool(C.ggml_is_contiguous(w)) || envvar.Getenv("MEMDOORLLM_GGML_THIN_ROWS") != "1" {
+		return C.ggml_mul_mat(ctx, w, x)
+	}
+	cols := C.ggml_reshape_4d(ctx, x, x.ne[0], 1, L, x.ne[2])     // ne (K, 1, L, n)
+	ww := C.ggml_reshape_4d(ctx, w, w.ne[0], w.ne[1], 1, w.ne[2]) // ne (K, R, 1, n)
+	return C.ggml_reshape_3d(ctx, C.ggml_mul_mat(ctx, ww, cols), w.ne[1], L, x.ne[2])
 }
 
 // RoPE on [B, H, L, D] with positions offset..offset+L along L. ggml wants

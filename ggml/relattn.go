@@ -1258,7 +1258,7 @@ func (b *Backend) GateMixRows(h, messages engine.Tensor, downT, forgetT, admitT 
 		}
 		mm := rows(contig(ctx, f32(ctx, tm)))
 		both := C.ggml_concat(ctx, hh, mm, 1) // ne (D, 2, L, n)
-		s := C.ggml_mul_mat(ctx, down.t, C.ggml_reshape_3d(ctx, C.ggml_rms_norm(ctx, both, C.float(eps)), 2*cD, cL, cn))
+		s := thinMul(ctx, down.t, C.ggml_reshape_3d(ctx, C.ggml_rms_norm(ctx, both, C.float(eps)), 2*cD, cL, cn))
 		g := C.ggml_reshape_4d(ctx, C.ggml_tanh(ctx, gatesTimes(ctx, gates.t, s, L)), cD, 2, cL, cn) // -forget, admit
 		prod := C.ggml_mul(ctx, g, both)
 		out := C.ggml_add(ctx, hh, C.ggml_view_4d(ctx, prod, cD, 1, cL, cn, prod.nb[1], prod.nb[2], prod.nb[3], 0))
@@ -1546,18 +1546,18 @@ func (b *Backend) gateMixInPlace(th, tm *tensor, downT []engine.Tensor, gates *t
 		cD, cL, cn, cR := C.int64_t(D), C.int64_t(L), C.int64_t(n), C.int64_t(rank)
 		m := f32(ctx, tm) // ne (D, n, L), the rows where they are
 		mg := C.ggml_permute(ctx, m, 0, 2, 1, 3)
-		sm := C.ggml_mul_mat(ctx, dm.t, C.ggml_rms_norm(ctx, mg, C.float(eps))) // ne (rank, L, n)
+		sm := thinMul(ctx, dm.t, C.ggml_rms_norm(ctx, mg, C.float(eps))) // ne (rank, L, n)
 		h := f32(ctx, th)
 		var sh *C.struct_ggml_tensor
 		if shared {
 			// One h: one matmul for the n gates, its small result put in
 			// the gates' order.
 			hs := C.ggml_rms_norm(ctx, h, C.float(eps)) // ne (D, L)
-			sh = C.ggml_reshape_3d(ctx, C.ggml_mul_mat(ctx, dh.t, hs), cR, cn, cL)
+			sh = C.ggml_reshape_3d(ctx, thinMul(ctx, dh.t, hs), cR, cn, cL)
 			sh = C.ggml_cont(ctx, C.ggml_permute(ctx, sh, 0, 2, 1, 3)) // ne (rank, L, n)
 			h = C.ggml_reshape_3d(ctx, contig(ctx, h), cD, 1, cL)
 		} else {
-			sh = C.ggml_mul_mat(ctx, dh.t, C.ggml_rms_norm(ctx, C.ggml_permute(ctx, h, 0, 2, 1, 3), C.float(eps)))
+			sh = thinMul(ctx, dh.t, C.ggml_rms_norm(ctx, C.ggml_permute(ctx, h, 0, 2, 1, 3), C.float(eps)))
 		}
 		g := C.ggml_tanh(ctx, gatesTimes(ctx, gates.t, C.ggml_add(ctx, sh, sm), L)) // ne (2D, L, n)
 		// The gates' halves in the tokens' order: ne (D, n, L).
