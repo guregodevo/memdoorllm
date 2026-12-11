@@ -823,7 +823,15 @@ func (b *Backend) ConvTaps(window, taps engine.Tensor) engine.Tensor {
 	}
 	B := tw.shape[0] // rows, each its own window (RelRows)
 	flat := B > 1 && b.warpSums()
+	ssm := convSSM() && C_%128 == 0
 	return b.op(engine.F32, []int{1, B, C_}, []*tensor{tw, w}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		if ssm {
+			// ne (K, C, B) is ssm_conv's input of one position a row, the
+			// taps ne (K, C) its filter: one kernel, ne (C, 1, B).
+			sx := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tw)), C.int64_t(K), C.int64_t(C_), C.int64_t(B))
+			out := C.ggml_ssm_conv(ctx, sx, C.ggml_reshape_2d(ctx, w.t, C.int64_t(K), C.int64_t(C_)))
+			return C.ggml_reshape_3d(ctx, out, C.int64_t(C_), C.int64_t(B), 1)
+		}
 		prod := C.ggml_mul(ctx, f32(ctx, tw), w.t)
 		var sum *C.struct_ggml_tensor // ne (1, C, B)
 		if flat {
@@ -834,6 +842,12 @@ func (b *Backend) ConvTaps(window, taps engine.Tensor) engine.Tensor {
 		return C.ggml_reshape_3d(ctx, sum, C.int64_t(C_), C.int64_t(B), 1)
 	})
 }
+
+// convSSM is MEMDOORLLM_GGML_CONV_SSM=1: ConvTaps as one ssm_conv over the
+// rows' windows, as a prompt's convolution is computed, not a product and
+// a sum over the taps (two kernels a convolution, 136 a decode step of
+// Inkling 2 Mini). ggml-cuda's ssm_conv takes channels by 128.
+func convSSM() bool { return envvar.Getenv("MEMDOORLLM_GGML_CONV_SSM") == "1" }
 
 // flatConv (MEMDOORLLM_GGML_FLATCONV=1) shifts and sums the convolution
 // windows of a batch's rows with element-wise operations. The windows keep

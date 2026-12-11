@@ -19,6 +19,7 @@ memdoorllm runs ggml (llama.cpp b13070; b8640 until 2026-12-08). Facts about ggm
 | 6.11 | Time a step by part before pricing its kernels: the graph call, the read, and the time between steps on the host. At 40 rows of Inkling 2 the host's sampling was 20% of the step and no kernel was in it. | finding 164 |
 | 6.12 | Keep an attention's scores in shared memory: one flash kernel that reads the keys and values where they lie, with the bias and the sink set on it, writes no score matrix to device memory and reads none back. Keep the values in the layout the kernel reads, so nothing is copied before it | finding 183: the pooled decode attention of Inkling 2 at 40 rows, a step 3–5% faster, a burst of 40 4–10% |
 | 6.13 | Give a scale to the op that can apply it in its epilogue, in the shape it folds. A multiply after a matmul is a pass over the output in device memory; in the epilogue it is a multiply in registers. Read the op's fold condition: ggml folds an NVFP4 expert scale only with one value per expert, and a scalar 1 cost a pass of its own. | finding 187: Inkling 2, 126.8 → 116.7 ms of GPU for an 800-token prompt |
+| 6.14 | Count a step's nodes by the call site that made them before writing a kernel: the site with the most kernels may already have a ggml op that computes it in one (a short convolution's product and sum is `ssm_conv` over the window). | finding 216: 136 kernels a step fewer, +2% every cell |
 
 ## The delta net kernel, measured (1,124 tokens × 48 heads of 128, RTX 5090)
 
