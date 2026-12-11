@@ -221,7 +221,12 @@ func (c *VisitCache) Tensors() []engine.Tensor {
 		}
 	}
 	add := func(k, v engine.Tensor, conv [convSlots]engine.Tensor) {
-		for _, t := range append([]engine.Tensor{k, v}, conv[:]...) {
+		for _, t := range [2]engine.Tensor{k, v} {
+			if t != nil {
+				ts = append(ts, t)
+			}
+		}
+		for _, t := range conv {
 			if t != nil {
 				ts = append(ts, t)
 			}

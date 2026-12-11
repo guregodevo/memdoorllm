@@ -287,13 +287,7 @@ func StepBatch(b engine.Backend, st BatchStepper, gens []*Gen) {
 			set, ring := sampleRows(live)
 			if toks, ok := ss.StepSampled(b, ids, offsets, caches, k, set, ring); ok {
 				if sw, ok := b.(engine.Sweeper); ok {
-					var kept []engine.Tensor
-					for _, g := range live {
-						pinCaches(sw, g.S.Caches)
-						kept = append(kept, cacheTensors(g.S.Caches)...)
-					}
-					unpinGone(sw, prev, kept)
-					sw.Sweep()
+					repin(sw, live, prev)
 				}
 				for j, g := range live {
 					g.valid++
@@ -316,13 +310,7 @@ func StepBatch(b engine.Backend, st BatchStepper, gens []*Gen) {
 		all = st.Step(b, ids, offsets, caches)
 	}
 	if sw, ok := b.(engine.Sweeper); ok {
-		var kept []engine.Tensor
-		for _, g := range live {
-			pinCaches(sw, g.S.Caches)
-			kept = append(kept, cacheTensors(g.S.Caches)...)
-		}
-		unpinGone(sw, prev, kept)
-		sw.Sweep()
+		repin(sw, live, prev)
 	}
 	if cands != nil {
 		for j, g := range live {

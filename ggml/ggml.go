@@ -1630,6 +1630,9 @@ func (b *Backend) Pin(ts ...engine.Tensor) {
 		}
 		x := as(t)
 		x.pin = true
+		if x.grp == nil && (x.t == nil || x.t.data != nil) {
+			continue // a leaf or a result with its own buffer: own does nothing
+		}
 		b.own(x)
 	}
 }
