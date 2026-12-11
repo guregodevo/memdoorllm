@@ -1171,6 +1171,11 @@ func (b *Backend) GateMixRows(h, messages engine.Tensor, downT, forgetT, admitT 
 	// h is [1, L, n, D], or [1, L, D] for one input shared by the n gates.
 	shared := len(th.shape) == 3
 	L := th.shape[1]
+	if L > 1 && gatesInPlace() {
+		if out := b.gateMixInPlace(th, tm, downT, gates, n, D, rank, L, shared, eps); out != nil {
+			return out
+		}
+	}
 	return b.op(engine.F32, []int{1, L, n, D}, []*tensor{th, tm, down, gates}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		cD, cL, cn := C.int64_t(D), C.int64_t(L), C.int64_t(n)
 		// Each gate's tokens as columns, the gates the batch: ne (D, 1, L, n).
@@ -1408,5 +1413,73 @@ func (b *Backend) RelAttendFresh(q, k, v, rel, relProj, sinks engine.Tensor, B, 
 		C.ggml_flash_attn_ext_set_sinks(r, zero.t)
 		C.ggml_flash_attn_ext_set_bias(r, bias, idx.t)
 		return C.ggml_reshape_3d(ctx, r, cH*cD, cn*cB, 1)
+	})
+}
+
+// gatesInPlace is MEMDOORLLM_GGML_GATES_IN_PLACE=1 (a default for Inkling 2 on
+// CUDA, finding 205): GateMixRows on a prompt
+// reads h and the messages where they are, as vLLM's controllers read
+// theirs stored by gate: the norms through views in the gates' order, the
+// matmuls batched over the gates, and the mix written in the tokens' order
+// from views of the gates' values. The batched form copied h, the messages
+// and the result between the tokens' order and the gates' (three copies a
+// layer) and concatenated h with the messages.
+func gatesInPlace() bool { return envvar.Getenv("MEMDOORLLM_GGML_GATES_IN_PLACE") == "1" }
+
+// gateMixInPlace is GateMixRows for L > 1 tokens with nothing moved
+// (gatesInPlace); nil where a weight is not one. gates is GateMixRows'
+// [n, 2D, rank] of -forget and admit.
+func (b *Backend) gateMixInPlace(th, tm *tensor, downT []engine.Tensor, gates *tensor, n, D, rank, L int, shared bool, eps float32) engine.Tensor {
+	// The down projection's halves as ggml_mul_mat's first operand: for h,
+	// ne (D, rank, n), or (D, n*rank) for one h shared by the gates; for
+	// the messages ne (D, rank, n).
+	half := func(key string, from int, stacked bool) *tensor {
+		return b.madeOf(as(downT[0]), fmt.Sprintf("%s*%d stacked %v", key, n, stacked), func([]float32) ([]float32, []int) {
+			out := make([]float32, n*rank*D)
+			for i := 0; i < n; i++ {
+				v := weightFloats(as(downT[i])) // [2D, rank]
+				if v == nil {
+					return nil, nil
+				}
+				for r := 0; r < rank; r++ {
+					for k := 0; k < D; k++ {
+						out[(i*rank+r)*D+k] = v[(from+k)*rank+r]
+					}
+				}
+			}
+			if stacked {
+				return out, []int{n * rank, D}
+			}
+			return out, []int{n, rank, D}
+		})
+	}
+	dh := half("down h", 0, shared)
+	dm := half("down m", D, false)
+	if dh == nil || dm == nil {
+		return nil
+	}
+	return b.op(engine.F32, []int{1, L, n, D}, []*tensor{th, tm, dh, dm, gates}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		cD, cL, cn, cR := C.int64_t(D), C.int64_t(L), C.int64_t(n), C.int64_t(rank)
+		m := f32(ctx, tm) // ne (D, n, L), the rows where they are
+		mg := C.ggml_permute(ctx, m, 0, 2, 1, 3)
+		sm := C.ggml_mul_mat(ctx, dm.t, C.ggml_rms_norm(ctx, mg, C.float(eps))) // ne (rank, L, n)
+		h := f32(ctx, th)
+		var sh *C.struct_ggml_tensor
+		if shared {
+			// One h: one matmul for the n gates, its small result put in
+			// the gates' order.
+			hs := C.ggml_rms_norm(ctx, h, C.float(eps)) // ne (D, L)
+			sh = C.ggml_reshape_3d(ctx, C.ggml_mul_mat(ctx, dh.t, hs), cR, cn, cL)
+			sh = C.ggml_cont(ctx, C.ggml_permute(ctx, sh, 0, 2, 1, 3)) // ne (rank, L, n)
+			h = C.ggml_reshape_3d(ctx, contig(ctx, h), cD, 1, cL)
+		} else {
+			sh = C.ggml_mul_mat(ctx, dh.t, C.ggml_rms_norm(ctx, C.ggml_permute(ctx, h, 0, 2, 1, 3), C.float(eps)))
+		}
+		g := C.ggml_tanh(ctx, C.ggml_mul_mat(ctx, gates.t, C.ggml_add(ctx, sh, sm))) // ne (2D, L, n)
+		// The gates' halves in the tokens' order: ne (D, n, L).
+		forget := C.ggml_view_3d(ctx, g, cD, cn, cL, g.nb[2], g.nb[1], 0)
+		admit := C.ggml_view_3d(ctx, g, cD, cn, cL, g.nb[2], g.nb[1], g.nb[0]*C.size_t(D))
+		out := C.ggml_add(ctx, C.ggml_mul(ctx, forget, h), h)
+		return C.ggml_add(ctx, out, C.ggml_mul(ctx, admit, m))
 	})
 }
