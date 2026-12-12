@@ -259,6 +259,34 @@ func (a *Attention) dynamicConv(c *ctx, x, chosen, static engine.Tensor, cache *
 	return c.model(out)
 }
 
+// dynamicConvRows is dynamicConv for the prompts of several conversations
+// in one forward, x [1, B*n, C]: every row is filtered after its own
+// conversation's tail in the same operations (one window of the B rows),
+// where a conversation at a time was the slices, the K products and the
+// concat of each. The caches keep their tails as slideFresh keeps them.
+func (a *Attention) dynamicConvRows(c *ctx, x, chosen, static engine.Tensor, caches []*VisitCache, slot int) engine.Tensor {
+	L, K, H, D := x.Shape()[1], a.Kernel, a.KVHeads, a.HeadDim
+	B := len(caches)
+	n, ch := L/B, x.Shape()[2]
+	weights := c.Add(c.Reshape(chosen, 1, L, H, 1, K), static) // [1, L, H, D, K]
+	window := c.Concat(c.tails(caches, slot, K, ch), c.Reshape(c.f32(x), B, n, ch), 1)
+	var out engine.Tensor
+	for lag := 0; lag < K; lag++ {
+		at := K - 1 - lag
+		rows := c.Reshape(c.Slice(window, 1, at, at+n), 1, L, H, D)
+		term := c.Mul(rows, c.Reshape(c.Slice(weights, 4, lag, lag+1), 1, L, H, D))
+		if out == nil {
+			out = term
+		} else {
+			out = c.Add(out, term)
+		}
+	}
+	out = c.Add(c.Reshape(out, 1, L, H*D), c.f32(x))
+	out = c.ScalarMul(out, float32(1/math.Sqrt(float64(2*K+1))))
+	c.slideFresh(caches, slot, window, n, K)
+	return c.model(out)
+}
+
 // Forward runs attention for L new tokens at positions pos.. on the query,
 // key and value inputs [1, L, hidden] (the same tensor on a sliding layer
 // outside the loop), reading and extending the visit's cache.
@@ -308,6 +336,9 @@ func (a *Attention) forwardRows(c *ctx, qIn, kIn, vIn engine.Tensor, caches []*V
 			chosen := c.f32(proj.Forward(c, in))
 			if pool != nil {
 				return a.dynamicConvPool(c, rb, pool, x, chosen, static, slot)
+			}
+			if rows > 1 && n > 1 {
+				return a.dynamicConvRows(c, x, chosen, static, caches, slot)
 			}
 			return each(func(j int) engine.Tensor {
 				return a.dynamicConv(c, c.row(x, j, rows), c.row(chosen, j, rows), static, caches[j], slot, c.rowLen(j, n))

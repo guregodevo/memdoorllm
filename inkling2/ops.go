@@ -122,11 +122,7 @@ func (c *ctx) l2unit(x, scale engine.Tensor, threshold float32) engine.Tensor {
 // [1, L, Q, D] -> [1, L, D].
 func (c *ctx) pick(x engine.Tensor, i int) engine.Tensor {
 	s := x.Shape()
-	// A forward read on a batch's cells takes a copy: the query's input is
-	// read after every conversation's convolutions, a graph long enough to
-	// be flushed in between, and a strided view cannot be kept across a
-	// flush (ggml copies a result it keeps only into the same layout).
-	if vs, ok := c.Backend.(engine.ViewSlicer); ok && c.on == nil {
+	if vs, ok := c.Backend.(engine.ViewSlicer); ok {
 		if row := vs.SliceView(x, 2, i, i+1); row != nil {
 			return c.Reshape(row, s[0], s[1], s[3])
 		}
@@ -312,7 +308,8 @@ func (c *ctx) convAdd(x, w engine.Tensor, caches []*VisitCache, slot int, plus e
 	return out
 }
 
-// shortConvFresh is shortConvRows for the prompts of several conversations
+// shortConvFresh is shortConvRows for the prompts of several conversations,
+// fresh or going on (each row filtered after its own conversation's tail),
 // none of which has a tail yet, x [1, B*n, C] with n > 1: one convolution
 // over [B, kernel-1+n, C], each row's tail zeros, then each cache's tail
 // taken from its row. Nil otherwise.
@@ -323,17 +320,38 @@ func (c *ctx) shortConvFresh(x, w engine.Tensor, caches []*VisitCache, slot int)
 	if B < 2 || n < 2 {
 		return nil
 	}
-	for _, cache := range caches {
-		if cache.Conv[slot] != nil {
-			return nil
-		}
-	}
 	xb := c.Reshape(c.f32(x), B, n, ch)
-	window := c.Concat(zeros(c, B, k-1, ch), xb, 1)
+	window := c.Concat(c.tails(caches, slot, k, ch), xb, 1)
 	out := c.f32(c.Conv1dDepthwise(c.model(window), w))
 	out = c.ScalarMul(c.Add(out, xb), float32(1/math.Sqrt(float64(k+1))))
 	c.slideFresh(caches, slot, window, n, k)
 	return c.model(c.Reshape(out, 1, L, ch))
+}
+
+// tails is the convolution tails of the conversations of a forward, one
+// row each [B, k-1, ch]: zeros for a conversation at its start, and all
+// zeros as one tensor when every one is.
+func (c *ctx) tails(caches []*VisitCache, slot, k, ch int) engine.Tensor {
+	fresh := true
+	for _, cache := range caches {
+		fresh = fresh && cache.Conv[slot] == nil
+	}
+	if fresh {
+		return zeros(c, len(caches), k-1, ch)
+	}
+	var out engine.Tensor
+	for _, cache := range caches {
+		t := cache.tail(c, slot)
+		if t == nil {
+			t = zeros(c, 1, k-1, ch)
+		}
+		if out == nil {
+			out = t
+		} else {
+			out = c.Concat(out, t, 0)
+		}
+	}
+	return out
 }
 
 // freshTails is MEMDOORLLM_INKLING_FRESH_TAILS=1: the convolution tails of
