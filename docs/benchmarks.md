@@ -84,29 +84,34 @@ inside its decode steps, so a stream stops 0.17 s for a new prompt where
 memdoorllm's stops 0.45 s.
 
 Inkling 2 Mini next to vLLM 0.34.1rc0 on the same host on 2026-12-12,
-memdoorllm main 8277d1d (findings 253, 254: launch-ahead, top-k 40 and paged
-attention on by default) with no flag set, alternated twice, the same
-procedure (finding 255). Both of vLLM's rounds ran with a warm compile cache.
-memdoorllm draws from the 40 most likely tokens, vLLM from the whole
-vocabulary. In vLLM's burst of 40 the median first token is 1.48 s and the
-last 12.2 s; memdoorllm's last is 5.52 s. No cell is ahead.
+memdoorllm main 16597f7 (findings 259 to 261: a conversation that goes on is
+read where its keys and values are) with no flag set, alternated twice, the
+same procedure (finding 262). Both of vLLM's rounds ran with a warm compile
+cache. memdoorllm draws from the 40 most likely tokens, vLLM from the whole
+vocabulary. In vLLM's burst of 40 the median first token is 1.49 s and the
+last 12.2 s; memdoorllm's last is 5.55 to 5.63 s. No cell is ahead.
 
-| Inkling 2 Mini, RTX 5090, 2026-12-12 | memdoorllm main 8277d1d | vLLM 0.34.1rc0 | memdoorllm / vLLM |
+| Inkling 2 Mini, RTX 5090, 2026-12-12 | memdoorllm main 16597f7 | vLLM 0.34.1rc0 | memdoorllm / vLLM |
 |---|---:|---:|---:|
-| One stream | 159.7 / 159.7 tok/s | **171.3 / 171.2 tok/s** | 93% |
-| The same: a stream's own rate | 170.0 / 169.9 tok/s | **175.7 / 175.6 tok/s** | 97% |
-| The same: first token | 0.19 / 0.19 s | **0.08 / 0.08 s** | |
-| 4 streams | 388.3 / 389.9 tok/s | **447.1 / 439.5 tok/s** | 87–89% |
-| A burst of 8 | 537.0 / 535.7 tok/s | **681.0 / 709.7 tok/s** | 75–79% |
-| The same: first token, median | 1.19 / 1.24 s | **0.49 / 0.49 s** | |
-| A burst of 40 | 1,090.9 / 1,088.8 tok/s | **1,153.0 / 1,157.3 tok/s** | 94–95% |
-| The same: first token, median | 5.50 / 5.51 s | **1.48 / 1.48 s** | |
-| 40 short prompts (100 tokens, 500 out) | 1,573.6 / 1,551.1 tok/s | **2,150.7 / 2,137.6 tok/s** | 73% |
-| 12 short prompts | 780.9 / 773.7 tok/s | **1,036.7 / 1,030.2 tok/s** | 75% |
-| 20 requests, one a second | 404.1 / 404.4 tok/s | **445.4 / 445.0 tok/s** | 91% |
-| The same: first token, median | 0.20 / 0.21 s | **0.10 / 0.10 s** | |
-| 8 agents, 6 turns of 96 tokens | 417.0 / 411.9 tok/s | **750.1 / 747.8 tok/s** | 55–56% |
-| GPU memory at the end | 27.7 / 27.7 GB | 28.6 GB | |
+| One stream | 160.0 / 160.8 tok/s | **171.1 / 171.3 tok/s** | 94% |
+| The same: a stream's own rate | 169.9 / 171.0 tok/s | **175.6 / 175.8 tok/s** | 97% |
+| The same: first token | 0.18 / 0.19 s | **0.08 / 0.08 s** | |
+| 4 streams | 389.3 / 386.2 tok/s | **445.8 / 443.4 tok/s** | 87% |
+| A burst of 8 | 532.2 / 528.3 tok/s | **715.1 / 682.8 tok/s** | 74–77% |
+| The same: first token, median | 1.23 / 1.24 s | **0.49 / 0.49 s** | |
+| A burst of 40 | 1,088.9 / 1,081.0 tok/s | **1,154.5 / 1,170.4 tok/s** | 92–94% |
+| The same: first token, median | 5.54 / 5.62 s | **1.49 / 1.48 s** | |
+| 40 short prompts (100 tokens, 500 out) | 1,575.1 / 1,566.4 tok/s | **2,156.4 / 2,139.2 tok/s** | 73% |
+| 12 short prompts | 774.4 / 782.6 tok/s | **1,029.5 / 1,031.9 tok/s** | 75–76% |
+| 20 requests, one a second | 404.5 / 406.1 tok/s | **445.0 / 445.0 tok/s** | 91% |
+| The same: first token, median | 0.21 / 0.21 s | **0.10 / 0.10 s** | |
+| 8 agents, 6 turns of 96 tokens | 516.4 / 492.8 tok/s | **751.0 / 750.3 tok/s** | 66–69% |
+| GPU memory at the end | 28.1 / 28.0 GB | 28.6 GB | |
+
+The same cells earlier that day, main 8277d1d (finding 255): one stream 159.7 /
+159.7, 4 streams 388.3 / 389.9, a burst of 8 537.0 / 535.7, a burst of 40
+1,090.9 / 1,088.8, 40 short 1,573.6 / 1,551.1, 12 short 780.9 / 773.7, one a
+second 404.1 / 404.4, 8 agents 417.0 / 411.9 tok/s.
 
 The same cells earlier that day, main 2b6c156 (finding 252): one stream 160.6 /
 159.5, 4 streams 379.3 / 377.4, a burst of 8 521.9 / 515.0, a burst of 40
