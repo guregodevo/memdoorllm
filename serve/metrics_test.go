@@ -224,3 +224,21 @@ func TestALabelsValueIsEscaped(t *testing.T) {
 		t.Fatalf("escaped %q", got)
 	}
 }
+
+// THE PAGED STORE'S USAGE IS A GAUGE, as vLLM's kv_cache_usage_perc: the
+// share of its blocks in use at the latest step. An engine with no paged
+// store says nothing.
+func TestMetricsSayHowFullThePagedStoreIs(t *testing.T) {
+	_, url := newBatchServer(t, &fakeBatcher{slots: 2, kvUsed: 3, kvTotal: 12})
+	post(t, url+"/v1/chat/completions", `{"model":"Qwen3-8B-4bit","messages":[{"role":"user","content":"hello"}]}`)
+	want(t, scrape(t, url), map[string]float64{
+		`memdoorllm_kv_cache_usage`:  0.25,
+		`memdoorllm_kv_cache_blocks`: 12,
+	})
+
+	_, url = newBatchServer(t, &fakeBatcher{slots: 2})
+	post(t, url+"/v1/chat/completions", `{"model":"Qwen3-8B-4bit","messages":[{"role":"user","content":"hello"}]}`)
+	if v, ok := scrape(t, url)[`memdoorllm_kv_cache_usage`]; ok {
+		t.Errorf("an engine with no paged store says its usage is %v", v)
+	}
+}

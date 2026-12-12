@@ -30,6 +30,7 @@ type metrics struct {
 	steps            atomic.Int64 // batched decode steps
 	stepRows         atomic.Int64 // rows of those steps: tokens they decoded
 	questions        atomic.Int64 // decision questions answered
+	kvUsed, kvTotal  atomic.Int64 // the paged key/value store's blocks at the latest step
 
 	mu       sync.Mutex
 	finished map[string]int64 // chat requests by how they ended
@@ -184,6 +185,13 @@ func (m *metrics) stepped(rows int, d time.Duration) {
 	m.step.observe(d.Seconds())
 }
 
+// kvBlocks keeps the paged key/value store's blocks in use and in all, read
+// on the engine's thread after a step.
+func (m *metrics) kvBlocks(used, total int) {
+	m.kvUsed.Store(int64(used))
+	m.kvTotal.Store(int64(total))
+}
+
 // decided counts one decision request of n questions answered.
 func (m *metrics) decided(n int, d time.Duration) {
 	m.questions.Add(int64(n))
@@ -234,6 +242,11 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	// vllm:prefix_cache_hits): tokens asked of it and tokens it held.
 	sample("memdoorllm_prefix_cache_queries_total", "counter", "Prompt tokens looked up in the caches: every prompt token of the requests answered.", float64(m.promptTokens.Load()))
 	sample("memdoorllm_prefix_cache_hits_total", "counter", "Prompt tokens the caches held already and did not read again.", float64(m.cachedTokens.Load()))
+	if total := m.kvTotal.Load(); total > 0 {
+		// vLLM's vllm:kv_cache_usage_perc: 1 is every block in use.
+		sample("memdoorllm_kv_cache_usage", "gauge", "Share of the paged key/value store's blocks in use at the latest decode step, parked conversations included (0 to 1).", float64(m.kvUsed.Load())/float64(total))
+		sample("memdoorllm_kv_cache_blocks", "gauge", "Blocks of the paged key/value store at the latest decode step.", float64(total))
+	}
 	sample("memdoorllm_generation_tokens_total", "counter", "Tokens generated, thinking included, counted as each is committed.", float64(m.generationTokens.Load()))
 	hist("memdoorllm_time_to_first_token_seconds", "From a chat request's arrival to its first token.", m.firstToken)
 	hist("memdoorllm_longest_token_gap_seconds", "The longest wait between two tokens of one reply.", m.longestGap)

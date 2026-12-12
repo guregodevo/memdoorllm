@@ -86,6 +86,8 @@ curl -s localhost:8090/metrics | grep -v _bucket
 | `memdoorllm_prompt_tokens_total` | counter | prompt tokens of the requests answered |
 | `memdoorllm_prefix_cache_queries_total` | counter | prompt tokens looked up in the caches: every prompt token of the requests answered (vLLM's `vllm:prefix_cache_queries`) |
 | `memdoorllm_prefix_cache_hits_total` | counter | prompt tokens the caches held already and did not read again (vLLM's `vllm:prefix_cache_hits`); hits / queries is the cache hit rate |
+| `memdoorllm_kv_cache_usage` | gauge | share of the paged key/value store's blocks in use at the latest decode step, 0 to 1, parked conversations included (vLLM's `vllm:kv_cache_usage_perc`); only on a model that keeps a paged store (Inkling 2 on CUDA) |
+| `memdoorllm_kv_cache_blocks` | gauge | blocks of that store, 128 tokens of one layer visit each |
 | `memdoorllm_generation_tokens_total` | counter | tokens generated, counted as each is committed |
 | `memdoorllm_time_to_first_token_seconds` | histogram | from a request's arrival to its first token |
 | `memdoorllm_longest_token_gap_seconds` | histogram | the longest wait between two tokens of one reply |

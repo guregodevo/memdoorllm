@@ -49,3 +49,19 @@ func TestRowsTakeTheirCellsABlockAtATime(t *testing.T) {
 		t.Fatalf("the next conversation of row 0 joins at %v", runs)
 	}
 }
+
+// THE STORE SAYS HOW FULL IT IS, IN BLOCKS: those its rows hold, of all.
+func TestTheStoreCountsItsBlocksInUse(t *testing.T) {
+	rc := newRowCells(2, cellsFor(2, 2*cellBlock), 0, 1)
+	d := &BatchDecoder{rows: &rowBatch{cells: map[int]*rowCells{0: rc}}}
+	if used, total := d.Cells(); used != 0 || total != 4 {
+		t.Fatalf("an empty store says %d of %d blocks, want 0 of 4", used, total)
+	}
+	rc.hold(0, cellBlock+1)
+	if used, total := d.Cells(); used != 2 || total != 4 {
+		t.Fatalf("a row of %d tokens holds %d of %d blocks, want 2 of 4", cellBlock+1, used, total)
+	}
+	if used, total := (&BatchDecoder{}).Cells(); used != 0 || total != 0 {
+		t.Fatalf("no batch says %d of %d", used, total)
+	}
+}
