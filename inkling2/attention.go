@@ -349,8 +349,23 @@ func (a *Attention) forwardRows(c *ctx, qIn, kIn, vIn engine.Tensor, caches []*V
 	}
 	if fresh {
 		if out := a.attendFresh(c, cfg, masks[0], qUnit, relUnit, k, v, sinks, rows, n); out != nil {
+			// The rows as long as the forward keep their row of one cast
+			// and one transposed copy of every row's keys and values
+			// (freshTails): a row at a time it was ten copies a prompt, a
+			// visit (finding 245).
+			var kAll, vAll engine.Tensor
+			if freshTails() {
+				sh := k.Shape()
+				kAll = c.Cast(c.Transpose(c.Reshape(k, rows, n, sh[2], sh[3]), 0, 2, 1, 3), engine.F16)
+				sh = v.Shape()
+				vAll = c.Cast(c.Transpose(c.Reshape(v, rows, n, sh[2], sh[3]), 0, 2, 1, 3), engine.F16)
+			}
 			for j := range caches {
 				l := c.rowLen(j, n)
+				if kAll != nil && l == n {
+					caches[j].K, caches[j].V = c.Slice(kAll, 0, j, j+1), c.Slice(vAll, 0, j, j+1)
+					continue
+				}
 				caches[j].updateFresh(c, c.Slice(c.Transpose(c.row(k, j, rows), 0, 2, 1, 3), 2, 0, l), c.Slice(c.Transpose(c.row(v, j, rows), 0, 2, 1, 3), 2, 0, l))
 			}
 			out = c.Mul(out, c.Sigmoid(c.f32(gate)))
