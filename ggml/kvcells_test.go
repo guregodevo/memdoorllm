@@ -31,9 +31,6 @@ func TestAReadThroughSharedCellsGivesWhatThePoolsGives(t *testing.T) {
 	t.Setenv("MEMDOORLLM_GGML_REL_FA_POOL", "1")
 	g := New()
 	defer g.Close()
-	if !g.fattnLivePatched() {
-		t.Skip("no flash pool read in this ggml")
-	}
 	g.ReserveCache(1024)
 	pj := g.FromFloats(rnd(dr*(R+1), 70), dr, R+1)
 	var ks, vs, qs, rels, sinks []engine.Tensor
@@ -116,9 +113,6 @@ func TestAStepWrittenIntoCellsIsReadAsTheStepWrittenIntoAPool(t *testing.T) {
 	t.Setenv("MEMDOORLLM_GGML_REL_FA_POOL", "1")
 	g := New()
 	defer g.Close()
-	if !g.fattnLivePatched() {
-		t.Skip("no flash pool read in this ggml")
-	}
 	g.ReserveCache(256)
 	pj := g.FromFloats(rnd(dr*(R+1), 70), dr, R+1)
 	var ks, vs []engine.Tensor

@@ -210,8 +210,14 @@ func (e *Engine) setAside(slot int, ids []int32) {
 		e.slotStats.add("marks to host", time.Since(t))
 		t = time.Now()
 	}
-	e.reclaimSlot(slot)
-	e.slotStats.add("reclaim", time.Since(t))
+	if pk, ok := e.slotDecoder.(rowParker); ok && pk.DropParked(e.slots[slot].Caches) {
+		// Parked in the batch's cells and dropped below: its blocks are
+		// freed where they are, nothing copied out first.
+		e.slotStats.add("drop parked", time.Since(t))
+	} else {
+		e.reclaimSlot(slot)
+		e.slotStats.add("reclaim", time.Since(t))
+	}
 	e.slots[slot].Reset(e.bk)
 	e.slotBusy[slot] = true
 	if e.slotStats != nil {

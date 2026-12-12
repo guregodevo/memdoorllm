@@ -746,6 +746,28 @@ type Backend interface {
 	Close()
 }
 
+// RelCells is a RelRows backend that keeps the keys and values of every
+// row of a batch as cells the rows share (llama.cpp's kv_rows): a row
+// holds the cells of the tokens it has and no more, and a longer reply
+// takes cells, not a pool made again. A store is a pool of one row, read
+// and written in runs by RelPoolRow and RelPoolSetRow at row 0.
+type RelCells interface {
+	// CellsOn reports whether stores of heads of D can be made here.
+	CellsOn(D int) bool
+	// RelCells makes an empty store of cells cells, [1, G, cells, D].
+	RelCells(G, D, cells int) (kc, vc Tensor)
+	// RelCellsWrite writes k and v [1, B, G, D], row j's at the cell
+	// cells holds for it (I32 [B]).
+	RelCellsWrite(kc, vc, k, v, cells Tensor)
+	// RelAttendCells is RelAttendPool where cells (I32 [B, n]) is the
+	// cell of each of row j's n slots.
+	RelAttendCells(q, kc, vc, rel, relProj, sinks, idx, hidden, cells Tensor, scale, relScale float32) Tensor
+	// RelCellsRow is the runs of cells (first cell, length), one after
+	// the other, as a key and a value cache whose first token is at
+	// position first.
+	RelCellsRow(kc, vc Tensor, runs [][2]int, first int) (k, v Tensor)
+}
+
 // RelRows is a backend that decodes B conversations of a relative-bias
 // attention (Inkling 2's) in one operation a layer: the B conversations'
 // keys and values of the layer are rows of one pool, each row's next token

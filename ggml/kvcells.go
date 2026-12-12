@@ -22,9 +22,15 @@ func (b *Backend) RelAttendCells(q, kc, vc, rel, relProj, sinks, idx, hidden, ce
 	dr, R1 := tp.shape[0], tp.shape[1]
 	zero := b.zeroSinks(H)
 	rowsOf := b.zeroRows(B)
-	return b.op(engine.F32, []int{B, H, 1, D}, []*tensor{tq, tk, tv, tr, tp, tsk, ti, th, tc, zero, rowsOf}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+	proj := b.relProjT(tp, relScale)
+	return b.op(engine.F32, []int{B, H, 1, D}, []*tensor{tq, tk, tv, tr, tp, proj, tsk, ti, th, tc, zero, rowsOf}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		cn, cH, cD, cB := C.int64_t(n), C.int64_t(H), C.int64_t(D), C.int64_t(B)
-		pT := C.ggml_scale(ctx, C.ggml_cont(ctx, C.ggml_transpose(ctx, f32(ctx, tp))), C.float(relScale))
+		var pT *C.struct_ggml_tensor
+		if proj != nil {
+			pT = proj.t
+		} else {
+			pT = C.ggml_scale(ctx, C.ggml_cont(ctx, C.ggml_transpose(ctx, f32(ctx, tp))), C.float(relScale))
+		}
 		bias := C.ggml_mul_mat(ctx, pT, C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tr)), C.int64_t(dr), cH*cB))
 		bias = C.ggml_sub(ctx, bias, C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tsk)), 1, cH*cB))
 		bias = C.ggml_reshape_3d(ctx, bias, C.int64_t(R1), cH, cB)
@@ -73,4 +79,38 @@ func (b *Backend) RelCellsWrite(kc, vc, k, v, cells engine.Tensor) {
 	b.extra = append(b.extra, C.ggml_set_rows(ctx, tkc.grp.base, rows(tk), idx))
 	b.extra = append(b.extra, C.ggml_set_rows(ctx, tvc.grp.base, rows(tv), idx))
 	b.extraDeps = append(b.extraDeps, tk, tv, tc, tkc, tvc)
+}
+
+// RelCells is an empty store of cells cells (engine.RelCells): a pool of
+// one row, f16 keys, and values kept as the keys.
+func (b *Backend) RelCells(G, D, cells int) (engine.Tensor, engine.Tensor) {
+	shape := []int{1, G, cells, D}
+	kc := b.poolBuffer(shape, false, C.GGML_TYPE_F16)
+	vc := b.poolBuffer(shape, false, C.GGML_TYPE_F16)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.rec0 != nil {
+		b.rec0.spoil("a store of cells made while a step is recorded")
+	}
+	if b.rec == nil {
+		b.newRec()
+	}
+	return kc, vc
+}
+
+// RelCellsRow is the runs of cells runs (each its first cell and its
+// length), one after the other, as a key and a value cache of their own
+// whose first token is at position first (engine.RelCells): RelPoolRow
+// for a row whose cells are not one run.
+func (b *Backend) RelCellsRow(kc, vc engine.Tensor, runs [][2]int, first int) (engine.Tensor, engine.Tensor) {
+	if len(runs) == 0 {
+		return nil, nil
+	}
+	return b.poolRunsCache(as(kc), 0, runs, first, false), b.poolRunsCache(as(vc), 0, runs, first, true)
+}
+
+// CellsOn reports whether keys and values can be kept as cells: where the
+// pool is read by flash attention with the indexed bias (engine.RelCells).
+func (b *Backend) CellsOn(D int) bool {
+	return b.relFlashPool(D, C.GGML_TYPE_F16)
 }

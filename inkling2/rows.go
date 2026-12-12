@@ -130,6 +130,13 @@ type rowBatch struct {
 	// The step being built: the rows' offsets, whether it is recorded,
 	// and its inputs by what they are, made once for every visit that
 	// reads the same.
+	// parked is the rows whose reply ended and whose cells stay (parkOn).
+	parked map[int]*parkedRow
+
+	// cells is the rows' cells by the tokens a row keeps: the sliding
+	// visits' by their window, the full visits' at 0 (cellsOn).
+	cells map[int]*rowCells
+
 	offs      []int
 	recording bool
 	inputs    map[string]engine.Tensor
@@ -199,6 +206,11 @@ type visitRows struct {
 	conv [convSlots]engine.Tensor
 	// to is one past the last slot the last step read.
 	to int
+	// cells: the pool is a store of cells the rows share (cellsOn), kp and
+	// vp [1, G, cells, D], and cells lists each row's. cols is the slots a
+	// read lists.
+	cells *rowCells
+	cols  int
 }
 
 type rowLent struct {
@@ -359,14 +371,55 @@ func (m *Model) poolRows(caches [][]qwen.LayerCache, on []bool) *rowBatch {
 		if l.Sliding {
 			vr.room = (m.Cfg.Window + ringPad - 1) / ringPad * ringPad
 			vr.window = m.Cfg.Window
-			if need := ringNeed(rb); rb.fixed && need > 0 && need < m.Cfg.Window {
+			if need := ringNeed(rb); rb.fixed && need > 0 && need < m.Cfg.Window && !cellsHere(c, rb) {
 				if rb.ring == 0 {
 					rb.ring = c.fitRing(need, vr.room)
 				}
 				vr.room = rb.ring
 			}
 		}
-		vr.kp, vr.vp = c.rows.RelPool(ks, vs, at, vr.room)
+		if rc, ok := c.rows.(engine.RelCells); ok && rb.fixed && cellsOn() && rc.CellsOn(ks[first].Shape()[3]) {
+			// The slots a read lists cost no memory: a full visit lists
+			// cellRoom of them, and a longer prompt takes blocks, the
+			// pool and its recorded step as they are. The store has the
+			// blocks of cellTokens tokens a row.
+			window, cap := 0, cellsFor(B, vr.room)
+			if l.Sliding {
+				window = m.Cfg.Window
+				// The blocks of what the rows reach by the ends of their
+				// replies, as a fitted ring's slots: 40 windows held for
+				// good left no room for the conversations that wait.
+				if need := ringNeed(rb); need > 0 && need < m.Cfg.Window {
+					cap = cellsFor(B, need)
+				}
+			} else {
+				cap = cellsFor(B, max(at+rowSpare(), cellTokens()))
+				vr.room = max(vr.room, cellRoom())
+			}
+			if rb.cells == nil {
+				rb.cells = map[int]*rowCells{}
+			}
+			if rb.cells[window] == nil {
+				same := 0
+				for _, lj := range layers {
+					if m.Layers[lj].Sliding == l.Sliding {
+						same++
+					}
+				}
+				rb.cells[window] = newRowCells(B, cap, window, same)
+			}
+			vr.cells, vr.cols = rb.cells[window], (vr.room+cellCols-1)/cellCols*cellCols
+			sh := ks[first].Shape()
+			vr.kp, vr.vp = rc.RelCells(sh[1], sh[3], cap)
+			CellStores++
+			for j := range ks {
+				if ks[j] != nil {
+					writeRuns(c, vr, ks[j], vs[j], vr.cells.hold(j, held[j]))
+				}
+			}
+		} else {
+			vr.kp, vr.vp = c.rows.RelPool(ks, vs, at, vr.room)
+		}
 		for j := range caches {
 			vr.starts[j] = at - held[j]
 		}
@@ -436,6 +489,12 @@ func (rb *rowBatch) release() {
 	if rb.gone {
 		return
 	}
+	for len(rb.parked) > 0 {
+		for j := range rb.parked {
+			rb.unparkRow(j)
+			break
+		}
+	}
 	rb.gone = true
 	if rb.onRelease != nil {
 		rb.onRelease()
@@ -484,7 +543,11 @@ func (rb *rowBatch) giveBack(v int, vr *visitRows, j int) []engine.Tensor {
 		x.keepMarks(x.first + from - vr.starts[j])
 		x.first += from - vr.starts[j]
 	}
-	x.K, x.V = c.rows.RelPoolRow(vr.kp, vr.vp, j, from, s, x.first)
+	if vr.cells != nil {
+		x.K, x.V = c.rows.(engine.RelCells).RelCellsRow(vr.kp, vr.vp, vr.cells.give(j, s-from), x.first)
+	} else {
+		x.K, x.V = c.rows.RelPoolRow(vr.kp, vr.vp, j, from, s, x.first)
+	}
 	for slot, w := range vr.conv {
 		if w != nil {
 			x.Conv[slot] = c.Slice(w, 0, j, j+1)
@@ -537,6 +600,133 @@ func (rb *rowBatch) takeRow(j int, ended bool) {
 		return // with no row left the batch stays, with its step, for the next conversation (BatchDecoder.JoinEmpty)
 	}
 	rb.release()
+}
+
+// parkedRow is a row whose reply ended on cells: its caches, the batch's
+// step then, and each visit's first slot of the row.
+type parkedRow struct {
+	caches []qwen.LayerCache
+	t      int
+	starts []int
+}
+
+// parkRow ends row j's reply and leaves its keys and values in the cells
+// (parkOn): the caches take their convolution windows and nothing else.
+// False, changing nothing, where the batch's rows are not cells.
+func (rb *rowBatch) parkRow(j int) bool {
+	if rb.gone || !rb.fixed || len(rb.cells) == 0 || !parkOn() || rb.rows[j] == nil {
+		return false
+	}
+	c := rb.c
+	p := &parkedRow{caches: rb.rows[j], t: rb.t}
+	var made []engine.Tensor
+	for v, vr := range rb.visits {
+		x := rb.rows[j][v].(*VisitCache)
+		for slot, w := range vr.conv {
+			if w != nil {
+				x.Conv[slot] = c.Slice(w, 0, j, j+1)
+				made = append(made, x.Conv[slot])
+			}
+		}
+		x.parked, x.lent = &rowLent{batch: rb, row: j, visit: v}, nil
+		p.starts = append(p.starts, vr.starts[j])
+		vr.starts[j] = vr.at + rb.t
+	}
+	for _, rc := range rb.cells {
+		rc.park(j)
+	}
+	if rb.parked == nil {
+		rb.parked = map[int]*parkedRow{}
+	}
+	rb.parked[j], rb.rows[j] = p, nil
+	c.Eval(made...)
+	if sw, ok := c.Backend.(engine.Sweeper); ok {
+		sw.Pin(made...)
+	}
+	return true
+}
+
+// unparkRow gives a parked row its keys and values as caches of its own,
+// from the cells, and frees its blocks: its conversation reads on.
+func (rb *rowBatch) unparkRow(j int) {
+	p := rb.parked[j]
+	if p == nil {
+		return
+	}
+	delete(rb.parked, j)
+	for _, rc := range rb.cells {
+		rc.unpark(j)
+	}
+	now := rb.t
+	rb.t, rb.rows[j] = p.t, p.caches
+	var made []engine.Tensor
+	for v, vr := range rb.visits {
+		x := p.caches[v].(*VisitCache)
+		conv, start := x.Conv, vr.starts[j]
+		x.parked, x.lent, vr.starts[j] = nil, &rowLent{batch: rb, row: j, visit: v}, p.starts[v]
+		rb.giveBack(v, vr, j)
+		x.Conv, vr.starts[j] = conv, start
+		made = append(made, x.K, x.V)
+	}
+	rb.t, rb.rows[j] = now, nil
+	rb.c.Eval(made...)
+	if sw, ok := rb.c.Backend.(engine.Sweeper); ok {
+		sw.Pin(made...)
+	}
+}
+
+// dropParked frees a parked row's blocks: its conversation is gone, and its
+// next prompt is read from its start (dropRow).
+func (rb *rowBatch) dropParked(j int) {
+	p := rb.parked[j]
+	if p == nil {
+		return
+	}
+	delete(rb.parked, j)
+	for _, rc := range rb.cells {
+		rc.unpark(j)
+		rc.drop(j)
+	}
+	for _, cs := range p.caches {
+		if x := cs.(*VisitCache); x.parked != nil && x.parked.batch == rb {
+			x.K, x.V, x.Conv, x.last, x.marks, x.parked = nil, nil, [convSlots]engine.Tensor{}, nil, nil, nil
+			x.steps, x.first = 0, 0
+		}
+	}
+}
+
+// dropOldestParked drops the parked row that ended first, but row keep;
+// false when there is none.
+func (rb *rowBatch) dropOldestParked(keep int) bool {
+	oldest := -1
+	for j, p := range rb.parked {
+		if j != keep && (oldest < 0 || p.t < rb.parked[oldest].t) {
+			oldest = j
+		}
+	}
+	if oldest < 0 {
+		return false
+	}
+	rb.dropParked(oldest)
+	return true
+}
+
+// blocksFor reports whether rc has the blocks of n tokens for row j, the
+// parked rows dropped until it has: row j's own first, whose conversation
+// is the one that joins or is gone.
+func (rb *rowBatch) blocksFor(rc *rowCells, j, n int) bool {
+	if p := rb.parked[j]; p != nil {
+		// Another conversation takes the row: the one parked there gets its
+		// keys and values back. Dropped, it was read again from its first
+		// token at its next turn (8 agents: 45% more prompt read).
+		rb.unparkRow(j)
+	}
+	for !rc.roomFor(n) {
+		if !rb.dropOldestParked(-1) {
+			return false
+		}
+	}
+	return true
 }
 
 // tensors is the batch's pools and windows: what a row lent to it lists.
@@ -631,6 +821,9 @@ func (rb *rowBatch) dropRow(j int) {
 		x.steps, x.first = 0, 0
 		vr.starts[j] = vr.at + rb.t
 	}
+	for _, rc := range rb.cells {
+		rc.drop(j)
+	}
 	rb.rows[j] = nil
 }
 
@@ -667,6 +860,14 @@ func (rb *rowBatch) lends(j int, caches []qwen.LayerCache) bool {
 // line's room is passed, or a ring of a full visit would write over the
 // first slot a row reads.
 func (rb *rowBatch) full() bool {
+	live := func(j int) bool { return rb.rows[j] != nil }
+	for _, rc := range rb.cells {
+		for rc.short(live) && rb.dropOldestParked(-1) {
+		}
+		if rc.short(live) {
+			return true
+		}
+	}
 	for _, vr := range rb.visits {
 		s := vr.at + rb.t
 		switch {
@@ -841,6 +1042,9 @@ func (a *Attention) dynamicConvPool(c *ctx, rb *rowBatch, vr *visitRows, x, chos
 // [1, B, H*D] float32.
 func (a *Attention) attendPool(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, k, v, qUnit, relUnit, sinks engine.Tensor) engine.Tensor {
 	B, G, D := rb.width(), a.KVHeads, a.HeadDim
+	if vr.cells != nil {
+		return a.attendCells(c, cfg, rb, vr, k, v, qUnit, relUnit, sinks)
+	}
 	room := vr.room
 	slot := func(offs []int) int { return rb.slot(vr, offs) }
 	// at is where a slot lies in the buffer: itself, or in a ring its
@@ -916,6 +1120,31 @@ func (a *Attention) attendPool(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, 
 	return a.attendRead(c, cfg, rb, vr, qUnit, relUnit, sinks, idx, hidden, from, to)
 }
 
+// attendCells is attendPool over a store of cells: the step's keys and
+// values go to a cell a row, and the read lists each row's cells, the
+// newest token first, so that a slot is at the same distance in every row
+// and a row's slots with no token are its last.
+func (a *Attention) attendCells(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, k, v, qUnit, relUnit, sinks engine.Tensor) engine.Tensor {
+	B, n, extent, rc := rb.width(), vr.cols, a.RelExtent, vr.cells
+	step := func() {
+		rc.step(rb.t, func(j int) bool { return rb.rows[j] != nil })
+	}
+	key := fmt.Sprint("cells ", rc.window, " ", n, " ")
+	at := rb.ints(key+"at", func([]int) []int32 { step(); return rc.last(B) }, B)
+	c.rows.(engine.RelCells).RelCellsWrite(vr.kp, vr.vp, k, v, at)
+	table := rb.ints(key+"table", func([]int) []int32 { step(); return rc.table(B, n) }, B, n)
+	idx := rb.ints(fmt.Sprint("cells idx ", n, " ", extent), func([]int) []int32 {
+		out := make([]int32, n)
+		for i := range out {
+			out[i] = int32(min(i, extent))
+		}
+		return out
+	}, n)
+	hidden := rb.floats(key+"hidden", func([]int) []float32 { step(); return rc.hidden(B, n) }, B, 1, 1, n)
+	vr.to = vr.room
+	return a.attendOver(c, cfg, rb, vr, qUnit, relUnit, sinks, idx, hidden, table, 0, n)
+}
+
 // attendRing is attendPool's read of a ring: every slot, each at its
 // distance from the next token, (s - slot) mod room, masked where its row
 // holds no key yet or the window does not reach. Every step reads the
@@ -954,6 +1183,11 @@ func (a *Attention) attendRing(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, 
 // attendRead is attendPool's attention over the slots from..to-1 of the
 // pool, idx each slot's bias column and hidden the rows' masks.
 func (a *Attention) attendRead(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, qUnit, relUnit, sinks, idx, hidden engine.Tensor, from, to int) engine.Tensor {
+	return a.attendOver(c, cfg, rb, vr, qUnit, relUnit, sinks, idx, hidden, nil, from, to)
+}
+
+// attendOver is attendRead, through the rows' cells when cells lists them.
+func (a *Attention) attendOver(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, qUnit, relUnit, sinks, idx, hidden, cells engine.Tensor, from, to int) engine.Tensor {
 	B, H, D := rb.width(), a.Heads, a.HeadDim
 	q, rel := qUnit, relUnit
 	if a.Window == 0 {
@@ -968,7 +1202,13 @@ func (a *Attention) attendRead(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, 
 	}
 	q = c.Transpose(c.Reshape(q, B, 1, H, D), 0, 2, 1, 3)
 	rel = c.Reshape(rel, B, 1, H, cfg.DRel)
-	out := c.rows.RelAttendPool(q, vr.kp, vr.vp, rel, a.RelProjFar, c.Reshape(c.f32(sinks), B, 1, H), idx, hidden,
-		from, to, a.scale()*cfg.QKClip, cfg.RelClip)
+	var out engine.Tensor
+	if cells != nil {
+		out = c.rows.(engine.RelCells).RelAttendCells(q, vr.kp, vr.vp, rel, a.RelProjFar, c.Reshape(c.f32(sinks), B, 1, H), idx, hidden,
+			cells, a.scale()*cfg.QKClip, cfg.RelClip)
+	} else {
+		out = c.rows.RelAttendPool(q, vr.kp, vr.vp, rel, a.RelProjFar, c.Reshape(c.f32(sinks), B, 1, H), idx, hidden,
+			from, to, a.scale()*cfg.QKClip, cfg.RelClip)
+	}
 	return c.Reshape(c.Transpose(out, 0, 2, 1, 3), 1, B, H*D)
 }

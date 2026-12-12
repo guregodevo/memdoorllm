@@ -1,0 +1,51 @@
+package inkling2
+
+import (
+	"reflect"
+	"testing"
+)
+
+// ROWS TAKE THEIR CELLS A BLOCK AT A TIME, AND A ROW AT ITS WINDOW WRITES
+// OVER ITS OLDEST. Two rows of a window of 4 tokens, two visits: row 0
+// joins with 3 tokens and row 1 with none, both decode 3 steps, and row 0
+// is taken back.
+func TestRowsTakeTheirCellsABlockAtATime(t *testing.T) {
+	rc := newRowCells(2, cellsFor(2, 2*cellBlock), 4, 2)
+	live := func(int) bool { return true }
+	if runs := rc.hold(0, 3); !reflect.DeepEqual(runs, [][2]int{{1, 3}}) {
+		t.Fatalf("row 0 joins at %v", runs)
+	}
+	if runs := rc.hold(0, 3); !reflect.DeepEqual(runs, [][2]int{{1, 3}}) {
+		t.Fatalf("row 0's second visit joins at %v", runs)
+	}
+	rc.step(0, live)
+	rc.step(0, live) // a second input of the same step
+	if got := rc.last(2); !reflect.DeepEqual(got, []int32{4, int32(cellBlock + 1)}) {
+		t.Fatalf("step 0 writes at %v", got)
+	}
+	rc.step(1, live)
+	if got := rc.last(2); !reflect.DeepEqual(got, []int32{1, int32(cellBlock + 2)}) {
+		t.Fatalf("step 1 writes at %v: row 0, at its window, writes over its oldest", got)
+	}
+	rc.step(2, live)
+	if got, want := rc.table(2, 6), []int32{2, 1, 4, 3, 0, 0, int32(cellBlock + 3), int32(cellBlock + 2), int32(cellBlock + 1), 0, 0, 0}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("the read lists %v, want %v", got, want)
+	}
+	h := rc.hidden(2, 6)
+	if h[3] != 0 || h[4] == 0 || h[8] != 0 || h[9] == 0 {
+		t.Fatalf("the mask is %v", h)
+	}
+	if runs := rc.give(0, 3); !reflect.DeepEqual(runs, [][2]int{{4, 1}, {1, 2}}) {
+		t.Fatalf("row 0 gives back %v", runs)
+	}
+	if len(rc.rows[0]) != 4 {
+		t.Fatal("row 0's cells went at the first visit's take")
+	}
+	rc.give(0, 3)
+	if rc.rows[0] != nil || len(rc.free) != 3 {
+		t.Fatalf("row 0 holds %v after both visits took it, %d blocks free", rc.rows[0], len(rc.free))
+	}
+	if runs := rc.hold(0, 2); !reflect.DeepEqual(runs, [][2]int{{1, 2}}) {
+		t.Fatalf("the next conversation of row 0 joins at %v", runs)
+	}
+}
