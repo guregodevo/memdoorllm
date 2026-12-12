@@ -39,6 +39,14 @@ var markMinTokens = func() int {
 	return 256
 }()
 
+// markGapTokens (MEMDOORLLM_MARK_GAP_TOKENS, 0 for off) is how far past the
+// mark it returns to a prompt must part for the parting point to get a mark
+// of its own.
+func markGapTokens() int {
+	n, _ := strconv.Atoi(envvar.Getenv("MEMDOORLLM_MARK_GAP_TOKENS"))
+	return n
+}
+
 // SetMarkMinTokens sets markMinTokens and returns the value it replaces.
 func SetMarkMinTokens(n int) int {
 	old := markMinTokens
@@ -378,29 +386,20 @@ func canTruncate(caches []LayerCache, n int) bool {
 	return true
 }
 
-// prefill runs the chunked prefill of newIDs over the reused prefix and returns
-// the last-position logits on the host; false means cancel fired first. The
-// caller owns s.IDs: Prefill records the whole prompt, Generate appends the
-// reply to it.
-//
-// endMark also marks the prompt one token short of its end, for Generate.
-// The next request of a conversation replays this reply in the template's
-// form, not as generated, so it parts from these ids where the reply
-// begins: a recurrent cache with no mark there went back to the system
-// prompt and prefilled the whole conversation again on every agent call.
-// One token short because the mark keeps the state tensors themselves, and
-// a recorded decode step writes the latest state in place; the last prompt
-// token's chunk makes new ones from the marked state.
-func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, endMark bool) ([]float32, bool) {
-	s.Unpark(b)
-	clk := newPhaseClock()
+// rewind takes the session back to the prefix of newIDs it reads on from:
+// what it shares with the tokens it holds, or the mark below where they
+// part on caches that cannot be cut back anywhere (0 with none). P is that
+// prefix's length; want is where the prompts parted when no cache could
+// return to it, for a mark of its own, 0 for none; old is the tensors the
+// caches held before, nil once they are let go.
+func (s *Session) rewind(b engine.Backend, newIDs []int32) (P, want int, old []engine.Tensor) {
 	sw, _ := b.(engine.Sweeper)
-	old := cacheTensors(s.Caches) // previous turn's caches, to be freed
+	old = cacheTensors(s.Caches) // previous turn's caches, to be freed
 	prevLen := cachedLen(s.Caches)
 
 	// Reuse the shared prefix; keep at least one token to prefill (we need its
 	// logits to predict the first reply token).
-	P := lcp(s.IDs, newIDs)
+	P = lcp(s.IDs, newIDs)
 	if P > len(newIDs)-1 {
 		P = len(newIDs) - 1
 	}
@@ -413,7 +412,7 @@ func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, 
 	// want is where to mark during this prefill, 0 for nowhere: the point
 	// the prompts parted when no cache could return to it, so the next
 	// prompt that shares it starts there.
-	want := 0
+	want = 0
 	if s.Caches == nil {
 		s.Caches = make([]LayerCache, s.NLayers)
 		for i := range s.Caches {
@@ -441,6 +440,9 @@ func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, 
 			if want < markMinTokens {
 				want = 0
 			}
+			if g := markGapTokens(); g > 0 && want-P < g && P >= markMinTokens {
+				want = 0
+			}
 			if P < markMinTokens || !canTruncate(s.Caches, P) {
 				P = 0
 			}
@@ -463,7 +465,43 @@ func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, 
 		sw.Sweep()
 		old = nil
 	}
+	return P, want, old
+}
 
+// wouldReuse is the P rewind returns for newIDs, with nothing changed.
+func (s *Session) wouldReuse(newIDs []int32) int {
+	if s.Caches == nil {
+		return 0
+	}
+	prevLen := cachedLen(s.Caches)
+	P := min(lcp(s.IDs, newIDs), len(newIDs)-1, prevLen)
+	if P < prevLen && !canTruncate(s.Caches, P) {
+		P = s.markBelow(P)
+		if P < markMinTokens || !canTruncate(s.Caches, P) {
+			P = 0
+		}
+	}
+	return P
+}
+
+// prefill runs the chunked prefill of newIDs over the reused prefix and returns
+// the last-position logits on the host; false means cancel fired first. The
+// caller owns s.IDs: Prefill records the whole prompt, Generate appends the
+// reply to it.
+//
+// endMark also marks the prompt one token short of its end, for Generate.
+// The next request of a conversation replays this reply in the template's
+// form, not as generated, so it parts from these ids where the reply
+// begins: a recurrent cache with no mark there went back to the system
+// prompt and prefilled the whole conversation again on every agent call.
+// One token short because the mark keeps the state tensors themselves, and
+// a recorded decode step writes the latest state in place; the last prompt
+// token's chunk makes new ones from the marked state.
+func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, endMark bool) ([]float32, bool) {
+	s.Unpark(b)
+	clk := newPhaseClock()
+	sw, _ := b.(engine.Sweeper)
+	P, want, old := s.rewind(b, newIDs)
 	if want == 0 && s.MarkAt >= markMinTokens && s.MarkAt > P && s.MarkAt < len(newIDs)-1 {
 		want = s.MarkAt
 	}

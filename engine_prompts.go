@@ -45,6 +45,14 @@ func (e *Engine) promptRowsOn() bool {
 	return e.ink2 != nil && e.fixedRowsOn() && envvar.Getenv("MEMDOORLLM_INKLING_PROMPT_ROWS") == "1"
 }
 
+// turnRowsOn is whether BeginChats also reads together the next prompts of
+// conversations their slots hold (qwen.BeginLateTurns): promptRowsOn with
+// MEMDOORLLM_INKLING_TURN_ROWS=1, which the server sets on CUDA
+// (defaults.go).
+func (e *Engine) turnRowsOn() bool {
+	return e.promptRowsOn() && envvar.Getenv("MEMDOORLLM_INKLING_TURN_ROWS") == "1"
+}
+
 // PromptRows reports whether BeginChats reads prompts together
 // (promptRowsOn): a server then begins every waiting request a slot takes
 // at once.
@@ -79,10 +87,11 @@ func (e *Engine) beginAll(qs []encodedChat, errs []error) ([]Reply, []error) {
 	var grp *promptGroup
 	at := map[*chatGen]int{}
 	if e.promptRowsOn() {
-		grp = &promptGroup{budget: e.promptBudget()}
+		grp = &promptGroup{budget: e.promptBudget(), turns: &promptGroup{turn: true, budget: e.promptBudget()}}
 		grp.flush = func() {
 			noRoom := e.beginGroup(grp, rs, errs, at) || grp.noRoom
-			*grp = promptGroup{budget: e.promptBudget(), flush: grp.flush, noRoom: noRoom}
+			noRoom = e.beginGroup(grp.turns, rs, errs, at) || noRoom
+			*grp = promptGroup{budget: e.promptBudget(), flush: grp.flush, noRoom: noRoom, turns: &promptGroup{turn: true, budget: e.promptBudget()}}
 		}
 	}
 	// The server counts the whole group among the prompts waiting
@@ -148,6 +157,16 @@ type promptGroup struct {
 	prompts [][]int32
 	nGen    []int
 	ps      []qwen.SampleParams
+
+	// turns is the next prompts of conversations their slots hold, set
+	// aside to be read in one forward (qwen.BeginLateTurns); nil in turns
+	// itself, whose turn is set. adds is what each of its prompts adds to
+	// what its slot holds: the group's budget counts those, longest and
+	// fewest are the most and the least of them.
+	turns  *promptGroup
+	turn   bool
+	adds   []int
+	fewest int
 }
 
 // tokens is the tokens of the prompts set aside, not read yet; 0 for nil.
@@ -158,6 +177,11 @@ func (g *promptGroup) tokens() int {
 	n := 0
 	for _, p := range g.prompts {
 		n += len(p)
+	}
+	if g.turns != nil {
+		for _, a := range g.turns.adds {
+			n += a
+		}
 	}
 	return n
 }
@@ -189,6 +213,56 @@ func (g *promptGroup) takes(e *Engine, slot int, ids []int32, maxTok int) bool {
 		}
 	}
 	return true
+}
+
+// takesTurn reports whether the prompt for slot is read with the group's
+// turns: the next prompt of the conversation the slot holds, on the
+// device, that adds within qwen.TurnFeedMost tokens of what the others
+// add, within the budget. adds is what it adds.
+func (g *promptGroup) takesTurn(e *Engine, slot int, ids []int32, maxTok int) (adds int, ok bool) {
+	s := e.slots[slot]
+	if !e.turnRowsOn() || maxTok < 1 || s.Parked() || !e.sameConversation(slot, sharedPrefix(s.IDs, ids)) {
+		return 0, false
+	}
+	if adds, ok = s.TurnAdds(ids); !ok {
+		return 0, false
+	}
+	if len(g.replies) == 0 {
+		return adds, adds <= g.budget
+	}
+	most, fewest := max(g.longest, adds), min(g.fewest, adds)
+	return adds, most-fewest <= qwen.TurnFeedMost && (len(g.replies)+1)*most <= g.budget
+}
+
+// addTurn is add for a prompt takesTurn let in.
+func (g *promptGroup) addTurn(c *chatGen, ids []int32, maxTok int, p qwen.SampleParams, adds int) {
+	if len(g.replies) == 0 || adds < g.fewest {
+		g.fewest = adds
+	}
+	g.replies = append(g.replies, c)
+	g.prompts = append(g.prompts, ids)
+	g.nGen = append(g.nGen, maxTok)
+	g.ps = append(g.ps, p)
+	g.adds = append(g.adds, adds)
+	g.longest = max(g.longest, adds)
+}
+
+// setAsideTurn readies slot for the next prompt of the conversation it
+// holds, read with others: the last prompt's marks to host memory and the
+// slot's row taken back from the batch, as beginSlot does before a
+// prefill. The conversation stays. The slot is busy from now on.
+func (e *Engine) setAsideTurn(slot, adds int) {
+	t := time.Now()
+	if qwen.MarksToHost(e.bk, e.slots, true) > 0 {
+		e.slotStats.add("marks to host", time.Since(t))
+		t = time.Now()
+	}
+	qwen.Reclaim(e.bk, e.slots, slot)
+	e.slotStats.add("reclaim", time.Since(t))
+	e.slotBusy[slot] = true
+	if e.slotStats != nil {
+		e.slotStats.prefill += adds
+	}
 }
 
 func (g *promptGroup) add(c *chatGen, ids []int32, maxTok int, p qwen.SampleParams) {
@@ -233,7 +307,10 @@ func (e *Engine) beginGroup(g *promptGroup, rs []Reply, errs []error, at map[*ch
 	}
 	t := time.Now()
 	gens, together, err := e.lateRowsOrNoRoom(sessions, g)
-	if together {
+	if together && g.turn {
+		e.slotStats.add("prefill turns together", time.Since(t))
+		e.readTogether += len(sessions)
+	} else if together {
 		e.slotStats.add("prefill together", time.Since(t))
 		e.readTogether += len(sessions)
 	} else {
@@ -284,7 +361,11 @@ func (e *Engine) lateRowsOrNoRoom(sessions []*qwen.Session, g *promptGroup) (gen
 		}
 		gens, together, err = nil, false, errors.Join(ErrNoRoom, errors.New(r.(string)))
 	}()
-	if len(sessions) > 1 {
+	if len(sessions) > 1 && g.turn {
+		if gens = qwen.BeginLateTurns(e.bk, e.ink2, sessions, g.prompts, g.nGen, g.ps); gens != nil {
+			return gens, true, nil
+		}
+	} else if len(sessions) > 1 {
 		if gens = qwen.BeginLateRows(e.bk, e.ink2, sessions, g.prompts, g.nGen, g.ps); gens != nil {
 			return gens, true, nil
 		}

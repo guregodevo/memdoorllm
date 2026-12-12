@@ -890,7 +890,15 @@ func (e *Engine) beginEncoded(q encodedChat, grp *promptGroup) (Reply, error) {
 	if err := e.stackRoom(slot, need, len(ids)+grp.tokens()); err != nil {
 		return nil, err
 	}
-	if grp != nil && !grp.takes(e, slot, ids, maxTok) {
+	if adds, turn := 0, false; grp != nil && !grp.takes(e, slot, ids, maxTok) {
+		if adds, turn = grp.turns.takesTurn(e, slot, ids, maxTok); turn {
+			c := &chatGen{slot: slot, opened: e.opensThinking(opts)}
+			e.setAsideTurn(slot, adds)
+			e.slotTokens[slot] = need
+			e.slotPrompt[slot] = ids
+			grp.turns.addTurn(c, ids, maxTok, p, adds)
+			return c, nil
+		}
 		grp.flush() // the prompts set aside are read before this one
 	} else if grp != nil {
 		c := &chatGen{slot: slot, opened: e.opensThinking(opts)}

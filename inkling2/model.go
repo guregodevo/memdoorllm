@@ -345,7 +345,53 @@ func (m *Model) PrefillRows(b engine.Backend, caches [][]qwen.LayerCache, prompt
 	return true
 }
 
+// PrefillTurns reads the next tokens of several conversations that hold
+// tokens, as many of each, in one forward (qwen.TurnsPrefiller):
+// conversation j's at position pos[j] on caches[j]. The token-wise parts
+// of the model read every conversation's tokens at once; the attention
+// and the short convolutions each conversation's own caches, as a forward
+// of one. False, nothing read, for one conversation, tokens of different
+// counts, a cache lent to a batch, or a backend without RelAttention.
+func (m *Model) PrefillTurns(b engine.Backend, caches [][]qwen.LayerCache, tokens [][]int32, pos []int) bool {
+	c := m.c
+	B := len(tokens)
+	if B < 2 || c.rel == nil || len(caches) != B || len(pos) != B {
+		return false
+	}
+	n := len(tokens[0])
+	for j, t := range tokens {
+		if len(t) != n || n == 0 || len(caches[j]) != m.Cfg.Visits() {
+			return false
+		}
+		for _, x := range caches[j] {
+			if v, ok := x.(*VisitCache); !ok || v.lent != nil || v.steps != pos[j] {
+				return false
+			}
+		}
+	}
+	ids := make([]int32, 0, B*n)
+	for _, t := range tokens {
+		ids = append(ids, t...)
+	}
+	m.hiddenRows(c.FromInt32(ids, B*n), B*n, pos, caches, nil)
+	var ts []engine.Tensor
+	for _, cs := range caches {
+		for _, x := range cs {
+			v := x.(*VisitCache)
+			ts = append(ts, v.K, v.V)
+			for _, w := range v.Conv {
+				if w != nil {
+					ts = append(ts, w)
+				}
+			}
+		}
+	}
+	b.Eval(ts...)
+	return true
+}
+
 var _ qwen.RowsPrefiller = (*Model)(nil)
+var _ qwen.TurnsPrefiller = (*Model)(nil)
 
 var _ qwen.CacheKeeper = (*BatchDecoder)(nil)
 

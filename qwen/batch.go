@@ -37,6 +37,10 @@ type Gen struct {
 	// late: tok is the prompt's last token, read by the first step, whose
 	// logits give the reply's first token (BeginLate).
 	late bool
+	// feed is the prompt's tokens after tok, read one a step before the
+	// reply's first is drawn (BeginLateTurns): the step that reads tok
+	// draws nothing and the next reads feed's first. The last is late.
+	feed []int32
 	// stop is the stop token the reply ended on, and fed whether a step
 	// launched ahead read it (or the reply's last token) into the caches
 	// after the reply ended (engine.GPUPipe): Finish then counts it.
@@ -194,6 +198,131 @@ func BeginLateRows(b engine.Backend, pf RowsPrefiller, ss []*Session, prompts []
 		sw.Sweep()
 	}
 	return gens
+}
+
+// TurnsPrefiller reads the next tokens of several conversations that hold
+// tokens, as many of each, in one forward: conversation j's at position
+// pos[j] on caches[j] (inkling2.Model.PrefillTurns). False, nothing read,
+// where it cannot.
+type TurnsPrefiller interface {
+	PrefillTurns(b engine.Backend, caches [][]LayerCache, tokens [][]int32, pos []int) bool
+}
+
+// turnFeedMost is the most tokens of a prompt left to the steps after the
+// forward BeginLateTurns reads with the others: the prompts' new tokens
+// are read together up to the fewest any has, and a prompt this much
+// longer or less reads the rest one a step beside the replies decoding.
+const turnFeedMost = 8
+
+// TurnFeedMost is turnFeedMost: prompts whose new tokens differ by more
+// are not read together.
+const TurnFeedMost = turnFeedMost
+
+// TurnAdds is how many tokens BeginLateTurns would read of prompt on s:
+// what the prompt, but its last token, adds to the prefix the session
+// returns to. ok false when the session holds nothing the prompt reads on
+// from, or the prompt adds fewer than two tokens.
+func (s *Session) TurnAdds(prompt []int32) (adds int, ok bool) {
+	n := len(prompt)
+	if n < 3 || s.Caches == nil || s.parked {
+		return 0, false
+	}
+	from := s.wouldReuse(prompt[:n-1])
+	adds = n - 1 - from
+	return adds, from >= 1 && adds >= 2
+}
+
+// BeginLateTurns is BeginLate for several sessions that each continue the
+// conversation they hold: what each prompt adds to the prefix its session
+// returns to is read in one forward (TurnsPrefiller), up to the fewest
+// tokens any adds; the tokens a prompt has past that are read by the steps
+// that follow, one each (Gen.feed), and the step after them draws the
+// reply's first token. 8 agents whose replies end at one step send their
+// next prompts at once: read one at a time, each waited for the ones
+// before it and every reply decoding waited for all (Inkling 2 Mini, RTX
+// 5090: 66 ms a prompt of 107 new tokens, 8 of them 0.53 s of a 2.0 s
+// round). The session is marked where the forward ends, not at the
+// prompt's end, and nowhere inside. Nil, nothing read, when it cannot:
+// fewer than two sessions, a session that holds nothing its prompt reads
+// on from, a prompt that adds fewer than two tokens or turnFeedMost more
+// than another, a prefiller that cannot.
+func BeginLateTurns(b engine.Backend, pf TurnsPrefiller, ss []*Session, prompts [][]int32, nGen []int, ps []SampleParams) []*Gen {
+	if len(ss) < 2 {
+		return nil
+	}
+	from := make([]int, len(ss))
+	fewest, most := 0, 0
+	for j, s := range ss {
+		n := len(prompts[j])
+		if n < 3 || nGen[j] < 1 || s.Caches == nil || s.parked {
+			return nil
+		}
+		from[j] = s.wouldReuse(prompts[j][:n-1])
+		adds := n - 1 - from[j]
+		if from[j] < 1 || adds < 2 {
+			return nil
+		}
+		if j == 0 || adds < fewest {
+			fewest = adds
+		}
+		most = max(most, n+nGen[j])
+	}
+	for j := range ss {
+		if len(prompts[j])-1-from[j]-fewest > turnFeedMost {
+			return nil
+		}
+	}
+	if r, ok := b.(engine.CacheReserver); ok {
+		r.ReserveCache(most)
+	}
+	sw, _ := b.(engine.Sweeper)
+	heads := make([][]int32, len(ss))
+	caches := make([][]LayerCache, len(ss))
+	prev := make([][]engine.Tensor, len(ss))
+	for j, s := range ss {
+		P, _, _ := s.rewind(b, prompts[j][:len(prompts[j])-1])
+		if P != from[j] {
+			panic(fmt.Sprintf("qwen: a session returned to %d tokens of its prompt, not the %d it would", P, from[j]))
+		}
+		heads[j], caches[j], prev[j] = prompts[j][P:P+fewest], s.Caches, cacheTensors(s.Caches)
+	}
+	if !pf.PrefillTurns(b, caches, heads, from) {
+		return nil
+	}
+	gens := make([]*Gen, len(ss))
+	for j, s := range ss {
+		n, at := len(prompts[j]), from[j]+fewest
+		s.Reused, s.MarkAt = from[j], 0
+		if sw != nil {
+			pinCaches(sw, s.Caches)
+			unpinGone(sw, prev[j], cacheTensors(s.Caches))
+		}
+		s.told(ps[j])
+		s.hintLength(n + nGen[j])
+		if !canTruncate(s.Caches, 1) {
+			s.mark(b, at, true)
+		}
+		dropSpans(s.Caches)
+		gens[j] = &Gen{S: s, p: ps[j], rng: rand.New(rand.NewSource(int64(ps[j].Seed))), newIDs: prompts[j], nGen: nGen[j],
+			valid: at, tok: prompts[j][at], feed: prompts[j][at+1:], late: at == n-1}
+	}
+	if sw != nil {
+		sw.Sweep()
+	}
+	return gens
+}
+
+// feeding reports whether the token the next step reads is the prompt's
+// and not its last: the step draws nothing for this reply.
+func (g *Gen) feeding() bool { return len(g.feed) > 0 }
+
+// fedNext counts the prompt token a step read and takes the next: the
+// prompt's last is late, the reply's first token drawn by the step that
+// reads it.
+func (g *Gen) fedNext() {
+	g.valid++
+	g.tok, g.feed = g.feed[0], g.feed[1:]
+	g.late = len(g.feed) == 0
 }
 
 // first samples the reply's first token from the prompt's last logits.
@@ -382,7 +511,7 @@ func candidatesFor(gens []*Gen) int {
 	k := 0
 	for _, g := range gens {
 		p := g.p
-		if g.late || g.S.OnLogits != nil || len(g.gen) < len(g.S.Force) || p.Grammar != nil ||
+		if g.late || g.feeding() || g.S.OnLogits != nil || len(g.gen) < len(g.S.Force) || p.Grammar != nil ||
 			p.Temp <= 0 || p.TopK <= 0 || (p.RepeatPenalty > 1 && p.RepeatLastN <= 0) {
 			return 0
 		}
@@ -529,6 +658,9 @@ func probsFor(gens []*Gen) (k int, invT []float32, some, ok bool) {
 	for i, g := range gens {
 		p := g.p
 		invT[i] = 1
+		if g.feeding() {
+			continue // a prompt token read: nothing drawn (fedNext)
+		}
 		if g.late || g.S.OnLogits != nil || len(g.gen) < len(g.S.Force) || p.Grammar != nil {
 			return 0, nil, false, false
 		}
@@ -555,7 +687,7 @@ func probsFor(gens []*Gen) (k int, invT []float32, some, ok bool) {
 			invT[i] = 1 / p.Temp
 		}
 	}
-	return k, invT, some, len(gens) > 0
+	return max(k, 1), invT, some, len(gens) > 0
 }
 
 // drawCandidates is the token of a reply probsFor let in, from its row's
@@ -681,6 +813,10 @@ func StepRows(b engine.Backend, st RowStepper, sessions []*Session, gens []*Gen)
 					if !on[i] {
 						continue
 					}
+					if g.feeding() {
+						g.fedNext()
+						continue
+					}
 					g.valid++ // seen: no logits hook (probsFor)
 					g.tok = g.drawCandidates(cands[i*m:(i+1)*m], vals[i*m:(i+1)*m], probs[i*m:(i+1)*m], func() []float32 { return row(i) })
 					g.commit()
@@ -737,6 +873,10 @@ func StepRows(b engine.Backend, st RowStepper, sessions []*Session, gens []*Gen)
 
 // take reads the logits of the token the step read: the reply's next token.
 func (g *Gen) take(floats []float32) {
+	if g.feeding() {
+		g.fedNext()
+		return
+	}
 	g.seen(floats)
 	g.tok = g.draw(floats)
 	g.commit()
@@ -779,7 +919,11 @@ var ParallelSample = envvar.Getenv("MEMDOORLLM_PARALLEL_SAMPLE") == "1"
 // turn, or with ParallelSample the draws in parallel and the rest in turn:
 // the commits, and their callbacks, in row order.
 func takeRows(gens []*Gen, row func(j int) []float32) {
-	if !ParallelSample || len(gens) < 2 {
+	feeding := false
+	for _, g := range gens {
+		feeding = feeding || g.feeding()
+	}
+	if !ParallelSample || len(gens) < 2 || feeding {
 		for j, g := range gens {
 			g.take(row(j))
 		}
