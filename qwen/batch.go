@@ -134,28 +134,62 @@ func dropSpans(caches []LayerCache) {
 	}
 }
 
-// RowsPrefiller reads the prompts of several conversations, none of which
-// holds a token, in one forward, each conversation's caches keeping its
-// own (inkling2.Model.PrefillRows). False, nothing read, where it cannot.
+// sharedWith is the tokens of the session's caches a prefill of newIDs
+// keeps, as prefill finds them: the prefix newIDs shares with them, or the
+// mark below it where they cannot be cut back there. 0 where prefill would
+// read newIDs whole, start a new mark where the prompts part, or have
+// nothing left to read.
+func (s *Session) sharedWith(newIDs []int32) int {
+	held := cachedLen(s.Caches)
+	P := min(lcp(s.IDs, newIDs), len(newIDs)-1, held)
+	if P < held && !canTruncate(s.Caches, P) {
+		at := P
+		P = s.markBelow(P)
+		if P < markMinTokens || !canTruncate(s.Caches, P) {
+			return 0
+		}
+		if g := markGapTokens(); at >= markMinTokens && (g <= 0 || at-P >= g) {
+			return 0 // prefill marks where the prompts parted
+		}
+	}
+	return P
+}
+
+// RowsPrefiller reads the prompts of several conversations in one forward,
+// each after the tokens its caches hold, each conversation's caches keeping
+// its own (inkling2.Model.PrefillRows). False, nothing read, where it
+// cannot.
 type RowsPrefiller interface {
 	PrefillRows(b engine.Backend, caches [][]LayerCache, prompts [][]int32) bool
 }
 
-// BeginLateRows is BeginLate for several sessions that hold no
-// conversation: their prompts but the last token each are read in one
+// BeginLateRows is BeginLate for several sessions, each holding no
+// conversation or the one its prompt goes on with (its caches a prefix of
+// the prompt): what each has left to read but the last token is read in one
 // forward (RowsPrefiller), and each reply's first token is the next step's.
 // vLLM reads waiting prompts together the same way, up to a budget of
 // tokens a step. Nil, nothing read, when it cannot: fewer than two
-// sessions, a session that holds tokens or marks where the next prompt
-// parts, a prompt BeginLate would read whole, a prefiller that cannot.
+// sessions, a session whose caches hold tokens the prompt does not begin
+// with or marks where the next prompt parts, a prompt BeginLate would read
+// whole, a prefiller that cannot.
 func BeginLateRows(b engine.Backend, pf RowsPrefiller, ss []*Session, prompts [][]int32, nGen []int, ps []SampleParams) []*Gen {
 	if len(ss) < 2 {
 		return nil
 	}
 	most := 0
+	held := make([]int, len(ss)) // tokens each session's caches hold of its prompt
 	for j, s := range ss {
-		if len(prompts[j]) < 3 || nGen[j] < 1 || s.Caches != nil || s.parked || len(s.IDs) > 0 || s.MarkAt >= markMinTokens {
+		if len(prompts[j]) < 3 || nGen[j] < 1 || s.parked || s.MarkAt >= markMinTokens {
 			return nil
+		}
+		if s.Caches != nil || len(s.IDs) > 0 {
+			// A conversation that goes on: its caches are cut back to what
+			// the prompt shares with them, as prefill cuts them, where that
+			// needs no new mark; at least one token before the prompt's
+			// last is left to read.
+			if held[j] = s.sharedWith(prompts[j][:len(prompts[j])-1]); held[j] <= 0 {
+				return nil
+			}
 		}
 		most = max(most, len(prompts[j])+nGen[j])
 	}
@@ -164,8 +198,24 @@ func BeginLateRows(b engine.Backend, pf RowsPrefiller, ss []*Session, prompts []
 	}
 	heads := make([][]int32, len(ss))
 	caches := make([][]LayerCache, len(ss))
+	var old []engine.Tensor
 	for j, s := range ss {
-		heads[j] = prompts[j][:len(prompts[j])-1]
+		heads[j] = prompts[j][held[j] : len(prompts[j])-1]
+		if held[j] > 0 {
+			old = append(old, cacheTensors(s.Caches)...)
+			if held[j] < cachedLen(s.Caches) {
+				for _, c := range s.Caches {
+					c.Truncate(b, held[j])
+				}
+				s.returned(held[j])
+				// Each conversation's cut in a graph of its own: the cuts
+				// of 6 left in the forward's graph ran its allocator out
+				// of free blocks (Inkling 2 Mini, RTX 5090).
+				b.Eval(cacheTensors(s.Caches)...)
+			}
+			caches[j] = s.Caches
+			continue
+		}
 		caches[j] = make([]LayerCache, s.NLayers)
 		for l := range caches[j] {
 			caches[j][l] = s.newCache(l)
@@ -176,19 +226,27 @@ func BeginLateRows(b engine.Backend, pf RowsPrefiller, ss []*Session, prompts []
 	}
 	sw, _ := b.(engine.Sweeper)
 	gens := make([]*Gen, len(ss))
+	var kept []engine.Tensor
 	for j, s := range ss {
 		n := len(prompts[j])
-		s.Caches, s.Reused, s.MarkAt = caches[j], 0, 0
+		s.Caches, s.Reused, s.MarkAt = caches[j], held[j], 0
 		if sw != nil {
 			pinCaches(sw, s.Caches)
+			kept = append(kept, cacheTensors(s.Caches)...)
 		}
 		s.told(ps[j])
 		s.hintLength(n + nGen[j])
 		if !canTruncate(s.Caches, 1) {
 			s.mark(b, n-1, true) // the end of the prompt but its last token, as BeginLate marks
 		}
+		if held[j] > 0 {
+			dropSpans(s.Caches)
+		}
 		gens[j] = &Gen{S: s, p: ps[j], rng: rand.New(rand.NewSource(int64(ps[j].Seed))), newIDs: prompts[j], nGen: nGen[j],
 			valid: n - 1, tok: prompts[j][n-1], late: true}
+	}
+	if sw != nil && len(old) > 0 {
+		unpinGone(sw, old, kept)
 	}
 	if sw != nil {
 		sw.Sweep()

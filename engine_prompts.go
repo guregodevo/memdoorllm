@@ -102,8 +102,14 @@ func (e *Engine) beginAll(qs []encodedChat, errs []error) ([]Reply, []error) {
 		if errs[i] != nil {
 			continue
 		}
-		if grp != nil && grp.full(len(q.ids)) {
-			grp.flush()
+		if grp != nil {
+			read := len(q.ids)
+			if slot := e.pickSlot(q.ids); slot >= 0 {
+				read, _ = e.leftToRead(slot, q.ids)
+			}
+			if grp.full(read) {
+				grp.flush()
+			}
 		}
 		rs[i], errs[i] = e.beginEncoded(q, grp)
 		if c, ok := rs[i].(*chatGen); ok && c.g == nil && errs[i] == nil {
@@ -143,7 +149,8 @@ type promptGroup struct {
 	flush   func() // reads the prompts set aside and empties the group
 	noRoom  bool   // a group read before found no room
 	budget  int
-	longest int
+	longest int  // the most tokens a prompt set aside has left to read
+	on      bool // the prompts go on with the conversations their slots hold
 	replies []*chatGen
 	prompts [][]int32
 	nGen    []int
@@ -172,8 +179,15 @@ func (g *promptGroup) full(n int) bool {
 // conversation that begins (the slot holds another, or none, and nothing
 // marked is shared with any slot), on the device, within the budget.
 func (g *promptGroup) takes(e *Engine, slot int, ids []int32, maxTok int) bool {
-	if len(ids) < 3 || maxTok < 1 || len(ids) > g.budget || g.full(len(ids)) || e.slots[slot].Parked() {
+	read, on := e.leftToRead(slot, ids)
+	if len(ids) < 3 || maxTok < 1 || read > g.budget || g.full(read) || e.slots[slot].Parked() {
 		return false
+	}
+	if len(g.replies) > 0 && g.on != on {
+		return false // padded to the longest: whole prompts and what is left of others are not read together
+	}
+	if on {
+		return e.roomToGoOn(g, len(ids))
 	}
 	least := qwen.MarkMinTokens()
 	for i, s := range e.slots {
@@ -191,12 +205,73 @@ func (g *promptGroup) takes(e *Engine, slot int, ids []int32, maxTok int) bool {
 	return true
 }
 
-func (g *promptGroup) add(c *chatGen, ids []int32, maxTok int, p qwen.SampleParams) {
+// add sets a prompt aside, read of its tokens left to read; on is whether
+// it goes on with the conversation its slot holds (leftToRead).
+func (g *promptGroup) add(c *chatGen, ids []int32, maxTok int, p qwen.SampleParams, read int, on bool) {
 	g.replies = append(g.replies, c)
 	g.prompts = append(g.prompts, ids)
 	g.nGen = append(g.nGen, maxTok)
 	g.ps = append(g.ps, p)
-	g.longest = max(g.longest, len(ids))
+	g.longest = max(g.longest, read)
+	g.on = on
+}
+
+// readOn is MEMDOORLLM_INKLING_READ_ON=0 to turn off reading together the
+// prompts that go on with the conversations their slots hold.
+func readOn() bool { return envvar.Getenv("MEMDOORLLM_INKLING_READ_ON") != "0" }
+
+// leftToRead is the tokens of ids a forward reads on slot, and whether the
+// prompt goes on with the conversation the slot holds: it begins with that
+// conversation's prompt (its reply comes back in the template's form, so
+// the caches are cut back to the prompt's end first). Such prompts are read
+// together after what their slots hold (qwen.BeginLateRows), as vLLM reads
+// the chunks of every waiting prompt in one step: 8 agents' next turns, 108
+// tokens each after 766 held, were read one at a time, 62 ms each with the
+// other replies waiting.
+func (e *Engine) leftToRead(slot int, ids []int32) (int, bool) {
+	s := e.slots[slot]
+	if s == nil || !readOn() || s.Parked() || len(s.IDs) == 0 {
+		return len(ids), false
+	}
+	n := sharedPrefix(s.IDs, ids)
+	if n < qwen.MarkMinTokens() || n > len(ids)-2 || !e.sameConversation(slot, n) {
+		return len(ids), false
+	}
+	return len(ids) - n + 2, true // from the mark below where they part
+}
+
+// roomToGoOn reports whether the device has room to read a prompt of n
+// tokens that goes on, with the group's: its conversation is copied out of
+// the batch's cells, and the forward then holds every conversation of the
+// group joined to its new tokens beside what it had. Without the check, 8
+// agents after the bursts (27.7 GB in use) found no room in the forward:
+// the conversations were dropped and read again whole, 345 tok/s against
+// 411 read one at a time (Inkling 2 Mini, RTX 5090). True where the device
+// does not say what is free.
+func (e *Engine) roomToGoOn(g *promptGroup, n int) bool {
+	free := stackFree(e.bk)
+	if free < 0 || e.ink2 == nil {
+		return true
+	}
+	return e.ink2.CacheBytes(n)+e.ink2.CacheBytes(n+g.tokens())+int64(workingBytes) <= free
+}
+
+// goOn readies slot for a prompt that goes on with its conversation, read
+// with others: the last prompt's marks to host memory and the slot's row
+// taken back from the batch, its conversation kept. The slot is busy from
+// now on.
+func (e *Engine) goOn(slot, read int) {
+	t := time.Now()
+	if qwen.MarksToHost(e.bk, e.slots, true) > 0 {
+		e.slotStats.add("marks to host", time.Since(t))
+		t = time.Now()
+	}
+	e.reclaimSlot(slot)
+	e.slotStats.add("reclaim", time.Since(t))
+	e.slotBusy[slot] = true
+	if e.slotStats != nil {
+		e.slotStats.prefill += read
+	}
 }
 
 // setAside readies slot for a prompt read with others: the last prompt's

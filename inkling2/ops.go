@@ -162,6 +162,13 @@ func (c *ctx) depthAttentionRMS(blocks []engine.Tensor, x, queryT engine.Tensor)
 // dtype, w [C, K, 1]; the last K-1 inputs of the steps before are slot's
 // tail in cache, which is slid on to this forward's.
 func (c *ctx) shortConv(x, w engine.Tensor, cache *VisitCache, slot int) engine.Tensor {
+	return c.shortConvOf(x, w, cache, slot, x.Shape()[1])
+}
+
+// shortConvOf is shortConv of a row whose first l tokens are the
+// conversation's and the rest padding (PrefillRows): the cache's tail is
+// the conversation's.
+func (c *ctx) shortConvOf(x, w engine.Tensor, cache *VisitCache, slot, l int) engine.Tensor {
 	k := w.Shape()[1]
 	if window := c.tapWindow(x, cache.Conv[slot]); window != nil {
 		if out := c.rel.ConvTaps(window, w); out != nil {
@@ -172,6 +179,9 @@ func (c *ctx) shortConv(x, w engine.Tensor, cache *VisitCache, slot int) engine.
 	window := c.convWindow(x, cache.tail(c, slot), k)
 	out := c.f32(c.Conv1dDepthwise(c.model(window), w))
 	out = c.ScalarMul(c.Add(out, c.f32(x)), float32(1/math.Sqrt(float64(k+1))))
+	if l < x.Shape()[1] {
+		window = c.Slice(window, 1, 0, window.Shape()[1]-(x.Shape()[1]-l))
+	}
 	cache.slide(c, slot, window, k)
 	return c.model(out)
 }
@@ -230,8 +240,9 @@ func (c *ctx) shortConvRows(x, w engine.Tensor, caches []*VisitCache, slot int) 
 		return out
 	}
 	parts := make([]engine.Tensor, len(caches))
+	n := x.Shape()[1] / len(caches)
 	for j, cache := range caches {
-		parts[j] = c.shortConv(c.row(x, j, len(caches)), w, cache, slot)
+		parts[j] = c.shortConvOf(c.row(x, j, len(caches)), w, cache, slot, c.rowLen(j, n))
 	}
 	return c.joinRows(parts)
 }

@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"fmt"
 	"github.com/guregodevo/memdoorllm/envvar"
+	"log"
 	"sort"
 	"time"
 
@@ -291,13 +292,14 @@ func (m *Model) hiddenRows(ids engine.Tensor, L int, pos []int, caches [][]qwen.
 }
 
 // logits is the head: the softly capped scores of the real vocabulary.
-// PrefillRows reads the prompts of several conversations, none of which
-// holds a token, in one forward (qwen.RowsPrefiller): each prompt padded at
-// its end to the longest with its last token, which no token of the prompt
-// reads; each conversation's caches keep its own tokens (ctx.lens). 20
+// PrefillRows reads the prompts of several conversations in one forward
+// (qwen.RowsPrefiller), each after the tokens its caches hold (none, or a
+// conversation that goes on): each prompt padded at its end to the longest
+// with its last token, which no token of the prompt reads; each
+// conversation's caches keep its own tokens (ctx.lens). 20
 // prompts of 150 tokens were read in 686 ms together against 2,015 one at
-// a time (RTX 5090). False, nothing read, for one prompt, a cache that
-// holds tokens, or a backend without RelAttention.
+// a time (RTX 5090). False, nothing read, for one prompt, a cache lent to
+// a batch or parked in it, or a backend without RelAttention.
 func (m *Model) PrefillRows(b engine.Backend, caches [][]qwen.LayerCache, prompts [][]int32) bool {
 	c := m.c
 	B := len(prompts)
@@ -305,15 +307,17 @@ func (m *Model) PrefillRows(b engine.Backend, caches [][]qwen.LayerCache, prompt
 		return false
 	}
 	n := 0
+	pos := make([]int, B)
 	for j, p := range prompts {
 		if len(p) == 0 || len(caches[j]) != m.Cfg.Visits() {
 			return false
 		}
 		for _, x := range caches[j] {
-			if v, ok := x.(*VisitCache); !ok || v.steps > 0 || v.K != nil || v.lent != nil {
+			if v, ok := x.(*VisitCache); !ok || v.lent != nil || v.parked != nil {
 				return false
 			}
 		}
+		pos[j] = caches[j][0].Len()
 		n = max(n, len(p))
 	}
 	ids := make([]int32, 0, B*n)
@@ -327,7 +331,13 @@ func (m *Model) PrefillRows(b engine.Backend, caches [][]qwen.LayerCache, prompt
 	}
 	c.lens = lens
 	defer func() { c.lens = nil }()
-	m.hiddenRows(c.FromInt32(ids, B*n), B*n, make([]int, B), caches, nil)
+	if h, ok := b.(interface{ HoldRelPass(on bool) }); ok {
+		h.HoldRelPass(true) // one pass, whatever each conversation's position
+		defer h.HoldRelPass(false)
+	}
+	t0 := time.Now()
+	m.hiddenRows(c.FromInt32(ids, B*n), B*n, pos, caches, nil)
+	t1 := time.Now()
 	var ts []engine.Tensor
 	for _, cs := range caches {
 		for _, x := range cs {
@@ -342,6 +352,9 @@ func (m *Model) PrefillRows(b engine.Backend, caches [][]qwen.LayerCache, prompt
 		}
 	}
 	b.Eval(ts...)
+	if envvar.Getenv("MEMDOORLLM_PREFILL_TRACE") == "1" {
+		log.Printf("prefill trace rows: %d conversations of up to %d tokens: graph %.1f ms, eval %.1f ms", B, n, float64(t1.Sub(t0).Microseconds())/1000, float64(time.Since(t1).Microseconds())/1000)
+	}
 	return true
 }
 

@@ -913,13 +913,18 @@ func (e *Engine) beginEncoded(q encodedChat, grp *promptGroup) (Reply, error) {
 		grp.flush() // the prompts set aside are read before this one
 	} else if grp != nil {
 		c := &chatGen{slot: slot, opened: e.opensThinking(opts)}
-		e.setAside(slot, ids)
+		read, on := e.leftToRead(slot, ids)
+		if on {
+			e.goOn(slot, read)
+		} else {
+			e.setAside(slot, ids)
+		}
 		e.slotTokens[slot] = need
 		e.slotPrompt[slot] = ids
 		if began {
 			e.slotFirst[slot] = len(ids)
 		}
-		grp.add(c, ids, maxTok, p)
+		grp.add(c, ids, maxTok, p, read, on)
 		return c, nil
 	}
 	g, err := e.beginSlotOrNoRoom(slot, ids, maxTok, p)

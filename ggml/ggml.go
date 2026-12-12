@@ -271,6 +271,10 @@ type Backend struct {
 	// relRows holds a chunk's attention inputs for the pass that made them.
 	relRows map[[6]int]*relRows
 	relPass [2]int
+	// relPassHeld, when set, is the pass every attention belongs to
+	// (HoldRelPass); relPassHolds counts the holds, to name each.
+	relPassHeld  [2]int
+	relPassHolds int
 	// rec0 is the decode step being recorded (replay.go), nil otherwise.
 	rec0 *recording
 	// stats are the graphs computed since TakeStats (stats.go).

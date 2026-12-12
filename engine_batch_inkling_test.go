@@ -619,3 +619,93 @@ func TestOnFixedRowsAPromptPastAnIdleRowTakesTheFirstSlot(t *testing.T) {
 		t.Errorf("a's follow-up on slot 1: %v, alone %v (a's reply was %v)", gotA2, want, gotA)
 	}
 }
+
+// PROMPTS THAT GO ON, BEGUN TOGETHER, ARE THE PROMPTS BEGUN ONE AT A TIME.
+//
+// Three conversations answer a first prompt, then each gets its next: its
+// first prompt but the last token, then tokens of its own (the reply comes
+// back in the template's form, so the caches are cut back to the mark at
+// the prompt's end). Read together after what the slots hold
+// (leftToRead, qwen.BeginLateRows), the three give the replies they give
+// read one at a time (MEMDOORLLM_INKLING_READ_ON=0).
+func TestOnFixedRowsInklingPromptsThatGoOnBegunTogetherAreThePromptsBegunOneAtATime(t *testing.T) {
+	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+	t.Setenv("MEMDOORLLM_INKLING_PROMPT_ROWS", "1")
+	oldMin := qwen.SetMarkMinTokens(4)
+	t.Cleanup(func() { qwen.SetMarkMinTokens(oldMin) })
+	old := fixedRows
+	fixedRows = true
+	t.Cleanup(func() { fixedRows = old })
+	promptOf := func(n, seed int) []int32 {
+		ids := make([]int32, n)
+		for i := range ids {
+			ids[i] = int32((i*seed + 3) % 120)
+		}
+		return ids
+	}
+	first := [][]int32{promptOf(12, 7), promptOf(9, 8), promptOf(10, 9)}
+	more := [][]int32{promptOf(6, 4), promptOf(3, 5), promptOf(5, 6)}
+	turns := func(readOn string) ([][]int32, int) {
+		t.Setenv("MEMDOORLLM_INKLING_READ_ON", readOn)
+		e, m := inklingEngine(t)
+		if !m.PoolsRows() {
+			t.Skip("the backend does not pool rows: MEMDOORLLM_BACKEND=ggml with -tags ggml")
+		}
+		withParallel(t, 3)
+		mlxComputeMu.Lock()
+		e.slotSessions()
+		mlxComputeMu.Unlock()
+		decode := func(qs []encodedChat) [][]int32 {
+			mlxComputeMu.Lock()
+			rs, errs := e.beginAll(qs, make([]error, len(qs)))
+			mlxComputeMu.Unlock()
+			got := make([][]int32, len(qs))
+			var live []Reply
+			at := map[Reply]int{}
+			for i, r := range rs {
+				if errs[i] != nil {
+					t.Fatalf("request %d: %v", i, errs[i])
+				}
+				live = append(live, r)
+				at[r] = i
+			}
+			for steps := 0; len(live) > 0; steps++ {
+				if steps > 100 {
+					t.Fatal("the replies do not end")
+				}
+				e.StepChats(live)
+				for i := len(live) - 1; i >= 0; i-- {
+					if c := live[i].(*chatGen); c.Done() {
+						got[at[live[i]]] = e.finishSlot(c)
+						live = append(live[:i], live[i+1:]...)
+					}
+				}
+			}
+			return got
+		}
+		var qs []encodedChat
+		for _, p := range first {
+			qs = append(qs, encodedChat{ids: p, maxTok: 5})
+		}
+		decode(qs)
+		read := e.readTogether
+		qs = nil
+		for j, p := range first {
+			next := append(append([]int32{}, p[:len(p)-1]...), more[j]...)
+			qs = append(qs, encodedChat{ids: next, maxTok: 7})
+		}
+		return decode(qs), e.readTogether - read
+	}
+	want, alone := turns("0")
+	got, together := turns("1")
+	if alone != 0 || together != 3 {
+		t.Errorf("%d prompts that go on were read together with it off and %d with it on, want 0 and 3", alone, together)
+	}
+	for i := range want {
+		if len(got[i]) == 0 || fmt.Sprint(got[i]) != fmt.Sprint(want[i]) {
+			t.Errorf("reply %d: begun together %v\none at a time %v", i, got[i], want[i])
+		}
+	}
+}
