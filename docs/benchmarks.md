@@ -84,10 +84,28 @@ inside its decode steps, so a stream stops 0.17 s for a new prompt where
 memdoorllm's stops 0.45 s.
 
 Inkling 2 Mini next to vLLM 0.34.1rc0 on the same host on 2026-12-12,
-memdoorllm main c67e378 (findings 229–232) with no flag set, alternated twice,
-the same procedure (finding 235). Both of vLLM's rounds ran with a warm compile
-cache. In its second round one of vLLM's agent turns took 4.73 s where the
-others took 1.06: the row gives both rounds.
+memdoorllm main 73c7fca (findings 236–240) with no flag set, alternated twice,
+the same procedure (finding 241). Both of vLLM's rounds ran with a warm compile
+cache. In its second round one of vLLM's agent turns took 4.1 s where the
+median took 1.04: the row gives both rounds. In vLLM's burst of 40 the median
+first token is 1.48 s and the last 12.3 s; memdoorllm's last is 7.02 s.
+
+| Inkling 2 Mini, RTX 5090, 2026-12-12 | memdoorllm main 73c7fca | vLLM 0.34.1rc0 | memdoorllm / vLLM |
+|---|---:|---:|---:|
+| One stream | 159.5 / 159.4 tok/s | **171.2 / 171.2 tok/s** | 93% |
+| The same: a stream's own rate | 171.2 / 171.3 tok/s | **175.6 / 175.7 tok/s** | 97% |
+| 4 streams | 375.5 / 379.1 tok/s | **439.1 / 441.4 tok/s** | 86% |
+| A burst of 8 | 516.1 / 515.9 tok/s | **734.7 / 691.2 tok/s** | 72% |
+| A burst of 40 | 985.1 / 984.7 tok/s | **1,146.9 / 1,152.6 tok/s** | 86% |
+| The same: first token, median | 7.01 / 7.01 s | **1.48 / 1.48 s** | |
+| 40 short prompts (100 tokens, 500 out) | 1,371.3 / 1,377.5 tok/s | **2,154.8 / 2,126.1 tok/s** | 64% |
+| 12 short prompts | 741.5 / 732.3 tok/s | **1,035.7 / 1,034.9 tok/s** | 71% |
+| 20 requests, one a second | 403.3 / 403.4 tok/s | **443.7 / 445.4 tok/s** | 91% |
+| The same: first token, median | 0.21 / 0.21 s | **0.10 / 0.10 s** | |
+| 8 agents, 6 turns of 96 tokens | 394.6 / 396.5 tok/s | **705.7 / 428.2 tok/s** | 56% / 93% |
+| GPU memory at the end | 28.1 / 28.1 GB | 28.6 GB | |
+
+The same cells earlier that day, main c67e378 (finding 235):
 
 | Inkling 2 Mini, RTX 5090, 2026-12-12 | memdoorllm main c67e378 | vLLM 0.34.1rc0 | memdoorllm / vLLM |
 |---|---:|---:|---:|
