@@ -427,9 +427,66 @@ func (d *BatchDecoder) Settle() {
 		st.Close()
 	}
 	d.first, d.firstUsed = nil, nil
-	if d.rows != nil {
-		d.rows.onRelease = nil
+	if rb := d.rows; rb != nil {
+		rb.onRelease = nil
+		if !rb.gone && rb.fixed && rb.empty() {
+			// Kept for its step (keepEmpty): with the step ended, its pools go.
+			d.rows = nil
+			rb.release()
+		}
 	}
+}
+
+// KeepIfEmptied runs take, which takes rows back: when it takes the
+// batch's last one, the batch stays with its pools and its recorded step
+// (keepEmpty), pinned here, for the conversation that JoinEmpty takes in.
+// The rows' pins went with the row: no session lists the pools now.
+func (d *BatchDecoder) KeepIfEmptied(take func()) {
+	rb := d.rows
+	if rb == nil || rb.gone || !rb.fixed || d.step == nil {
+		take()
+		return
+	}
+	rb.keeping = true
+	take()
+	rb.keeping = false
+	if sw, ok := rb.c.Backend.(engine.Sweeper); ok && !rb.gone && rb.empty() {
+		sw.Pin(rb.tensors()...)
+	}
+}
+
+// DropEmpty lets go of a batch kept with no row (KeepIfEmptied), its
+// pools and its recorded step: before prompts that will not join it.
+func (d *BatchDecoder) DropEmpty() {
+	if rb := d.rows; rb != nil && !rb.gone && rb.fixed && rb.empty() {
+		d.Settle()
+	}
+}
+
+// JoinEmpty writes a conversation's caches into row j of the batch whose
+// last row was taken back, its pools and its recorded step kept
+// (keepEmpty), and lends them there (qwen.EmptyRowJoiner): the
+// conversation's next step is the recorded one. False when there is no
+// such batch of rows rows or the caches do not fit it: the batch is then
+// released, and the next step pools the rows again.
+func (d *BatchDecoder) JoinEmpty(b engine.Backend, caches []qwen.LayerCache, j, rows int) bool {
+	rb := d.rows
+	if rb == nil || rb.gone || !rb.fixed || !rb.empty() {
+		return false
+	}
+	fits := d.step != nil && len(caches) == len(rb.visits) && j < len(rb.rows)
+	for v := 0; fits && v < len(caches); v++ {
+		x, ok := caches[v].(*VisitCache)
+		fits = ok && x.canJoin(b, rb, v, j, rows)
+	}
+	if !fits {
+		d.Settle()
+		return false
+	}
+	for v, c := range caches {
+		c.(*VisitCache).join(b, rb, v, j)
+	}
+	return true
 }
 
 // Drop ends the recorded step, as Settle, for caches about to be dropped

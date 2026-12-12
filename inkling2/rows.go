@@ -105,10 +105,13 @@ func (c *ctx) fitRing(need, window int) int {
 
 // rowBatch is B conversations decoding together on pooled rows.
 type rowBatch struct {
-	ring   int // the sliding visits' fitted ring (fitRing), 0 before
-	c      *ctx
-	rows   [][]qwen.LayerCache // each conversation's caches, in the batch's order
-	visits []*visitRows
+	// keeping: a row taken back now may leave the batch with no row
+	// (BatchDecoder.KeepIfEmptied, keepEmpty).
+	keeping bool
+	ring    int // the sliding visits' fitted ring (fitRing), 0 before
+	c       *ctx
+	rows    [][]qwen.LayerCache // each conversation's caches, in the batch's order
+	visits  []*visitRows
 	// base is each row's length when it was pooled, and t the steps
 	// decoded since: row j is at base[j]+t.
 	base []int
@@ -521,12 +524,41 @@ func (rb *rowBatch) takeRow(j int, ended bool) {
 			sw.Pin(made...)
 		}
 	}
-	for _, cs := range rb.rows {
-		if cs != nil {
-			return
-		}
+	if !rb.empty() || (rb.keeping && rb.onRelease != nil && keepEmpty()) {
+		return // with no row left the batch stays, with its step, for the next conversation (BatchDecoder.JoinEmpty)
 	}
 	rb.release()
+}
+
+// tensors is the batch's pools and windows: what a row lent to it lists.
+func (rb *rowBatch) tensors() []engine.Tensor {
+	var ts []engine.Tensor
+	for _, vr := range rb.visits {
+		ts = append(ts, vr.kp, vr.vp)
+		for _, w := range vr.conv {
+			if w != nil {
+				ts = append(ts, w)
+			}
+		}
+	}
+	return ts
+}
+
+// keepEmpty is MEMDOORLLM_INKLING_KEEP_EMPTY=1: a batch on fixed rows whose
+// last row was taken back keeps its pools and its recorded step, and the
+// next conversation joins it (BatchDecoder.JoinEmpty). Released, a
+// conversation alone pooled its row and recorded the step again at every
+// request: 25 to 33 ms before its first token (RTX 5090, 2026-12-12).
+func keepEmpty() bool { return envvar.Getenv("MEMDOORLLM_INKLING_KEEP_EMPTY") == "1" }
+
+// empty reports that no row of the batch holds a conversation.
+func (rb *rowBatch) empty() bool {
+	for _, cs := range rb.rows {
+		if cs != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // giveBackReserve is the device memory a row given back leaves free: a

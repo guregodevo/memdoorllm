@@ -880,6 +880,36 @@ func Relend(b engine.Backend, sessions []*Session, j int) bool {
 	return true
 }
 
+// EmptyRowJoiner is a stepper that keeps its batch's stacks and recorded
+// step when the last row is taken back, and takes a conversation into a
+// row of them (inkling2.BatchDecoder).
+type EmptyRowJoiner interface {
+	JoinEmpty(b engine.Backend, caches []LayerCache, j, rows int) bool
+}
+
+// RelendEmpty is Relend with no session lent: session j's caches are
+// written into its row of the stacks st kept from the conversations
+// before, if it kept any (EmptyRowJoiner). False, the stacks let go, when
+// it cannot: the next step stacks the rows again.
+func RelendEmpty(b engine.Backend, st any, sessions []*Session, j int) bool {
+	ej, ok := st.(EmptyRowJoiner)
+	if !ok || sessions[j].Caches == nil {
+		return false
+	}
+	for _, o := range sessions {
+		if o.Caches != nil && lentAll(o.Caches) {
+			return false
+		}
+	}
+	joined := false
+	engine.RowsTogether(b, func() {
+		restack(b, sessions, func() {
+			joined = ej.JoinEmpty(b, sessions[j].Caches, j, len(sessions))
+		})
+	})
+	return joined
+}
+
 // RowMover is a layer cache lent to a batch's stack that moves to another
 // row of it, its tokens copied there: false, nothing changed, when it
 // cannot.

@@ -210,7 +210,7 @@ func (e *Engine) setAside(slot int, ids []int32) {
 		e.slotStats.add("marks to host", time.Since(t))
 		t = time.Now()
 	}
-	qwen.Reclaim(e.bk, e.slots, slot)
+	e.reclaimSlot(slot)
 	e.slotStats.add("reclaim", time.Since(t))
 	e.slots[slot].Reset(e.bk)
 	e.slotBusy[slot] = true

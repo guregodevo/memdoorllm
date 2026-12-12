@@ -488,17 +488,24 @@ func (c *VisitCache) Lent() bool { return c.lent != nil }
 // (qwen.RowJoiner).
 func (c *VisitCache) CanJoin(b engine.Backend, sib qwen.LayerCache, j, rows int) bool {
 	s, ok := sib.(*VisitCache)
-	if !ok || s.lent == nil || c.lent != nil || c.rel == nil || c.K == nil || c.V == nil {
+	if !ok || s.lent == nil {
 		return false
 	}
-	rb := s.lent.batch
+	return c.canJoin(b, s.lent.batch, s.lent.visit, j, rows)
+}
+
+// canJoin is CanJoin for visit visit of the batch rb.
+func (c *VisitCache) canJoin(b engine.Backend, rb *rowBatch, visit, j, rows int) bool {
+	if c.lent != nil || c.rel == nil || c.K == nil || c.V == nil {
+		return false
+	}
 	if rb.gone || !rb.fixed || len(rb.rows) != rows || rb.rows[j] != nil {
 		return false
 	}
 	if _, ok := b.(engine.RowWriter); !ok {
 		return false
 	}
-	vr := rb.visits[s.lent.visit]
+	vr := rb.visits[visit]
 	c.atLength(b)
 	held := c.K.Shape()[2]
 	if held != c.steps-c.first {
@@ -526,7 +533,12 @@ func (c *VisitCache) CanJoin(b engine.Backend, sib qwen.LayerCache, j, rows int)
 // (qwen.RowJoiner). A sliding visit keeps only its window, as poolRows.
 func (c *VisitCache) Join(b engine.Backend, sib qwen.LayerCache, j int) {
 	l := sib.(*VisitCache).lent
-	rb, vr := l.batch, l.batch.visits[l.visit]
+	c.join(b, l.batch, l.visit, j)
+}
+
+// join is Join into visit visit of the batch rb.
+func (c *VisitCache) join(b engine.Backend, rb *rowBatch, visit, j int) {
+	vr := rb.visits[visit]
 	s := vr.at + rb.t
 	if vr.window > 0 {
 		c.window = vr.window
@@ -544,11 +556,11 @@ func (c *VisitCache) Join(b engine.Backend, sib qwen.LayerCache, j int) {
 	}
 	homes := []engine.Tensor{c.K, c.V}
 	c.K, c.V, c.Conv, c.last = nil, nil, [convSlots]engine.Tensor{}, nil
-	c.lent = &rowLent{batch: rb, row: j, visit: l.visit}
+	c.lent = &rowLent{batch: rb, row: j, visit: visit}
 	if rb.rows[j] == nil {
 		rb.rows[j] = make([]qwen.LayerCache, len(rb.visits))
 	}
-	rb.rows[j][l.visit] = c
+	rb.rows[j][visit] = c
 	rb.base[j] = c.steps - rb.t
 	if fr, ok := b.(engine.Freer); ok {
 		fr.Free(homes...) // written into the pool now
