@@ -70,6 +70,9 @@ type queue struct {
 	waiting  []*pendingChat
 	running  bool
 	decoding int
+	// sentBack is how many of the prompts startMany last began went back
+	// to the queue (no room): the engine thread's own.
+	sentBack int
 }
 
 // chatBatched is ChatStream on b: the request joins the batch loop's queue,
@@ -131,6 +134,15 @@ var prefillAll = func() int {
 	return max(n, 1)
 }()
 
+// startPasses is MEMDOORLLM_START_PASSES: how many times a round begins the
+// prompts waiting before its step, on an engine that reads prompts
+// together. 1, unset: once, and the prompts that arrived during that read
+// wait for the step.
+var startPasses = func() int {
+	n, _ := strconv.Atoi(envvar.Getenv("MEMDOORLLM_START_PASSES"))
+	return max(n, 1)
+}()
+
 // prefillAllNow is prefillAll, or the default resolved when it is unset.
 func prefillAllNow() int {
 	if prefillAll > 0 {
@@ -189,6 +201,9 @@ func (s *Server) runBatch(b Batcher) {
 						full = len(replies)
 					}
 					startingMany = nil
+					if full == 0 && !s.startArrived(rb, &replies, &owners, &startingMany) {
+						full = len(replies)
+					}
 				} else if len(replies) == 0 {
 					return
 				}
@@ -295,6 +310,7 @@ func (s *Server) startMany(b rowsBatcher, pcs []*pendingChat, replies *[]llm.Rep
 		close(pc.done)
 	}
 	*starting = nil // each one answered, decoding, or going back to the queue
+	s.batch.sentBack = len(back)
 	if len(back) == 0 {
 		return true
 	}
@@ -316,6 +332,36 @@ func (s *Server) startMany(b rowsBatcher, pcs []*pendingChat, replies *[]llm.Rep
 	s.batch.waiting = append(back, s.batch.waiting...)
 	s.batch.mu.Unlock()
 	return untilStep // a step pools the replies begun, and they begin after
+}
+
+// startArrived begins the prompts that arrived while startMany read the
+// ones before them, before the round's step, up to startPasses - 1 times
+// (MEMDOORLLM_START_PASSES): the step then stacks the rows of a burst once,
+// not once for the prompts that were first in the queue and again for the
+// rest (finding 243). A prompt sent back for room waits for the step, as
+// before. False when a prompt found no room and waits for a reply to end
+// (startMany).
+func (s *Server) startArrived(b rowsBatcher, replies *[]llm.Reply, owners *[]*pendingChat, starting *[]*pendingChat) bool {
+	for pass := 1; pass < startPasses && s.batch.sentBack == 0 && len(*replies) < b.Slots(); pass++ {
+		s.runQueued()
+		var more []*pendingChat
+		for len(*replies)+len(more) < b.Slots() {
+			pc := s.nextWaiting(false)
+			if pc == nil {
+				break
+			}
+			more = append(more, pc)
+		}
+		if len(more) == 0 {
+			return true
+		}
+		ok := s.startMany(b, more, replies, owners, starting)
+		*starting = nil
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // engineFailed answers the requests an engine call failed under (a panic:
