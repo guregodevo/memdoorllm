@@ -65,6 +65,8 @@ func TestMetricsCountAnAnsweredRequestAndItsTokens(t *testing.T) {
 	want(t, m, map[string]float64{
 		`memdoorllm_requests_total{finish_reason="stop"}`:   1,
 		`memdoorllm_prompt_tokens_total`:                    u["prompt_tokens"].(float64),
+		`memdoorllm_prefix_cache_queries_total`:             u["prompt_tokens"].(float64),
+		`memdoorllm_prefix_cache_hits_total`:                u["prompt_tokens_details"].(map[string]any)["cached_tokens"].(float64),
 		`memdoorllm_generation_tokens_total`:                u["completion_tokens"].(float64),
 		`memdoorllm_time_to_first_token_seconds_count`:      1,
 		`memdoorllm_request_seconds_count`:                  1,

@@ -514,7 +514,11 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		// done is told the usage a finished reply was answered with: the
 		// figures posted to the endpoint are the ones the client read.
 		done := func(u usage, finish string) {
-			meter.answered(u.PromptTokens, finish)
+			cached := 0
+			if u.PromptDetails != nil {
+				cached = u.PromptDetails.CachedTokens
+			}
+			meter.answered(u.PromptTokens, cached, finish)
 			if grant == nil || s.Usage == nil {
 				return
 			}

@@ -23,6 +23,11 @@ func TestUsageSaysHowMuchOfThePromptWasCached(t *testing.T) {
 		if u["prompt_tokens"].(float64) != 6 || d["cached_tokens"] != c.want {
 			t.Fatalf("%s: usage %v, want %v of 6 cached", c.name, u, c.want)
 		}
+		// The same figures on GET /metrics, as vLLM's prefix cache counters.
+		want(t, scrape(t, srv.URL), map[string]float64{
+			`memdoorllm_prefix_cache_queries_total`: 6,
+			`memdoorllm_prefix_cache_hits_total`:    c.want,
+		})
 	}
 	srv := newTestServer(t, &fakeEngine{reply: "ok", reused: 4})
 	resp, _ := post(t, srv.URL+"/v1/chat/completions", `{"model":"Qwen3-8B-4bit","stream":true,"stream_options":{"include_usage":true},`+prompt+`}`)

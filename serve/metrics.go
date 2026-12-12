@@ -25,6 +25,7 @@ type metrics struct {
 	decoding atomic.Int64 // replies in the batch loop's last step
 
 	promptTokens     atomic.Int64
+	cachedTokens     atomic.Int64 // of promptTokens, those the caches held already
 	generationTokens atomic.Int64
 	steps            atomic.Int64 // batched decode steps
 	stepRows         atomic.Int64 // rows of those steps: tokens they decoded
@@ -97,6 +98,7 @@ type chatMeter struct {
 	last   time.Time // the latest token
 	gap    time.Duration
 	prompt int
+	cached int // of prompt, the tokens the caches held already
 	finish string
 }
 
@@ -136,9 +138,9 @@ func (c *chatMeter) token() {
 }
 
 // answered keeps what the reply's usage said: the request ended with finish.
-func (c *chatMeter) answered(promptTokens int, finish string) {
+func (c *chatMeter) answered(promptTokens, cachedTokens int, finish string) {
 	c.mu.Lock()
-	c.prompt, c.finish = promptTokens, finish
+	c.prompt, c.cached, c.finish = promptTokens, cachedTokens, finish
 	c.mu.Unlock()
 }
 
@@ -167,6 +169,7 @@ func (c *chatMeter) end(cancelled bool) {
 		return
 	}
 	c.m.promptTokens.Add(int64(c.prompt))
+	c.m.cachedTokens.Add(int64(c.cached))
 	c.m.request.observe(time.Since(c.arrived).Seconds())
 	if c.tokens > 1 {
 		c.m.longestGap.observe(c.gap.Seconds())
@@ -227,6 +230,10 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	m.mu.Unlock()
 
 	sample("memdoorllm_prompt_tokens_total", "counter", "Prompt tokens of the chat requests answered.", float64(m.promptTokens.Load()))
+	// The prefix cache as vLLM counts it (vllm:prefix_cache_queries and
+	// vllm:prefix_cache_hits): tokens asked of it and tokens it held.
+	sample("memdoorllm_prefix_cache_queries_total", "counter", "Prompt tokens looked up in the caches: every prompt token of the requests answered.", float64(m.promptTokens.Load()))
+	sample("memdoorllm_prefix_cache_hits_total", "counter", "Prompt tokens the caches held already and did not read again.", float64(m.cachedTokens.Load()))
 	sample("memdoorllm_generation_tokens_total", "counter", "Tokens generated, thinking included, counted as each is committed.", float64(m.generationTokens.Load()))
 	hist("memdoorllm_time_to_first_token_seconds", "From a chat request's arrival to its first token.", m.firstToken)
 	hist("memdoorllm_longest_token_gap_seconds", "The longest wait between two tokens of one reply.", m.longestGap)
