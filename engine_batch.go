@@ -607,7 +607,7 @@ func (e *Engine) firstFree(slot int) int {
 			// for a follow-up, which every step would compute.
 			for _, i := range []int{f, slot} {
 				if e.slots[i].Lent() {
-					qwen.Reclaim(e.bk, e.slots, i)
+					e.reclaimSlot(i)
 				}
 			}
 			if e.slots[f].Lent() || e.slots[slot].Lent() {
@@ -992,7 +992,7 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 		t = time.Now()
 	}
 	if e.fixedRowsOn() {
-		qwen.Reclaim(e.bk, e.slots, slot) // the prefill uses the slot alone
+		e.reclaimSlot(slot) // the prefill uses the slot alone
 		e.slotStats.add("reclaim", time.Since(t))
 	} else if e.moveRowsOn() {
 		if e.recordBeforeSlices(slot) {
@@ -1068,6 +1068,30 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 	return g
 }
 
+// reclaimSlot takes slot's row back from the batch for its prompt
+// (qwen.Reclaim). When the conversation will decode alone, one row in use,
+// the last row taken back leaves its stacks and their recorded step for
+// it to join (qwen.RelendEmpty), on a decoder that keeps them. Otherwise
+// stacks kept so are let go before the prompts are read: kept through a
+// burst of 40 prompts after 12 replies, their pools left no room for the
+// prompts' forward (RTX 5090, 2026-12-12).
+func (e *Engine) reclaimSlot(slot int) {
+	reclaim := func() { qwen.Reclaim(e.bk, e.slots, slot) }
+	k, ok := e.slotDecoder.(interface {
+		KeepIfEmptied(take func())
+		DropEmpty()
+	})
+	switch {
+	case !ok:
+		reclaim()
+	case len(e.rowsInUse()) == 1:
+		k.KeepIfEmptied(reclaim)
+	default:
+		reclaim()
+		k.DropEmpty()
+	}
+}
+
 // joinSlot is what follows a slot's prefill: on fixed rows the pools given
 // room for the replies and the slot's conversation written into its row
 // (or every row stacked again).
@@ -1084,7 +1108,7 @@ func (e *Engine) joinSlot(slot, prompt int) {
 			e.slotStats.add("grow", time.Since(t))
 		}
 		t = time.Now()
-		if !qwen.Relend(e.bk, e.rowsInUse(), slot) {
+		if rows := e.rowsInUse(); !qwen.Relend(e.bk, rows, slot) && !qwen.RelendEmpty(e.bk, e.slotDecoder, rows, slot) {
 			e.restackSlots(fmt.Sprintf("slot %d could not join its row", slot))
 			e.slotStats.add("relend failed", time.Since(t))
 		} else {
