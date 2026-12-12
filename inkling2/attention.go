@@ -297,12 +297,12 @@ func (a *Attention) forwardRows(c *ctx, qIn, kIn, vIn engine.Tensor, caches []*V
 		} else {
 			kv = c.Concat(c.f32(a.K.Forward(c, kIn)), c.f32(a.V.Forward(c, vIn)), 2)
 		}
-		kv = c.shortConvRows(kv, a.KVConv, caches, 0)
+		kv = c.model(c.shortConvRowsPlus(kv, a.KVConv, caches, 0, nil))
 		ch := G * D
 		keys, values = c.Slice(kv, 2, 0, ch), c.Slice(kv, 2, ch, 2*ch)
 	case a.Window > 0:
-		keys = c.shortConvRows(a.K.Forward(c, kIn), a.KConv, caches, 0)
-		values = c.shortConvRows(a.V.Forward(c, vIn), a.VConv, caches, 1)
+		keys = c.model(c.shortConvRowsPlus(a.K.Forward(c, kIn), a.KConv, caches, 0, nil))
+		values = c.model(c.shortConvRowsPlus(a.V.Forward(c, vIn), a.VConv, caches, 1, nil))
 	default:
 		dyn := func(x, in, static engine.Tensor, proj projection, slot int) engine.Tensor {
 			chosen := c.f32(proj.Forward(c, in))

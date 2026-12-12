@@ -16,6 +16,7 @@ import (
 	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"unsafe"
@@ -193,6 +194,54 @@ func (b *Backend) Route(logits, bias engine.Tensor, k int, scale float32) (idx, 
 		return C.ggml_reshape_3d(ctx, n, cK, cL, 1)
 	})
 	return idx, weights
+}
+
+// convAddOn is MEMDOORLLM_GGML_CONV_ADD=1: a prompt's short convolution,
+// the input added to it, the scale and the residual added after are one
+// kernel (scripts/ggml-patches/conv-add.py), not a transpose, ssm_conv, an
+// add, a scale and an add: five passes over the prompt's activations,
+// three times a layer visit of Inkling 2 Mini (finding 240).
+func convAddOn() bool { return envvar.Getenv("MEMDOORLLM_GGML_CONV_ADD") == "1" }
+
+// ConvAdd is a prompt's short convolution with the adds and the scale
+// after it as one node (engine.RelAttention); nil without the patch, with
+// the flag off, or for a filter size the kernel does not have.
+func (b *Backend) ConvAdd(x, w, tail, plus engine.Tensor, n int, scale float32) engine.Tensor {
+	tx, tw := as(x), as(w)
+	if !convAddOn() || !b.convAddPatched() || len(tx.shape) != 3 || len(tw.shape) < 2 {
+		return nil
+	}
+	L, Cn, K := tx.shape[0]*tx.shape[1], tx.shape[2], tw.shape[1]
+	if !slices.Contains([]int{2, 3, 4, 5, 7, 9, 15}, K) || n < 1 || L%n != 0 || tw.shape[0] != Cn || (tail != nil && n != L) {
+		return nil
+	}
+	deps := []*tensor{tx, tw}
+	var tt, tp *tensor
+	if tail != nil {
+		tt = as(tail)
+		deps = append(deps, tt)
+	}
+	if plus != nil {
+		tp = as(plus)
+		deps = append(deps, tp)
+	}
+	return b.op(engine.F32, tx.shape, deps, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		cC, cL := C.int64_t(Cn), C.int64_t(L)
+		nd := C.ggml_top_k(ctx, C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tx)), cC, cL), C.int(Cn))
+		nd._type = C.GGML_TYPE_F32
+		nd.op_params[1] = 6
+		*(*C.float)(unsafe.Pointer(&nd.op_params[2])) = C.float(scale)
+		nd.op_params[3] = C.int32_t(n)
+		nd.src[1] = C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tw)), C.int64_t(K), cC)
+		if tt != nil {
+			nd.src[2] = C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tt)), cC, C.int64_t(K-1))
+		}
+		if tp != nil {
+			nd.src[3] = C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tp)), cC, cL)
+		}
+		m := ne(tx.shape)
+		return C.ggml_reshape_4d(ctx, nd, m[0], m[1], m[2], m[3])
+	})
 }
 
 // RouteWeights is the chosen experts' scores over their sum, scaled

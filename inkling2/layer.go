@@ -357,13 +357,12 @@ func (l *Layer) forwardRows(c *ctx, h engine.Tensor, blocks []engine.Tensor, cac
 		k, v = q, q
 	}
 	a := l.Attn.forwardRows(c, q, k, v, caches, pos, masks, eps)
-	a = c.shortConvRows(a, l.AttnConv, caches, 2)
-
-	residual := c.f32(a)
+	var residual engine.Tensor
 	if l.Boundary {
+		residual = c.shortConvRowsPlus(a, l.AttnConv, caches, 2, nil)
 		blocks = append(blocks[:len(blocks):len(blocks)], normed)
 	} else {
-		residual = c.Add(hf, residual)
+		residual = c.shortConvRowsPlus(a, l.AttnConv, caches, 2, hf)
 	}
 
 	x := c.pick(c.depthAttentionRMS(blocks, residual, l.MLPQueryT), 0)
@@ -371,11 +370,11 @@ func (l *Layer) forwardRows(c *ctx, h engine.Tensor, blocks []engine.Tensor, cac
 		x = l.MLPGate.Forward(c, x, c.pick(messages, 3))
 	}
 	x = l.MLP.Forward(c, c.model(l.PostNorm.Forward(c, x)))
-	x = c.shortConvRows(x, l.MLPConv, caches, 3)
+	x = c.shortConvRowsPlus(x, l.MLPConv, caches, 3, residual)
 	for j, cache := range caches {
 		if pool == nil || cache.lent != nil {
 			cache.steps += c.rowLen(j, n)
 		}
 	}
-	return c.model(c.Add(residual, c.f32(x))), blocks
+	return c.model(x), blocks
 }

@@ -235,6 +235,66 @@ func (c *ctx) shortConvRows(x, w engine.Tensor, caches []*VisitCache, slot int) 
 	return c.joinRows(parts)
 }
 
+// shortConvRowsPlus is shortConvRows in float32 with plus [1, L, C], when
+// it is not nil, added to it: the residual a layer adds after each of its
+// convolutions. A prompt's is one operation where the backend has it
+// (convAdd).
+func (c *ctx) shortConvRowsPlus(x, w engine.Tensor, caches []*VisitCache, slot int, plus engine.Tensor) engine.Tensor {
+	if out := c.convAdd(x, w, caches, slot, plus); out != nil {
+		return out
+	}
+	out := c.f32(c.shortConvRows(x, w, caches, slot))
+	if plus != nil {
+		out = c.Add(plus, out)
+	}
+	return out
+}
+
+// convAdd is shortConvRowsPlus for a prompt, of one conversation or of
+// several with no tail yet, on a backend that convolves, adds and scales
+// in one operation (engine.RelAttention's ConvAdd): the same values, in
+// one pass over the prompt's activations where there were five. The
+// caches keep their windows as shortConv and shortConvFresh keep them. Nil
+// otherwise: one token, rows of a pool, a backend without the operation.
+func (c *ctx) convAdd(x, w engine.Tensor, caches []*VisitCache, slot int, plus engine.Tensor) engine.Tensor {
+	if c.rel == nil {
+		return nil
+	}
+	if _, vr := pooledRows(caches); vr != nil {
+		return nil
+	}
+	B := len(caches)
+	L, ch, k := x.Shape()[1], x.Shape()[2], w.Shape()[1]
+	n := L / B
+	if n < 2 {
+		return nil
+	}
+	scale := float32(1 / math.Sqrt(float64(k+1)))
+	x32 := c.f32(x)
+	if B == 1 {
+		tail := caches[0].tail(c, slot)
+		out := c.rel.ConvAdd(x32, w, tail, plus, L, scale)
+		if out != nil {
+			caches[0].slide(c, slot, c.convWindow(x, tail, k), k)
+		}
+		return out
+	}
+	for _, cache := range caches {
+		if cache.Conv[slot] != nil {
+			return nil
+		}
+	}
+	out := c.rel.ConvAdd(x32, w, nil, plus, n, scale)
+	if out == nil {
+		return nil
+	}
+	window := c.Concat(zeros(c, B, k-1, ch), c.Reshape(x32, B, n, ch), 1)
+	for j, cache := range caches {
+		cache.slide(c, slot, c.Slice(c.Slice(window, 0, j, j+1), 1, 0, k-1+c.rowLen(j, n)), k)
+	}
+	return out
+}
+
 // shortConvFresh is shortConvRows for the prompts of several conversations
 // none of which has a tail yet, x [1, B*n, C] with n > 1: one convolution
 // over [B, kernel-1+n, C], each row's tail zeros, then each cache's tail
