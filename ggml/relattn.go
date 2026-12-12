@@ -1568,6 +1568,11 @@ func (b *Backend) RelAttendFresh(q, k, v, rel, relProj, sinks engine.Tensor, B, 
 // layer) and concatenated h with the messages.
 func gatesInPlace() bool { return envvar.Getenv("MEMDOORLLM_GGML_GATES_IN_PLACE") == "1" }
 
+// gateTail is MEMDOORLLM_GGML_GATE_TAIL=1: the end of the gates mixed in
+// place, a tanh, two multiplies and two adds, as one kernel
+// (scripts/ggml-patches/gate-tail.py). Finding 238.
+func gateTail() bool { return envvar.Getenv("MEMDOORLLM_GGML_GATE_TAIL") == "1" }
+
 // gateMixInPlace is GateMixRows with nothing moved
 // (gatesInPlace); nil where a weight is not one. gates is GateMixRows'
 // [n, 2D, rank] of -forget and admit.
@@ -1600,6 +1605,7 @@ func (b *Backend) gateMixInPlace(th, tm *tensor, downT []engine.Tensor, gates *t
 	if dh == nil || dm == nil {
 		return nil
 	}
+	tail := gateTail() && b.gateTailPatched()
 	return b.op(engine.F32, []int{1, L, n, D}, []*tensor{th, tm, dh, dm, gates}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		cD, cL, cn, cR := C.int64_t(D), C.int64_t(L), C.int64_t(n), C.int64_t(rank)
 		m := f32(ctx, tm) // ne (D, n, L), the rows where they are
@@ -1617,7 +1623,18 @@ func (b *Backend) gateMixInPlace(th, tm *tensor, downT []engine.Tensor, gates *t
 		} else {
 			sh = thinMul(ctx, dh.t, C.ggml_rms_norm(ctx, C.ggml_permute(ctx, h, 0, 2, 1, 3), C.float(eps)))
 		}
-		g := C.ggml_tanh(ctx, gatesTimes(ctx, gates.t, C.ggml_add(ctx, sh, sm), L)) // ne (2D, L, n)
+		x := gatesTimes(ctx, gates.t, C.ggml_add(ctx, sh, sm), L) // ne (2D, L, n)
+		if tail {
+			// The tanh, the two products and the two sums as one kernel,
+			// written in the tokens' order.
+			nd := C.ggml_top_k(ctx, contig(ctx, x), C.int(D))
+			nd._type = C.GGML_TYPE_F32
+			nd.op_params[1] = 5
+			nd.src[1] = h
+			nd.src[2] = m
+			return C.ggml_reshape_3d(ctx, nd, cD, cn, cL)
+		}
+		g := C.ggml_tanh(ctx, x)
 		// The gates' halves in the tokens' order: ne (D, n, L).
 		forget := C.ggml_view_3d(ctx, g, cD, cn, cL, g.nb[2], g.nb[1], 0)
 		admit := C.ggml_view_3d(ctx, g, cD, cn, cL, g.nb[2], g.nb[1], g.nb[0]*C.size_t(D))
