@@ -5,6 +5,7 @@ import (
 	"github.com/guregodevo/memdoorllm/envvar"
 	"os"
 	"path/filepath"
+	"strconv"
 )
 
 // sampling is how a reply is sampled when its request does not say.
@@ -32,6 +33,28 @@ var memdoorllmSampling = sampling{temp: defaultTemp, topP: defaultTopP}
 // penalty 1.1; the original weights in transformers solved 3 of 4 at the
 // model's own values, and greedy solved it in neither.
 func modelSampling(dir string) sampling {
+	s := releasedSampling(dir)
+	if s.topK <= 0 {
+		s.topK = defaultTopK()
+	}
+	return s
+}
+
+// defaultTopK is the top-k of a request and a model that name none: 40, as
+// llama.cpp and Ollama; MEMDOORLLM_TOP_K=N sets it, 0 draws from every token.
+// With a top-k a step's tokens are drawn on the device from its candidates
+// and the next step is launched before this one is read (engine.GPUPipe);
+// a draw over the whole vocabulary is the host's.
+func defaultTopK() int {
+	if v := envvar.Getenv("MEMDOORLLM_TOP_K"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			return n
+		}
+	}
+	return 40
+}
+
+func releasedSampling(dir string) sampling {
 	if envvar.Getenv("MEMDOORLLM_MODEL_SAMPLING") == "0" {
 		return memdoorllmSampling
 	}

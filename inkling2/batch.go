@@ -24,10 +24,12 @@ import (
 // other backend every step is computed as usual, the attention and the
 // convolutions per conversation.
 type BatchDecoder struct {
-	m    *Model
-	rows *rowBatch
-	rp   engine.BatchStepReplayer
-	step engine.BatchStep
+	// flying is the step launched ahead and not yet collected (StepLaunch).
+	flying engine.PipeStep
+	m      *Model
+	rows   *rowBatch
+	rp     engine.BatchStepReplayer
+	step   engine.BatchStep
 	// limit is the batch's step (rowBatch.t) the recorded step runs to.
 	limit int
 	off   bool // the backend does not record, or recordings keep failing
@@ -494,4 +496,52 @@ func (d *BatchDecoder) JoinEmpty(b engine.Backend, caches []qwen.LayerCache, j, 
 func (d *BatchDecoder) Drop() {
 	d.Settle()
 	d.rows = nil
+}
+
+// StepLaunch launches the next step of the batch's first rows, the
+// conversations of caches, without waiting for it (qwen.PipeStepper): toks,
+// set and ring as engine.PipeStep's LaunchRows. The rows are advanced as
+// the step will leave them. ok false, nothing launched: the rows are not
+// the batch's first, or no step recorded over exactly them can be launched.
+func (d *BatchDecoder) StepLaunch(b engine.Backend, offsets []int, caches [][]qwen.LayerCache, k int, toks, set, ring []int32) bool {
+	rb := d.rows
+	if rb == nil || rb.gone || !rb.fixed || d.step == nil || len(caches) == 0 || len(caches) > len(rb.rows) {
+		return false
+	}
+	for j := range rb.rows {
+		if j < len(caches) {
+			if rb.rows[j] == nil || !rb.lends(j, caches[j]) || offsets[j] != caches[j][0].Len() {
+				return false
+			}
+		} else if rb.rows[j] != nil {
+			return false
+		}
+	}
+	if rb.t >= d.limit || rb.full() {
+		return false
+	}
+	st := d.step
+	if p := len(caches); p < len(rb.rows) {
+		if st = d.first[p]; st == nil {
+			return false
+		}
+		d.usedFirst(p)
+	}
+	ps, can := st.(engine.PipeStep)
+	if !can || ps.Sampled() < k || !ps.Piped() || !ps.LaunchRows(offsets, toks, set, ring) {
+		return false
+	}
+	d.flying = ps
+	rb.advance()
+	d.Last = "replay"
+	return true
+}
+
+// StepCollect waits for the oldest step launched and returns its tokens,
+// nil when none waits (qwen.PipeStepper).
+func (d *BatchDecoder) StepCollect() []int32 {
+	if d.flying != nil && d.flying.Launched() > 0 {
+		return d.flying.Collect()
+	}
+	return nil
 }

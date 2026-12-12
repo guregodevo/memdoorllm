@@ -20,6 +20,8 @@ func writeModel(t *testing.T, files map[string]string) string {
 }
 
 func TestAModelIsSampledAsItsGenerationConfigSays(t *testing.T) {
+	own := memdoorllmSampling
+	own.topK = 40 // a model that names no top-k gets memdoorllm's
 	qwen := `{"do_sample": true, "temperature": 1.0, "top_k": 20, "top_p": 0.95}`
 	cases := []struct {
 		name  string
@@ -29,11 +31,11 @@ func TestAModelIsSampledAsItsGenerationConfigSays(t *testing.T) {
 	}{
 		{"generation_config.json", map[string]string{"generation_config.json": qwen}, "", sampling{temp: 1, topP: 0.95, topK: 20, repeatPenalty: 1}},
 		{"the copy inside config.json", map[string]string{"config.json": `{"generation_config": ` + qwen + `}`}, "", sampling{temp: 1, topP: 0.95, topK: 20, repeatPenalty: 1}},
-		{"its own repetition penalty", map[string]string{"generation_config.json": `{"temperature": 0.7, "repetition_penalty": 1.05}`}, "", sampling{temp: 0.7, topP: 1, repeatPenalty: 1.05}},
-		{"no config", map[string]string{"config.json": `{"model_type": "qwen3"}`}, "", memdoorllmSampling},
-		{"a config with no sampling in it", map[string]string{"generation_config.json": `{"eos_token_id": 2}`}, "", memdoorllmSampling},
-		{"do_sample false", map[string]string{"generation_config.json": `{"do_sample": false, "temperature": 1.0}`}, "", memdoorllmSampling},
-		{"MEMDOORLLM_MODEL_SAMPLING=0", map[string]string{"generation_config.json": qwen}, "0", memdoorllmSampling},
+		{"its own repetition penalty", map[string]string{"generation_config.json": `{"temperature": 0.7, "repetition_penalty": 1.05}`}, "", sampling{temp: 0.7, topP: 1, topK: 40, repeatPenalty: 1.05}},
+		{"no config", map[string]string{"config.json": `{"model_type": "qwen3"}`}, "", own},
+		{"a config with no sampling in it", map[string]string{"generation_config.json": `{"eos_token_id": 2}`}, "", own},
+		{"do_sample false", map[string]string{"generation_config.json": `{"do_sample": false, "temperature": 1.0}`}, "", own},
+		{"MEMDOORLLM_MODEL_SAMPLING=0", map[string]string{"generation_config.json": qwen}, "0", own},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -42,6 +44,16 @@ func TestAModelIsSampledAsItsGenerationConfigSays(t *testing.T) {
 				t.Fatalf("sampling %+v, want %+v", got, c.want)
 			}
 		})
+	}
+}
+
+func TestTheDefaultTopKIsSetByItsVariable(t *testing.T) {
+	dir := writeModel(t, map[string]string{"generation_config.json": `{"temperature": 1.0}`})
+	for env, want := range map[string]int{"": 40, "0": 0, "64": 64, "x": 40} {
+		t.Setenv("MEMDOORLLM_TOP_K", env)
+		if got := modelSampling(dir).topK; got != want {
+			t.Fatalf("MEMDOORLLM_TOP_K=%q: top-k %d, want %d", env, got, want)
+		}
 	}
 }
 

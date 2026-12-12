@@ -357,3 +357,14 @@ func (c *ctx) slideFresh(caches []*VisitCache, slot int, window engine.Tensor, n
 		cache.slide(c, slot, win, k)
 	}
 }
+
+// EmbedRows looks the embedding's rows up on the device where the backend
+// does (engine.EmbedRower). The wrapper hid the backend's: a recorded step
+// had its embedding filled by the host at each run, which a step launched
+// ahead cannot wait for.
+func (c *ctx) EmbedRows(w, scales, biases, ids engine.Tensor, groupSize, bits int) engine.Tensor {
+	if er, ok := c.Backend.(engine.EmbedRower); ok {
+		return er.EmbedRows(w, scales, biases, ids, groupSize, bits)
+	}
+	return nil
+}

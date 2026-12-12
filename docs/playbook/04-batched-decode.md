@@ -44,6 +44,7 @@
 | 4.35 | Rows that each reserve room for their longest reply cannot be kept for every slot: the memory is the slots times the longest. Keep the keys and values as cells every row shares and give each row a list of its cells; the read through the list costs what the read of a row costs. | finding 249: pools sized once do not fit in 32 GB; `kv_rows` 107.4 against 108.8 µs at 40 rows of 1,024 |
 | 4.36 | Paged keys and values buy first token, not step time: the step reads the same tokens through a list. Take cells a block at a time, or the rows interleave and a row is as many copies as it has tokens. | finding 250: step 23.8 against 23.5 ms at 40 rows; first token 1.67 → 1.42 s at a burst of 8 |
 | 4.37 | Measure the idle between two steps apart from the step: what the host does after a step and before the next launch is paid with the GPU idle. Launch the next step before reading the last. | finding 251: 1.84 of 23.9 ms at 40 rows, 0.32 of 6.4 ms at one |
+| 4.38 | A fast path measured on one model is checked on the next model before it is assumed: log why it is refused. A request's defaults decide which path it takes, so the default request must take the fast one. | finding 253: the device draw and launch-ahead existed for the 27B and never ran on Inkling 2 (a patch marker not read, a wrapper hiding the lookup, no default top-k) |
 
 ## Common blocks
 
