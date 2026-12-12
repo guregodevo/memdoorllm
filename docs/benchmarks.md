@@ -84,10 +84,29 @@ inside its decode steps, so a stream stops 0.17 s for a new prompt where
 memdoorllm's stops 0.45 s.
 
 Inkling 2 Mini next to vLLM 0.34.1rc0 on the same host on 2026-12-12,
-memdoorllm main 73c7fca (findings 236–240) with no flag set, alternated twice,
-the same procedure (finding 241). Both of vLLM's rounds ran with a warm compile
-cache. In its second round one of vLLM's agent turns took 4.1 s where the
-median took 1.04: the row gives both rounds. In vLLM's burst of 40 the median
+memdoorllm main fd64769 (findings 243–245) with no flag set, alternated twice,
+the same procedure (finding 246). Both of vLLM's rounds ran with a warm compile
+cache. In vLLM's burst of 40 the median first token is 1.48 s and the last
+12.2 s; memdoorllm's last is 6.74 s.
+
+| Inkling 2 Mini, RTX 5090, 2026-12-12 | memdoorllm main fd64769 | vLLM 0.34.1rc0 | memdoorllm / vLLM |
+|---|---:|---:|---:|
+| One stream | 160.6 / 160.0 tok/s | **171.2 / 171.2 tok/s** | 94% |
+| The same: a stream's own rate | 172.6 / 171.7 tok/s | **175.7 / 175.7 tok/s** | 98% |
+| 4 streams | 374.8 / 381.4 tok/s | **438.9 / 442.9 tok/s** | 86% |
+| A burst of 8 | 516.3 / 514.8 tok/s | **687.0 / 680.8 tok/s** | 75% |
+| A burst of 40 | 1,003.0 / 997.1 tok/s | **1,148.4 / 1,161.3 tok/s** | 87% |
+| The same: first token, median | 6.61 / 6.73 s | **1.48 / 1.48 s** | |
+| 40 short prompts (100 tokens, 500 out) | 1,398.3 / 1,398.0 tok/s | **2,149.3 / 2,131.9 tok/s** | 65% |
+| 12 short prompts | 732.9 / 728.7 tok/s | **1,032.3 / 1,049.1 tok/s** | 70% |
+| 20 requests, one a second | 404.1 / 404.0 tok/s | **444.3 / 445.3 tok/s** | 91% |
+| The same: first token, median | 0.21 / 0.21 s | **0.10 / 0.10 s** | |
+| 8 agents, 6 turns of 96 tokens | 402.7 / 405.0 tok/s | **742.0 / 606.2 tok/s** | 54% / 67% |
+| GPU memory at the end | 27.7 / 27.8 GB | 28.6 GB | |
+
+The same cells earlier that day, main 73c7fca (findings 236–240, finding 241).
+In its second round one of vLLM's agent turns took 4.1 s where the median took
+1.04: the row gives both rounds. In vLLM's burst of 40 the median
 first token is 1.48 s and the last 12.3 s; memdoorllm's last is 7.02 s.
 
 | Inkling 2 Mini, RTX 5090, 2026-12-12 | memdoorllm main 73c7fca | vLLM 0.34.1rc0 | memdoorllm / vLLM |
