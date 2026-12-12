@@ -133,10 +133,16 @@ func (c *VisitCache) CanTruncate(n int) bool {
 // model's: a mark the trim kept there gave the next turn other logits
 // than a fresh session's (TestGGMLATrimKeepsTheNextTurnsMark).
 func (c *VisitCache) reach() int {
-	if c.first == 0 {
+	first := c.first
+	if c.lent != nil && c.window > 0 {
+		// A row of a pool comes back with the ring's last window-1 keys
+		// (giveBack): what it will hold, not what it held when lent.
+		first = max(first, c.steps-(c.window-1))
+	}
+	if first == 0 {
 		return 0
 	}
-	return c.first + max(c.window-1, 0)
+	return first + max(c.window-1, 0)
 }
 
 // Truncate returns to the mark at n, or resets. The marks past n go.
@@ -374,6 +380,27 @@ func (c *VisitCache) keepMarks(first int) {
 	}
 }
 
+// lazyMarks is MEMDOORLLM_INKLING_LAZY_MARKS=1: a conversation whose reply
+// ends under a sliding layer's window is pooled without a copy of the
+// window at its latest mark (keepMarksPooled).
+func lazyMarks() bool { return envvar.Getenv("MEMDOORLLM_INKLING_LAZY_MARKS") == "1" }
+
+// keepMarksPooled readies the marks of a sliding visit for its row of a
+// pool, a ring of the window. The ring passes a mark's window once the
+// conversation is longer than the window, so the latest mark keeps a copy
+// of it and the others go (keepMarks): 40 conversations of 139 tokens,
+// 0.28 s of copies to host memory before their first step (finding 244).
+// A conversation that stays under the window to the end of its reply
+// (upTo, the prompt and the most tokens the reply may have) needs none:
+// the ring holds every key, the row comes back with them (giveBack), and
+// its marks stay cuts of them.
+func (c *VisitCache) keepMarksPooled() {
+	if lazyMarks() && c.first == 0 && c.upTo > 0 && c.upTo < c.window-1 {
+		return
+	}
+	c.keepMarks(c.steps)
+}
+
 // DropSpan lets go of the last forward's span: the cache is then cut back
 // only to its marks (qwen's late begin).
 func (c *VisitCache) DropSpan() { c.last = nil }
@@ -542,7 +569,7 @@ func (c *VisitCache) join(b engine.Backend, rb *rowBatch, visit, j int) {
 	s := vr.at + rb.t
 	if vr.window > 0 {
 		c.window = vr.window
-		c.keepMarks(c.steps)
+		c.keepMarksPooled()
 		c.dropFront(vr.window, c.K.Shape()[2]-(vr.window-1))
 	}
 	held := c.K.Shape()[2]
