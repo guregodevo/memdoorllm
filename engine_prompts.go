@@ -151,6 +151,7 @@ type promptGroup struct {
 	budget  int
 	longest int  // the most tokens a prompt set aside has left to read
 	on      bool // the prompts go on with the conversations their slots hold
+	inPlace bool // and are read where their keys and values are (readsInPlace)
 	replies []*chatGen
 	prompts [][]int32
 	nGen    []int
@@ -186,8 +187,11 @@ func (g *promptGroup) takes(e *Engine, slot int, ids []int32, maxTok int) bool {
 	if len(g.replies) > 0 && g.on != on {
 		return false // padded to the longest: whole prompts and what is left of others are not read together
 	}
+	if len(g.replies) > 0 && on && g.inPlace != e.readsInPlace(slot) {
+		return false // one forward reads on the batch's cells, or on caches of their own
+	}
 	if on {
-		return e.roomToGoOn(g, len(ids))
+		return e.roomToGoOn(g, slot, len(ids))
 	}
 	least := qwen.MarkMinTokens()
 	for i, s := range e.slots {
@@ -248,9 +252,9 @@ func (e *Engine) leftToRead(slot int, ids []int32) (int, bool) {
 // the conversations were dropped and read again whole, 345 tok/s against
 // 411 read one at a time (Inkling 2 Mini, RTX 5090). True where the device
 // does not say what is free.
-func (e *Engine) roomToGoOn(g *promptGroup, n int) bool {
-	if e.ink2 == nil {
-		return true
+func (e *Engine) roomToGoOn(g *promptGroup, slot, n int) bool {
+	if e.ink2 == nil || e.readsInPlace(slot) {
+		return true // read where its keys and values are: nothing is copied
 	}
 	return deviceRoom(e.bk, e.ink2.CacheBytes(n)+e.ink2.CacheBytes(n+g.tokens()))
 }
@@ -265,12 +269,22 @@ func (e *Engine) goOn(slot, read int) {
 		e.slotStats.add("marks to host", time.Since(t))
 		t = time.Now()
 	}
-	e.reclaimSlot(slot)
-	e.slotStats.add("reclaim", time.Since(t))
+	if !e.readsInPlace(slot) {
+		e.reclaimSlot(slot)
+		e.slotStats.add("reclaim", time.Since(t))
+	}
 	e.slotBusy[slot] = true
 	if e.slotStats != nil {
 		e.slotStats.prefill += read
 	}
+}
+
+// readsInPlace reports whether slot's conversation is read on where its
+// keys and values are, a row parked in the batch's cells: nothing is taken
+// back from the batch or copied (inkling2.Model.ReadsInPlace).
+func (e *Engine) readsInPlace(slot int) bool {
+	s := e.slots[slot]
+	return e.ink2 != nil && s != nil && e.ink2.ReadsInPlace(s.Caches)
 }
 
 // setAside readies slot for a prompt read with others: the last prompt's
@@ -364,7 +378,7 @@ func (e *Engine) lateRowsOrNoRoom(sessions []*qwen.Session, g *promptGroup) (gen
 		}
 		gens, together, err = nil, false, errors.Join(ErrNoRoom, errors.New(r.(string)))
 	}()
-	if len(sessions) > 1 {
+	if len(sessions) > 1 || e.readsInPlace(g.replies[0].slot) {
 		if gens = qwen.BeginLateRows(e.bk, e.ink2, sessions, g.prompts, g.nGen, g.ps); gens != nil {
 			return gens, true, nil
 		}

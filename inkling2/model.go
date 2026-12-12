@@ -303,6 +303,9 @@ func (m *Model) hiddenRows(ids engine.Tensor, L int, pos []int, caches [][]qwen.
 func (m *Model) PrefillRows(b engine.Backend, caches [][]qwen.LayerCache, prompts [][]int32) bool {
 	c := m.c
 	B := len(prompts)
+	if rb := parkedIn(caches); rb != nil && B > 0 && len(caches) == B && readOnCells() {
+		return m.readOn(b, rb, caches, prompts)
+	}
 	if B < 2 || c.rel == nil || len(caches) != B {
 		return false
 	}

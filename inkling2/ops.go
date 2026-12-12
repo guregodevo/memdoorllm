@@ -33,6 +33,10 @@ type ctx struct {
 	// the longest (PrefillRows), each conversation's own length: its
 	// caches keep its tokens and not the padding. Nil otherwise.
 	lens []int
+
+	// on is set for a forward read on a batch's cells (BatchDecoder.ReadOn):
+	// the conversations are rows parked there, and stay.
+	on *readOn
 }
 
 // rowLen is conversation j's own length in a forward of n tokens a row.
@@ -118,7 +122,11 @@ func (c *ctx) l2unit(x, scale engine.Tensor, threshold float32) engine.Tensor {
 // [1, L, Q, D] -> [1, L, D].
 func (c *ctx) pick(x engine.Tensor, i int) engine.Tensor {
 	s := x.Shape()
-	if vs, ok := c.Backend.(engine.ViewSlicer); ok {
+	// A forward read on a batch's cells takes a copy: the query's input is
+	// read after every conversation's convolutions, a graph long enough to
+	// be flushed in between, and a strided view cannot be kept across a
+	// flush (ggml copies a result it keeps only into the same layout).
+	if vs, ok := c.Backend.(engine.ViewSlicer); ok && c.on == nil {
 		if row := vs.SliceView(x, 2, i, i+1); row != nil {
 			return c.Reshape(row, s[0], s[1], s[3])
 		}

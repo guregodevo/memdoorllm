@@ -343,6 +343,11 @@ func (a *Attention) forwardRows(c *ctx, qIn, kIn, vIn engine.Tensor, caches []*V
 		out = c.Mul(out, c.Sigmoid(c.f32(gate)))
 		return a.O.Forward(c, c.model(out))
 	}
+	if c.on != nil {
+		out := a.attendOn(c, cfg, caches, k, v, qUnit, relUnit, sinks)
+		out = c.Mul(out, c.Sigmoid(c.f32(gate)))
+		return a.O.Forward(c, c.model(out))
+	}
 	fresh := fused && rows > 1 && n > 1
 	for _, p := range pos {
 		fresh = fresh && p == 0

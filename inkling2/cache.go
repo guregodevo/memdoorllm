@@ -156,6 +156,15 @@ func (c *VisitCache) Truncate(b engine.Backend, n int) {
 		}
 		if n == 0 {
 			c.parked.batch.dropParked(c.parked.row) // nothing of it is read again
+		} else if readOnCells() && c.parked.batch.cutParked(c.parked.row, n) {
+			// Cut back where the row is: its next tokens are read there.
+			c.Conv, c.steps, c.last = c.marks[n].conv, n, nil
+			for at := range c.marks {
+				if at > n {
+					delete(c.marks, at)
+				}
+			}
+			return
 		}
 	}
 	c.own()
@@ -209,6 +218,13 @@ func (c *VisitCache) Truncate(b engine.Backend, n int) {
 }
 
 func (c *VisitCache) Mark() {
+	if c.parked != nil && c.steps > 0 && readOnCells() {
+		if c.marks == nil {
+			c.marks = map[int]visitMark{}
+		}
+		c.marks[c.steps] = visitMark{conv: c.Conv} // the keys stay cells
+		return
+	}
 	c.own()
 	if c.steps == 0 {
 		return
@@ -476,7 +492,9 @@ func (c *VisitCache) tail(b engine.Backend, slot int) engine.Tensor {
 // nil and left out). The keys and values are
 // written in place and are no part of it.
 func (c *VisitCache) Carry() []engine.Tensor {
-	c.own() // qwen.Release takes a batch's rows back this way
+	if c.parked == nil || !readOnCells() {
+		c.own() // qwen.Release takes a batch's rows back this way
+	} // parked, its tails are its own and its cells stay where they are
 	ts := []engine.Tensor{}
 	for _, t := range c.Conv {
 		if t != nil {
@@ -537,6 +555,17 @@ func (c *VisitCache) CanJoin(b engine.Backend, sib qwen.LayerCache, j, rows int)
 
 // canJoin is CanJoin for visit visit of the batch rb.
 func (c *VisitCache) canJoin(b engine.Backend, rb *rowBatch, visit, j, rows int) bool {
+	if c.parked != nil && readOnCells() {
+		// Parked at this row: it goes on where its cells are.
+		l := c.parked
+		if l.batch != rb || l.visit != visit || rb.gone || len(rb.rows) != rows {
+			return false
+		}
+		if l.row != j && !rb.swapParked(l.row, j) {
+			return false // the slot's row decodes another conversation
+		}
+		return rb.rows[j] == nil || rb.parked[j] == nil
+	}
 	if c.lent != nil || c.rel == nil || c.K == nil || c.V == nil {
 		return false
 	}
@@ -588,6 +617,10 @@ func (c *VisitCache) Join(b engine.Backend, sib qwen.LayerCache, j int) {
 
 // join is Join into visit visit of the batch rb.
 func (c *VisitCache) join(b engine.Backend, rb *rowBatch, visit, j int) {
+	if c.parked != nil {
+		rb.resume(b, c, visit, j)
+		return
+	}
 	vr := rb.visits[visit]
 	s := vr.at + rb.t
 	if vr.window > 0 {

@@ -163,6 +163,13 @@ type RowsPrefiller interface {
 	PrefillRows(b engine.Backend, caches [][]LayerCache, prompts [][]int32) bool
 }
 
+// InPlaceReader is a RowsPrefiller that reads a conversation's next tokens
+// where its keys and values are kept, a batch's store, with no copy of
+// them out or back (inkling2.Model, a row parked in a batch's cells).
+type InPlaceReader interface {
+	ReadsInPlace(caches []LayerCache) bool
+}
+
 // BeginLateRows is BeginLate for several sessions, each holding no
 // conversation or the one its prompt goes on with (its caches a prefix of
 // the prompt): what each has left to read but the last token is read in one
@@ -173,7 +180,14 @@ type RowsPrefiller interface {
 // with or marks where the next prompt parts, a prompt BeginLate would read
 // whole, a prefiller that cannot.
 func BeginLateRows(b engine.Backend, pf RowsPrefiller, ss []*Session, prompts [][]int32, nGen []int, ps []SampleParams) []*Gen {
-	if len(ss) < 2 {
+	if len(ss) == 1 {
+		// One conversation is read this way only where it is read in
+		// place, with no copy of its keys and values (InPlaceReader).
+		if ip, ok := pf.(InPlaceReader); !ok || !ip.ReadsInPlace(ss[0].Caches) {
+			return nil
+		}
+	}
+	if len(ss) < 1 {
 		return nil
 	}
 	most := 0
