@@ -84,6 +84,8 @@ curl -s localhost:8090/metrics | grep -v _bucket
 | `memdoorllm_replies_decoding` | gauge | replies in the latest batched decode step |
 | `memdoorllm_requests_total{finish_reason}` | counter | chat requests ended: `stop`, `length`, `tool_calls`, or `cancelled` and `error` for one with no reply |
 | `memdoorllm_prompt_tokens_total` | counter | prompt tokens of the requests answered |
+| `memdoorllm_prefix_cache_queries_total` | counter | prompt tokens looked up in the caches: every prompt token of the requests answered (vLLM's `vllm:prefix_cache_queries`) |
+| `memdoorllm_prefix_cache_hits_total` | counter | prompt tokens the caches held already and did not read again (vLLM's `vllm:prefix_cache_hits`); hits / queries is the cache hit rate |
 | `memdoorllm_generation_tokens_total` | counter | tokens generated, counted as each is committed |
 | `memdoorllm_time_to_first_token_seconds` | histogram | from a request's arrival to its first token |
 | `memdoorllm_longest_token_gap_seconds` | histogram | the longest wait between two tokens of one reply |
