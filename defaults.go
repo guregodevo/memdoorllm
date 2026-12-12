@@ -469,19 +469,40 @@ const workingBytes = 4e9
 // stacked into). The 27B on an RTX 5090: 69k. 8 agents of conversations of
 // 10k to 26k tokens, at 8 and 6 streams, failed steps (14 and 5 errors, r90);
 // with twice (104k) 3 errors were left (r92): 8 conversations of ~10k joined
-// together, and stacking them asked for 7.1 GB of results. 0 where it was
-// not measured: other architectures, the CPU.
+// together, and stacking them asked for 7.1 GB of results. Every
+// architecture with keys and values a layer has one, known when the model
+// opens as vLLM knows its blocks: a dense model's layers all hold them
+// (the factor of three is the 27B's, not measured there). 0 for Inkling 2,
+// whose budget is in bytes (resolvePoolBudget), and on the CPU.
 func defaultTokenBudget(a arch, cfg qwen.Config, device, weights int64) int {
-	if !a.deltaNet || device <= 0 || cfg.FullAttnInterval <= 0 || cfg.NKVHeads <= 0 || cfg.HeadDim <= 0 {
+	if a.relAttn || device <= 0 || cfg.Layers <= 0 || cfg.NKVHeads <= 0 || cfg.HeadDim <= 0 {
 		return 0
 	}
-	full := int64(cfg.Layers / cfg.FullAttnInterval)
+	full := int64(cfg.Layers)
+	if a.deltaNet {
+		if cfg.FullAttnInterval <= 0 {
+			return 0
+		}
+		full = int64(cfg.Layers / cfg.FullAttnInterval)
+	}
 	perToken := full * 2 * int64(cfg.NKVHeads) * int64(cfg.HeadDim) * 2 // f16 keys and values
 	left := device - weights - int64(workingBytes)
 	if perToken <= 0 || left <= 0 {
 		return 0
 	}
 	return int(left / (3 * perToken))
+}
+
+// deviceRoom reports whether the device has need bytes free beside
+// workingBytes: the one question every path asks before it takes device
+// memory it did not hold (a forward of several prompts, conversations
+// copied out of a batch, pools). True where the device does not say what
+// is free (the CPU). A path that finds no room takes the way that needs
+// less, or waits; it never starts and fails inside a forward, where what
+// was being read is dropped.
+func deviceRoom(b engine.Backend, need int64) bool {
+	free := stackFree(b)
+	return free < 0 || need+int64(workingBytes) <= free
 }
 
 // resolvePoolBudget is the device memory Inkling 2's pools may take, read
@@ -548,8 +569,8 @@ func resolveTokenBudget(b engine.Backend, a arch, cfg qwen.Config, modelDir stri
 		tokenBudget = n
 		if v, set := envvar.Lookup("MEMDOORLLM_ROWS_IN_PLACE_TOKENS"); set {
 			rowsInPlaceTokens, _ = strconv.Atoi(v)
-		} else {
-			rowsInPlaceTokens = n * 3 / 2
+		} else if a.deltaNet {
+			rowsInPlaceTokens = n * 3 / 2 // measured on the 27B only
 		}
 		fmt.Fprintf(os.Stderr, "memdoorllm: the replies decoding together hold up to %d tokens, a prompt and its reply's room each (MEMDOORLLM_TOKEN_BUDGET=N sets it, 0 turns it off)\n", n)
 	}

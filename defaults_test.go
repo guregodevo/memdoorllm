@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/hostfit"
 	"github.com/guregodevo/memdoorllm/qwen"
 )
@@ -136,18 +137,24 @@ func TestTheStreamsFollowTheMemoryLeftBesideTheWeights(t *testing.T) {
 
 // THE TOKEN BUDGET IS THE DEVICE'S ROOM FOR KEYS AND VALUES: the 27B on an
 // RTX 5090 (33.7 GB as ggml reads it, 16.05 GB of weights) holds ~69k
-// tokens, three copies of each (r92); none on the CPU, for a dense model,
-// or with no room left.
+// tokens, three copies of each (r92); none on the CPU, for Inkling 2 (its
+// budget is in bytes), or with no room left.
 func TestTheTokenBudgetIsTheDevicesRoomForKeysAndValues(t *testing.T) {
 	q27 := qwen.Config{Layers: 64, FullAttnInterval: 4, NKVHeads: 4, HeadDim: 256}
 	if got := defaultTokenBudget(arch{deltaNet: true}, q27, 33.7e9, 16054541349); got < 67000 || got > 72000 {
 		t.Errorf("the 27B on an RTX 5090: %d tokens, want ~69k", got)
 	}
+	// EVERY MODEL HAS ONE: a dense model's layers all hold keys and values.
+	// Qwen3-8B (36 layers, 8 heads of 128) with 5 GB of weights: ~56k.
+	q8 := qwen.Config{Layers: 36, NKVHeads: 8, HeadDim: 128}
+	if got := defaultTokenBudget(arch{}, q8, 33.7e9, 5e9); got < 54000 || got > 58000 {
+		t.Errorf("a dense model on an RTX 5090: %d tokens, want ~56k", got)
+	}
 	for _, c := range []struct {
 		name            string
 		a               arch
 		device, weights int64
-	}{{"the CPU", arch{deltaNet: true}, -1, 16e9}, {"a dense model", arch{}, 33.7e9, 8e9}, {"no room left", arch{deltaNet: true}, 18e9, 16e9}} {
+	}{{"the CPU", arch{deltaNet: true}, -1, 16e9}, {"Inkling 2, budgeted in bytes", arch{relAttn: true}, 33.7e9, 8e9}, {"no room left", arch{deltaNet: true}, 18e9, 16e9}} {
 		if got := defaultTokenBudget(c.a, q27, c.device, c.weights); got != 0 {
 			t.Errorf("%s: %d tokens, want no budget", c.name, got)
 		}
@@ -166,6 +173,23 @@ func TestADefaultReadAtEachCallIsInTheEnv(t *testing.T) {
 		applyFastPath(k, v, 0)
 		if got := os.Getenv(k); got != v {
 			t.Errorf("%s: the default %s was printed, the env holds %q", k, v, got)
+		}
+	}
+}
+
+// EVERY PATH ASKS THE DEVICE FOR ROOM THE SAME WAY: what it needs and the
+// working reserve must be free; a device that does not say (the CPU) has
+// room.
+func TestDeviceRoomIsWhatIsFreeLessTheWorkingReserve(t *testing.T) {
+	old := stackFree
+	t.Cleanup(func() { stackFree = old })
+	for _, c := range []struct {
+		free, need int64
+		want       bool
+	}{{-1, 1 << 40, true}, {6e9, 1e9, true}, {6e9, 2e9, true}, {6e9, 2e9 + 1, false}, {3e9, 0, false}} {
+		stackFree = func(engine.Backend) int64 { return c.free }
+		if got := deviceRoom(nil, c.need); got != c.want {
+			t.Errorf("%d free, %d needed: room %v, want %v", c.free, c.need, got, c.want)
 		}
 	}
 }
