@@ -1191,6 +1191,16 @@ func (b *Backend) flushLocked() {
 			// output; without the flag the 30B MoE read never-written
 			// memory as its activations.
 			keep(p.node)
+			if viewOfResult(t.t) {
+				// A strided view of a result of this graph (SliceView)
+				// that the model still holds: the copy that gives it
+				// memory of its own takes only the same layout, so it is
+				// made contiguous here. Without it a long forward that
+				// flushed while one was held aborted the process
+				// (GGML_ASSERT(ggml_are_same_layout), finding 260).
+				t.t = C.ggml_cont(ctx, t.t)
+				keep(t.t)
+			}
 		}
 	}
 	g := C.ggml_new_graph_custom(ctx, C.size_t(b.recCap), false)
@@ -1593,6 +1603,20 @@ func f32(ctx *C.struct_ggml_context, x *tensor) *C.struct_ggml_tensor {
 
 // keep marks t, and what it is a view of, as outliving its graph.
 func keep(t *C.struct_ggml_tensor) { C.memdoorllm_keep(t) }
+
+// viewOfResult reports whether n is a view, not contiguous, of a node a
+// graph computes: a slice of a result along an inner axis. A view of a
+// leaf (a pool, a weight) reads memory that stays.
+func viewOfResult(n *C.struct_ggml_tensor) bool {
+	if n == nil || n.view_src == nil || bool(C.ggml_is_contiguous(n)) {
+		return false
+	}
+	src := n.view_src
+	for src.view_src != nil {
+		src = src.view_src
+	}
+	return src.op != C.GGML_OP_NONE
+}
 
 // opHist is the graph's node count per op, most frequent first.
 func opHist(g *C.struct_ggml_cgraph) string {

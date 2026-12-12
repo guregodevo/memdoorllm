@@ -780,3 +780,37 @@ func TestATensorCopiedToHostMemoryInTheMiddleOfACallComesBackTheSame(t *testing.
 		t.Errorf("a view that is not contiguous was copied (%d bytes)", h.Size())
 	}
 }
+
+// A STRIDED VIEW HELD ACROSS A FLUSH KEEPS ITS VALUES.
+//
+// With MEMDOORLLM_GGML_SLICE_VIEWS=1 a slice of a result along an inner
+// axis is a view with the result's strides. Held while the graph fills and
+// flushes (flushEvery results), it gets memory of its own: it is made
+// contiguous in that graph, and reads the values the slice has. The copy
+// took only the same layout, and a forward of 7 conversations that held
+// one across a flush aborted the server.
+func TestAStridedViewHeldAcrossAFlushKeepsItsValues(t *testing.T) {
+	t.Setenv("MEMDOORLLM_GGML_SLICE_VIEWS", "1")
+	g := New()
+	defer g.Close()
+	in := rnd(2*5*3*4, 9)
+	want := g.Floats(g.Slice(g.SiLU(g.FromFloats(in, 2, 5, 3, 4)), 2, 1, 2))
+	x := g.SiLU(g.FromFloats(in, 2, 5, 3, 4)) // not computed yet: its slice is a view
+	v := g.SliceView(x, 2, 1, 2)
+	if v == nil {
+		t.Skip("the backend makes no strided view")
+	}
+	y := g.FromFloats(rnd(4, 3), 4)
+	for i := 0; i <= flushEvery; i++ {
+		y = g.SiLU(y) // the graph fills and is flushed with the view held
+	}
+	got := g.Floats(v)
+	if len(got) != len(want) {
+		t.Fatalf("the view holds %d values, want %d", len(got), len(want))
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			t.Fatalf("value %d of the view is %g after the flush, want %g", i, got[i], want[i])
+		}
+	}
+}
