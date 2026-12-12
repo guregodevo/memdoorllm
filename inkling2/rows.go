@@ -339,7 +339,7 @@ func (m *Model) poolRows(caches [][]qwen.LayerCache, on []bool) *rowBatch {
 				// mark's window is gone once the ring passes it, so the
 				// latest keeps a copy and the others go.
 				x.window = m.Cfg.Window
-				x.keepMarks(x.steps)
+				x.keepMarksPooled()
 				x.dropFront(m.Cfg.Window, x.K.Shape()[2]-(m.Cfg.Window-1))
 			}
 			ks[j], vs[j], held[j] = x.K, x.V, x.K.Shape()[2]
