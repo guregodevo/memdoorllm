@@ -23,7 +23,11 @@ type fakeBatcher struct {
 	begun   []string // the last message of each reply begun
 	largest int
 	first   int // the first step's batch
+
+	kvUsed, kvTotal int // a paged key/value store's blocks; 0, 0: none
 }
+
+func (f *fakeBatcher) KVBlocks() (int, int) { return f.kvUsed, f.kvTotal }
 
 type fakeReply struct {
 	words   []string

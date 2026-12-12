@@ -302,6 +302,16 @@ type rowParker interface {
 	DropParked(caches []qwen.LayerCache) bool
 }
 
+// KVBlocks is the key/value store's blocks in use and in all, as vLLM
+// counts its KV cache (vllm:kv_cache_usage_perc): 0, 0 on a decoder that
+// keeps no paged store. Called on the engine's thread.
+func (e *Engine) KVBlocks() (used, total int) {
+	if c, ok := e.slotDecoder.(interface{ Cells() (int, int) }); ok {
+		return c.Cells()
+	}
+	return 0, 0
+}
+
 // drainSteps collects the batched step launched ahead, if any
 // (qwen.DrainSteps, engine.GPUPipe): every entry to the engine but
 // StepChats calls it under mlxComputeMu, before it reads or changes a

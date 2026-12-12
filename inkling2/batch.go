@@ -586,3 +586,20 @@ func (d *BatchDecoder) DropParked(caches []qwen.LayerCache) bool {
 	}
 	return false
 }
+
+// Cells is the batch's store of keys and values in blocks of cellBlock
+// cells (a token of one visit each): those rows hold, parked ones included,
+// and all of them. 0, 0 with no batch on cells.
+func (d *BatchDecoder) Cells() (used, total int) {
+	rb := d.rows
+	if rb == nil || rb.gone {
+		return 0, 0
+	}
+	for _, rc := range rb.cells {
+		for _, bs := range rc.blocks {
+			used += len(bs)
+		}
+		total += len(rc.free)
+	}
+	return used, total + used
+}
