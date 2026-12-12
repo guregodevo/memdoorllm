@@ -39,6 +39,18 @@ var markMinTokens = func() int {
 	return 256
 }()
 
+// markGapTokens (MEMDOORLLM_MARK_GAP_TOKENS, 0 for off) is how far past the
+// mark a session returns to a prompt must part from it for the parting
+// point to get a mark of its own. A mark there is a forward of its own
+// that ends at it: an agent's next request repeats the reply's first two
+// tokens and parts, and the 2 tokens before the mark cost 22 to 30 ms of a
+// prompt read of 100 where the other 105 cost 44 (Inkling 2 Mini, RTX
+// 5090, finding 232). Read per prompt.
+func markGapTokens() int {
+	n, _ := strconv.Atoi(envvar.Getenv("MEMDOORLLM_MARK_GAP_TOKENS"))
+	return n
+}
+
 // SetMarkMinTokens sets markMinTokens and returns the value it replaces.
 func SetMarkMinTokens(n int) int {
 	old := markMinTokens
@@ -439,6 +451,12 @@ func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, 
 			// template's 3 tokens every conversation shares: a prompt
 			// 400 -> 314 ms, finding 112).
 			if want < markMinTokens {
+				want = 0
+			}
+			// A parting point a few tokens past the mark returned to gets
+			// no mark of its own: the next prompt that parts there reads
+			// those tokens again from the mark (markGapTokens).
+			if g := markGapTokens(); g > 0 && P >= markMinTokens && want-P < g {
 				want = 0
 			}
 			if P < markMinTokens || !canTruncate(s.Caches, P) {

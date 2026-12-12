@@ -299,3 +299,47 @@ func TestAConversationKeepsOneEndMark(t *testing.T) {
 		t.Fatalf("the next request prefilled %d tokens, want 3: the prompt's last token and the 2 new ones", got)
 	}
 }
+
+// A PARTING POINT A FEW TOKENS PAST THE MARK GETS NO MARK OF ITS OWN.
+//
+// An agent's next request repeats the reply's first two tokens and parts
+// from what the session holds: the session returns to the mark at the end
+// of the last prompt. Without MEMDOORLLM_MARK_GAP_TOKENS the two tokens are
+// a forward of their own that ends at a new mark; with a gap of 8 the
+// request is read from the mark and nothing is marked where it parted. A
+// request that parts 10 tokens past the mark is marked there.
+func TestAPartingPointAFewTokensPastTheMarkGetsNoMarkOfItsOwn(t *testing.T) {
+	prompt := []int32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+	reply := []int32{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1} // the fake forward's token, 12 times
+	near := append(append(append([]int32(nil), prompt...), reply[:2]...), 55, 56, 57, 58, 59, 60)
+	far := append(append(append([]int32(nil), prompt...), reply[:9]...), 65, 66, 67)
+	for _, tc := range []struct {
+		name      string
+		gap       string
+		next      []int32
+		wantMarks string
+	}{
+		{"no gap, parting 3 past the mark", "", near, "[11 14]"},
+		{"a gap of 8, parting 3 past the mark", "8", near, "[11]"},
+		{"a gap of 8, parting 10 past the mark", "8", far, "[11 21]"},
+	} {
+		t.Setenv("MEMDOORLLM_MARK_GAP_TOKENS", tc.gap)
+		b := cpu.New()
+		s, total, reset := hybridSession(b)
+		got := s.Generate(b, prompt, len(reply), qwen.SampleParams{})
+		if fmt.Sprint(got) != fmt.Sprint(reply) || fmt.Sprint(s.Marks()) != "[11]" {
+			t.Fatalf("%s: the reply %v, the marks %v", tc.name, got, s.Marks())
+		}
+		reset()
+		s.Prefill(b, tc.next, nil)
+		if fmt.Sprint(s.Marks()) != tc.wantMarks {
+			t.Errorf("%s: marks %v, want %s", tc.name, s.Marks(), tc.wantMarks)
+		}
+		if want := len(tc.next) - 11; total() != want {
+			t.Errorf("%s: %d tokens read, want %d from the mark at 11", tc.name, total(), want)
+		}
+		if s.Reused != 11 {
+			t.Errorf("%s: %d tokens reused, want 11", tc.name, s.Reused)
+		}
+	}
+}

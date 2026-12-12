@@ -35,6 +35,7 @@ Prefill reads a prompt in a few large forwards. It sets the time to first token 
 | 5.26 | Check that a change reaches the code it changes before measuring it: an interface asserted on the model's context, not on the backend inside it, was never taken, and a run of three rounds measured nothing (greedy replies the same as main's). Count the copies by model line after the build. | finding 208 |
 | 5.27 | Attribute the GPU's idle time before guessing at it: take the gaps over 1 ms in nsys and sum the CUDA calls inside them by name, and the uploads by size. A size that is a multiple of a model dimension names its site (9,216 bytes = 3 × 768 floats: a conv tail of zeros). Zeros a graph reads are a fill node, never an upload. | finding 210 |
 | 5.28 | Nothing between two prompts should synchronize with the device: a read of a weight's row, a free-memory query that asks the device's properties. Keep on the host what does not change (a weight's rows), and call the one runtime function needed. | findings 211, 212 |
+| 5.29 | A forward has a fixed cost, so a state kept for later is worth a forward of its own only when it saves more tokens than that cost reads. On Inkling 2 a forward of 2 tokens took 22 to 30 ms where 105 took 44: a mark 2 tokens past the one returned to was never returned to and cost a third of the prompt's read. Count a forward's fixed cost in tokens (60 here) and keep no state closer than that to one already kept. | finding 232: 8 agents +7.9% |
 
 ## What did not work
 
