@@ -58,6 +58,9 @@ type VisitCache struct {
 	// reads or changes the cache takes every row of the batch back first
 	// (own).
 	lent *rowLent
+	// parked: the reply ended and its keys and values are still the cells
+	// of its row of this batch (parkOn); K and V are nil until own.
+	parked *rowLent
 }
 
 // visitSpan is one forward of n tokens: the keys and values before any
@@ -134,7 +137,7 @@ func (c *VisitCache) CanTruncate(n int) bool {
 // than a fresh session's (TestGGMLATrimKeepsTheNextTurnsMark).
 func (c *VisitCache) reach() int {
 	first := c.first
-	if c.lent != nil && c.window > 0 {
+	if (c.lent != nil || c.parked != nil) && c.window > 0 {
 		// A row of a pool comes back with the ring's last window-1 keys
 		// (giveBack): what it will hold, not what it held when lent.
 		first = max(first, c.steps-(c.window-1))
@@ -147,6 +150,14 @@ func (c *VisitCache) reach() int {
 
 // Truncate returns to the mark at n, or resets. The marks past n go.
 func (c *VisitCache) Truncate(b engine.Backend, n int) {
+	if c.parked != nil {
+		if n >= c.steps {
+			return // the blocks stay where they are
+		}
+		if n == 0 {
+			c.parked.batch.dropParked(c.parked.row) // nothing of it is read again
+		}
+	}
 	c.own()
 	if n >= c.steps {
 		return
@@ -497,6 +508,9 @@ func (c *VisitCache) Settle(rp engine.StepReplayer, n int) {
 // other row of that batch (rowBatch.release); on fixed rows, its row
 // alone (rowBatch.takeRow).
 func (c *VisitCache) own() {
+	if c.parked != nil {
+		c.parked.batch.unparkRow(c.parked.row)
+	}
 	if c.lent != nil {
 		c.lent.batch.takeRow(c.lent.row, false)
 	}
@@ -543,6 +557,15 @@ func (c *VisitCache) canJoin(b engine.Backend, rb *rowBatch, visit, j, rows int)
 			return false
 		}
 	}
+	if vr.cells != nil {
+		need := max(held, c.upTo) + 1
+		if vr.window > 0 {
+			need = min(need, vr.window)
+		}
+		if len(vr.cells.rows[j]) == 0 && !rb.blocksFor(vr.cells, j, need) {
+			return false // the store has no blocks for the reply
+		}
+	}
 	if vr.window > 0 {
 		held = min(held, vr.window-1)
 		if vr.room < vr.window && (c.upTo <= 0 || c.upTo >= vr.room) {
@@ -573,7 +596,11 @@ func (c *VisitCache) join(b engine.Backend, rb *rowBatch, visit, j int) {
 		c.dropFront(vr.window, c.K.Shape()[2]-(vr.window-1))
 	}
 	held := c.K.Shape()[2]
-	rb.c.rows.RelPoolSetRow(vr.kp, vr.vp, c.K, c.V, j, s)
+	if vr.cells != nil {
+		writeRuns(rb.c, vr, c.K, c.V, vr.cells.hold(j, held))
+	} else {
+		rb.c.rows.RelPoolSetRow(vr.kp, vr.vp, c.K, c.V, j, s)
+	}
 	vr.starts[j] = s - held
 	w := b.(engine.RowWriter)
 	for slot, win := range vr.conv {

@@ -45,6 +45,8 @@
 | 4.36 | Paged keys and values buy first token, not step time: the step reads the same tokens through a list. Take cells a block at a time, or the rows interleave and a row is as many copies as it has tokens. | finding 250: step 23.8 against 23.5 ms at 40 rows; first token 1.67 → 1.42 s at a burst of 8 |
 | 4.37 | Measure the idle between two steps apart from the step: what the host does after a step and before the next launch is paid with the GPU idle. Launch the next step before reading the last. | finding 251: 1.84 of 23.9 ms at 40 rows, 0.32 of 6.4 ms at one |
 | 4.38 | A fast path measured on one model is checked on the next model before it is assumed: log why it is refused. A request's defaults decide which path it takes, so the default request must take the fast one. | finding 253: the device draw and launch-ahead existed for the 27B and never ran on Inkling 2 (a patch marker not read, a wrapper hiding the lookup, no default top-k) |
+| 4.39 | When a cell is slower and the code path looks the same, trace the kernels and count calls by name before timing phases: more calls of the prompt read's kernels means work done twice, not work done slowly. | finding 254: a parked row dropped and read again showed as 87 ms of prompt read for 64; `mul_mat_q` 15,905 calls for 13,065 said why |
+| 4.40 | Keep an ended reply's keys and values where they are (cells, parked) and free them in place when they are replaced: copying a row out stalls every other row, and most rows of a burst are never read again. | finding 254: 12.5 ms a reply to 2.1 ms; burst of 8 +5%, 12 short +5%, first token on 12 short 0.59 to 0.40 s |
 
 ## Common blocks
 

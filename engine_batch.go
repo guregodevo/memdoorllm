@@ -293,6 +293,15 @@ type slotDecoder interface {
 	Ran() string
 }
 
+// rowParker is a batch decoder that keeps an ended reply's row where it is
+// (inkling2.BatchDecoder on cells), false when it cannot.
+type rowParker interface {
+	Park(caches []qwen.LayerCache) bool
+	// DropParked frees a parked conversation's blocks, its caches left
+	// empty; false when it is not parked.
+	DropParked(caches []qwen.LayerCache) bool
+}
+
 // drainSteps collects the batched step launched ahead, if any
 // (qwen.DrainSteps, engine.GPUPipe): every entry to the engine but
 // StepChats calls it under mlxComputeMu, before it reads or changes a
@@ -1084,7 +1093,7 @@ func (e *Engine) reclaimSlot(slot int) {
 	switch {
 	case !ok:
 		reclaim()
-	case len(e.rowsInUse()) == 1:
+	case len(e.rowsInUse()) == 1 || permRows:
 		k.KeepIfEmptied(reclaim)
 	default:
 		reclaim()
@@ -1195,6 +1204,12 @@ func (e *Engine) stepChats(rs []Reply) {
 			for _, i := range e.slotStep {
 				if !slices.Contains(set, i) {
 					t := time.Now()
+					if pk, ok := e.slotDecoder.(rowParker); ok && pk.Park(e.slots[i].Caches) {
+						// Its keys and values stay in the cells: no copy
+						// out while the other rows wait.
+						e.slotStats.add("park", time.Since(t))
+						continue
+					}
 					qwen.Reclaim(e.bk, e.slots, i)
 					e.slotStats.add("take back", time.Since(t))
 				}
@@ -1293,6 +1308,10 @@ func (e *Engine) rowsInUseOn() bool {
 // conversation that waits past them keeps its own caches. 1, 2, 4 or 8
 // rows, then every slot; the count comes down only while no reply decodes.
 func (e *Engine) rowsOfReplies() int {
+	if permRows {
+		e.rowsHeld = len(e.slots)
+		return e.rowsHeld
+	}
 	hi, busy, decoding := 0, 0, false
 	for i := range e.slots {
 		if e.slotBusy[i] || i == e.beginning {
@@ -1328,6 +1347,10 @@ func (e *Engine) rowsToStack(hi, busy int, longest func() int) int {
 	}
 	return need
 }
+
+// permRows (MEMDOORLLM_INKLING_PERM_ROWS=1): the pools hold
+// every slot from the first step on and are kept when the last row leaves.
+var permRows = envvar.Getenv("MEMDOORLLM_INKLING_PERM_ROWS") == "1"
 
 // rowsFew is the most rows an Inkling 2 step stacks short of every slot
 // (rowsOfReplies).

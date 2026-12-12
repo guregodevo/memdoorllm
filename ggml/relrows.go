@@ -115,15 +115,12 @@ func (b *Backend) RelPoolWrite(kp, vp, k, v, slot, cols engine.Tensor) {
 	b.extraDeps = append(b.extraDeps, tk, tv, ts, tc, tkp, tvp)
 }
 
-// RelAttendPool is RelAttend for the B rows of a pool (engine.RelRows):
-// the bias of each head at each distance for every row in one matmul, one
-// gather by the slots' distances (the same in every row), then one k·q,
-// one softmax with each row's mask and the sink, and one v·scores.
-func (b *Backend) RelAttendPool(q, kp, vp, rel, relProj, sinks, idx, hidden engine.Tensor, from, to int, scale, relScale float32) engine.Tensor {
-	tq, tkp, tvp, tr, tsk, ti, th := as(q), as(kp), as(vp), as(rel), as(sinks), as(idx), as(hidden)
-	tp := as(relProj)
+// relProjT is the relative projection transposed and scaled, made once:
+// nil where the backend keeps no such copy, and the graph makes it at each
+// run (a transpose and a scale a read).
+func (b *Backend) relProjT(tp *tensor, relScale float32) *tensor {
 	dr, R1 := tp.shape[0], tp.shape[1]
-	proj := b.madeOf(tp, fmt.Sprintf("T*%g", relScale), func(v []float32) ([]float32, []int) {
+	return b.madeOf(tp, fmt.Sprintf("T*%g", relScale), func(v []float32) ([]float32, []int) {
 		out := make([]float32, len(v))
 		for k := 0; k < dr; k++ {
 			for n := 0; n < R1; n++ {
@@ -132,6 +129,17 @@ func (b *Backend) RelAttendPool(q, kp, vp, rel, relProj, sinks, idx, hidden engi
 		}
 		return out, []int{R1, dr}
 	})
+}
+
+// RelAttendPool is RelAttend for the B rows of a pool (engine.RelRows):
+// the bias of each head at each distance for every row in one matmul, one
+// gather by the slots' distances (the same in every row), then one k·q,
+// one softmax with each row's mask and the sink, and one v·scores.
+func (b *Backend) RelAttendPool(q, kp, vp, rel, relProj, sinks, idx, hidden engine.Tensor, from, to int, scale, relScale float32) engine.Tensor {
+	tq, tkp, tvp, tr, tsk, ti, th := as(q), as(kp), as(vp), as(rel), as(sinks), as(idx), as(hidden)
+	tp := as(relProj)
+	dr, R1 := tp.shape[0], tp.shape[1]
+	proj := b.relProjT(tp, relScale)
 	B, H, D := tq.shape[0], tq.shape[1], tq.shape[3]
 	G := tkp.shape[1]
 	per := H / G
@@ -200,11 +208,21 @@ func (b *Backend) RelPoolRow(kp, vp engine.Tensor, j, from, to, first int) (engi
 }
 
 func (b *Backend) poolRowCache(p *tensor, j, from, n, first int, vt bool) *tensor {
-	G, D, room := p.shape[1], p.shape[3], p.shape[2]
+	room := p.shape[2]
 	if n > room {
 		panic(fmt.Sprintf("ggml: %d slots of a row of %d", n, room))
 	}
-	runs := ringRuns(from, n, room)
+	return b.poolRunsCache(p, j, ringRuns(from, n, room), first, vt)
+}
+
+// poolRunsCache is the runs of slots of row j of a pool, one after the
+// other, as a cache of their own whose first token is at position first.
+func (b *Backend) poolRunsCache(p *tensor, j int, runs [][2]int, first int, vt bool) *tensor {
+	G, D := p.shape[1], p.shape[3]
+	n := 0
+	for _, r := range runs {
+		n += r[1]
+	}
 	piece := func(from, n int) *tensor {
 		return b.kv8Op(p, []int{1, G, n, D}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 			base := p.grp.base
@@ -228,8 +246,10 @@ func (b *Backend) poolRowCache(p *tensor, j, from, n, first int, vt bool) *tenso
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	grp := b.newCacheBufferSpare(shape, 2, vt, first, 0)
+	done := 0
 	for i, pc := range pieces {
-		b.writeCache(grp, pc, i*runs[0][1])
+		b.writeCache(grp, pc, done)
+		done += runs[i][1]
 	}
 	out := &tensor{shape: shape, dt: engine.F16, grp: grp, cacheLen: n}
 	memMu.Lock()

@@ -95,7 +95,12 @@ var FirstRowSteps int
 
 // firstStepsKept is the most recorded steps over first rows kept beside
 // the batch's own: each holds its graph's buffer on the device.
-const firstStepsKept = 3
+var firstStepsKept = func() int {
+	if envvar.Getenv("MEMDOORLLM_INKLING_PERM_ROWS") == "1" {
+		return 12
+	}
+	return 3
+}()
 
 // StepsFirstRows: StepFirst is to be called whatever engine.RowPrefix
 // (qwen.FirstRowsStepper).
@@ -222,7 +227,9 @@ func (d *BatchDecoder) stepOn(b engine.Backend, toks []int32, offsets []int, cac
 	if rb := d.rows; on != nil && rb != nil && rb.fixed {
 		for j, cs := range caches {
 			if !on[j] && rb.lends(j, cs) {
-				rb.takeRow(j, true) // its reply ended: the caches as they are now
+				if !rb.parkRow(j) {
+					rb.takeRow(j, true) // its reply ended: the caches as they are now
+				}
 			}
 		}
 	}
@@ -544,4 +551,38 @@ func (d *BatchDecoder) StepCollect() []int32 {
 		return d.flying.Collect()
 	}
 	return nil
+}
+
+// Park keeps the row of the conversation of caches where it is, its reply
+// ended: its keys and values stay in the batch's cells, and it takes them
+// back only when it is used elsewhere. false, nothing done, when the batch
+// does not hold the conversation or keeps no cells.
+func (d *BatchDecoder) Park(caches []qwen.LayerCache) bool {
+	rb := d.rows
+	if rb == nil {
+		return false
+	}
+	for j := range rb.rows {
+		if rb.lends(j, caches) {
+			return rb.parkRow(j)
+		}
+	}
+	return false
+}
+
+// DropParked frees the blocks of the conversation of caches, parked in the
+// batch, and leaves its caches empty: a prompt that shares nothing with it
+// is about to be read in its place. false when it is not parked here.
+func (d *BatchDecoder) DropParked(caches []qwen.LayerCache) bool {
+	rb := d.rows
+	if rb == nil || rb.gone || len(caches) == 0 {
+		return false
+	}
+	for j, p := range rb.parked {
+		if len(p.caches) > 0 && p.caches[0] == caches[0] {
+			rb.dropParked(j)
+			return true
+		}
+	}
+	return false
 }
