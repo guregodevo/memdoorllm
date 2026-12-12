@@ -39,6 +39,21 @@ static int memdoorllm_conv_update_windows(void) { return memdoorllm_conv_update_
 // memdoorllm_fattn_live_patched reports whether the library has
 // scripts/ggml-patches/fattn-live.py.
 static int memdoorllm_fattn_live_patched(void) { return memdoorllm_conv_update_marker("memdoorllm_fattn_live_v1"); }
+
+// memdoorllm_graph_uid gives g a uid of its own where the library has
+// scripts/ggml-patches/graph-uid.py: 1 when it did, 0 without the patch.
+static int memdoorllm_graph_uid(struct ggml_cgraph *g) {
+	const char *names[] = {"libggml-cuda.so", "libggml-cuda.so.0", NULL};
+	for (int i = 0; names[i] != NULL; i++) {
+		void *h = dlopen(names[i], RTLD_NOW | RTLD_NOLOAD);
+		if (h == NULL) continue;
+		int (*f)(struct ggml_cgraph *) = (int (*)(struct ggml_cgraph *)) dlsym(h, "memdoorllm_graph_uid_v1");
+		dlclose(h);
+		if (f != NULL) return f(g);
+	}
+	int (*f)(struct ggml_cgraph *) = (int (*)(struct ggml_cgraph *)) dlsym(RTLD_DEFAULT, "memdoorllm_graph_uid_v1");
+	return f != NULL ? f(g) : 0;
+}
 */
 import "C"
 
@@ -183,6 +198,24 @@ func (b *Backend) ShiftConvTaps(window, x, taps engine.Tensor) engine.Tensor {
 		return C.ggml_reshape_3d(ctx, r, C.int64_t(C_), C.int64_t(rows), 1)
 	})
 }
+
+// graphUID is MEMDOORLLM_GGML_GRAPH_UID=1: a recorded step's graph gets a
+// uid of its own once, and ggml-cuda then launches its CUDA graph without
+// comparing every node with the capture first (scripts/ggml-patches/
+// graph-uid.py). A recorded step's nodes are built once and never written
+// again: a run changes what its inputs hold, not the graph.
+func graphUID() bool { return envvar.Getenv("MEMDOORLLM_GGML_GRAPH_UID") == "1" }
+
+// staticGraph marks g as a graph whose nodes do not change between two
+// computes (graphUID): false on the CPU, or with a ggml without the patch,
+// where every compute compares as before.
+func (b *Backend) staticGraph(g *C.struct_ggml_cgraph) bool {
+	return !b.cpu && graphUID() && C.memdoorllm_graph_uid(g) == 1
+}
+
+// graphUIDPatched reports whether the ggml-cuda this process loaded has
+// scripts/ggml-patches/graph-uid.py: for the tests.
+func graphUIDPatched() bool { return C.memdoorllm_graph_uid(nil) == 1 }
 
 // fattnLivePatched reports whether this backend's ggml skips the blocks of
 // keys a flash attention's mask hides (scripts/ggml-patches/fattn-live.py):
