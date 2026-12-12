@@ -1,6 +1,7 @@
 package inkling2
 
 import (
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
 
 	"github.com/guregodevo/memdoorllm/engine"
@@ -288,10 +289,7 @@ func (c *ctx) convAdd(x, w engine.Tensor, caches []*VisitCache, slot int, plus e
 	if out == nil {
 		return nil
 	}
-	window := c.Concat(zeros(c, B, k-1, ch), c.Reshape(x32, B, n, ch), 1)
-	for j, cache := range caches {
-		cache.slide(c, slot, c.Slice(c.Slice(window, 0, j, j+1), 1, 0, k-1+c.rowLen(j, n)), k)
-	}
+	c.slideFresh(caches, slot, c.Concat(zeros(c, B, k-1, ch), c.Reshape(x32, B, n, ch), 1), n, k)
 	return out
 }
 
@@ -315,8 +313,47 @@ func (c *ctx) shortConvFresh(x, w engine.Tensor, caches []*VisitCache, slot int)
 	window := c.Concat(zeros(c, B, k-1, ch), xb, 1)
 	out := c.f32(c.Conv1dDepthwise(c.model(window), w))
 	out = c.ScalarMul(c.Add(out, xb), float32(1/math.Sqrt(float64(k+1))))
-	for j, cache := range caches {
-		cache.slide(c, slot, c.Slice(c.Slice(window, 0, j, j+1), 1, 0, k-1+c.rowLen(j, n)), k)
-	}
+	c.slideFresh(caches, slot, window, n, k)
 	return c.model(c.Reshape(out, 1, L, ch))
+}
+
+// freshTails is MEMDOORLLM_INKLING_FRESH_TAILS=1: the convolution tails of
+// prompts read together are made for every row at once (slideFresh).
+func freshTails() bool { return envvar.Getenv("MEMDOORLLM_INKLING_FRESH_TAILS") == "1" }
+
+// slideFresh is slide for each of the conversations of a forward of fresh
+// prompts, window [B, k-1+n, ch] their inputs after k-1 zeros. A row's
+// tail is its last k-1 inputs, as the cache keeps them (kept): made a row
+// at a time that is a fill, a transposed copy and a concat for each row,
+// each convolution, each visit, 12,000 kernels of a few values for 14
+// prompts (finding 245). With freshTails the rows of one length get theirs
+// from one tensor of every row's, three kernels a length, and each cache
+// keeps its row of it.
+func (c *ctx) slideFresh(caches []*VisitCache, slot int, window engine.Tensor, n, k int) {
+	B, ch := len(caches), window.Shape()[2]
+	byLen := map[int]engine.Tensor{}
+	if freshTails() && caches[0].rel != nil {
+		lens := map[int]int{}
+		for j := range caches {
+			lens[c.rowLen(j, n)]++
+		}
+		if len(lens) < B {
+			for l := range lens {
+				tails := c.Slice(window, 1, l, l+k-1) // [B, k-1, ch]
+				byLen[l] = c.Concat(zeros(c, B, ch, 1), c.Transpose(tails, 0, 2, 1), 2)
+			}
+		}
+	}
+	for j, cache := range caches {
+		l := c.rowLen(j, n)
+		win := c.Slice(c.Slice(window, 0, j, j+1), 1, 0, k-1+l)
+		if all, ok := byLen[l]; ok {
+			if cache.last != nil {
+				cache.last.windows[slot], cache.last.tail = win, k-1
+			}
+			cache.Conv[slot] = c.Slice(all, 0, j, j+1)
+			continue
+		}
+		cache.slide(c, slot, win, k)
+	}
 }

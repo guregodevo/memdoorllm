@@ -375,18 +375,27 @@ func (m *Model) poolRows(caches [][]qwen.LayerCache, on []bool) *rowBatch {
 			if head.Conv[slot] == nil {
 				continue
 			}
-			for j, cs := range rb.rows {
-				w := head.Conv[slot]
-				if cs != nil {
-					w = cs[v].(*VisitCache).Conv[slot]
-				} else {
-					w = c.FromFloats(make([]float32, numel(w.Shape())), w.Shape()...)
+			// A run of rows with no conversation is one tensor of zeros:
+			// a tensor from the host for each empty row, slot and visit
+			// was 10,000 uploads at 12 conversations on 40 rows, half of
+			// this function's time (finding 245).
+			sh := head.Conv[slot].Shape()
+			var parts []engine.Tensor
+			for j := 0; j < len(rb.rows); {
+				if cs := rb.rows[j]; cs != nil {
+					parts = append(parts, cs[v].(*VisitCache).Conv[slot])
+					j++
+					continue
 				}
-				if j == 0 {
-					vr.conv[slot] = w
-				} else {
-					vr.conv[slot] = c.Concat(vr.conv[slot], w, 0)
+				run := j
+				for j < len(rb.rows) && rb.rows[j] == nil {
+					j++
 				}
+				parts = append(parts, zeros(c, append([]int{j - run}, sh[1:]...)...))
+			}
+			vr.conv[slot] = parts[0]
+			for _, w := range parts[1:] {
+				vr.conv[slot] = c.Concat(vr.conv[slot], w, 0)
 			}
 		}
 		var homes []engine.Tensor
