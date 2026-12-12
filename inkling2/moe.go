@@ -373,16 +373,24 @@ func (m *MoE) Forward(c *ctx, x engine.Tensor) engine.Tensor {
 
 	// The bias only chooses the experts; the weights are the plain scores
 	// of the chosen, normalized to sum to RouteScale.
-	scores := c.Sigmoid(c.MatMul(c.f32(x), m.RouterT)) // [1, L, experts]
-	idx := c.ops.TopK(c.Add(scores, m.RouterBias), k)  // [1, L, k]
+	logits := c.MatMul(c.f32(x), m.RouterT) // [1, L, experts]
 	// A backend with these as operations: the two caps' factors leave the
 	// activation for the weights, which are linear in it, and so does the
 	// down experts' own scale.
 	fused := c.rel != nil
-	var weights engine.Tensor
+	var idx, weights engine.Tensor // [1, L, k]
 	if fused {
+		idx, weights = c.rel.Route(logits, m.RouterBias, k, m.RouteScale*m.GateCap*m.UpCap)
+	}
+	switch {
+	case idx != nil: // the backend's two kernels gave both
+	case fused:
+		scores := c.Sigmoid(logits)
+		idx = c.ops.TopK(c.Add(scores, m.RouterBias), k)
 		weights = c.rel.RouteWeights(scores, idx, m.RouteScale*m.GateCap*m.UpCap)
-	} else {
+	default:
+		scores := c.Sigmoid(logits)
+		idx = c.ops.TopK(c.Add(scores, m.RouterBias), k)
 		weights = c.ops.TakeAlong(scores, idx, 2)
 		weights = c.ops.Div(weights, c.ScalarAdd(c.sumLast(weights), 1e-20))
 		weights = c.ScalarMul(weights, m.RouteScale)

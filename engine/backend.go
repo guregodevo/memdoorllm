@@ -515,6 +515,12 @@ type RelAttention interface {
 	// [1, 1, C] as its newest; [B, C, K] and x [1, B, C] for B rows.
 	ShiftIn(window, x Tensor) Tensor
 	ConvTapsDyn(window, static, dyn Tensor) Tensor
+	// Route is an MoE router's choice from logits [1, L, E] and bias [E]:
+	// idx [1, L, k], the k largest of sigmoid(logit) + bias, the largest
+	// first, and weights [1, L, k], the sigmoid of each chosen logit over
+	// the sum of its row's chosen, times scale. Nil, nil where the backend
+	// has no such operation: TopK and RouteWeights give the same.
+	Route(logits, bias Tensor, k int, scale float32) (idx, weights Tensor)
 	// RouteWeights is scores [1, L, E] at idx [1, L, k], divided by their
 	// sum and multiplied by scale -> [1, L, k].
 	RouteWeights(scores, idx Tensor, scale float32) Tensor

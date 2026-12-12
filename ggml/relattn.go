@@ -18,6 +18,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"unsafe"
 )
 
 // AppendValuesT appends to a value cache kept transposed, tokens innermost
@@ -152,6 +153,46 @@ func (b *Backend) L2Unit(x engine.Tensor, threshold float32) engine.Tensor {
 	return b.unary(x, func(c *C.struct_ggml_context, t *C.struct_ggml_tensor) *C.struct_ggml_tensor {
 		return C.ggml_l2_norm(c, t, C.float(threshold))
 	})
+}
+
+// routeOn is MEMDOORLLM_GGML_ROUTE=1: an MoE router's sigmoid, bias, top k
+// and weights as two kernels (scripts/ggml-patches/route.py), where it took
+// seven. Finding 236.
+func routeOn() bool { return envvar.Getenv("MEMDOORLLM_GGML_ROUTE") == "1" }
+
+// Route is an MoE router's choice and weights in two kernels
+// (engine.RelAttention): nil, nil on the CPU, with the flag off, on a ggml
+// without the patch or with more than 1,024 experts.
+func (b *Backend) Route(logits, bias engine.Tensor, k int, scale float32) (idx, weights engine.Tensor) {
+	tl, tb := as(logits), as(bias)
+	if len(tl.shape) != 3 || tl.shape[0] != 1 {
+		return nil, nil
+	}
+	L, E := tl.shape[1], tl.shape[2]
+	nb := 1
+	for _, d := range tb.shape {
+		nb *= d
+	}
+	if !routeOn() || !b.routePatched() || E > 1024 || k > E || nb < E {
+		return nil, nil
+	}
+	cL, cK := C.int64_t(L), C.int64_t(k)
+	idx = b.op(engine.I32, []int{1, L, k}, []*tensor{tl, tb}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		n := C.ggml_top_k(ctx, contig(ctx, f32(ctx, tl)), C.int(k))
+		n.op_params[1] = 3
+		n.src[1] = contig(ctx, f32(ctx, tb))
+		return C.ggml_reshape_3d(ctx, n, cK, cL, 1)
+	})
+	ti := as(idx)
+	weights = b.op(engine.F32, []int{1, L, k}, []*tensor{tl, ti}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		n := C.ggml_top_k(ctx, contig(ctx, f32(ctx, tl)), C.int(k))
+		n._type = C.GGML_TYPE_F32
+		n.op_params[1] = 4
+		*(*C.float)(unsafe.Pointer(&n.op_params[2])) = C.float(scale)
+		n.src[1] = contig(ctx, ti.t)
+		return C.ggml_reshape_3d(ctx, n, cK, cL, 1)
+	})
+	return idx, weights
 }
 
 // RouteWeights is the chosen experts' scores over their sum, scaled
