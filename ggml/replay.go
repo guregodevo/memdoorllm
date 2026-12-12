@@ -1035,7 +1035,7 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 	}
 	var sampled *C.struct_ggml_tensor
 	var sset, sring *tensor
-	if candIdx != nil && engine.GPUSample && b.samplePatched && candN <= 1024 {
+	if candIdx != nil && engine.GPUSample && b.sampleIn() && candN <= 1024 {
 		// Each row's token drawn on the device, into the token input the
 		// next run reads. The settings start zero: a temperature of zero
 		// draws the top candidate until a run writes them.

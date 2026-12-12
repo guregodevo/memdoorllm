@@ -167,6 +167,14 @@ var gdnFused int
 // GDNFused is how many fused decode ops have been built since the start.
 func GDNFused() int { return gdnFused }
 
+// sampleIn reports whether this ggml draws tokens on the device
+// (scripts/ggml-patches/sample.py). The patches' markers are read once, by
+// GDNFuses: a model with no gated delta layer never asked, and drew on the host.
+func (b *Backend) sampleIn() bool {
+	b.GDNFuses()
+	return b.samplePatched
+}
+
 // GDNFuses reports whether this backend runs the fused decode ops (its
 // ggml has the patch), whatever MEMDOORLLM_GGML_GDN_FUSE says: for tests.
 func (b *Backend) GDNFuses() bool {

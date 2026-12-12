@@ -106,6 +106,14 @@ var fastPaths = func() []fastPath {
 		fastPath{"MEMDOORLLM_PARALLEL_SAMPLE", "1", func(a arch, cuda bool, parallel int) bool {
 			return deltaNet(a, cuda, parallel) || relAttnFrom2(a, cuda, parallel)
 		}},
+		// Inkling 2's steps launched ahead as the 27B's: the embedding
+		// looked up on the device, the tokens drawn there, the next step
+		// queued before this one is read. With a top-k (serve's default 40):
+		// a stream's rate at 8 streams 77.1 -> 79.1 tok/s, at 40 streams
+		// 36.7 -> 38.7, one stream 171.6 -> 172.8 (finding 253).
+		fastPath{"MEMDOORLLM_GGML_EMBED_ROWS", "1", relAttnFrom2},
+		fastPath{"MEMDOORLLM_GGML_GPU_SAMPLE", "1", relAttnFrom2},
+		fastPath{"MEMDOORLLM_GPU_PIPE", "1", relAttnFrom2},
 		fastPath{"MEMDOORLLM_GGML_FLATCONV", "1", relAttn},
 		fastPath{"MEMDOORLLM_GGML_SHORTDOTS", "1", relAttn},
 		// A prompt's relative attention by ggml's flash attention with the
