@@ -103,3 +103,77 @@ func TestAReadThroughSharedCellsGivesWhatThePoolsGives(t *testing.T) {
 		t.Logf("B %d n %d %s: %.1f us a read", B, n, x.name, float64(time.Since(start).Microseconds())/reps)
 	}
 }
+
+// A STEP WRITTEN INTO CELLS IS READ AS THE STEP WRITTEN INTO A POOL: B rows
+// of n tokens in a pool with room for one more, and the same tokens as one
+// run of cells a row in a store with B cells past them. The step's keys
+// and values go to slot n of every row there, and here to a cell a row,
+// the rows' cells in the reverse order; both are then read over n+1 slots.
+//
+//	MEMDOORLLM_GGML_DEVICE=gpu go test -tags ggml ./ggml -run WrittenIntoCells -v
+func TestAStepWrittenIntoCellsIsReadAsTheStepWrittenIntoAPool(t *testing.T) {
+	const B, n, room, H, G, D, dr, R = 5, 95, 128, 4, 2, 128, 4, 8
+	t.Setenv("MEMDOORLLM_GGML_REL_FA_POOL", "1")
+	g := New()
+	defer g.Close()
+	if !g.fattnLivePatched() {
+		t.Skip("no flash pool read in this ggml")
+	}
+	g.ReserveCache(256)
+	pj := g.FromFloats(rnd(dr*(R+1), 70), dr, R+1)
+	var ks, vs []engine.Tensor
+	var kAll, vAll engine.Tensor
+	for j := 0; j < B; j++ {
+		k := g.Cast(g.FromFloats(rnd(G*n*D, int64(71+j)), 1, G, n, D), engine.F16)
+		v := g.Cast(g.FromFloats(rnd(G*n*D, int64(181+j)), 1, G, n, D), engine.F16)
+		ks, vs = append(ks, k), append(vs, v)
+		if kAll == nil {
+			kAll, vAll = k, v
+		} else {
+			kAll, vAll = g.Concat(kAll, k, 2), g.Concat(vAll, v, 2)
+		}
+	}
+	g.Eval(kAll, vAll)
+	kp, vp := g.RelPool(ks, vs, n, room)
+	kc, vc := g.RelPool([]engine.Tensor{kAll}, []engine.Tensor{vAll}, B*n, B*n+B)
+	nk, nv := g.FromFloats(rnd(B*G*D, 301), 1, B, G, D), g.FromFloats(rnd(B*G*D, 302), 1, B, G, D)
+	cols := make([]int32, B*G*D)
+	for i := range cols {
+		cols[i] = int32(n + room*i)
+	}
+	g.RelPoolWrite(kp, vp, nk, nv, g.FromInt32([]int32{n}, 1), g.FromInt32(cols, B*G*D))
+	at := make([]int32, B)
+	cells := make([]int32, B*room)
+	hidden := make([]float32, B*room)
+	idx := make([]int32, room)
+	for j := 0; j < B; j++ {
+		at[j] = int32(B*n + B - 1 - j)
+		for i := 0; i < room; i++ {
+			idx[i] = int32(i % (R + 1))
+			switch {
+			case i < n:
+				cells[j*room+i] = int32(j*n + i)
+			case i == n:
+				cells[j*room+i] = at[j]
+			default:
+				cells[j*room+i] = -1
+				hidden[j*room+i] = float32(math.Inf(-1))
+			}
+		}
+	}
+	g.RelCellsWrite(kc, vc, nk, nv, g.FromInt32(at, B))
+	q := g.FromFloats(rnd(B*H*D, 331), B, H, 1, D)
+	rl, sk := g.FromFloats(rnd(B*H*dr, 441), B, 1, H, dr), g.FromFloats(rnd(B*H, 551), B, 1, H)
+	ti, th := g.FromInt32(idx, room), g.FromFloats(hidden, B, 1, 1, room)
+	want := g.Floats(g.RelAttendPool(q, kp, vp, rl, pj, sk, ti, th, 0, room, 0.2, 1))
+	got := g.Floats(g.RelAttendCells(q, kc, vc, rl, pj, sk, ti, th, g.FromInt32(cells, B, room), 0.2, 1))
+	worst := 0.0
+	for i := range want {
+		worst = math.Max(worst, math.Abs(float64(want[i]-got[i])))
+	}
+	_, largest := maxAbs(want)
+	t.Logf("largest difference %g, largest value %g", worst, largest)
+	if worst > 1e-6 || largest == 0 {
+		t.Errorf("the step read from cells parts from the pool's by %g (largest value %g)", worst, largest)
+	}
+}
