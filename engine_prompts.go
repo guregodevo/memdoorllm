@@ -249,11 +249,10 @@ func (e *Engine) leftToRead(slot int, ids []int32) (int, bool) {
 // 411 read one at a time (Inkling 2 Mini, RTX 5090). True where the device
 // does not say what is free.
 func (e *Engine) roomToGoOn(g *promptGroup, n int) bool {
-	free := stackFree(e.bk)
-	if free < 0 || e.ink2 == nil {
+	if e.ink2 == nil {
 		return true
 	}
-	return e.ink2.CacheBytes(n)+e.ink2.CacheBytes(n+g.tokens())+int64(workingBytes) <= free
+	return deviceRoom(e.bk, e.ink2.CacheBytes(n)+e.ink2.CacheBytes(n+g.tokens()))
 }
 
 // goOn readies slot for a prompt that goes on with its conversation, read
