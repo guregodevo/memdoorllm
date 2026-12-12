@@ -11,7 +11,7 @@ import "github.com/guregodevo/memdoorllm/engine"
 
 // RelAttendCells is RelAttendPool over keys and values kept as cells every
 // row shares (llama.cpp's kv_rows, ggml_flash_attn_ext_rows): kc and vc
-// [1, G, cells, D] f16, and cells (I32 [B, n]) the cell of each of row j's
+// [1, G, cells, D] f16, tensors or a pool of one row (RelPool), and cells (I32 [B, n]) the cell of each of row j's
 // n slots. q [B, H, 1, D], rel [B, 1, H, d_rel], sinks [B, 1, H]; idx (I32
 // [n]) each slot's column of relProj, hidden (F32 [B, 1, 1, n]) -inf where
 // row j's query does not see the slot. It returns [B, H, 1, D].
@@ -31,10 +31,46 @@ func (b *Backend) RelAttendCells(q, kc, vc, rel, relProj, sinks, idx, hidden, ce
 		bins := C.ggml_get_rows(ctx, C.ggml_reshape_2d(ctx, ti.t, cn, 1), rowsOf.t) // ne (n, B)
 		mask := C.ggml_cast(ctx, C.ggml_reshape_4d(ctx, th.t, cn, 1, 1, cB), C.GGML_TYPE_F16)
 		qq := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tq)), cD, 1, cH, cB)
-		r := C.ggml_flash_attn_ext_rows(ctx, qq, tk.t, tv.t, mask, C.ggml_reshape_2d(ctx, tc.t, cn, cB), C.float(scale), 0, 0)
+		r := C.ggml_flash_attn_ext_rows(ctx, qq, cellsOf(tk), cellsOf(tv), mask, C.ggml_reshape_2d(ctx, tc.t, cn, cB), C.float(scale), 0, 0)
 		C.ggml_prec_set_acc(r, C.GGML_PREC_F32)
 		C.ggml_flash_attn_ext_set_sinks(r, zero.t)
 		C.ggml_flash_attn_ext_set_bias(r, bias, bins)
 		return C.ggml_reshape_4d(ctx, r, cD, 1, cH, cB)
 	})
+}
+
+// cellsOf is a store of cells as the kernel reads it, ne (D, cells, G, 1):
+// a pool's whole buffer, or the tensor.
+func cellsOf(t *tensor) *C.struct_ggml_tensor {
+	if t.grp != nil {
+		return t.grp.base
+	}
+	return t.t
+}
+
+// RelCellsWrite writes k and v [1, B, G, D], row j's at the cell cells
+// holds for it (I32 [B]), into a store of cells (a pool of one row, values
+// kept as the keys): RelPoolWrite where each row has its own place.
+func (b *Backend) RelCellsWrite(kc, vc, k, v, cells engine.Tensor) {
+	tkc, tvc, tk, tv, tc := as(kc), as(vc), as(k), as(v), as(cells)
+	B, G, D := tk.shape[1], tk.shape[2], tk.shape[3]
+	if tvc.grp.vt || tkc.kv8() {
+		panic("ggml: a store of cells keeps f16 keys, and values as the keys")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.rec == nil {
+		b.newRec()
+	}
+	ctx := b.rec
+	cD, cG, cB := C.int64_t(D), C.int64_t(G), C.int64_t(B)
+	rows := func(t *tensor) *C.struct_ggml_tensor {
+		// ne (D, G, B, 1) to (D, B, G, 1): a row a cell
+		x := C.ggml_reshape_4d(ctx, C.ggml_cont(ctx, f32(ctx, t)), cD, cG, cB, 1)
+		return C.ggml_cont(ctx, C.ggml_permute(ctx, x, 0, 2, 1, 3))
+	}
+	idx := C.ggml_reshape_3d(ctx, tc.t, cB, 1, 1)
+	b.extra = append(b.extra, C.ggml_set_rows(ctx, tkc.grp.base, rows(tk), idx))
+	b.extra = append(b.extra, C.ggml_set_rows(ctx, tvc.grp.base, rows(tv), idx))
+	b.extraDeps = append(b.extraDeps, tk, tv, tc, tkc, tvc)
 }
