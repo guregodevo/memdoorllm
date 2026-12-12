@@ -297,6 +297,9 @@ func (l *Layer) forwardRows(c *ctx, h engine.Tensor, blocks []engine.Tensor, cac
 	n := h.Shape()[1] / len(caches) // tokens of each conversation
 	_, pool := pooledRows(caches)
 	for _, cache := range caches {
+		if c.on != nil {
+			break // read where they are parked, on the batch's cells
+		}
 		if pool == nil {
 			cache.own() // lent to a batch of other rows: back first
 		}

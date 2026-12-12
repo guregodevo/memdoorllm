@@ -391,6 +391,8 @@ func (m *Model) poolRows(caches [][]qwen.LayerCache, on []bool) *rowBatch {
 				// good left no room for the conversations that wait.
 				if need := ringNeed(rb); need > 0 && need < m.Cfg.Window {
 					cap = cellsFor(B, need)
+				} else if readOnCells() {
+					cap = cellsFor(B, vr.room+keepMore) // a reply's tokens past the window
 				}
 			} else {
 				cap = cellsFor(B, max(at+rowSpare(), cellTokens()))
@@ -608,6 +610,7 @@ type parkedRow struct {
 	caches []qwen.LayerCache
 	t      int
 	starts []int
+	cut    int // the length the row was cut back to in place, -1 none (cutParked)
 }
 
 // parkRow ends row j's reply and leaves its keys and values in the cells
@@ -618,7 +621,7 @@ func (rb *rowBatch) parkRow(j int) bool {
 		return false
 	}
 	c := rb.c
-	p := &parkedRow{caches: rb.rows[j], t: rb.t}
+	p := &parkedRow{caches: rb.rows[j], t: rb.t, cut: -1}
 	var made []engine.Tensor
 	for v, vr := range rb.visits {
 		x := rb.rows[j][v].(*VisitCache)
@@ -663,7 +666,9 @@ func (rb *rowBatch) unparkRow(j int) {
 	for v, vr := range rb.visits {
 		x := p.caches[v].(*VisitCache)
 		conv, start := x.Conv, vr.starts[j]
-		x.parked, x.lent, vr.starts[j] = nil, &rowLent{batch: rb, row: j, visit: v}, p.starts[v]
+		// The row's first slot as its length now says: it may have been
+		// cut back or read on where it is parked since.
+		x.parked, x.lent, vr.starts[j] = nil, &rowLent{batch: rb, row: j, visit: v}, vr.at+p.t-(x.steps-x.first)
 		rb.giveBack(v, vr, j)
 		x.Conv, vr.starts[j] = conv, start
 		made = append(made, x.K, x.V)

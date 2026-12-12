@@ -915,6 +915,7 @@ func (e *Engine) beginEncoded(q encodedChat, grp *promptGroup) (Reply, error) {
 		c := &chatGen{slot: slot, opened: e.opensThinking(opts)}
 		read, on := e.leftToRead(slot, ids)
 		if on {
+			grp.inPlace = e.readsInPlace(slot)
 			e.goOn(slot, read)
 		} else {
 			e.setAside(slot, ids)

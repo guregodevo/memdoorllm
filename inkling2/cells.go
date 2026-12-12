@@ -14,6 +14,11 @@ import (
 // listing its own, where the backend reads them so.
 func cellsOn() bool { return envvar.Getenv("MEMDOORLLM_INKLING_CELLS") == "1" }
 
+// readOnCells is MEMDOORLLM_INKLING_READ_IN_PLACE (on unless 0): a
+// conversation parked in a batch's cells that goes on is cut back, read
+// and stepped again where its cells are, with no copy out or back.
+func readOnCells() bool { return envvar.Getenv("MEMDOORLLM_INKLING_READ_IN_PLACE") != "0" }
+
 // cellRoom is the slots a full visit's read lists on cells
 // (MEMDOORLLM_INKLING_CELL_ROOM, 2,048 unset; it grows with the longest conversation): the longest conversation a
 // batch holds without being pooled again.
@@ -71,6 +76,7 @@ type rowCells struct {
 	rows   [][]int32           // each row's cells, its oldest token first
 	blocks [][]int32           // each row's blocks
 	left   []int               // the cells of row j's last block not yet a token's
+	spare  [][]int32           // cells of row j's blocks no token holds any more (readOn)
 	t      int                 // the step whose tokens the rows hold
 	parked map[int]parkedCells // rows whose reply ended, their cells kept (park)
 	held   []int               // the visits that have written row j's tokens (hold)
@@ -84,7 +90,7 @@ func cellsFor(rows, room int) int {
 }
 
 func newRowCells(rows, cells, window, visits int) *rowCells {
-	rc := &rowCells{window: window, visits: visits, t: -1, rows: make([][]int32, rows), blocks: make([][]int32, rows),
+	rc := &rowCells{window: window, visits: visits, t: -1, rows: make([][]int32, rows), blocks: make([][]int32, rows), spare: make([][]int32, rows),
 		left: make([]int, rows), held: make([]int, rows), given: make([]int, rows)}
 	for c := (cells-1)/cellBlock*cellBlock + 1 - cellBlock; c >= 1; c -= cellBlock {
 		rc.free = append(rc.free, int32(c))
@@ -94,6 +100,10 @@ func newRowCells(rows, cells, window, visits int) *rowCells {
 
 // take is the next cell of row j: of its last block, or of a block more.
 func (rc *rowCells) take(j int) int32 {
+	if sp := rc.spare[j]; len(sp) > 0 {
+		rc.spare[j] = sp[:len(sp)-1]
+		return sp[len(sp)-1]
+	}
 	if rc.left[j] == 0 {
 		if len(rc.free) == 0 {
 			panic("inkling2: no cell free")
@@ -137,7 +147,7 @@ func (rc *rowCells) step(t int, live func(j int) bool) {
 		if !live(j) {
 			continue
 		}
-		if r := rc.rows[j]; rc.window > 0 && len(r) >= rc.window {
+		if r := rc.rows[j]; rc.window > 0 && len(r) >= rc.window && !rc.keeps(j, live) {
 			c := r[0]
 			copy(r, r[1:])
 			r[len(r)-1] = c
@@ -147,16 +157,42 @@ func (rc *rowCells) step(t int, live func(j int) bool) {
 	}
 }
 
-// short reports whether a row with a conversation has no cell for its
-// next token and no block is free.
-func (rc *rowCells) short(live func(j int) bool) bool {
+// keepMore is the cells a row at its window keeps past it (readOnCells):
+// a reply's tokens write no cell of the window before it, so the row is
+// cut back to the reply's start where it is (cutParked). vLLM keeps a
+// request's blocks to its end the same way.
+const keepMore = cellBlock
+
+// keeps reports whether row j, at its window, has a cell for its next
+// token that is not its oldest's: under keepMore past the window, and a
+// cell spare, left in its last block, or a block no row under its window
+// waits for.
+func (rc *rowCells) keeps(j int, live func(j int) bool) bool {
+	if !readOnCells() || len(rc.rows[j]) >= rc.window+keepMore {
+		return false
+	}
+	if len(rc.spare[j]) > 0 || rc.left[j] > 0 {
+		return true
+	}
+	return !rc.short(live) && len(rc.free) > rc.needed(live)
+}
+
+// needed is the blocks the rows under their window take at their next
+// token.
+func (rc *rowCells) needed(live func(j int) bool) int {
 	need := 0
 	for j := range rc.rows {
-		if live(j) && rc.left[j] == 0 && !(rc.window > 0 && len(rc.rows[j]) >= rc.window) {
+		if live(j) && rc.left[j] == 0 && len(rc.spare[j]) == 0 && !(rc.window > 0 && len(rc.rows[j]) >= rc.window) {
 			need++
 		}
 	}
-	return need > len(rc.free)
+	return need
+}
+
+// short reports whether a row with a conversation has no cell for its
+// next token and no block is free.
+func (rc *rowCells) short(live func(j int) bool) bool {
+	return rc.needed(live) > len(rc.free)
 }
 
 // roomFor reports whether the free blocks hold n tokens more.
@@ -166,8 +202,8 @@ func (rc *rowCells) roomFor(n int) bool {
 
 // parkedCells is a row's cells while its conversation waits.
 type parkedCells struct {
-	rows, blocks []int32
-	left         int
+	rows, blocks, spare []int32
+	left                int
 }
 
 // park takes row j's cells out of what the steps read and write; unpark
@@ -176,14 +212,14 @@ func (rc *rowCells) park(j int) {
 	if rc.parked == nil {
 		rc.parked = map[int]parkedCells{}
 	}
-	rc.parked[j] = parkedCells{rc.rows[j], rc.blocks[j], rc.left[j]}
-	rc.rows[j], rc.blocks[j], rc.left[j], rc.given[j], rc.held[j] = nil, nil, 0, 0, 0
+	rc.parked[j] = parkedCells{rc.rows[j], rc.blocks[j], rc.spare[j], rc.left[j]}
+	rc.rows[j], rc.blocks[j], rc.spare[j], rc.left[j], rc.given[j], rc.held[j] = nil, nil, nil, 0, 0, 0
 }
 
 func (rc *rowCells) unpark(j int) {
 	p := rc.parked[j]
 	delete(rc.parked, j)
-	rc.rows[j], rc.blocks[j], rc.left[j] = p.rows, p.blocks, p.left
+	rc.rows[j], rc.blocks[j], rc.spare[j], rc.left[j] = p.rows, p.blocks, p.spare, p.left
 }
 
 // last is the cell of each of the first rows' newest token, 0 for a row
@@ -202,7 +238,7 @@ func (rc *rowCells) last(rows int) []int32 {
 func (rc *rowCells) table(rows, n int) []int32 {
 	out := make([]int32, rows*n)
 	for j := 0; j < rows; j++ {
-		r := rc.rows[j]
+		r := rc.newest(rc.rows[j])
 		if len(r) > n {
 			panic(fmt.Sprintf("inkling2: row %d holds %d cells, the read lists %d", j, len(r), n))
 		}
@@ -213,12 +249,21 @@ func (rc *rowCells) table(rows, n int) []int32 {
 	return out
 }
 
+// newest is the cells of a row a read lists: the window's newest, or
+// every one.
+func (rc *rowCells) newest(r []int32) []int32 {
+	if rc.window > 0 && len(r) > rc.window {
+		return r[len(r)-rc.window:]
+	}
+	return r
+}
+
 // hidden is table's mask: -inf where a row lists no token.
 func (rc *rowCells) hidden(rows, n int) []float32 {
 	out := make([]float32, rows*n)
 	ninf := float32(math.Inf(-1))
 	for j := 0; j < rows; j++ {
-		for i := len(rc.rows[j]); i < n; i++ {
+		for i := len(rc.newest(rc.rows[j])); i < n; i++ {
 			out[j*n+i] = ninf
 		}
 	}
@@ -244,7 +289,7 @@ func (rc *rowCells) drop(j int) {
 	for i := len(rc.blocks[j]) - 1; i >= 0; i-- {
 		rc.free = append(rc.free, rc.blocks[j][i])
 	}
-	rc.rows[j], rc.blocks[j], rc.left[j], rc.given[j], rc.held[j] = nil, nil, 0, 0, 0
+	rc.rows[j], rc.blocks[j], rc.spare[j], rc.left[j], rc.given[j], rc.held[j] = nil, nil, nil, 0, 0, 0
 }
 
 // runsOf is cells as runs of cells that follow one another: each its first
