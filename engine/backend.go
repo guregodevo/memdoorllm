@@ -515,6 +515,16 @@ type RelAttention interface {
 	// [1, 1, C] as its newest; [B, C, K] and x [1, B, C] for B rows.
 	ShiftIn(window, x Tensor) Tensor
 	ConvTapsDyn(window, static, dyn Tensor) Tensor
+	// ConvAdd is a prompt's short convolution with what follows it: x
+	// [1, L, C] float32, L tokens in rows of n (one conversation a row),
+	// filtered by w [C, K, 1] over each token's K-1 inputs before it and
+	// itself, the sum added to x and multiplied by scale, then added to
+	// plus [1, L, C] when it is not nil -> [1, L, C]. tail [1, K-1, C] is
+	// the inputs before the first token, for one row; nil, they are zeros,
+	// as before every row's first token. Nil where the backend has no such
+	// operation: Conv1dDepthwise over the inputs joined, Add and ScalarMul
+	// give the same.
+	ConvAdd(x, w, tail, plus Tensor, n int, scale float32) Tensor
 	// Route is an MoE router's choice from logits [1, L, E] and bias [E]:
 	// idx [1, L, k], the k largest of sigmoid(logit) + bias, the largest
 	// first, and weights [1, L, k], the sigmoid of each chosen logit over
