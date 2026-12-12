@@ -42,6 +42,8 @@
 | 4.33 | Read the other runtime's startup log before guessing why it is ahead: it names what is on (speculation, paging, graphs, which weights are quantized). Trace a step with dependent launch off (`GGML_CUDA_PDL=0`): with it on a kernel's time includes the wait for the one before it. | finding 247: vLLM runs no speculative decoding here; a 5.4 µs norm kernel was 1.8 µs once the wait was out |
 | 4.34 | Before recording a graph to save launches, measure the gaps: the median gap between kernels and the sum of the gaps over 100 µs. A few long gaps are the CPU (building a graph, copying a row back), not launch overhead, and a recorded graph removes only the build. | finding 248: a lone read, median gap 0.3 µs, 33 to 41 ms idle in four waits |
 | 4.35 | Rows that each reserve room for their longest reply cannot be kept for every slot: the memory is the slots times the longest. Keep the keys and values as cells every row shares and give each row a list of its cells; the read through the list costs what the read of a row costs. | finding 249: pools sized once do not fit in 32 GB; `kv_rows` 107.4 against 108.8 µs at 40 rows of 1,024 |
+| 4.36 | Paged keys and values buy first token, not step time: the step reads the same tokens through a list. Take cells a block at a time, or the rows interleave and a row is as many copies as it has tokens. | finding 250: step 23.8 against 23.5 ms at 40 rows; first token 1.67 → 1.42 s at a burst of 8 |
+| 4.37 | Measure the idle between two steps apart from the step: what the host does after a step and before the next launch is paid with the GPU idle. Launch the next step before reading the last. | finding 251: 1.84 of 23.9 ms at 40 rows, 0.32 of 6.4 ms at one |
 
 ## Common blocks
 
