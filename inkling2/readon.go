@@ -1,9 +1,12 @@
 package inkling2
 
 import (
+	"log"
 	"math"
+	"time"
 
 	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"github.com/guregodevo/memdoorllm/qwen"
 )
 
@@ -29,6 +32,10 @@ type onCells struct {
 	table  []int32
 	hidden []float32
 	cols   int
+	// The lists as tensors, made once for the visits of the kind: made at
+	// each visit they were 24 uploads of the forward's whole table and
+	// mask, 125 ms of a read of 6 conversations (finding 261).
+	atT, tableT, hiddenT, idxT engine.Tensor
 }
 
 // cellsFor gives the forward's tokens their cells in the visits of rc's
@@ -84,7 +91,15 @@ func (a *Attention) attendOn(c *ctx, cfg Config, caches []*VisitCache, k, v, qUn
 	oc := on.cellsFor(vr.cells, min(vr.cols, (on.most+cellCols-1)/cellCols*cellCols))
 	L, H, D, cols := len(oc.at), a.Heads, a.HeadDim, oc.cols
 	rc := c.rows.(engine.RelCells)
-	rc.RelCellsWrite(vr.kp, vr.vp, k, v, c.FromInt32(oc.at, L))
+	if oc.atT == nil {
+		idx := make([]int32, cols)
+		for i := range idx {
+			idx[i] = int32(min(i, a.RelExtent))
+		}
+		oc.atT, oc.tableT = c.FromInt32(oc.at, L), c.FromInt32(oc.table, L, cols)
+		oc.hiddenT, oc.idxT = c.FromFloats(oc.hidden, L, 1, 1, cols), c.FromInt32(idx, cols)
+	}
+	rc.RelCellsWrite(vr.kp, vr.vp, k, v, oc.atT)
 	q, rel := qUnit, relUnit
 	if a.Window == 0 {
 		tau := make([]float32, L)
@@ -96,14 +111,10 @@ func (a *Attention) attendOn(c *ctx, cfg Config, caches []*VisitCache, k, v, qUn
 		t := c.FromFloats(tau, 1, L, 1, 1)
 		q, rel = c.Mul(q, t), c.Mul(rel, t)
 	}
-	idx := make([]int32, cols)
-	for i := range idx {
-		idx[i] = int32(min(i, a.RelExtent))
-	}
 	q = c.Transpose(c.Reshape(q, L, 1, H, D), 0, 2, 1, 3)
 	rel = c.Reshape(rel, L, 1, H, cfg.DRel)
-	out := rc.RelAttendCells(q, vr.kp, vr.vp, rel, a.RelProjFar, c.Reshape(c.f32(sinks), L, 1, H), c.FromInt32(idx, cols),
-		c.FromFloats(oc.hidden, L, 1, 1, cols), c.FromInt32(oc.table, L, cols), a.scale()*cfg.QKClip, cfg.RelClip)
+	out := rc.RelAttendCells(q, vr.kp, vr.vp, rel, a.RelProjFar, c.Reshape(c.f32(sinks), L, 1, H), oc.idxT,
+		oc.hiddenT, oc.tableT, a.scale()*cfg.QKClip, cfg.RelClip)
 	return c.Reshape(c.Transpose(out, 0, 2, 1, 3), 1, L, H*D)
 }
 
@@ -177,7 +188,9 @@ func (m *Model) readOn(b engine.Backend, rb *rowBatch, caches [][]qwen.LayerCach
 	}
 	c.on, c.lens = on, on.lens
 	defer func() { c.on, c.lens = nil, nil }()
+	t0 := time.Now()
 	h := m.hiddenRows(c.FromInt32(ids, B*n), B*n, pos, caches, nil)
+	t1 := time.Now()
 	ts := []engine.Tensor{h}
 	for _, cs := range caches {
 		for _, x := range cs {
@@ -195,6 +208,9 @@ func (m *Model) readOn(b engine.Backend, rb *rowBatch, caches [][]qwen.LayerCach
 		sw.Pin(ts[1:]...)
 	}
 	ReadsOn++
+	if envvar.Getenv("MEMDOORLLM_PREFILL_TRACE") == "1" {
+		log.Printf("prefill trace in place: %d conversations of up to %d tokens: graph %.1f ms, eval %.1f ms", B, n, float64(t1.Sub(t0).Microseconds())/1000, float64(time.Since(t1).Microseconds())/1000)
+	}
 	return true
 }
 
