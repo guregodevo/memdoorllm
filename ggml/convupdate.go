@@ -40,6 +40,10 @@ static int memdoorllm_conv_update_windows(void) { return memdoorllm_conv_update_
 // scripts/ggml-patches/fattn-live.py.
 static int memdoorllm_fattn_live_patched(void) { return memdoorllm_conv_update_marker("memdoorllm_fattn_live_v1"); }
 
+// memdoorllm_route_patched reports whether the library has
+// scripts/ggml-patches/route.py.
+static int memdoorllm_route_patched(void) { return memdoorllm_conv_update_marker("memdoorllm_route_v1"); }
+
 // memdoorllm_graph_uid gives g a uid of its own where the library has
 // scripts/ggml-patches/graph-uid.py: 1 when it did, 0 without the patch.
 static int memdoorllm_graph_uid(struct ggml_cgraph *g) {
@@ -216,6 +220,9 @@ func (b *Backend) staticGraph(g *C.struct_ggml_cgraph) bool {
 // graphUIDPatched reports whether the ggml-cuda this process loaded has
 // scripts/ggml-patches/graph-uid.py: for the tests.
 func graphUIDPatched() bool { return C.memdoorllm_graph_uid(nil) == 1 }
+
+// routePatched reports whether this backend's ggml has route.py.
+func (b *Backend) routePatched() bool { return !b.cpu && C.memdoorllm_route_patched() == 1 }
 
 // fattnLivePatched reports whether this backend's ggml skips the blocks of
 // keys a flash attention's mask hides (scripts/ggml-patches/fattn-live.py):
