@@ -375,12 +375,18 @@ func (a *Attention) forwardRows(c *ctx, qIn, kIn, vIn engine.Tensor, caches []*V
 	out := each(func(j int) engine.Tensor {
 		kr, vr := c.Transpose(c.row(k, j, rows), 0, 2, 1, 3), c.Transpose(c.row(v, j, rows), 0, 2, 1, 3)
 		var kj, vj engine.Tensor
-		if l := c.rowLen(j, n); l < n {
+		if l := c.rowLen(j, n); l < n && caches[j].K == nil {
 			// A prompt padded to the forward's longest (PrefillRows), on a
 			// cache with no keys: it reads this forward's keys, and its
 			// cache keeps its own.
 			kj, vj = (&VisitCache{rel: caches[j].rel}).update(c, kr, vr, 0)
 			caches[j].update(c, c.Slice(kr, 2, 0, l), c.Slice(vr, 2, 0, l), max(a.Window-1, 0))
+		} else if l < n {
+			// The same on a conversation that goes on: its cache keeps its
+			// own l tokens after those it held, and the forward reads the
+			// padding after them, which no token of the conversation reads.
+			kj, vj = caches[j].update(c, c.Slice(kr, 2, 0, l), c.Slice(vr, 2, 0, l), max(a.Window-1, 0))
+			kj, vj = (&VisitCache{rel: caches[j].rel, K: kj, V: vj}).update(c, c.Slice(kr, 2, l, n), c.Slice(vr, 2, l, n), 0)
 		} else {
 			kj, vj = caches[j].update(c, kr, vr, max(a.Window-1, 0))
 		}

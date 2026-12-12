@@ -142,3 +142,91 @@ func TestGGMLRepliesBegunTogetherAreTheRepliesBegunOneAtATime(t *testing.T) {
 		}
 	}
 }
+
+// CONVERSATIONS THAT GO ON ARE READ TOGETHER AS EACH ALONE.
+//
+// Three conversations that hold 9, 12 and 5 tokens read 6 tokens more each
+// in one forward (hiddenRows at each one's own position, on its own
+// caches): the logits of each are those of the 6 tokens read alone, and the
+// next token on the caches left is the next token alone.
+func TestGGMLConversationsThatGoOnAreReadTogetherAsEachAlone(t *testing.T) {
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+	b := ggml.New()
+	defer b.Close()
+	m, _ := loadTiny(t, b, "f32", false)
+	b.PinAll()
+	const n = 6
+	heads := [][]int32{promptOf(9, 7), promptOf(12, 8), promptOf(5, 9)}
+	more := [][]int32{promptOf(n, 4), promptOf(n, 5), promptOf(n, 6)}
+	B := len(heads)
+	caches, aloneCaches := make([][]qwen.LayerCache, B), make([][]qwen.LayerCache, B)
+	alone := make([][]float32, B)
+	pos := make([]int, B)
+	var ids []int32
+	for j, h := range heads {
+		caches[j], aloneCaches[j] = m.newCaches(), m.newCaches()
+		b.Floats(m.forwardCachedT(b, b.FromInt32(h, len(h)), len(h), 0, caches[j]))
+		b.Floats(m.forwardCachedT(b, b.FromInt32(h, len(h)), len(h), 0, aloneCaches[j]))
+		alone[j] = b.Floats(m.logits(m.hidden(b.FromInt32(more[j], n), n, len(h), aloneCaches[j], nil)))
+		pos[j] = len(h)
+		ids = append(ids, more[j]...)
+	}
+	together := b.Floats(m.logits(m.hiddenRows(b.FromInt32(ids, B*n), B*n, pos, caches, nil)))
+	V := len(alone[0]) / n
+	for j := range heads {
+		if d, scale := maxDiff(together[j*n*V:(j+1)*n*V], alone[j]); d > 1e-4*scale {
+			t.Errorf("conversation %d read on with the others: logits %g off (largest %g)", j, d, scale)
+		}
+		if got, want := caches[j][0].Len(), len(heads[j])+n; got != want {
+			t.Errorf("conversation %d's caches hold %d tokens, want %d", j, got, want)
+		}
+		next := []int32{int32(3 + j)}
+		got := b.Floats(m.forwardCachedT(b, b.FromInt32(next, 1), 1, pos[j]+n, caches[j]))
+		want := b.Floats(m.forwardCachedT(b, b.FromInt32(next, 1), 1, pos[j]+n, aloneCaches[j]))
+		if d, scale := maxDiff(got, want); d > 1e-4*scale {
+			t.Errorf("conversation %d's next token: logits %g off (largest %g)", j, d, scale)
+		}
+	}
+}
+
+// CONVERSATIONS THAT GO ON BY DIFFERENT LENGTHS ARE READ TOGETHER AS EACH
+// ALONE.
+//
+// Three conversations that hold 9, 12 and 5 tokens, the second past the
+// sliding window of 8, read 6, 3 and 5 tokens more in one forward
+// (PrefillRows: padded at their ends to 6): each one's caches hold its own
+// tokens and the next token on them is the next token alone.
+func TestGGMLConversationsThatGoOnByDifferentLengthsAreEachAlone(t *testing.T) {
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+	b := ggml.New()
+	defer b.Close()
+	m, _ := loadTiny(t, b, "f32", false)
+	b.PinAll()
+	heads := [][]int32{promptOf(9, 7), promptOf(12, 8), promptOf(5, 9)}
+	more := [][]int32{promptOf(6, 4), promptOf(3, 5), promptOf(5, 6)}
+	caches := make([][]qwen.LayerCache, len(heads))
+	for j, h := range heads {
+		caches[j] = m.newCaches()
+		b.Floats(m.forwardCachedT(b, b.FromInt32(h, len(h)), len(h), 0, caches[j]))
+	}
+	if !m.PrefillRows(b, caches, more) {
+		t.Fatal("the conversations were not read on together")
+	}
+	for j, h := range heads {
+		all := append(append([]int32{}, h...), more[j]...)
+		if got := caches[j][0].Len(); got != len(all) {
+			t.Errorf("conversation %d's caches hold %d tokens, want %d", j, got, len(all))
+		}
+		alone := m.newCaches()
+		b.Floats(m.forwardCachedT(b, b.FromInt32(h, len(h)), len(h), 0, alone))
+		b.Floats(m.forwardCachedT(b, b.FromInt32(more[j], len(more[j])), len(more[j]), len(h), alone))
+		for step := range 3 {
+			next := []int32{int32(3 + j + step)}
+			got := b.Floats(m.forwardCachedT(b, b.FromInt32(next, 1), 1, len(all)+step, caches[j]))
+			want := b.Floats(m.forwardCachedT(b, b.FromInt32(next, 1), 1, len(all)+step, alone))
+			if d, scale := maxDiff(got, want); d > 1e-4*scale {
+				t.Errorf("conversation %d (%d tokens more), token %d after: logits %g off (largest %g)", j, len(more[j]), step, d, scale)
+			}
+		}
+	}
+}

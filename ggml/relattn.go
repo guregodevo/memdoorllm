@@ -551,6 +551,23 @@ type relRows struct {
 	idx, hidden *tensor
 }
 
+// HoldRelPass makes the attentions that follow one forward pass, whatever
+// their positions, until it is called with false: a forward of several
+// conversations, each at its own position (inkling2.Model.PrefillRows).
+// Named by position, each conversation's attention began a pass, and each
+// pass flushed the graph to free the one before: a flush a conversation, a
+// layer, and the allocator out of free blocks at 8 conversations.
+func (b *Backend) HoldRelPass(on bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !on {
+		b.relPassHeld = [2]int{}
+		return
+	}
+	b.relPassHolds++
+	b.relPassHeld = [2]int{-1, b.relPassHolds}
+}
+
 // relRowsFor is, for the ql queries at qpos.. over the n cache slots that
 // hold positions base..base+n-1: each slot's bias row for each query (its
 // distance, extent from there on), I32 [ql, n], and the mask [ql, n] (-inf
@@ -560,6 +577,9 @@ type relRows struct {
 func (b *Backend) relRowsFor(pass [2]int, qpos, ql, window, extent, base, n int) (idx, hidden *tensor) {
 	key := [6]int{qpos, ql, window, extent, base, n}
 	b.mu.Lock()
+	if b.relPassHeld != ([2]int{}) {
+		pass = b.relPassHeld
+	}
 	var old map[[6]int]*relRows
 	if b.relPass != pass {
 		old, b.relRows, b.relPass = b.relRows, map[[6]int]*relRows{}, pass

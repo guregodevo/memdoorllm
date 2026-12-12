@@ -49,6 +49,7 @@
 | 4.40 | Keep an ended reply's keys and values where they are (cells, parked) and free them in place when they are replaced: copying a row out stalls every other row, and most rows of a burst are never read again. | finding 254: 12.5 ms a reply to 2.1 ms; burst of 8 +5%, 12 short +5%, first token on 12 short 0.59 to 0.40 s |
 | 4.41 | Read both servers' cache counters on the same traffic before working on the cache: a lower hit rate on the faster server says the gap is in how the uncached tokens are read. | finding 256: vLLM 71.9% hits, memdoorllm 78.5%, vLLM 1.7 times faster on 8 agents |
 | 4.42 | Measure a change to the prompt path in the comparison's sequence, after the bursts, not only on a fresh server: what it holds at once shows when the device is full. | finding 256: +4% alone on a server, -17% and a crash at 27.7 GB |
+| 4.43 | A path that needs more memory at once asks the device for room first and takes the old path without it: a forward that finds no room mid-way drops what it was reading. | finding 257: the check turned -17% and a crash into no change, the gain kept where there is room |
 
 ## Common blocks
 
