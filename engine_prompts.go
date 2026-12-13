@@ -287,6 +287,11 @@ func (e *Engine) readsInPlace(slot int) bool {
 	return e.ink2 != nil && s != nil && e.ink2.ReadsInPlace(s.Caches)
 }
 
+// dropEnded is off with MEMDOORLLM_INKLING_DROP_ENDED=0: a conversation
+// whose reply ended at the batch's last step is then taken back from the
+// batch before a prompt that shares nothing with it is read, as before.
+var dropEnded = envvar.Getenv("MEMDOORLLM_INKLING_DROP_ENDED") != "0"
+
 // setAside readies slot for a prompt read with others: the last prompt's
 // marks to host memory, the slot's row taken back from the batch, and the
 // conversation it held dropped, as a prefill that shares nothing with it
@@ -298,9 +303,15 @@ func (e *Engine) setAside(slot int, ids []int32) {
 		e.slotStats.add("marks to host", time.Since(t))
 		t = time.Now()
 	}
-	if pk, ok := e.slotDecoder.(rowParker); ok && pk.DropParked(e.slots[slot].Caches) {
+	if pk, ok := e.slotDecoder.(rowParker); ok && (pk.DropParked(e.slots[slot].Caches) ||
+		(dropEnded && pk.Park(e.slots[slot].Caches) && pk.DropParked(e.slots[slot].Caches))) {
 		// Parked in the batch's cells and dropped below: its blocks are
-		// freed where they are, nothing copied out first.
+		// freed where they are, nothing copied out first. A reply that
+		// ended at the batch's last step is still a row of it, parked by
+		// no step since: it is parked here first. Taken back instead,
+		// each of 39 conversations of a burst of 40 was copied out of
+		// the cells, 8.9 ms each, for a prompt that shares nothing with
+		// it (finding 281).
 		e.slotStats.add("drop parked", time.Since(t))
 	} else {
 		e.reclaimSlot(slot)

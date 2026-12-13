@@ -221,6 +221,59 @@ func TestAPromptBegunLateInOnePassIsMarkedWhereTheMarkKeepsNothing(t *testing.T)
 	}
 }
 
+// A PROMPT BEGUN LATE KEEPS ITS PASS'S LENGTH, NOT THE PASS.
+//
+// A cache kept its last forward whole, each short convolution's input and
+// the keys and values before the trim, so that the conversation could be
+// cut back inside it. A late begin never cuts back into its pass and drops
+// it once the reply begins, after the pass's results were given memory.
+// Told to keep no span, a cache keeps the length alone: it answers
+// CanTruncate as before, so the same marks are made, and the reply is the
+// same tokens. MEMDOORLLM_LIGHT_SPANS=0 keeps the pass whole.
+func TestAPromptBegunLateKeepsItsPassesLengthAndRepliesTheSame(t *testing.T) {
+	defer qwen.SetMarkMinTokens(qwen.SetMarkMinTokens(0))
+	b, m, want := tiny(t, "f32")
+	ids := wantTokens(t, want)
+	prompt := append([]int32{}, ids[:6]...)
+
+	caches := m.newCaches()
+	for _, c := range caches {
+		c.(*VisitCache).KeepSpans(false)
+	}
+	b.Eval(m.logits(m.hidden(b.FromInt32(prompt, len(prompt)), len(prompt), 0, caches, nil)))
+	whole := m.newCaches()
+	b.Eval(m.logits(m.hidden(b.FromInt32(prompt, len(prompt)), len(prompt), 0, whole, nil)))
+	for i, c := range caches {
+		v, w := c.(*VisitCache), whole[i].(*VisitCache)
+		if v.last == nil || v.last.n != len(prompt) || v.last.k != nil || v.last.v != nil || v.last.windows != [convSlots]engine.Tensor{} {
+			t.Fatalf("visit %d: the span is %+v, want the length %d and nothing else", i, v.last, len(prompt))
+		}
+		for n := 0; n <= len(prompt); n++ {
+			if v.CanTruncate(n) != w.CanTruncate(n) {
+				t.Fatalf("visit %d: CanTruncate(%d) is %v with the length alone, %v with the pass", i, n, v.CanTruncate(n), w.CanTruncate(n))
+			}
+		}
+	}
+
+	next := func(light bool) ([]float32, []int) {
+		defer qwen.SetLightSpans(qwen.SetLightSpans(light))
+		s := m.NewSession()
+		if g := s.BeginLate(b, prompt, 6, qwen.SampleParams{}); g == nil {
+			t.Fatal("the prompt did not begin")
+		}
+		n := len(prompt)
+		return b.Floats(m.logits(m.hidden(b.FromInt32(prompt[n-1:], 1), 1, n-1, s.Caches, nil))), s.Marks()
+	}
+	light, lightMarks := next(true)
+	kept, keptMarks := next(false)
+	if d, scale := maxDiff(light, kept); d != 0 {
+		t.Errorf("the last token's logits differ by %.3g (largest value %.3g) with the length alone", d, scale)
+	}
+	if fmt.Sprint(lightMarks) != fmt.Sprint(keptMarks) {
+		t.Errorf("marks %v with the length alone, %v with the pass kept", lightMarks, keptMarks)
+	}
+}
+
 // EXPERTS READ FROM DISK GIVE WHAT EXPERTS ON THE DEVICE GIVE.
 //
 // With the experts left in the file, each step reads the rows of the

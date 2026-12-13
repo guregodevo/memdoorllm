@@ -62,6 +62,8 @@ type VisitCache struct {
 	// reads or changes the cache takes every row of the batch back first
 	// (own).
 	lent *rowLent
+	// noSpan: of a forward of several tokens only the length is kept (KeepSpans).
+	noSpan bool
 	// parked: the reply ended and its keys and values are still the cells
 	// of its row of this batch (parkOn); K and V are nil until own.
 	parked *rowLent
@@ -76,6 +78,9 @@ type visitSpan struct {
 	windows [convSlots]engine.Tensor
 	keep    int // the bound on the keys kept, 0 for none
 	tail    int // rows of a convolution tail (kernel-1)
+	// light: only n is kept (KeepSpans(false)): the pass is not cut back
+	// into, and CanTruncate answers as with the whole span.
+	light bool
 }
 
 // visitMark is the state at one earlier length. A forward pass makes new
@@ -175,7 +180,7 @@ func (c *VisitCache) Truncate(b engine.Backend, n int) {
 	if n >= c.steps {
 		return
 	}
-	if s := c.last; s != nil && n > c.steps-s.n && (c.rel == nil || n >= c.reach()) {
+	if s := c.last; s != nil && !s.light && n > c.steps-s.n && (c.rel == nil || n >= c.reach()) {
 		// Inside the last pass: its first kept tokens stay.
 		kept := n - (c.steps - s.n)
 		total := s.k.Shape()[2] - (s.n - kept)
@@ -306,7 +311,7 @@ func (c *VisitCache) update(b engine.Backend, k, v engine.Tensor, keep int) (eng
 		k, v = b.Concat(c.K, k, 2), b.Concat(c.V, v, 2)
 	}
 	c.K, c.V = k, v
-	if c.last != nil {
+	if c.last != nil && !c.last.light {
 		c.last.k, c.last.v, c.last.keep = k, v, keep
 	}
 	if n := k.Shape()[2]; keep > 0 && n > keep {
@@ -444,19 +449,23 @@ func (c *VisitCache) MarkKeepsNothing() bool {
 // only to its marks (qwen's late begin).
 func (c *VisitCache) DropSpan() { c.last = nil }
 
+// KeepSpans tells the cache whether a forward of several tokens is kept
+// whole, or only its length (qwen.SpanKeeper).
+func (c *VisitCache) KeepSpans(on bool) { c.noSpan = !on }
+
 // begin opens a forward of n tokens: one of several is kept whole, to be
 // cut back into.
 func (c *VisitCache) begin(n int) {
 	c.last = nil
 	if n > 1 {
-		c.last = &visitSpan{n: n}
+		c.last = &visitSpan{n: n, light: c.noSpan}
 	}
 }
 
 // slide records a convolution's input for this forward and keeps its tail
 // for the next: the last kernel-1 rows.
 func (c *VisitCache) slide(b engine.Backend, slot int, window engine.Tensor, kernel int) {
-	if c.last != nil {
+	if c.last != nil && !c.last.light {
 		c.last.windows[slot], c.last.tail = window, kernel-1
 	}
 	n := window.Shape()[1]
