@@ -107,8 +107,21 @@ func TestAReadThroughSharedCellsGivesWhatThePoolsGives(t *testing.T) {
 // and values go to slot n of every row there, and here to a cell a row,
 // the rows' cells in the reverse order; both are then read over n+1 slots.
 //
+// With MEMDOORLLM_GGML_CAST_VIEWS=1 the cells' set_rows reads the step's
+// rows through a permuted view, not a reordered copy (finding 298): both
+// settings are run.
+//
 //	MEMDOORLLM_GGML_DEVICE=gpu go test -tags ggml ./ggml -run WrittenIntoCells -v
 func TestAStepWrittenIntoCellsIsReadAsTheStepWrittenIntoAPool(t *testing.T) {
+	for _, views := range []string{"0", "1"} {
+		t.Run("CAST_VIEWS="+views, func(t *testing.T) {
+			t.Setenv("MEMDOORLLM_GGML_CAST_VIEWS", views)
+			stepWrittenIntoCells(t)
+		})
+	}
+}
+
+func stepWrittenIntoCells(t *testing.T) {
 	const B, n, room, H, G, D, dr, R = 5, 95, 128, 4, 2, 128, 4, 8
 	t.Setenv("MEMDOORLLM_GGML_REL_FA_POOL", "1")
 	g := New()

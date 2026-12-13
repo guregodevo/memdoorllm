@@ -76,6 +76,12 @@ func (b *Backend) RelCellsWrite(kc, vc, k, v, cells engine.Tensor) {
 			x = C.ggml_cont(ctx, x) // a copy only of what is not contiguous: 96 kernels a step of 8 rows
 		}
 		x = C.ggml_reshape_4d(ctx, x, cD, cG, cB, 1)
+		if castViews() {
+			// set_rows reads the rows through their strides and converts
+			// them to f16 as it writes: no reordered copy first (96
+			// kernels a step of 40 rows, finding 298).
+			return C.ggml_permute(ctx, x, 0, 2, 1, 3)
+		}
 		return C.ggml_cont(ctx, C.ggml_permute(ctx, x, 0, 2, 1, 3))
 	}
 	idx := C.ggml_reshape_3d(ctx, tc.t, cB, 1, 1)
