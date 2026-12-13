@@ -33,6 +33,11 @@ static int memdoorllm_mmq_few_switch(int on) {
 	int (*f)(int) = (int (*)(int)) memdoorllm_mmq_few_sym("memdoorllm_mmq_few_set");
 	return f != NULL ? f(on) : -1;
 }
+
+static int memdoorllm_mmq_few_rows(int n) {
+	int (*f)(int) = (int (*)(int)) memdoorllm_mmq_few_sym("memdoorllm_mmq_few_rows_set");
+	return f != NULL ? f(n) : -1;
+}
 */
 import "C"
 
@@ -51,3 +56,10 @@ func SetMMQFew(on bool) bool {
 	}
 	return C.memdoorllm_mmq_few_switch(C.int(v)) == 1
 }
+
+// SetMMQFewRows sets the most rows of a Q4_1 product the few-row MMQ takes
+// (8 to 40, anything else upstream's 24) and returns what it was; -1 and
+// nothing changed without scripts/ggml-patches/mmq-rows.py. It starts
+// at 24 unless MEMDOORLLM_MMQ_FEW_ROWS is set; memdoorllm sets 40 for
+// Inkling 2 on CUDA (defaults.go, finding 284).
+func SetMMQFewRows(n int) int { return int(C.memdoorllm_mmq_few_rows(C.int(n))) }

@@ -45,6 +45,8 @@ func SetFastPath(name string, on bool, n int) {
 		keepRowLogits = on
 	case "MEMDOORLLM_MMQ_FEW":
 		SetMMQFew(on)
+	case "MEMDOORLLM_MMQ_FEW_ROWS":
+		SetMMQFewRows(n)
 	case "MEMDOORLLM_GGML_REPLAY_AHEAD":
 		replayAhead = aheadTokens(n)
 	case "MEMDOORLLM_GGML_FLUSH":

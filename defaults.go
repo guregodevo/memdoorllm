@@ -81,6 +81,10 @@ var fastPaths = func() []fastPath {
 	// Inkling 2's projections and experts are Q4_1 as well: a step of 9 to
 	// 24 rows on the few-row MMQ, 2 to 4% on short prompts (finding 278).
 	out = append(out, fastPath{"MEMDOORLLM_MMQ_FEW", "1", relAttn})
+	// And its steps of 25 to 40 rows, which upstream's kernel leaves to
+	// MMQ: 28 short prompts 1,322 to 1,358 tok/s, 40 1,601 to 1,647, a
+	// burst of 40 1,117 to 1,129 (finding 284). Not measured on the 27B.
+	out = append(out, fastPath{"MEMDOORLLM_MMQ_FEW_ROWS", "40", relAttn})
 	out = append(out,
 		fastPath{"MEMDOORLLM_GGML_TOPK", "84", deltaNet},
 		fastPath{"MEMDOORLLM_PREFILL_ALL", "20", deltaNetFrom(6)},
