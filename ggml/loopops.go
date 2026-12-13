@@ -246,9 +246,11 @@ func (b *Backend) modeStack(tw, ts *tensor, groupSize, bits int, mode string) *t
 				}
 				for j := 0; j < groupSize; j++ {
 					i := g*groupSize + j
-					c := words[src*P*4+i]
+					var c byte
 					if bits == 4 {
 						c = words[src*P*4+i/2] >> (4 * uint(i%2))
+					} else {
+						c = words[src*P*4+i]
 					}
 					h := f16bits(codes[c] * d)
 					raw[(r*in+i)*2], raw[(r*in+i)*2+1] = byte(h), byte(h>>8)
