@@ -20,6 +20,7 @@
 | 2.14 | A share of another server's speed is a same-host figure or an estimate, and says which. Three hosts with the same card ran the same memdoorllm at 559, 625 and 667 tok/s; the cross-host share read 81%, the same-host one 75%. | finding 80 (r49, r50, r51) |
 | 2.15 | Log the host's load beside each arm and reject a loaded host. A shared host at load 106–127 took memdoorllm's staggered run from 257 to 203 tok/s and left vLLM's at 287: host work is memdoorllm's, not vLLM's. | finding 82 (r53, r54) |
 | 2.16 | A rare event in a timed cell is counted against a build only once its cause is logged in both. A faster build moves when a row reaches an edge; a stall 5 of 11 runs on one build and 0 of 11 on the other was the same skip in both, with the same arrival seed. | finding 166 |
+| 2.17 | Bound a change by its trace before buying runs for it: its kernels' time over the cell's time. When the bound is under the spread of the cell's runs, no number of runs will show it; drop it or join it to another change. When it is above, alternate the two builds and compare means over at least four runs each: one pair says nothing at a gain of 0.4%. | Finding 295: 96 copies of 1.25 µs bounded at 0.5% of a step, a burst of 40's runs spread 1.3%: means 1,165.0 against 1,166.7. Findings 292, 294: gains of 0.4% read from four runs a build. |
 
 ## Tools on a rented GPU host
 
