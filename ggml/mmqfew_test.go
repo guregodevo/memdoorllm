@@ -49,3 +49,42 @@ func TestAFewRowMatmulOfQ41WeightsIsTheCPUs(t *testing.T) {
 		}
 	}
 }
+
+// A FEW-ROW MATMUL OF 25 TO 40 ROWS IS THE CPU'S, on CUDA with
+// scripts/ggml-patches/mmq-rows.py.
+//
+// Upstream's kernel stops at 24 rows; told to (SetMMQFewRows(40)), it
+// takes Q4_1 products of up to 40. Inkling 2 Mini's projection shapes
+// (K 2,304 into 1,024 rows, K 3,072 into 2,304) at 25, 28, 32, 33 and 40
+// rows, and 41, which stays on MMQ: each against the pure-Go CPU backend,
+// at the cap of 40 and at upstream's 24.
+func TestAFewRowMatmulOfUpTo40RowsIsTheCPUs(t *testing.T) {
+	g := New()
+	defer g.Close()
+	if g.cpu || !MMQFewPatched() || SetMMQFewRows(24) < 0 {
+		t.Skip("the kernel's cap is ggml-cuda's (scripts/ggml-patches/mmq-rows.py)")
+	}
+	defer SetMMQFew(SetMMQFew(true))
+	defer SetMMQFewRows(24)
+	c := cpu.New()
+	const gs, bits = 64, 4
+	for _, sh := range []struct{ out, in int }{{1024, 2304}, {2304, 3072}} {
+		P, G := sh.in*bits/32, sh.in/gs
+		raw := rndPackedU32(sh.out*P, 21)
+		sc, bi := rnd(sh.out*G, 22), rnd(sh.out*G, 23)
+		gW, cW := g.FromRaw(engine.U32, raw, sh.out, P), c.FromRaw(engine.U32, raw, sh.out, P)
+		gS, gB := g.Cast(g.FromFloats(sc, sh.out, G), engine.F16), g.Cast(g.FromFloats(bi, sh.out, G), engine.F16)
+		cS, cB := c.FromFloats(sc, sh.out, G), c.FromFloats(bi, sh.out, G)
+		for _, rows := range []int{25, 28, 32, 33, 40, 41} {
+			x := rnd(rows*sh.in, int64(200+rows))
+			want := c.Floats(c.QuantMatmul(c.FromFloats(x, 1, rows, sh.in), cW, cS, cB, true, gs, bits))
+			for _, most := range []int{40, 24} {
+				if was := SetMMQFewRows(most); was != 24 && was != 40 {
+					t.Fatalf("the cap was %d, want 24 or 40", was)
+				}
+				got := g.Floats(g.QuantMatmul(g.FromFloats(x, 1, rows, sh.in), gW, gS, gB, true, gs, bits))
+				relOK(t, fmt.Sprintf("QuantMatmul %dx%d, %d rows, at most %d", sh.out, sh.in, rows, most), 1.5e-2, got, want)
+			}
+		}
+	}
+}

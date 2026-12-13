@@ -61,6 +61,7 @@
 | 4.52 | A switch measured on one model is tried on the next model before any new work on the same op. Its default names the architectures it was measured on, so the next model starts without it. | Finding 278: the 27B's few-row MMQ, off for Inkling 2 since it was written, 2 to 4% at 9 to 24 rows. |
 | 4.53 | Work done for an ended row at the next step is never done when every row ends at the same step. Read the engine's counters for the second run of a load, not the first: the first begins on empty slots. | Finding 281: 39 of 40 rows copied out, 8.9 ms each, for prompts that share nothing with them. |
 | 4.54 | A trace's kernel time divided by a count of requests is not one request's. Take one request's span and the union of its kernels before calling it host-bound or device-bound. | Finding 282: 50 ms a read by division, 82.6 ms of a 105 ms read measured; three host-side ideas tested on the wrong verdict. |
+| 4.55 | A limit copied from upstream is a default someone measured on other shapes. Read where the limit comes from before working around it: a template's instantiated cases can be extended in two lines. | Finding 284: the few-row MMQ's 24 rows were 3 instantiated cases; cases 4 and 5 gave 2 to 3% at 25 to 40 rows. |
 
 ## Common blocks
 
