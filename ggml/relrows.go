@@ -131,6 +131,54 @@ func (b *Backend) relProjT(tp *tensor, relScale float32) *tensor {
 	})
 }
 
+// relProjTSink is relProjT with one more column of -1s, ne (dr+1, R1),
+// made once: against a row's relative query with its sink logit as one more
+// value, the product is the bias less the sink (relSinkRow), with no pass of
+// its own over the bias.
+func (b *Backend) relProjTSink(tp *tensor, relScale float32) *tensor {
+	dr, R1 := tp.shape[0], tp.shape[1]
+	return b.madeOf(tp, fmt.Sprintf("T*%g,-1", relScale), func(v []float32) ([]float32, []int) {
+		out := make([]float32, R1*(dr+1))
+		for n := 0; n < R1; n++ {
+			for k := 0; k < dr; k++ {
+				out[n*(dr+1)+k] = v[k*R1+n] * relScale
+			}
+			out[n*(dr+1)+dr] = -1
+		}
+		return out, []int{R1, dr + 1}
+	})
+}
+
+// sinkBias is each row's bias at each distance less its sink logit, ne
+// (R1, HB), from rel ne (dr, HB) and sinks ne (1, HB): one product with
+// projS (relProjTSink), else the product with pT and a subtraction. The
+// sink in the product, the bias is written once, and at a K of 17 cuBLAS
+// does not split the sum (finding 297).
+func sinkBias(ctx *C.struct_ggml_context, pT, projS *C.struct_ggml_tensor, tr, tsk *tensor, dr int, HB C.int64_t) *C.struct_ggml_tensor {
+	rel := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tr)), C.int64_t(dr), HB)
+	sinks := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tsk)), 1, HB)
+	if projS != nil {
+		return C.ggml_mul_mat(ctx, projS, C.ggml_concat(ctx, rel, sinks, 0))
+	}
+	return C.ggml_sub(ctx, C.ggml_mul_mat(ctx, pT, rel), sinks)
+}
+
+// relProjTSinkFor is relProjTSink when relSinkRow, else nil.
+func (b *Backend) relProjTSinkFor(tp *tensor, relScale float32) *tensor {
+	if !relSinkRow() {
+		return nil
+	}
+	return b.relProjTSink(tp, relScale)
+}
+
+// madeT is t's ggml tensor, nil for no tensor.
+func madeT(t *tensor) *C.struct_ggml_tensor {
+	if t == nil {
+		return nil
+	}
+	return t.t
+}
+
 // RelAttendPool is RelAttend for the B rows of a pool (engine.RelRows):
 // the bias of each head at each distance for every row in one matmul, one
 // gather by the slots' distances (the same in every row), then one k·q,
@@ -409,7 +457,8 @@ func (b *Backend) relFlashPoolAttend(tq, tkp, tvp, tr, tp, proj, tsk, ti, th, ze
 	G := tkp.shape[1]
 	dr, R1 := tp.shape[0], tp.shape[1]
 	rowsOf := b.zeroRows(B)
-	return b.op(engine.F32, []int{B, H, 1, D}, []*tensor{tq, tkp, tvp, tr, tp, proj, tsk, ti, th, zero, rowsOf}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+	projS := b.relProjTSinkFor(tp, relScale)
+	return b.op(engine.F32, []int{B, H, 1, D}, []*tensor{tq, tkp, tvp, tr, tp, proj, projS, tsk, ti, th, zero, rowsOf}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		cn, cH, cG, cD, cB := C.int64_t(n), C.int64_t(H), C.int64_t(G), C.int64_t(D), C.int64_t(B)
 		kb, vb := tkp.grp.base, tvp.grp.base
 		kk := C.ggml_view_4d(ctx, kb, cD, cn, cG, cB, kb.nb[1], kb.nb[2], kb.nb[3], C.size_t(from)*C.size_t(kb.nb[1]))
@@ -422,8 +471,7 @@ func (b *Backend) relFlashPoolAttend(tq, tkp, tvp, tr, tp, proj, tsk, ti, th, ze
 		} else {
 			pT = C.ggml_scale(ctx, C.ggml_cont(ctx, C.ggml_transpose(ctx, f32(ctx, tp))), C.float(relScale))
 		}
-		bias := C.ggml_mul_mat(ctx, pT, C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tr)), C.int64_t(dr), cH*cB)) // ne (extent+1, H*B)
-		bias = C.ggml_sub(ctx, bias, C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tsk)), 1, cH*cB))
+		bias := sinkBias(ctx, pT, madeT(projS), tr, tsk, dr, cH*cB) // ne (extent+1, H*B)
 		bias = C.ggml_reshape_3d(ctx, bias, C.int64_t(R1), cH, cB)
 		bins := C.ggml_get_rows(ctx, C.ggml_reshape_2d(ctx, ti.t, cn, 1), rowsOf.t) // ne (n, B)
 		mask := C.ggml_cast(ctx, C.ggml_reshape_4d(ctx, th.t, cn, 1, 1, cB), C.GGML_TYPE_F16)

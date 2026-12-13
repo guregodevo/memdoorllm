@@ -30,6 +30,7 @@ Every value a step needs is read from memory once and written once. A copy that 
 | A small batched product a library runs one block a batch | One product of the batches stacked, the results read back as a view | Finding 289: a burst of 40 +1.8% |
 | A kernel whose blocks each re-read the same weight | Count the bytes it reads against its inputs' bytes before writing it (4.59) | Finding 289: 71 MB read for 2.9 MB of inputs, 19% slower |
 | `ggml_cont` on a tensor that is already contiguous | Copy only what is not contiguous | 6.25 |
+| A pass that subtracts a per-row constant from a product's output | One more term of the product: a column of -1s in the weight, the constant as one more input value (4.62) | Finding 297: a burst of 40 +1.9% |
 
 How to find a copy and prove its removal:
 
