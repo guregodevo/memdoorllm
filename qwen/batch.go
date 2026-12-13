@@ -108,12 +108,32 @@ func (s *Session) BeginLate(b engine.Backend, newIDs []int32, nGen int, p Sample
 	}
 	s.told(p)
 	s.hintLength(n + nGen)
-	if !canTruncate(s.Caches, 1) {
+	if !canTruncate(s.Caches, 1) || (n-1 >= markMinTokens && marksKeepNothing(s.Caches)) {
 		s.mark(b, n-1, true) // the end of the prompt but its last token, as Begin's prefill marks
 	}
 	dropSpans(s.Caches)
 	return &Gen{S: s, p: p, rng: rand.New(rand.NewSource(int64(p.Seed))), newIDs: newIDs, nGen: nGen,
 		valid: n - 1, tok: newIDs[n-1], late: true}
+}
+
+// NothingKeptMarker is a cache that says whether a mark made now keeps
+// nothing but what the cache holds anyway (inkling2.VisitCache: no copy of
+// a sliding window's keys, the conversation ending under the window).
+type NothingKeptMarker interface{ MarkKeepsNothing() bool }
+
+// marksKeepNothing reports whether every cache marks without a copy. A
+// prompt read in one pass can be cut back inside the pass, so it got no
+// mark at its end; the pass is dropped once the reply begins, and the
+// second turn read the first prompt again (finding 272). The mark is made
+// where it is free. Made for every prompt it kept each long prompt's
+// window, 160 MiB, and a burst of 40 lost 7% (finding 273).
+func marksKeepNothing(caches []LayerCache) bool {
+	for _, c := range caches {
+		if m, ok := c.(NothingKeptMarker); !ok || !m.MarkKeepsNothing() {
+			return false
+		}
+	}
+	return len(caches) > 0
 }
 
 // spanDropper is a cache that keeps its last forward whole, to be cut
