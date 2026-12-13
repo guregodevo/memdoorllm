@@ -186,6 +186,41 @@ func TestTheSessionReturnsToAMark(t *testing.T) {
 	}
 }
 
+// A PROMPT READ IN ONE PASS AND BEGUN LATE IS MARKED AT ITS END WHERE THE
+// MARK KEEPS NOTHING.
+//
+// A cache can be cut back inside its last pass, so a prompt read in one
+// pass got no mark one token short of its end; the pass is dropped once
+// the reply begins, and the conversation's second turn read its first
+// prompt again (finding 272). The mark is made when the conversation ends
+// under the sliding window, where it copies no key. A longer one keeps the
+// window at its mark, 160 MiB a prompt of Inkling 2 Mini, and gets none
+// (finding 273).
+func TestAPromptBegunLateInOnePassIsMarkedWhereTheMarkKeepsNothing(t *testing.T) {
+	defer qwen.SetMarkMinTokens(qwen.SetMarkMinTokens(0))
+	t.Setenv("MEMDOORLLM_INKLING_LAZY_MARKS", "1")
+	b, m, want := tiny(t, "f32")
+	ids := wantTokens(t, want)
+	first := append([]int32{}, ids[:5]...) // with one token of reply, under the tiny model's window of 8
+	if m.Cfg.Window < len(first)+3 {
+		t.Fatalf("the tiny model's window is %d: the test needs a conversation under it", m.Cfg.Window)
+	}
+	s := m.NewSession()
+	if g := s.BeginLate(b, first, 1, qwen.SampleParams{}); g == nil {
+		t.Fatal("the prompt did not begin")
+	}
+	if got := s.Marks(); len(got) != 1 || got[0] != len(first)-1 {
+		t.Fatalf("marks %v, want one at %d, the prompt but its last token", got, len(first)-1)
+	}
+	s = m.NewSession()
+	if g := s.BeginLate(b, first, m.Cfg.Window, qwen.SampleParams{}); g == nil {
+		t.Fatal("the prompt did not begin")
+	}
+	if got := s.Marks(); len(got) != 0 {
+		t.Fatalf("marks %v for a reply that passes the window: want none, the mark would keep the window", got)
+	}
+}
+
 // EXPERTS READ FROM DISK GIVE WHAT EXPERTS ON THE DEVICE GIVE.
 //
 // With the experts left in the file, each step reads the rows of the

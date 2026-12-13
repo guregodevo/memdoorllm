@@ -38,6 +38,10 @@ type VisitCache struct {
 	first int
 	// window is the sliding layer's window, set when it first drops keys.
 	window int
+	// slides is the window of the visit's layer, 0 for full attention, from
+	// the session's first cache on: MarkKeepsNothing asks before any key
+	// is dropped.
+	slides int
 
 	marks map[int]visitMark
 
@@ -426,6 +430,14 @@ func (c *VisitCache) keepMarksPooled() {
 		return
 	}
 	c.keepMarks(c.steps)
+}
+
+// MarkKeepsNothing reports whether a mark of the cache needs no copy of
+// its keys (qwen.NothingKeptMarker): a full-attention visit, whose keys
+// stay, or a sliding one whose conversation ends under the window, as
+// keepMarksPooled leaves it.
+func (c *VisitCache) MarkKeepsNothing() bool {
+	return c.slides == 0 || (lazyMarks() && c.first == 0 && c.upTo > 0 && c.upTo < c.slides-1)
 }
 
 // DropSpan lets go of the last forward's span: the cache is then cut back

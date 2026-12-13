@@ -417,8 +417,16 @@ func (m *Model) newSession(draft bool) *qwen.Session {
 		NLayers:      m.Cfg.Visits(),
 		Vocab:        m.Cfg.UnpaddedVocab,
 		Forward:      m.forwardCachedT,
-		NewCache:     func(int) qwen.LayerCache { return &VisitCache{rel: m.c.rel} },
 	}
+	layers := m.Cfg.visitLayers()
+	visitCache := func(i int) *VisitCache {
+		x := &VisitCache{rel: m.c.rel}
+		if i < len(layers) && m.Layers[layers[i]].Sliding {
+			x.slides = m.Cfg.Window
+		}
+		return x
+	}
+	s.NewCache = func(i int) qwen.LayerCache { return visitCache(i) }
 	if rel := m.c.rel; rel != nil && chunk == 0 {
 		s.ChunkFor = func(tokens int) int {
 			return rel.PrefillFit(m.chunkBytes(), m.chunkContextBytes(), m.cachedBytes(), tokens)
@@ -431,7 +439,7 @@ func (m *Model) newSession(draft bool) *qwen.Session {
 			if i == visits {
 				return &DraftCache{}
 			}
-			return &VisitCache{rel: m.c.rel}
+			return visitCache(i)
 		}
 		s.Speculator, s.ForwardAll = m.draft, m.forwardAllT
 	}

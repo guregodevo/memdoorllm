@@ -56,6 +56,7 @@
 | 4.47 | Price an operation by running it twice, not by skipping it. A skipped operation leaves stale values for everything after it and takes more off the step than it costs. Before a kernel that reads less or computes less, check that the kernel's time follows its work: trace it with less work. | Findings 265, 266: skipping the experts took off 6.1 ms, a second run added 3.0 ms; the kernel took 38.7 µs with 29 experts active and 37.2 µs with 8 |
 | 4.48 | Read the trace of a second turn, not only of a first. What a read leaves for the next turn (a mark, a span) can be lost between them, and the benchmark's first turn does not show it. | Finding 272: no mark at the end of a prompt read in one pass; turn 2 read 442 tokens where 109 were new; 8 agents 489 to 518 tok/s. |
 | 4.49 | Before a merge, run the cell that fills the device, not only the quick cells. A result kept a little longer (a mark, a span) is memory, and it shows only where the device is full. | Finding 273: the end mark of finding 272 passed four cells and cost the burst of 40 7%; reverted. |
+| 4.50 | Ask what a kept state costs for each length of conversation before keeping it for all. A state a ring overwrites must be copied to be kept; one the ring still holds is free. | Finding 274: an end mark is free under the sliding window and 160 MiB past it; made only where free. |
 
 ## Common blocks
 
