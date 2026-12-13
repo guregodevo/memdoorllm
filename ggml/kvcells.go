@@ -22,8 +22,8 @@ func (b *Backend) RelAttendCells(q, kc, vc, rel, relProj, sinks, idx, hidden, ce
 	dr, R1 := tp.shape[0], tp.shape[1]
 	zero := b.zeroSinks(H)
 	rowsOf := b.zeroRows(B)
-	proj := b.relProjT(tp, relScale)
-	return b.op(engine.F32, []int{B, H, 1, D}, []*tensor{tq, tk, tv, tr, tp, proj, tsk, ti, th, tc, zero, rowsOf}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+	proj, projS := b.relProjT(tp, relScale), b.relProjTSinkFor(tp, relScale)
+	return b.op(engine.F32, []int{B, H, 1, D}, []*tensor{tq, tk, tv, tr, tp, proj, projS, tsk, ti, th, tc, zero, rowsOf}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		cn, cH, cD, cB := C.int64_t(n), C.int64_t(H), C.int64_t(D), C.int64_t(B)
 		var pT *C.struct_ggml_tensor
 		if proj != nil {
@@ -31,8 +31,7 @@ func (b *Backend) RelAttendCells(q, kc, vc, rel, relProj, sinks, idx, hidden, ce
 		} else {
 			pT = C.ggml_scale(ctx, C.ggml_cont(ctx, C.ggml_transpose(ctx, f32(ctx, tp))), C.float(relScale))
 		}
-		bias := C.ggml_mul_mat(ctx, pT, C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tr)), C.int64_t(dr), cH*cB))
-		bias = C.ggml_sub(ctx, bias, C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tsk)), 1, cH*cB))
+		bias := sinkBias(ctx, pT, madeT(projS), tr, tsk, dr, cH*cB)
 		bias = C.ggml_reshape_3d(ctx, bias, C.int64_t(R1), cH, cB)
 		bins := C.ggml_get_rows(ctx, C.ggml_reshape_2d(ctx, ti.t, cn, 1), rowsOf.t) // ne (n, B)
 		mask := C.ggml_cast(ctx, C.ggml_reshape_4d(ctx, th.t, cn, 1, 1, cB), C.GGML_TYPE_F16)
