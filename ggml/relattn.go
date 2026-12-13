@@ -1679,7 +1679,15 @@ func (b *Backend) gateMixInPlace(th, tm *tensor, downT []engine.Tensor, gates *t
 		cD, cL, cn, cR := C.int64_t(D), C.int64_t(L), C.int64_t(n), C.int64_t(rank)
 		m := f32(ctx, tm) // ne (D, n, L), the rows where they are
 		mg := C.ggml_permute(ctx, m, 0, 2, 1, 3)
-		sm := thinMul(ctx, dm.t, C.ggml_rms_norm(ctx, mg, C.float(eps))) // ne (rank, L, n)
+		// The gates' products stacked where that is faster: a view, read
+		// by the add below through its strides.
+		gateMul := func(w, x *C.struct_ggml_tensor) *C.struct_ggml_tensor {
+			if out := stackedMul(ctx, w, x); out != nil {
+				return out
+			}
+			return thinMul(ctx, w, x)
+		}
+		sm := gateMul(dm.t, C.ggml_rms_norm(ctx, mg, C.float(eps))) // ne (rank, L, n)
 		h := f32(ctx, th)
 		var sh *C.struct_ggml_tensor
 		if shared {
@@ -1690,7 +1698,7 @@ func (b *Backend) gateMixInPlace(th, tm *tensor, downT []engine.Tensor, gates *t
 			sh = C.ggml_cont(ctx, C.ggml_permute(ctx, sh, 0, 2, 1, 3)) // ne (rank, L, n)
 			h = C.ggml_reshape_3d(ctx, contig(ctx, h), cD, 1, cL)
 		} else {
-			sh = thinMul(ctx, dh.t, C.ggml_rms_norm(ctx, C.ggml_permute(ctx, h, 0, 2, 1, 3), C.float(eps)))
+			sh = gateMul(dh.t, C.ggml_rms_norm(ctx, C.ggml_permute(ctx, h, 0, 2, 1, 3), C.float(eps)))
 		}
 		x := gatesTimes(ctx, gates.t, C.ggml_add(ctx, sh, sm), L) // ne (2D, L, n)
 		if tail {

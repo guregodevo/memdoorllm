@@ -2907,6 +2907,31 @@ func thinMul(ctx *C.struct_ggml_context, w, x *C.struct_ggml_tensor) *C.struct_g
 	return C.ggml_reshape_3d(ctx, C.ggml_mul_mat(ctx, ww, cols), w.ne[1], L, x.ne[2])
 }
 
+// stackGatesMax is the most columns a gate stackedMul takes: the widest
+// step measured (40 rows) and its room.
+const stackGatesMax = 64
+
+// stackedMul is ggml_mul_mat(w, x) for n batches, w ne (K, R, n) and x ne
+// (K, L, n), as one product of the batches stacked, with
+// MEMDOORLLM_GGML_GATES_STACK=1 and L from 17 to 64: ne (R*n, L*n), of
+// which batch g's product is the block at rows g*R and columns g*L. The
+// out is a view of those n blocks, ne (R, L, n), not contiguous: for an op
+// that reads through strides (an add). nil where it does not apply.
+// ggml-cuda gives an f32 batch past 16 columns to cuBLAS, which ran the 3
+// gates of Inkling 2 Mini at 40 rows (64 x 40 x 2,304 each) on 3 thread
+// blocks, 28 µs; the stacked product is 3 times the arithmetic on the
+// whole card and reads each operand once (finding 289).
+func stackedMul(ctx *C.struct_ggml_context, w, x *C.struct_ggml_tensor) *C.struct_ggml_tensor {
+	L, R, n := x.ne[1], w.ne[1], x.ne[2]
+	if w._type != C.GGML_TYPE_F32 || x._type != C.GGML_TYPE_F32 || n < 2 || w.ne[2] != n || L <= thinRowsMax || L > stackGatesMax ||
+		x.ne[3] != 1 || w.ne[3] != 1 || !bool(C.ggml_is_contiguous(x)) || !bool(C.ggml_is_contiguous(w)) ||
+		envvar.Getenv("MEMDOORLLM_GGML_GATES_STACK") != "1" {
+		return nil
+	}
+	p := C.ggml_mul_mat(ctx, C.ggml_reshape_2d(ctx, w, w.ne[0], R*n), C.ggml_reshape_2d(ctx, x, x.ne[0], L*n))
+	return C.ggml_view_3d(ctx, p, R, L, n, p.nb[1], C.size_t(R)*p.nb[0]+C.size_t(L)*p.nb[1], 0)
+}
+
 // RoPE on [B, H, L, D] with positions offset..offset+L along L. ggml wants
 // ne = (D, H, L, B) with one position per ne2, so the tensor is permuted in
 // and out. NeoX is MLX's non-traditional mode.
