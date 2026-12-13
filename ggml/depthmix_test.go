@@ -14,7 +14,8 @@ import (
 // DepthMixRMS (llama.cpp's nodes, one kernel on CUDA) is within 1e-5 of the
 // largest output of the mix computed in Go: each query's softmax over the
 // blocks and RMS(x), scaled by 1/sqrt(D), weighing them. The CPU has no fused
-// form: nil.
+// form: nil. With 3 queries the kernel writes the order the mix is read in
+// (scripts/ggml-patches/depth-mix-rows.py), a permute and a copy without it.
 func TestDepthMixRMSIsTheDepthMixOfTheBlocksAndTheNorm(t *testing.T) {
 	const D, eps = 256, 1e-6
 	for _, B := range []int{1, 5} {
