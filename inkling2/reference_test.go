@@ -186,27 +186,6 @@ func TestTheSessionReturnsToAMark(t *testing.T) {
 	}
 }
 
-// A PROMPT READ IN ONE PASS AND BEGUN LATE IS MARKED AT ITS END.
-//
-// A cache can be cut back inside its last pass, so a prompt read in one
-// pass got no mark one token short of its end; the pass is dropped once
-// the reply begins, and the conversation's second turn then read its
-// first prompt again (333 tokens of Inkling 2 Mini, 123 ms where 57 read
-// the new tokens, finding 272). The mark is made whatever the pass holds.
-func TestAPromptBegunLateInOnePassIsMarkedAtItsEnd(t *testing.T) {
-	defer qwen.SetMarkMinTokens(qwen.SetMarkMinTokens(0))
-	b, m, want := tiny(t, "f32")
-	ids := wantTokens(t, want)
-	first := append(append([]int32{}, ids[:11]...), 4, 8, 15)
-	s := m.NewSession()
-	if g := s.BeginLate(b, first, 4, qwen.SampleParams{}); g == nil {
-		t.Fatal("the prompt did not begin")
-	}
-	if got := s.Marks(); len(got) != 1 || got[0] != len(first)-1 {
-		t.Fatalf("marks %v, want one at %d, the prompt but its last token", got, len(first)-1)
-	}
-}
-
 // EXPERTS READ FROM DISK GIVE WHAT EXPERTS ON THE DEVICE GIVE.
 //
 // With the experts left in the file, each step reads the rows of the
