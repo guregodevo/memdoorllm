@@ -108,7 +108,7 @@ func (s *Session) BeginLate(b engine.Backend, newIDs []int32, nGen int, p Sample
 	}
 	s.told(p)
 	s.hintLength(n + nGen)
-	if !canTruncate(s.Caches, 1) {
+	if !canTruncate(s.Caches, 1) || n-1 >= markMinTokens {
 		s.mark(b, n-1, true) // the end of the prompt but its last token, as Begin's prefill marks
 	}
 	dropSpans(s.Caches)
@@ -250,7 +250,7 @@ func BeginLateRows(b engine.Backend, pf RowsPrefiller, ss []*Session, prompts []
 		}
 		s.told(ps[j])
 		s.hintLength(n + nGen[j])
-		if !canTruncate(s.Caches, 1) {
+		if !canTruncate(s.Caches, 1) || n-1 >= markMinTokens {
 			s.mark(b, n-1, true) // the end of the prompt but its last token, as BeginLate marks
 		}
 		if held[j] > 0 {
