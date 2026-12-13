@@ -59,6 +59,8 @@
 | 4.50 | Ask what a kept state costs for each length of conversation before keeping it for all. A state a ring overwrites must be copied to be kept; one the ring still holds is free. | Finding 274: an end mark is free under the sliding window and 160 MiB past it; made only where free. |
 | 4.51 | List a step's kernels by count times duration, and look for copies. A copy that only reorders a kernel's output is removed by having the kernel write that order. | Finding 276: a transposed copy after each depth mix of several queries, 258 µs of an 11.2 ms step; the kernel now writes the order read. |
 | 4.52 | A switch measured on one model is tried on the next model before any new work on the same op. Its default names the architectures it was measured on, so the next model starts without it. | Finding 278: the 27B's few-row MMQ, off for Inkling 2 since it was written, 2 to 4% at 9 to 24 rows. |
+| 4.53 | Work done for an ended row at the next step is never done when every row ends at the same step. Read the engine's counters for the second run of a load, not the first: the first begins on empty slots. | Finding 281: 39 of 40 rows copied out, 8.9 ms each, for prompts that share nothing with them. |
+| 4.54 | A trace's kernel time divided by a count of requests is not one request's. Take one request's span and the union of its kernels before calling it host-bound or device-bound. | Finding 282: 50 ms a read by division, 82.6 ms of a 105 ms read measured; three host-side ideas tested on the wrong verdict. |
 
 ## Common blocks
 

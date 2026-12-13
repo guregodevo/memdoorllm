@@ -385,7 +385,7 @@ func (c *ctx) slideFresh(caches []*VisitCache, slot int, window engine.Tensor, n
 		l := c.rowLen(j, n)
 		win := c.Slice(c.Slice(window, 0, j, j+1), 1, 0, k-1+l)
 		if all, ok := byLen[l]; ok {
-			if cache.last != nil {
+			if cache.last != nil && !cache.last.light {
 				cache.last.windows[slot], cache.last.tail = win, k-1
 			}
 			cache.Conv[slot] = c.Slice(all, 0, j, j+1)

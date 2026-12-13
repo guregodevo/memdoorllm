@@ -202,6 +202,10 @@ type Session struct {
 	// so that the next conversation that shares it starts from this one
 	// (ForkFrom). Set by the engine for one prefill.
 	MarkAt int
+
+	// spanless: the prefill under way is a late begin that is never cut
+	// back into, read with no span kept (SpanKeeper).
+	spanless bool
 	// MaxChunk caps the prefill window whatever chose it, 0 for no cap: an
 	// engine that decodes a step of the other replies between chunks
 	// (BetweenChunks) bounds how long they wait for one.
@@ -356,7 +360,11 @@ type Speculator interface {
 
 func (s *Session) newCache(layer int) LayerCache {
 	if s.NewCache != nil {
-		return s.NewCache(layer)
+		c := s.NewCache(layer)
+		if k, ok := c.(SpanKeeper); ok && s.spanless {
+			k.KeepSpans(false)
+		}
+		return c
 	}
 	return &KVCache{}
 }

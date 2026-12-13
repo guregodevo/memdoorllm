@@ -103,7 +103,14 @@ func (s *Session) BeginLate(b engine.Backend, newIDs []int32, nGen int, p Sample
 	if r, ok := b.(engine.CacheReserver); ok {
 		r.ReserveCache(n + nGen)
 	}
-	if _, ok := s.prefill(b, newIDs[:n-1], p.Cancel, false); !ok {
+	// The pass is not cut back into: its span is dropped below. The
+	// caches are told to keep none of it but its length.
+	s.spanless = lightSpans
+	keepSpans(s.Caches, !s.spanless)
+	_, ok := s.prefill(b, newIDs[:n-1], p.Cancel, false)
+	s.spanless = false
+	keepSpans(s.Caches, true)
+	if !ok {
 		return nil
 	}
 	s.told(p)
@@ -134,6 +141,34 @@ func marksKeepNothing(caches []LayerCache) bool {
 		}
 	}
 	return len(caches) > 0
+}
+
+// SpanKeeper is a cache that keeps its last forward whole only when told
+// to (inkling2.VisitCache): told not to, it keeps the forward's length
+// and answers CanTruncate as before. A late begin never cuts back into its
+// pass. A read of 1,139 tokens of Inkling 2 Mini held each short
+// convolution's whole input and the keys and values before the trim until
+// the span was dropped, after the read's results had been given memory:
+// 1,391 of the 1,610 MiB the batch held (finding 280).
+type SpanKeeper interface{ KeepSpans(on bool) }
+
+// lightSpans is off with MEMDOORLLM_LIGHT_SPANS=0: a late begin's prefill
+// then keeps its pass whole until the reply begins, as before.
+var lightSpans = envvar.Getenv("MEMDOORLLM_LIGHT_SPANS") != "0"
+
+// SetLightSpans sets lightSpans and returns the value it replaces.
+func SetLightSpans(on bool) bool {
+	old := lightSpans
+	lightSpans = on
+	return old
+}
+
+func keepSpans(caches []LayerCache, on bool) {
+	for _, c := range caches {
+		if k, ok := c.(SpanKeeper); ok {
+			k.KeepSpans(on)
+		}
+	}
 }
 
 // spanDropper is a cache that keeps its last forward whole, to be cut

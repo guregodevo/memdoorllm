@@ -405,3 +405,53 @@ func TestAPromptIsSlicedOnlyWhileAReplyDecodesAndNoPromptWaits(t *testing.T) {
 		t.Error("MEMDOORLLM_SLICE_ALWAYS=1 slices every prompt")
 	}
 }
+
+// parker is a batch decoder that parks and drops rows, and counts.
+type parker struct {
+	lent, parked   bool
+	parks, dropped int
+	slotDecoder
+}
+
+func (p *parker) Park([]qwen.LayerCache) bool {
+	if !p.lent {
+		return false
+	}
+	p.lent, p.parked, p.parks = false, true, p.parks+1
+	return true
+}
+
+func (p *parker) DropParked([]qwen.LayerCache) bool {
+	if !p.parked {
+		return false
+	}
+	p.parked, p.dropped = false, p.dropped+1
+	return true
+}
+
+// A REPLY THAT ENDED AT THE BATCH'S LAST STEP IS DROPPED WHERE IT IS.
+//
+// The replies of a burst end at one step, and no step follows to park
+// their rows. A prompt that shares nothing with the conversation on its
+// slot then found a row of the batch, not a parked one, and took it back:
+// every key and value copied out of the cells, to be dropped. The row is
+// parked first, then dropped in place. MEMDOORLLM_INKLING_DROP_ENDED=0
+// takes it back as before.
+func TestAnEndedReplyStillARowIsDroppedInPlaceForAnotherPrompt(t *testing.T) {
+	e := slotsOf([][]int32{seq(0, 10), seq(100, 10)}, []int{10, 10})
+	p := &parker{lent: true}
+	e.slotDecoder = p
+	e.setAside(0, seq(500, 10))
+	if p.parks != 1 || p.dropped != 1 {
+		t.Fatalf("parked %d times and dropped %d: want the row parked once, then dropped", p.parks, p.dropped)
+	}
+	if len(e.slots[0].IDs) != 0 || !e.slotBusy[0] {
+		t.Errorf("slot 0 holds %d tokens, busy %v: want it empty and busy", len(e.slots[0].IDs), e.slotBusy[0])
+	}
+	p = &parker{parked: true}
+	e.slotDecoder = p
+	e.setAside(1, seq(600, 10))
+	if p.parks != 0 || p.dropped != 1 {
+		t.Errorf("a parked row: parked %d times and dropped %d, want dropped only", p.parks, p.dropped)
+	}
+}
