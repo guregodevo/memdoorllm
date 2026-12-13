@@ -161,6 +161,12 @@ func (b *Backend) L2Unit(x engine.Tensor, threshold float32) engine.Tensor {
 // seven. Finding 236.
 func routeOn() bool { return envvar.Getenv("MEMDOORLLM_GGML_ROUTE") == "1" }
 
+// routeOne is MEMDOORLLM_GGML_ROUTE_ONE=1: Route's choice and weights in
+// one kernel (route.py's mode 7), the weights written by the lanes that
+// chose, where a second kernel read the logits and the indices again
+// (finding 299).
+func routeOne() bool { return envvar.Getenv("MEMDOORLLM_GGML_ROUTE_ONE") == "1" }
+
 // Route is an MoE router's choice and weights in two kernels
 // (engine.RelAttention): nil, nil on the CPU, with the flag off, on a ggml
 // without the patch or with more than 1,024 experts.
@@ -178,6 +184,27 @@ func (b *Backend) Route(logits, bias engine.Tensor, k int, scale float32) (idx, 
 		return nil, nil
 	}
 	cL, cK := C.int64_t(L), C.int64_t(k)
+	if routeOne() && k <= 32 && b.routeOnePatched() {
+		both := b.op(engine.I32, []int{2, L, k}, []*tensor{tl, tb}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+			n := C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_I32, cK, 2*cL)
+			n.op = C.GGML_OP_TOP_K
+			n.op_params[1] = 7
+			*(*C.float)(unsafe.Pointer(&n.op_params[2])) = C.float(scale)
+			n.src[0] = contig(ctx, f32(ctx, tl))
+			n.src[1] = contig(ctx, f32(ctx, tb))
+			return n
+		})
+		half := func(dt engine.DType, at C.size_t) engine.Tensor {
+			return b.op(dt, []int{1, L, k}, []*tensor{both}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+				v := C.ggml_view_3d(ctx, both.t, cK, cL, 1, both.t.nb[1], both.t.nb[1]*C.size_t(L), at)
+				if dt == engine.F32 {
+					v._type = C.GGML_TYPE_F32
+				}
+				return v
+			})
+		}
+		return half(engine.I32, 0), half(engine.F32, both.t.nb[1]*C.size_t(L))
+	}
 	idx = b.op(engine.I32, []int{1, L, k}, []*tensor{tl, tb}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		n := C.ggml_top_k(ctx, contig(ctx, f32(ctx, tl)), C.int(k))
 		n.op_params[1] = 3

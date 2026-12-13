@@ -48,6 +48,10 @@ static int memdoorllm_fattn_live_patched(void) { return memdoorllm_conv_update_m
 // scripts/ggml-patches/route.py.
 static int memdoorllm_route_patched(void) { return memdoorllm_conv_update_marker("memdoorllm_route_v1"); }
 
+// memdoorllm_route_one_patched reports whether route.py's mode 7, the
+// choice and the weights in one kernel, is in.
+static int memdoorllm_route_one_patched(void) { return memdoorllm_conv_update_marker("memdoorllm_route_v2"); }
+
 // memdoorllm_gate_tail_patched reports whether the library has
 // scripts/ggml-patches/gate-tail.py.
 static int memdoorllm_gate_tail_patched(void) { return memdoorllm_conv_update_marker("memdoorllm_gate_tail_v1"); }
@@ -262,6 +266,8 @@ func graphUIDPatched() bool { return C.memdoorllm_graph_uid(nil) == 1 }
 
 // routePatched reports whether this backend's ggml has route.py.
 func (b *Backend) routePatched() bool { return !b.cpu && C.memdoorllm_route_patched() == 1 }
+
+func (b *Backend) routeOnePatched() bool { return !b.cpu && C.memdoorllm_route_one_patched() == 1 }
 
 // gateTailPatched reports whether this backend's ggml has gate-tail.py.
 func (b *Backend) gateTailPatched() bool { return !b.cpu && C.memdoorllm_gate_tail_patched() == 1 }

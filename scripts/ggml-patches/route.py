@@ -5,7 +5,10 @@ sigmoid(logit) + bias in each row, the largest first, ties to the lowest index, 
 1,024). 4: src0 is the logits, src1 the indices [k, rows] and dst, an f32 [k, rows], the sigmoid of each chosen
 logit over the sum of the row's chosen, times op_params[2] (a float). A decode step of Inkling 2 Mini ran a
 sigmoid, an add, the top k, a get_rows, a sum of rows, a divide and a scale a layer, 7 kernels of about 1 us and
-48 layers a step (RTX 5090, 2026-12-12). memdoorllm_route_v1, exported, tells memdoorllm the patch is in.
+48 layers a step (RTX 5090, 2026-12-12). memdoorllm_route_v1, exported, tells memdoorllm the patch is in. 7: both in
+one kernel (memdoorllm_route_v2): src1 the bias, dst an i32 [k, 2*rows], the indices of every row, then the weights
+of every row as f32 bits, the weights computed as 4 computes them, in its order (5 and 6 are gate-tail.py's and
+conv-add.py's).
 Idempotent; independent of topk-warp.py."""
 import pathlib, sys
 
@@ -26,10 +29,15 @@ extern "C" __attribute__((visibility("default"))) int memdoorllm_route_v1(void) 
     return 1;
 }
 
+extern "C" __attribute__((visibility("default"))) int memdoorllm_route_v2(void) {
+    return 1;
+}
+
 // One warp a row of at most VPL*32 logits: the indices of the k largest of sigmoid(logit) + bias, the largest
 // first, ties to the lowest index.
 template <int VPL>
-static __global__ void memdoorllm_route_topk(const float * x, const float * bias, int * dst, const int ncols, const int k, const int64_t nrows) {
+static __global__ void memdoorllm_route_topk(const float * x, const float * bias, int * dst, const int ncols, const int k, const int64_t nrows,
+                                             float * wdst, const float scale) {
     const int64_t row = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= nrows) {
         return;
@@ -37,6 +45,7 @@ static __global__ void memdoorllm_route_topk(const float * x, const float * bias
     const float * xr   = x + row * ncols;
     int *         dr   = dst + row * k;
     const int     lane = threadIdx.x;
+    int           mine = 0;
 
     float v[VPL];
 #pragma unroll
@@ -66,6 +75,9 @@ static __global__ void memdoorllm_route_topk(const float * x, const float * bias
         if (lane == 0) {
             dr[t] = bi;
         }
+        if (lane == t) {
+            mine = bi;
+        }
         if (bi % 32 == lane) {
 #pragma unroll
             for (int j = 0; j < VPL; ++j) {
@@ -73,6 +85,16 @@ static __global__ void memdoorllm_route_topk(const float * x, const float * bias
                     v[j] = -INFINITY;
                 }
             }
+        }
+    }
+    if (wdst != nullptr) { // lane t holds the t-th choice (k at most 32); the sum in memdoorllm_route_weights' order
+        const float sg  = lane < k ? 1.0f / (1.0f + expf(-xr[mine])) : 0.0f;
+        float       sum = 0.0f;
+        for (int j = 0; j < k; ++j) {
+            sum += __shfl_sync(0xffffffff, sg, j);
+        }
+        if (lane < k) {
+            wdst[row * k + lane] = sg / sum * scale;
         }
     }
 }
@@ -101,25 +123,28 @@ edit('''void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * d
 
 edit('''    // are these asserts truly necessary?
     GGML_ASSERT(src0->type == GGML_TYPE_F32);
-    GGML_ASSERT(dst->type == GGML_TYPE_I32);''', '''    if (const int route = ggml_get_op_params_i32(dst, 1); route == 3 || route == 4) {
+    GGML_ASSERT(dst->type == GGML_TYPE_I32);''', '''    if (const int route = ggml_get_op_params_i32(dst, 1); route == 3 || route == 4 || route == 7) {
         const ggml_tensor * src1 = dst->src[1];
         GGML_ASSERT(src0->type == GGML_TYPE_F32 && ggml_is_contiguous(src0) && src1 != nullptr && ggml_is_contiguous(src1));
         const int     ncols = (int) src0->ne[0];
         const int64_t nrows = ggml_nrows(src0);
         const int     k     = (int) dst->ne[0];
-        if (route == 3) {
+        if (route == 3 || route == 7) {
+            GGML_ASSERT(route == 3 || (dst->type == GGML_TYPE_I32 && dst->ne[1] == 2 * nrows && ggml_is_contiguous(dst) && k <= 32));
+            float * wd = route == 7 ? (float *) (dst_d + k * nrows) : nullptr;
+            const float sc = route == 7 ? ggml_get_op_params_f32(dst, 2) : 0.0f;
             GGML_ASSERT(src1->type == GGML_TYPE_F32 && ggml_nelements(src1) >= ncols && ncols <= 1024 && k <= ncols);
             const float * bias = (const float *) src1->data;
             const dim3    block(32, 4, 1);
             const dim3    grid((unsigned) ((nrows + 3) / 4), 1, 1);
             if (ncols <= 128) {
-                memdoorllm_route_topk<4><<<grid, block, 0, stream>>>(src0_d, bias, dst_d, ncols, k, nrows);
+                memdoorllm_route_topk<4><<<grid, block, 0, stream>>>(src0_d, bias, dst_d, ncols, k, nrows, wd, sc);
             } else if (ncols <= 256) {
-                memdoorllm_route_topk<8><<<grid, block, 0, stream>>>(src0_d, bias, dst_d, ncols, k, nrows);
+                memdoorllm_route_topk<8><<<grid, block, 0, stream>>>(src0_d, bias, dst_d, ncols, k, nrows, wd, sc);
             } else if (ncols <= 512) {
-                memdoorllm_route_topk<16><<<grid, block, 0, stream>>>(src0_d, bias, dst_d, ncols, k, nrows);
+                memdoorllm_route_topk<16><<<grid, block, 0, stream>>>(src0_d, bias, dst_d, ncols, k, nrows, wd, sc);
             } else {
-                memdoorllm_route_topk<32><<<grid, block, 0, stream>>>(src0_d, bias, dst_d, ncols, k, nrows);
+                memdoorllm_route_topk<32><<<grid, block, 0, stream>>>(src0_d, bias, dst_d, ncols, k, nrows, wd, sc);
             }
             return;
         }

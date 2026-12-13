@@ -32,6 +32,7 @@ Every value a step needs is read from memory once and written once. A copy that 
 | `ggml_cont` on a tensor that is already contiguous | Copy only what is not contiguous | 6.25 |
 | A pass that subtracts a per-row constant from a product's output | One more term of the product: a column of -1s in the weight, the constant as one more input value (4.62) | Finding 297: a burst of 40 +1.9% |
 | An add of a residual after a kernel that writes the other operand | The residual read and added inside that kernel's write | Finding 298: 88 kernels a step |
+| A second kernel that reads again what the first just chose (indices, then the values at them) | The values written by the threads that chose, in the second kernel's order of operations | Finding 299: 48 kernels a step |
 
 How to find a copy and prove its removal:
 
