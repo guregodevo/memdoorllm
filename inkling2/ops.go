@@ -220,6 +220,21 @@ func (c *ctx) row(x engine.Tensor, j, rows int) engine.Tensor {
 	return c.Slice(x, 1, j*n, (j+1)*n)
 }
 
+// toCache is keys or values [1, L, G, D] in the cache's order [1, G, L,
+// D]: in f16 by one copy where the cache keeps f16 (c.rel, whose update
+// casts them) and the backend transposes and casts together
+// (engine.TransposeCaster); else transposed, cast by the update.
+func (c *ctx) toCache(x engine.Tensor) engine.Tensor {
+	if c.rel != nil {
+		if tc, ok := c.Backend.(engine.TransposeCaster); ok {
+			if t := tc.TransposeCast(x, engine.F16, 0, 2, 1, 3); t != nil {
+				return t
+			}
+		}
+	}
+	return c.Transpose(x, 0, 2, 1, 3)
+}
+
 // joinRows puts the conversations' parts back side by side on the token
 // axis, in order.
 func (c *ctx) joinRows(parts []engine.Tensor) engine.Tensor {

@@ -422,6 +422,13 @@ type NodeZeroer interface {
 	ZerosNode(shape ...int) Tensor
 }
 
+// TransposeCaster transposes x and casts it to dt in one copy: the cast
+// reads x through a permuted view. Nil where the backend does not; the
+// caller then transposes and casts. The values are Cast(Transpose(x)).
+type TransposeCaster interface {
+	TransposeCast(x Tensor, dt DType, axes ...int) Tensor
+}
+
 type ViewSlicer interface {
 	// SliceView is Slice, a view where it can be; nil where it cannot,
 	// and the caller calls Slice.
