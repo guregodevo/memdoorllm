@@ -78,6 +78,9 @@ var fastPaths = func() []fastPath {
 		"MEMDOORLLM_PASS_MARK", "MEMDOORLLM_ONE_END_MARK", "MEMDOORLLM_GGML_EMBED_ROWS", "MEMDOORLLM_MMQ_FEW", "MEMDOORLLM_GGML_GPU_SAMPLE", "MEMDOORLLM_GPU_PIPE"} {
 		out = append(out, fastPath{k, "1", deltaNet})
 	}
+	// Inkling 2's projections and experts are Q4_1 as well: a step of 9 to
+	// 24 rows on the few-row MMQ, 2 to 4% on short prompts (finding 278).
+	out = append(out, fastPath{"MEMDOORLLM_MMQ_FEW", "1", relAttn})
 	out = append(out,
 		fastPath{"MEMDOORLLM_GGML_TOPK", "84", deltaNet},
 		fastPath{"MEMDOORLLM_PREFILL_ALL", "20", deltaNetFrom(6)},
