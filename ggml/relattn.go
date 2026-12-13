@@ -1473,8 +1473,23 @@ func relFlashParts(ctx *C.struct_ggml_context, q *C.struct_ggml_tensor, tr, tsk 
 	vT := C.ggml_view_3d(ctx, vb, cS, cD, cG, vb.nb[1], vb.nb[2], C.size_t(first-off)*C.size_t(vb.nb[0]))
 	C.ggml_backend_view_init(vT)
 	vv := C.ggml_cont(ctx, C.ggml_transpose(ctx, vT)) // ne (D, S, G)
+	// The pieces' results written where they go in one buffer
+	// (relJoin), the last piece first: each write's destination is a view
+	// taken from the write before it, so the first piece's write depends
+	// on them all, and the result is a view of the whole buffer from it.
+	// A chain of concats copied the 9 pieces of 1,138 queries 4.9 times.
+	join := relJoin() && len(parts) > 1
+	var whole, prev *C.struct_ggml_tensor
+	var prevOff C.size_t
+	if join {
+		whole = C.ggml_new_tensor_3d(ctx, C.GGML_TYPE_F32, cD, cH, cL)
+	}
 	var out *C.struct_ggml_tensor
-	for _, pt := range parts {
+	for i := range parts {
+		pt := parts[i]
+		if join {
+			pt = parts[len(parts)-1-i]
+		}
 		cn, ql, o := C.int64_t(pt.n), C.int64_t(pt.ql), C.size_t(pt.l0)
 		kk := C.ggml_view_3d(ctx, kb, cD, cn, cG, kb.nb[1], kb.nb[2], C.size_t(pt.base-off)*C.size_t(kb.nb[1]))
 		C.ggml_backend_view_init(kk)
@@ -1485,14 +1500,36 @@ func relFlashParts(ctx *C.struct_ggml_context, q *C.struct_ggml_tensor, tr, tsk 
 		C.ggml_prec_set_acc(r, C.GGML_PREC_F32)
 		C.ggml_flash_attn_ext_set_sinks(r, zero)
 		C.ggml_flash_attn_ext_set_bias(r, bp, pt.idx)
+		if join {
+			// A view's offset adds to its source's, in size_t: the
+			// difference to an earlier piece wraps to the offset from the
+			// buffer's start.
+			at := o * whole.nb[2]
+			var dst *C.struct_ggml_tensor
+			if prev == nil {
+				dst = C.ggml_view_3d(ctx, whole, cD, cH, ql, whole.nb[1], whole.nb[2], at)
+			} else {
+				dst = C.ggml_view_3d(ctx, prev, cD, cH, ql, whole.nb[1], whole.nb[2], at-prevOff)
+			}
+			prev, prevOff = C.ggml_cpy(ctx, r, dst), at
+			continue
+		}
 		if out == nil {
 			out = r
 		} else {
 			out = C.ggml_concat(ctx, out, r, 2)
 		}
 	}
+	if join {
+		return C.ggml_view_3d(ctx, prev, cD, cH, cL, whole.nb[1], whole.nb[2], 0)
+	}
 	return out
 }
+
+// relJoin is MEMDOORLLM_GGML_REL_JOIN=1 (a default for Inkling 2 on CUDA,
+// finding 291): a prompt's attention taken in pieces writes each piece's
+// result once into the layer's output, not through a chain of concats.
+func relJoin() bool { return envvar.Getenv("MEMDOORLLM_GGML_REL_JOIN") == "1" }
 
 // freshIdx is the bias index of B conversations' n queries over their own
 // n keys, each at positions 0..n-1 (RelAttendFresh): I32 ne (n, n*B), the
