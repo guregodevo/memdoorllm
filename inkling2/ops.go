@@ -235,6 +235,18 @@ func (c *ctx) toCache(x engine.Tensor) engine.Tensor {
 	return c.Transpose(x, 0, 2, 1, 3)
 }
 
+// cut is Slice of axis from..to, a strided view where the backend makes
+// one (engine.ViewSlicer) for readers that take strides (the norms, the
+// gate mix); else the copy.
+func (c *ctx) cut(x engine.Tensor, axis, from, to int) engine.Tensor {
+	if vs, ok := c.Backend.(engine.ViewSlicer); ok {
+		if v := vs.SliceView(x, axis, from, to); v != nil {
+			return v
+		}
+	}
+	return c.Slice(x, axis, from, to)
+}
+
 // joinRows puts the conversations' parts back side by side on the token
 // axis, in order.
 func (c *ctx) joinRows(parts []engine.Tensor) engine.Tensor {
