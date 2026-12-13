@@ -57,6 +57,7 @@
 | 4.48 | Read the trace of a second turn, not only of a first. What a read leaves for the next turn (a mark, a span) can be lost between them, and the benchmark's first turn does not show it. | Finding 272: no mark at the end of a prompt read in one pass; turn 2 read 442 tokens where 109 were new; 8 agents 489 to 518 tok/s. |
 | 4.49 | Before a merge, run the cell that fills the device, not only the quick cells. A result kept a little longer (a mark, a span) is memory, and it shows only where the device is full. | Finding 273: the end mark of finding 272 passed four cells and cost the burst of 40 7%; reverted. |
 | 4.50 | Ask what a kept state costs for each length of conversation before keeping it for all. A state a ring overwrites must be copied to be kept; one the ring still holds is free. | Finding 274: an end mark is free under the sliding window and 160 MiB past it; made only where free. |
+| 4.51 | List a step's kernels by count times duration, and look for copies. A copy that only reorders a kernel's output is removed by having the kernel write that order. | Finding 276: a transposed copy after each depth mix of several queries, 258 µs of an 11.2 ms step; the kernel now writes the order read. |
 
 ## Common blocks
 
