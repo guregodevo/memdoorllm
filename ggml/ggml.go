@@ -1214,34 +1214,48 @@ func (b *Backend) flushLocked() {
 	}
 	t1 := time.Now()
 	galloc := C.ggml_gallocr_new(b.buft)
-	if !allocGraph(galloc, g) {
+	laid := allocGraph(galloc, g)
+	if !laid {
 		// What the device holds for results nobody holds any more is
 		// freed by finalizers after a collection, and freed survivors'
 		// buffers wait in the pool to be taken again: both are given
 		// back before the layout is tried once more. 20 conversations of
 		// the 27B on an RTX 5090 failed a batch of 62 results while rows
 		// moved, at 31 of 32 GB (2026-11-30).
-		// The second try takes a new allocator: one whose buffer failed
-		// lays the graph out again over no buffer (a SIGSEGV on an RTX
-		// 5090, 2026-12-01).
+		// Each try takes a new allocator: one whose buffer failed lays
+		// the graph out again over no buffer (a SIGSEGV on an RTX 5090,
+		// 2026-12-01).
+		// The layout is tried after each round of the reclaim: the first
+		// frees a prompt read's batch, which is what the next read of
+		// the same length needs, and the three rounds took 17 ms of a
+		// 1,139-token read of Inkling 2 Mini (finding 269).
 		before := b.devFree()
-		C.ggml_gallocr_free(galloc)
-		b.reclaim()
-		galloc = C.ggml_gallocr_new(b.buft)
-		fmt.Fprintf(os.Stderr, "ggml: no room for a batch of %d results: %.1f MiB free after a reclaim, %.1f before\n",
-			len(pending), float64(b.devFree())/(1<<20), float64(before)/(1<<20))
-		if edgeRoom > 0 && b.devFree() < edgeRoom {
+		rounds := 0
+		for !laid && rounds < reclaimRounds {
+			C.ggml_gallocr_free(galloc)
+			b.reclaimRound()
+			rounds++
+			galloc = C.ggml_gallocr_new(b.buft)
+			laid = allocGraph(galloc, g)
+		}
+		fmt.Fprintf(os.Stderr, "ggml: no room for a batch of %d results: %.1f MiB free after a reclaim of %d rounds, %.1f before\n",
+			len(pending), float64(b.devFree())/(1<<20), rounds, float64(before)/(1<<20))
+		if !laid && edgeRoom > 0 && b.devFree() < edgeRoom {
 			// The reclaim left the device full: the next allocation
 			// fails as this one did, and a reclaim is six collections.
 			// A waiting conversation is given up now for the room.
+			C.ggml_gallocr_free(galloc)
 			b.moreRoom()
+			galloc = C.ggml_gallocr_new(b.buft)
+			laid = allocGraph(galloc, g)
 		}
 	}
-	for !allocGraph(galloc, g) {
+	for !laid {
 		C.ggml_gallocr_free(galloc)
 		if b.moreRoom() {
 			// A waiting conversation was given up for the room (OnNoRoom).
 			galloc = C.ggml_gallocr_new(b.buft)
+			laid = allocGraph(galloc, g)
 			continue
 		}
 		// Out of device memory. Computing the graph over unallocated
@@ -1400,22 +1414,23 @@ func allocGraph(galloc C.ggml_gallocr_t, g *C.struct_ggml_cgraph) bool {
 	return bool(C.ggml_gallocr_alloc_graph(galloc, g))
 }
 
-// reclaim gives the device back what nothing holds: a collection, the
-// finalizers it queued run (a freed result can free what it held, so three
-// rounds), and the pool of freed survivors' buffers emptied. Called with
-// b.mu held, never memMu (the finalizers take it).
-func (b *Backend) reclaim() {
-	for range 3 {
-		runtime.GC()
-		done := make(chan struct{})
-		mark := new([16]byte)
-		runtime.SetFinalizer(mark, func(*[16]byte) { close(done) })
-		mark = nil
-		runtime.GC()
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-		}
+// reclaimRounds is how many rounds a reclaim takes at most: a freed result
+// can free what it held.
+const reclaimRounds = 3
+
+// reclaimRound gives the device back what nothing holds: a collection, the
+// finalizers it queued run, and the pool of freed survivors' buffers
+// emptied. Called with b.mu held, never memMu (the finalizers take it).
+func (b *Backend) reclaimRound() {
+	runtime.GC()
+	done := make(chan struct{})
+	mark := new([16]byte)
+	runtime.SetFinalizer(mark, func(*[16]byte) { close(done) })
+	mark = nil
+	runtime.GC()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
 	}
 	memMu.Lock()
 	drainOwned(b.buft)

@@ -405,7 +405,7 @@ func TestAFlushWithNoRoomLeavesTheBackendUsable(t *testing.T) {
 	defer func() { failAllocs = 0 }()
 	noRoom := func(name string, f func()) {
 		t.Helper()
-		failAllocs = 2
+		failAllocs = 1 + reclaimRounds // the first layout and the one after each round
 		got := make(chan any)
 		go func() {
 			defer func() { got <- recover() }()
@@ -727,14 +727,14 @@ func TestAFlushWithNoRoomIsComputedAfterATensorIsGivenUp(t *testing.T) {
 		}
 		return []engine.Tensor{held}
 	})
-	failAllocs = 2
+	failAllocs = 1 + reclaimRounds // the first layout and the one after each round
 	got := g.Floats(g.SiLU(g.FromFloats(in, 8, 8)))
 	if asked != 1 || !as(held).freed {
 		t.Fatalf("asked %d times, the tensor given up freed: %v; want once, freed", asked, as(held).freed)
 	}
 	diffOK(t, "SiLU after a tensor was given up", 0, got, want)
 
-	failAllocs = 2
+	failAllocs = 1 + reclaimRounds // the first layout and the one after each round
 	func() {
 		defer func() {
 			if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "no room on the device") {
