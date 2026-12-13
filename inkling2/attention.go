@@ -402,14 +402,14 @@ func (a *Attention) forwardRows(c *ctx, qIn, kIn, vIn engine.Tensor, caches []*V
 					caches[j].K, caches[j].V = c.Slice(kAll, 0, j, j+1), c.Slice(vAll, 0, j, j+1)
 					continue
 				}
-				caches[j].updateFresh(c, c.Slice(c.Transpose(c.row(k, j, rows), 0, 2, 1, 3), 2, 0, l), c.Slice(c.Transpose(c.row(v, j, rows), 0, 2, 1, 3), 2, 0, l))
+				caches[j].updateFresh(c, c.Slice(c.toCache(c.row(k, j, rows)), 2, 0, l), c.Slice(c.toCache(c.row(v, j, rows)), 2, 0, l))
 			}
 			out = c.Mul(out, c.Sigmoid(c.f32(gate)))
 			return a.O.Forward(c, c.model(out))
 		}
 	}
 	out := each(func(j int) engine.Tensor {
-		kr, vr := c.Transpose(c.row(k, j, rows), 0, 2, 1, 3), c.Transpose(c.row(v, j, rows), 0, 2, 1, 3)
+		kr, vr := c.toCache(c.row(k, j, rows)), c.toCache(c.row(v, j, rows))
 		var kj, vj engine.Tensor
 		if l := c.rowLen(j, n); l < n && caches[j].K == nil {
 			// A prompt padded to the forward's longest (PrefillRows), on a

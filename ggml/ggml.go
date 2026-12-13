@@ -2276,6 +2276,33 @@ func (b *Backend) Transpose(x engine.Tensor, axes ...int) engine.Tensor {
 	})
 }
 
+// TransposeCast is Cast(Transpose(x, axes), dt) as one copy
+// (engine.TransposeCaster), with MEMDOORLLM_GGML_CAST_VIEWS=1: ggml's copy
+// reads the permuted view and converts as it writes. A prompt's keys and
+// values were copied in f32 into the heads' order, then copied again to
+// f16 for the cache (finding 292). Nil where it does not apply.
+func (b *Backend) TransposeCast(x engine.Tensor, dt engine.DType, axes ...int) engine.Tensor {
+	tx := as(x)
+	nd := len(tx.shape)
+	if envvar.Getenv("MEMDOORLLM_GGML_CAST_VIEWS") != "1" || nd > 4 || nd != len(axes) || tx.kv8() || tx.dt == dt ||
+		(dt != engine.F16 && dt != engine.F32) || sameOrder(tx.shape, axes) {
+		return nil
+	}
+	shape := make([]int, nd)
+	for j, a := range axes {
+		shape[j] = tx.shape[a]
+	}
+	dst := [4]C.int{0, 1, 2, 3}
+	for j, a := range axes {
+		dst[nd-1-a] = C.int(nd - 1 - j)
+	}
+	return b.op(dt, shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		return C.ggml_cast(ctx, C.ggml_permute(ctx, f32(ctx, tx), dst[0], dst[1], dst[2], dst[3]), ggmlType(dt))
+	})
+}
+
+var _ engine.TransposeCaster = (*Backend)(nil)
+
 // sameOrder reports whether transposing shape by axes leaves the axes of
 // more than one element in their order: the values then stay where they are.
 func sameOrder(shape []int, axes []int) bool {
