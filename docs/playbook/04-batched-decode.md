@@ -58,6 +58,7 @@
 | 4.49 | Before a merge, run the cell that fills the device, not only the quick cells. A result kept a little longer (a mark, a span) is memory, and it shows only where the device is full. | Finding 273: the end mark of finding 272 passed four cells and cost the burst of 40 7%; reverted. |
 | 4.50 | Ask what a kept state costs for each length of conversation before keeping it for all. A state a ring overwrites must be copied to be kept; one the ring still holds is free. | Finding 274: an end mark is free under the sliding window and 160 MiB past it; made only where free. |
 | 4.51 | List a step's kernels by count times duration, and look for copies. A copy that only reorders a kernel's output is removed by having the kernel write that order. | Finding 276: a transposed copy after each depth mix of several queries, 258 µs of an 11.2 ms step; the kernel now writes the order read. |
+| 4.52 | A switch measured on one model is tried on the next model before any new work on the same op. Its default names the architectures it was measured on, so the next model starts without it. | Finding 278: the 27B's few-row MMQ, off for Inkling 2 since it was written, 2 to 4% at 9 to 24 rows. |
 
 ## Common blocks
 
