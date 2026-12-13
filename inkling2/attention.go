@@ -327,7 +327,9 @@ func (a *Attention) forwardRows(c *ctx, qIn, kIn, vIn engine.Tensor, caches []*V
 		}
 		kv = c.model(c.shortConvRowsPlus(kv, a.KVConv, caches, 0, nil))
 		ch := G * D
-		keys, values = c.Slice(kv, 2, 0, ch), c.Slice(kv, 2, ch, 2*ch)
+		// Views: the keys' clip and the values' norm read them through
+		// their strides (finding 294).
+		keys, values = c.cut(kv, 2, 0, ch), c.cut(kv, 2, ch, 2*ch)
 	case a.Window > 0:
 		keys = c.model(c.shortConvRowsPlus(a.K.Forward(c, kIn), a.KConv, caches, 0, nil))
 		values = c.model(c.shortConvRowsPlus(a.V.Forward(c, vIn), a.VConv, caches, 1, nil))

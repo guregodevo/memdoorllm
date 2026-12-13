@@ -329,7 +329,7 @@ func (l *Layer) forwardRows(c *ctx, h engine.Tensor, blocks []engine.Tensor, cac
 		if l.Sliding {
 			in = c.f32(q) // one input for the three
 		}
-		three := c.Slice(messages, 2, 0, 3)
+		three := c.cut(messages, 2, 0, 3) // read in place by the gate mix (finding 294)
 		g := []*MessageGate{l.QGate, l.KGate, l.VGate}
 		downs, forgets, admits := make([]engine.Tensor, 3), make([]engine.Tensor, 3), make([]engine.Tensor, 3)
 		for i := range g {
