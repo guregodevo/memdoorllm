@@ -286,6 +286,9 @@ func (c *ctx) shortConvRowsPlus(x, w engine.Tensor, caches []*VisitCache, slot i
 	if out := c.convAdd(x, w, caches, slot, plus); out != nil {
 		return out
 	}
+	if out := c.shortConvPoolPlus(x, w, caches, slot, plus); out != nil {
+		return out
+	}
 	out := c.f32(c.shortConvRows(x, w, caches, slot))
 	if plus != nil {
 		out = c.Add(plus, out)

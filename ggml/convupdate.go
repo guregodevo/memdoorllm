@@ -36,6 +36,10 @@ static int memdoorllm_conv_update_skips(void) { return memdoorllm_conv_update_ma
 // K inputs, its channels and taps at any stride.
 static int memdoorllm_conv_update_windows(void) { return memdoorllm_conv_update_marker("memdoorllm_conv_update_v3"); }
 
+// memdoorllm_conv_update_plus reports whether the patch adds a residual to its
+// result (src4).
+static int memdoorllm_conv_update_plus(void) { return memdoorllm_conv_update_marker("memdoorllm_conv_update_v4"); }
+
 // memdoorllm_fattn_live_patched reports whether the library has
 // scripts/ggml-patches/fattn-live.py.
 static int memdoorllm_fattn_live_patched(void) { return memdoorllm_conv_update_marker("memdoorllm_fattn_live_v1"); }
@@ -101,6 +105,7 @@ func (b *Backend) convUpdatePatched() bool {
 		b.convPatched = !b.cpu && C.memdoorllm_conv_update_patched() == 1
 		b.convSkips = b.convPatched && C.memdoorllm_conv_update_skips() == 1
 		b.convWindows = b.convPatched && C.memdoorllm_conv_update_windows() == 1
+		b.convPlus = b.convWindows && C.memdoorllm_conv_update_plus() == 1
 	})
 	return b.convPatched
 }
@@ -184,6 +189,26 @@ func convWindow() bool { return envvar.Getenv("MEMDOORLLM_GGML_CONV_WINDOW") == 
 // windows. nil when MEMDOORLLM_GGML_CONV_WINDOW is off, the backend has no
 // window mode, or window is not a buffer of its own to write into.
 func (b *Backend) ShiftConvTaps(window, x, taps engine.Tensor) engine.Tensor {
+	return b.shiftConvTaps(window, x, taps, nil)
+}
+
+// ShiftConvTapsPlus is ShiftConvTaps with plus ([1, rows, C], float32)
+// added to its result in the same kernel: plus + the convolution, the bits
+// of an Add after it, with no kernel and no pass of its own. nil where
+// ShiftConvTaps is, when MEMDOORLLM_GGML_CONV_PLUS is 0, or when the
+// backend's ggml has no residual in its window mode.
+func (b *Backend) ShiftConvTapsPlus(window, x, taps, plus engine.Tensor) engine.Tensor {
+	if plus == nil || !convPlus() || !b.convUpdatePatched() || !b.convPlus {
+		return nil
+	}
+	return b.shiftConvTaps(window, x, taps, as(plus))
+}
+
+// convPlus is MEMDOORLLM_GGML_CONV_PLUS, on unless 0: a decode step's
+// residual is added inside its short convolution (ShiftConvTapsPlus).
+func convPlus() bool { return envvar.Getenv("MEMDOORLLM_GGML_CONV_PLUS") != "0" }
+
+func (b *Backend) shiftConvTaps(window, x, taps engine.Tensor, tp *tensor) engine.Tensor {
 	if !convWindow() || !b.convUpdatePatched() || !b.convWindows {
 		return nil
 	}
@@ -196,16 +221,22 @@ func (b *Backend) ShiftConvTaps(window, x, taps engine.Tensor) engine.Tensor {
 	if (K != 3 && K != 4) || tx.shape[len(tx.shape)-1] != C_ || rows > B {
 		return nil
 	}
+	if tp != nil && (tp.dt != engine.F32 || numel(tp.shape) != rows*C_) {
+		return nil
+	}
 	w := b.convTapsWeight(as(taps), C_, K)
 	if w == nil {
 		return nil
 	}
-	return b.op(engine.F32, []int{1, rows, C_}, []*tensor{tw, tx, w}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+	return b.op(engine.F32, []int{1, rows, C_}, []*tensor{tw, tx, w, tp}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		r := C.ggml_new_tensor_3d(ctx, C.GGML_TYPE_F32, C.int64_t(C_), 1, C.int64_t(rows))
 		r.op = C.GGML_OP_SSM_CONV
 		r.src[0] = C.ggml_permute(ctx, tw.t, 1, 0, 2, 3) // ne (C, K, B): the taps by nb[1]
 		r.src[1] = C.ggml_reshape_2d(ctx, w.t, C.int64_t(K), C.int64_t(C_))
 		r.src[2] = C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tx)), C.int64_t(C_), C.int64_t(rows))
+		if tp != nil {
+			r.src[4] = C.ggml_reshape_2d(ctx, contig(ctx, tp.t), C.int64_t(C_), C.int64_t(rows))
+		}
 		r.op_params[0] = C.int32_t(convUpdateOp)
 		return C.ggml_reshape_3d(ctx, r, C.int64_t(C_), C.int64_t(rows), 1)
 	})

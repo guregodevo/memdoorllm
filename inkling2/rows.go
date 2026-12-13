@@ -1021,6 +1021,31 @@ func (c *ctx) shortConvPool(rb *rowBatch, vr *visitRows, x, w engine.Tensor, slo
 	return c.model(out)
 }
 
+// shortConvPoolPlus is shortConvPool with plus added to its result in the
+// same kernel (windowShifterPlus): plus + the convolution, as
+// shortConvRowsPlus adds them, with no add of its own (88 kernels a step of
+// Inkling 2 Mini, finding 298). Nil without plus, off a pool, or on a backend
+// without it.
+func (c *ctx) shortConvPoolPlus(x, w engine.Tensor, caches []*VisitCache, slot int, plus engine.Tensor) engine.Tensor {
+	if plus == nil || c.dtype != engine.F32 {
+		return nil
+	}
+	sp, ok := c.rel.(windowShifterPlus)
+	if !ok {
+		return nil
+	}
+	if _, vr := pooledRows(caches); vr != nil {
+		return sp.ShiftConvTapsPlus(vr.conv[slot], c.f32(x), w, c.f32(plus))
+	}
+	return nil
+}
+
+// windowShifterPlus is windowShifter with a residual added to the result
+// in the same op (ggml's ShiftConvTapsPlus).
+type windowShifterPlus interface {
+	ShiftConvTapsPlus(window, x, taps, plus engine.Tensor) engine.Tensor
+}
+
 // windowShifter shifts the convolution windows of a batch's rows in place
 // and convolves them in one op (ggml's ShiftConvTaps).
 type windowShifter interface {

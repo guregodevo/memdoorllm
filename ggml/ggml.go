@@ -201,6 +201,7 @@ type Backend struct {
 	rowsToHost       []hostAfterRows        // WriteRowsTogether: copied to host after its flush
 	noRoom           func() []engine.Tensor // OnNoRoom
 	convSkips        bool                   // the patch skips rows (memdoorllm_conv_update_v2)
+	convPlus         bool                   // the window mode adds a residual (memdoorllm_conv_update_v4)
 	convWindows      bool                   // the patch shifts windows of K inputs (memdoorllm_conv_update_v3)
 	gdnInPlaceOK     bool
 	// kvQ8 is MEMDOORLLM_KV=q8_0, read at New: the caches that can be are Q8_0
@@ -2284,7 +2285,7 @@ func (b *Backend) Transpose(x engine.Tensor, axes ...int) engine.Tensor {
 func (b *Backend) TransposeCast(x engine.Tensor, dt engine.DType, axes ...int) engine.Tensor {
 	tx := as(x)
 	nd := len(tx.shape)
-	if envvar.Getenv("MEMDOORLLM_GGML_CAST_VIEWS") != "1" || nd > 4 || nd != len(axes) || tx.kv8() || tx.dt == dt ||
+	if !castViews() || nd > 4 || nd != len(axes) || tx.kv8() || tx.dt == dt ||
 		(dt != engine.F16 && dt != engine.F32) || sameOrder(tx.shape, axes) {
 		return nil
 	}
@@ -4284,3 +4285,8 @@ func f32tof16(f float32) uint16 {
 }
 
 var _ engine.Backend = (*Backend)(nil)
+
+// castViews is MEMDOORLLM_GGML_CAST_VIEWS=1: an op that converts as it
+// copies reads a permuted view in place of a reordered copy of it
+// (TransposeCast, RelCellsWrite's set_rows).
+func castViews() bool { return envvar.Getenv("MEMDOORLLM_GGML_CAST_VIEWS") == "1" }
