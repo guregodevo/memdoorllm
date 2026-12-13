@@ -55,14 +55,14 @@ Each row is one host, one server at a time, 4-bit weights. Every row, the versio
 | Qwen3.8-27B, RTX 5090: 8 coding agents, 300 s, calls (v0.1.30) | 144, 149, 149 | vLLM 0.34.0: 80, 80, 83 |
 | Qwen3.8-27B, RTX 5090: 20 streams, 1,024 tokens out (v0.1.30) | 707.0 tok/s | vLLM 0.34.0: 776.4 tok/s |
 | Qwen3.8-27B, RTX 5090: one stream (v0.1.30) | 78.0 tok/s | vLLM 0.34.0: 75.7 tok/s |
-| Inkling 2 Mini, RTX 5090: one stream, 1,100 in, 512 out (main 3f7fa72) | 163.3 / 163.4 tok/s | vLLM 0.34.1rc0: 171.3 / 171.2 tok/s |
-| Inkling 2 Mini, RTX 5090: 4 streams (main 3f7fa72) | 399.8 / 394.7 tok/s | vLLM 0.34.1rc0: 438.8 / 440.1 tok/s |
-| Inkling 2 Mini, RTX 5090: a burst of 40, 1,100 in, 512 out (main 3f7fa72) | 1,149.3 / 1,145.2 tok/s, first token median 5.33 / 5.42 s, last 5.34 / 5.43 s | vLLM 0.34.1rc0: 1,156.0 / 1,153.3 tok/s, 1.48 / 1.49 s, last 12.19 / 12.28 s |
-| Inkling 2 Mini, RTX 5090: 20 requests one a second (main 3f7fa72) | 406.8 / 406.4 tok/s | vLLM 0.34.1rc0: 445.5 / 445.3 tok/s |
-| Inkling 2 Mini, RTX 5090: 8 agents, 6 turns of 96 tokens (main 3f7fa72) | 521.5 / 518.4 tok/s | vLLM 0.34.1rc0: 740.8 / 698.7 tok/s |
+| Inkling 2 Mini, RTX 5090: one stream, 1,100 in, 512 out (main 2e56383) | 163.8 / 164.4 tok/s | vLLM 0.34.1rc0: 171.1 / 171.2 tok/s |
+| Inkling 2 Mini, RTX 5090: 4 streams (main 2e56383) | 402.9 / 403.7 tok/s | vLLM 0.34.1rc0: 342.6 / 442.1 tok/s |
+| Inkling 2 Mini, RTX 5090: a burst of 40, 1,100 in, 512 out (main 2e56383) | **1,159.4 / 1,156.4 tok/s**, first token median 5.20 / 5.20 s, last 5.21 / 5.21 s | vLLM 0.34.1rc0: 1,151.6 / 1,153.2 tok/s, 1.49 / 1.48 s, last 12.22 / 12.30 s |
+| Inkling 2 Mini, RTX 5090: 20 requests one a second (main 2e56383) | 406.6 / 406.5 tok/s | vLLM 0.34.1rc0: 445.1 / 445.2 tok/s |
+| Inkling 2 Mini, RTX 5090: 8 agents, 6 turns of 96 tokens (main 2e56383) | 525.9 / 517.3 tok/s | vLLM 0.34.1rc0: 739.0 / 742.3 tok/s |
 | Inkling 2 Mini, RTX 5090: 64 prompts of 100 tokens, 500 out, `MEMDOORLLM_PARALLEL=64` (main b59e18d) | 1,083.9 / 1,021.2 tok/s | vLLM 0.34.1rc0: 2,453.3 tok/s |
 
-The Inkling 2 rows are main 3f7fa72 next to vLLM on one host, alternated, on 2026-12-13 (two rounds each, vLLM's compile cache warm); the 64-prompt row is main b59e18d on 2026-12-10 ([benchmarks](docs/benchmarks.md), findings 198, 290). memdoorllm is at 95% of vLLM on one stream, 90–91% on 4 streams, 99% on a burst of 40, 91% on arrivals one a second, 79–82% on a burst of 8, 78–79% on 12 short prompts, 78–79% on 40 short prompts and 70–74% with 8 agents. No cell is ahead. Earlier that day (main 8277d1d, before a conversation that goes on was read where its keys and values are) it was at 55–56% with 8 agents. memdoorllm draws from the 40 most likely tokens by default and vLLM from the whole vocabulary. Both keep keys and values in blocks a conversation takes as it grows; vLLM reads prompt chunks inside its decode steps, memdoorllm between steps. The burst row is the same prompts as vLLM's.
+The Inkling 2 rows are main 2e56383 next to vLLM on one host, alternated, on 2026-12-13 (two rounds each, vLLM's compile cache warm); the 64-prompt row is main b59e18d on 2026-12-10 ([benchmarks](docs/benchmarks.md), findings 198, 293). The burst of 40 is ahead in both rounds, by 0.3 to 0.7%, inside the range of vLLM's runs that day, at its top. memdoorllm is at 96% of vLLM on one stream, 91% on 4 streams (vLLM's second round; its first read 342.6), 91% on arrivals one a second, 78–81% on a burst of 8, 77–79% on 12 short prompts, 78–79% on 40 short prompts and 70–71% with 8 agents. Earlier that day (main 8277d1d, before a conversation that goes on was read where its keys and values are) it was at 55–56% with 8 agents. memdoorllm draws from the 40 most likely tokens by default and vLLM from the whole vocabulary. Both keep keys and values in blocks a conversation takes as it grows; vLLM reads prompt chunks inside its decode steps, memdoorllm between steps. The burst row is the same prompts as vLLM's.
 
 Where llama.cpp, Ollama or vLLM is the better choice: [docs/benchmarks.md](docs/benchmarks.md#when-to-use-something-else).
 
