@@ -72,7 +72,11 @@ func (b *Backend) RelCellsWrite(kc, vc, k, v, cells engine.Tensor) {
 	cD, cG, cB := C.int64_t(D), C.int64_t(G), C.int64_t(B)
 	rows := func(t *tensor) *C.struct_ggml_tensor {
 		// ne (D, G, B, 1) to (D, B, G, 1): a row a cell
-		x := C.ggml_reshape_4d(ctx, C.ggml_cont(ctx, f32(ctx, t)), cD, cG, cB, 1)
+		x := f32(ctx, t)
+		if !bool(C.ggml_is_contiguous(x)) {
+			x = C.ggml_cont(ctx, x) // a copy only of what is not contiguous: 96 kernels a step of 8 rows
+		}
+		x = C.ggml_reshape_4d(ctx, x, cD, cG, cB, 1)
 		return C.ggml_cont(ctx, C.ggml_permute(ctx, x, 0, 2, 1, 3))
 	}
 	idx := C.ggml_reshape_3d(ctx, tc.t, cB, 1, 1)
