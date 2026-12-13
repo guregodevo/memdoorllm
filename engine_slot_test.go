@@ -352,6 +352,33 @@ func TestTheRowsOfRepliesCountAWaitingPromptInAFreeSlot(t *testing.T) {
 	}
 }
 
+// The pools hold every slot (permRows) until a lone prompt finds no room
+// beside them: while a conversation that long is held the rows are pooled
+// by need, and every slot again once the longest held is shorter.
+func TestEverySlotIsPooledUntilALonePromptFoundNoRoom(t *testing.T) {
+	defer func(v bool) { permRows = v }(permRows)
+	permRows = true
+	e := slotsOf(make([][]int32, 40), make([]int, 40))
+	e.beginning, e.slotTokens = -1, make([]int, 40)
+	e.slotBusy[0], e.slotTokens[0] = true, 3500
+	if got := e.rowsOfReplies(); got != 40 {
+		t.Fatalf("no prompt found no room: %d rows, want every slot", got)
+	}
+	e.permShort = 3000
+	if got := e.rowsOfReplies(); got != 40 {
+		t.Errorf("a reply decodes: %d rows, want the 40 held (the count comes down only while none does)", got)
+	}
+	e.slotBusy[0] = false
+	e.beginNeed = 3500 // the prompt read again
+	if got := e.rowsOfReplies(); got != 1 {
+		t.Errorf("a prompt of 3,000 tokens found no room and one of 3,500 is read: %d rows, want 1", got)
+	}
+	e.beginNeed = 1500
+	if got := e.rowsOfReplies(); got != 40 {
+		t.Errorf("the longest conversation is 1,500 tokens: %d rows, want every slot again", got)
+	}
+}
+
 // A prompt is read in slices only when that buys something: a reply is
 // decoding, which the steps between slices keep moving, and no other
 // prompt waits behind it.

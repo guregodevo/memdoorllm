@@ -951,6 +951,33 @@ func (e *Engine) beginEncoded(q encodedChat, grp *promptGroup) (Reply, error) {
 // goes on up, to the server's reset of every session. Called under
 // mlxComputeMu.
 func (e *Engine) beginSlotOrNoRoom(slot int, ids []int32, maxTok int, p qwen.SampleParams) (g *qwen.Gen, err error) {
+	g, err = e.beginSlotCaught(slot, ids, maxTok, p)
+	k, ok := e.slotDecoder.(interface{ DropEmpty() })
+	if err == nil || !ok || !e.fixedRowsOn() {
+		return g, err
+	}
+	for i, busy := range e.slotBusy {
+		if busy && i != slot {
+			return g, err // a reply decodes in the pools: the prompt waits for one to end
+		}
+	}
+	// Nothing decodes: the pools are kept for this conversation alone
+	// (reclaimSlot), with every cell empty, and they are the room the
+	// prompt did not find. With 40 rows on an RTX 5090 a lone prompt of
+	// 3,000 tokens of Inkling 2 Mini failed every time, 3.1 GiB free
+	// beside 8.6 GiB of empty pools (finding 270). They go, and the prompt
+	// is read once more. Pools for every slot at this conversation's
+	// length have no room either ("no room on the device for a key and
+	// value pool" at 6,000 tokens): while one this long is held the rows
+	// are pooled by need (rowsOfReplies), as they were before #319.
+	k.DropEmpty()
+	e.permShort = len(ids)
+	log.Printf("memdoorllm: no room on the device for the prompt on slot %d (%d tokens): the empty pools are let go and it is read again", slot, len(ids))
+	return e.beginSlotCaught(slot, ids, maxTok, p)
+}
+
+// beginSlotCaught is beginSlot with the backend's no-room panic as ErrNoRoom.
+func (e *Engine) beginSlotCaught(slot int, ids []int32, maxTok int, p qwen.SampleParams) (g *qwen.Gen, err error) {
 	defer func() {
 		r := recover()
 		if r == nil {
@@ -1324,7 +1351,7 @@ func (e *Engine) rowsInUseOn() bool {
 // conversation that waits past them keeps its own caches. 1, 2, 4 or 8
 // rows, then every slot; the count comes down only while no reply decodes.
 func (e *Engine) rowsOfReplies() int {
-	if permRows {
+	if permRows && (e.permShort == 0 || e.inklingLongest() < e.permShort) {
 		e.rowsHeld = len(e.slots)
 		return e.rowsHeld
 	}

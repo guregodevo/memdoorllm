@@ -153,6 +153,10 @@ type Engine struct {
 	// rowsHeld is how many rows the stacks in place hold (rowsInUse), 0
 	// when nothing is stacked.
 	rowsHeld int
+	// permShort is the tokens of a lone prompt that found no room beside
+	// the pools kept for every slot (beginSlotOrNoRoom), 0 for none: while a
+	// conversation that long is held the rows are pooled by need.
+	permShort int
 
 	// poolBudget is the device memory Inkling 2's pools may take, 0 for no
 	// bound (resolvePoolBudget, poolRoom).
