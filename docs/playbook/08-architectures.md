@@ -25,3 +25,5 @@ What each kind of layer costs, what it needs to batch, and the checklist for a n
 | 6 | On a GPU host: warm-up, then 1 / 12 / 20 streams, the same sweep on vLLM on the same box | 02 |
 | 7 | Memory a stream against the formula; peak at the most streams | 03 |
 | 8 | nsys of one prefill and one step against vLLM's, by kernel kind | 05, 06 |
+| 9 | Each fast path's switch in [flags](../flags.md) tried on the new model before new work on the same op | 04 (4.52) |
+| 10 | Copy free, read once: the copies of one prefill and one step counted by call site, confirmed in the trace, removed and tested bit for bit | [README rule 1](README.md#rule-1-copy-free-read-once) |
