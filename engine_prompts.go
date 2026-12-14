@@ -27,6 +27,10 @@ var promptRowsTokens = func() int {
 	return 2048
 }()
 
+// ErrNotThisRound is BeginChats' answer for a request after the round's
+// prompt tokens (roundPromptTokens): it begins after the next step.
+var ErrNotThisRound = fmt.Errorf("%w: the round's prompt tokens are read", ErrNoRoomUntilStep)
+
 // roundPromptTokens is MEMDOORLLM_ROUND_PROMPT_TOKENS: the prompt tokens one
 // BeginChats begins before the rest go back to the queue (ErrNotBegun), so
 // the replies begun decode a step before the next prompts are read; 0, the
@@ -121,7 +125,7 @@ func (e *Engine) beginAll(qs []encodedChat, errs []error) ([]Reply, []error) {
 			if begun > 0 && begun+read > roundPromptTokens {
 				for j := i; j < len(qs); j++ {
 					if errs[j] == nil {
-						errs[j] = ErrNotBegun
+						errs[j] = ErrNotThisRound
 					}
 				}
 				break
