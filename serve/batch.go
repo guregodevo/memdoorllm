@@ -80,8 +80,14 @@ type queue struct {
 	arriving atomic.Int64
 }
 
-// awaitArrivalsOn is MEMDOORLLM_AWAIT_ARRIVALS, on unless 0.
-var awaitArrivalsOn = envvar.Getenv("MEMDOORLLM_AWAIT_ARRIVALS") != "0"
+// awaitArrivalsOn is MEMDOORLLM_AWAIT_ARRIVALS=1; off unset. On, 8 agents'
+// next turns were all begun in one round after the last reply had ended,
+// none of their conversations still in the batch's cells: each was read
+// alone, 52-57 ms, where off they arrive while the others decode and are
+// read in place together, 7 in 131 ms. 8 agents 574-581 -> 478-482 tok/s,
+// first token 0.27 -> 0.63 s, against 12 short +0.8% (Inkling 2 Mini, RTX
+// 5090, finding 321).
+var awaitArrivalsOn = envvar.Getenv("MEMDOORLLM_AWAIT_ARRIVALS") == "1"
 
 // arrivalWait bounds awaitArrivals: a request's goroutine joins the queue
 // microseconds after its set-up.
