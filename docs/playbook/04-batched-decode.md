@@ -102,6 +102,7 @@
 | 4.93 | A layer fused for decode may still run op by op for a prompt. List a prompt read's kernels by layer type and check that every op fused in the decode step has a prompt counterpart. | Finding 341 |
 | 4.94 | Build a value only on the path that reads it. A whole input kept for a rare rewind cost a full copy of every prompt; when only its last rows are needed, take them from the input and let the unread node drop out of the graph. | Finding 342 |
 | 4.95 | A helper kernel sized for decode can serialise a prompt. Check each small kernel's time a call at prompt size: a one-warp block that walks n items is fine at 96 and slow at 9,104; give it a block and a scan above a threshold. | Finding 343 |
+| 4.96 | With programmatic dependent launch a kernel starts before its predecessor ends and its recorded time includes the wait. Compare a step by exclusive time, each kernel from the previous end to its own, never by summed durations; a kernel that keeps its time when its work shrinks is waiting, not working. | Finding 344 |
 
 ## Common blocks
 
