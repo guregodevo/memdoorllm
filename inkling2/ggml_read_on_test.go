@@ -28,7 +28,23 @@ import (
 // reply is not the reply alone, on these cells and as much with rows
 // copied out and back: a difference of decoding on fixed rows from before,
 // not of where the prompt is read.)
+//
+// Run with a conversation's tokens read together (RelReadCells) and a
+// token at a time (MEMDOORLLM_INKLING_READ_GROUPED=0).
 func TestGGMLConversationsThatGoOnAreReadOnTheirCellsAsEachAlone(t *testing.T) {
+	for _, grouped := range []string{"1", "0"} {
+		t.Run("READ_GROUPED="+grouped, func(t *testing.T) {
+			t.Setenv("MEMDOORLLM_INKLING_READ_GROUPED", grouped)
+			together := ReadsTogether
+			conversationsGoOnOnTheirCells(t)
+			if got := ReadsTogether > together; got != (grouped == "1") {
+				t.Errorf("tokens read together: %v, want %v", got, grouped == "1")
+			}
+		})
+	}
+}
+
+func conversationsGoOnOnTheirCells(t *testing.T) {
 	t.Setenv("MEMDOORLLM_GGML_REL_FA_POOL", "1")
 	t.Setenv("MEMDOORLLM_INKLING_CELLS", "1")
 	t.Setenv("MEMDOORLLM_INKLING_PARK", "1")

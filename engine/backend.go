@@ -769,6 +769,13 @@ type RelCells interface {
 	// RelAttendCells is RelAttendPool where cells (I32 [B, n]) is the
 	// cell of each of row j's n slots.
 	RelAttendCells(q, kc, vc, rel, relProj, sinks, idx, hidden, cells Tensor, scale, relScale float32) Tensor
+	// RelReadCells is RelAttendCells for a read of n tokens a conversation,
+	// the n queries of conversation j in one pass over its cells. q
+	// [B*n, H, 1, D], rel [B*n, 1, H, d_rel], sinks [B*n, 1, H]; cells
+	// (I32 [B, m]) the cell of each of conversation j's m slots, hidden
+	// (F32 [B, n, 1, m]) -inf where a query does not see a slot, idx (I32
+	// [B*n, m]) the column of relProj a query takes for each slot.
+	RelReadCells(q, kc, vc, rel, relProj, sinks, idx, hidden, cells Tensor, n int, scale, relScale float32) Tensor
 	// RelCellsRow is the runs of cells (first cell, length), one after
 	// the other, as a key and a value cache whose first token is at
 	// position first.
