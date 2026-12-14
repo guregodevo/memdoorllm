@@ -321,7 +321,7 @@ func (c *ctx) convAdd(x, w engine.Tensor, caches []*VisitCache, slot int, plus e
 		tail := caches[0].tail(c, slot)
 		out := c.rel.ConvAdd(x32, w, tail, plus, L, scale)
 		if out != nil {
-			caches[0].slide(c, slot, c.convWindow(x, tail, k), k)
+			caches[0].slideInput(c, slot, x32, tail, L, k)
 		}
 		return out
 	}

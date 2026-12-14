@@ -472,6 +472,22 @@ func (c *VisitCache) slide(b engine.Backend, slot int, window engine.Tensor, ker
 	c.Conv[slot] = c.kept(b, b.Slice(window, 1, n-(kernel-1), n))
 }
 
+// slideInput is slide of the window of x32 [1, L, C] float32 after tail
+// (zeros when nil), its first own tokens: the window is joined only when
+// this forward is kept whole or own is shorter than the tail; else the
+// tail kept is x32's own last kernel-1 rows, and the join is never
+// computed.
+func (c *VisitCache) slideInput(b engine.Backend, slot int, x32, tail engine.Tensor, own, kernel int) {
+	if (c.last != nil && !c.last.light) || own < kernel-1 {
+		if tail == nil {
+			tail = zeros(b, 1, kernel-1, x32.Shape()[2])
+		}
+		c.slide(b, slot, b.Slice(b.Concat(tail, x32, 1), 1, 0, kernel-1+own), kernel)
+		return
+	}
+	c.Conv[slot] = c.kept(b, b.Slice(x32, 1, own-(kernel-1), own))
+}
+
 // kept is a tail [1, kernel-1, channels] as the cache keeps it.
 func (c *VisitCache) kept(b engine.Backend, tail engine.Tensor) engine.Tensor {
 	if c.rel == nil {
