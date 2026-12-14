@@ -94,6 +94,7 @@
 | 4.85 | Fold a norm into the kernel that makes its input, and match the reference kernel's rounding from its SASS: fast math lets nvcc contract the same source into different FMAs in two kernels. Write each product and sum the reference rounds on its own with `__fmul_rn`, `__fadd_rn` and `__fmaf_rn`, then test to the bit. | Finding 333 |
 | 4.86 | Measure a fold before you make it exact. A fold into a kernel with a small grid can be slower than the separate kernel it removes: the norm then runs in the fused kernel's blocks, after its own work. | Finding 334 |
 | 4.87 | On a full card, memory kept for reuse is memory a new conversation cannot join with. Keep a buffer only when the room it takes is budgeted at launch with the rest. | Finding 335 |
+| 4.88 | Compare a kernel with its counterpart by projection and over the same kind of load, not by its mean over a step: the expert matmul's mean hid a gate/up and a down call each 10% slower. A micro-benchmark that repeats one weight reads it from L2 and measures nothing. | Finding 336 |
 
 ## Common blocks
 
