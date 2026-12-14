@@ -13,7 +13,7 @@ group of 8 keeps its own running softmax; the 16 groups of the block join at the
 vector kernel joins its splits. A block reads to the last column the row's mask leaves visible. The sums are
 the vector kernel's, in another order. Taken when the key heads times the rows fill half the SMs; below, the
 vector kernel's split of the keys spreads a few rows over the card. MEMDOORLLM_GGML_REL_CELLS=0 leaves the
-vector kernel. Idempotent."""
+vector kernel; =2 takes it at any size (tests). Idempotent."""
 import pathlib, sys
 
 src = pathlib.Path(sys.argv[1]) / "ggml/src/ggml-cuda"
@@ -182,9 +182,9 @@ static __global__ void __launch_bounds__(128) memdoorllm_rel_cells(const memdoor
 }
 
 static bool memdoorllm_rel_cells_take(int device, const ggml_tensor * dst) {
-    static const bool on = [] {
+    static const int on = [] {
         const char * e = getenv("MEMDOORLLM_GGML_REL_CELLS");
-        return e == nullptr || e[0] != '0';
+        return e == nullptr ? 1 : e[0] == '0' ? 0 : e[0] == '2' ? 2 : 1;
     }();
     const ggml_tensor * Q = dst->src[0], * K = dst->src[1], * V = dst->src[2], * mask = dst->src[3], * sinks = dst->src[4];
     const ggml_tensor * rows = dst->src[5], * bias = dst->src[6], * bins = dst->src[7];
@@ -208,7 +208,7 @@ static bool memdoorllm_rel_cells_take(int device, const ggml_tensor * dst) {
         K->nb[1] % 16 == 0 && K->nb[2] % 16 == 0 && V->nb[1] % 16 == 0 && V->nb[2] % 16 == 0 &&
         (uintptr_t) K->data % 16 == 0 && (uintptr_t) V->data % 16 == 0 && (uintptr_t) Q->data % 16 == 0 &&
         ggml_is_contiguous(dst) && dst->ne[0] == MRC_D && dst->ne[1] == Q->ne[2] &&
-        2 * K->ne[2] * B >= ggml_cuda_info().devices[device].nsm;
+        (on == 2 || 2 * K->ne[2] * B >= ggml_cuda_info().devices[device].nsm);
 }
 
 static void memdoorllm_rel_cells_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
