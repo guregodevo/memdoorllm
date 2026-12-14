@@ -1365,6 +1365,26 @@ func (b *Backend) loopCtrl(th, tm, down, tf, ta *tensor, D int, eps float32) eng
 // the same eight nodes, the two matmuls batched over the n gates' weights
 // stacked once.
 func (b *Backend) GateMixRows(h, messages engine.Tensor, downT, forgetT, admitT []engine.Tensor, eps float32) engine.Tensor {
+	return b.gateMixRows(h, messages, downT, forgetT, admitT, eps, nil, 0)
+}
+
+// GateMixRowsNorm is GateMixRows, then each of the n rows normed by norm,
+// ne (D) or ne (D, n), with normEps: one kernel where ggml has tail-norm.py
+// and the gates are mixed in place with their tail; nil otherwise, and with
+// MEMDOORLLM_GGML_TAIL_NORM=0.
+func (b *Backend) GateMixRowsNorm(h, messages engine.Tensor, downT, forgetT, admitT []engine.Tensor, eps float32, norm engine.Tensor, normEps float32) engine.Tensor {
+	if !gatesInPlace() || !gateTail() || !b.gateTailPatched() || !b.tailNormPatched() || envvar.Getenv("MEMDOORLLM_GGML_TAIL_NORM") == "0" {
+		return nil
+	}
+	tw := as(norm)
+	D := as(h).shape[len(as(h).shape)-1]
+	if D%4 != 0 || D/4 > 4096 || tw.shape[len(tw.shape)-1] != D || (numel(tw.shape) != D && numel(tw.shape) != len(downT)*D) {
+		return nil
+	}
+	return b.gateMixRows(h, messages, downT, forgetT, admitT, eps, tw, normEps)
+}
+
+func (b *Backend) gateMixRows(h, messages engine.Tensor, downT, forgetT, admitT []engine.Tensor, eps float32, norm *tensor, normEps float32) engine.Tensor {
 	th, tm := as(h), as(messages)
 	n := len(downT)
 	D := th.shape[len(th.shape)-1]
@@ -1419,9 +1439,12 @@ func (b *Backend) GateMixRows(h, messages engine.Tensor, downT, forgetT, admitT 
 	shared := len(th.shape) == 3
 	L := th.shape[1]
 	if gatesInPlace() {
-		if out := b.gateMixInPlace(th, tm, downT, gates, n, D, rank, L, shared, eps); out != nil {
+		if out := b.gateMixInPlace(th, tm, downT, gates, n, D, rank, L, shared, eps, norm, normEps); out != nil {
 			return out
 		}
+	}
+	if norm != nil {
+		return nil
 	}
 	return b.op(engine.F32, []int{1, L, n, D}, []*tensor{th, tm, down, gates}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		cD, cL, cn := C.int64_t(D), C.int64_t(L), C.int64_t(n)
@@ -1776,7 +1799,7 @@ func gateTail() bool { return envvar.Getenv("MEMDOORLLM_GGML_GATE_TAIL") == "1" 
 // gateMixInPlace is GateMixRows with nothing moved
 // (gatesInPlace); nil where a weight is not one. gates is GateMixRows'
 // [n, 2D, rank] of -forget and admit.
-func (b *Backend) gateMixInPlace(th, tm *tensor, downT []engine.Tensor, gates *tensor, n, D, rank, L int, shared bool, eps float32) engine.Tensor {
+func (b *Backend) gateMixInPlace(th, tm *tensor, downT []engine.Tensor, gates *tensor, n, D, rank, L int, shared bool, eps float32, norm *tensor, normEps float32) engine.Tensor {
 	// The down projection's halves as ggml_mul_mat's first operand: for h,
 	// ne (D, rank, n), or (D, n*rank) for one h shared by the gates; for
 	// the messages ne (D, rank, n).
@@ -1806,7 +1829,14 @@ func (b *Backend) gateMixInPlace(th, tm *tensor, downT []engine.Tensor, gates *t
 		return nil
 	}
 	tail := gateTail() && b.gateTailPatched()
-	return b.op(engine.F32, []int{1, L, n, D}, []*tensor{th, tm, dh, dm, gates}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+	if norm != nil && !tail {
+		return nil
+	}
+	in := []*tensor{th, tm, dh, dm, gates}
+	if norm != nil {
+		in = append(in, norm)
+	}
+	return b.op(engine.F32, []int{1, L, n, D}, in, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		cD, cL, cn, cR := C.int64_t(D), C.int64_t(L), C.int64_t(n), C.int64_t(rank)
 		m := f32(ctx, tm) // ne (D, n, L), the rows where they are
 		mg := C.ggml_permute(ctx, m, 0, 2, 1, 3)
@@ -1840,6 +1870,12 @@ func (b *Backend) gateMixInPlace(th, tm *tensor, downT []engine.Tensor, gates *t
 			nd.op_params[1] = 5
 			nd.src[1] = h
 			nd.src[2] = m
+			if norm != nil {
+				// The norm after the tail in the same kernel (tail-norm.py).
+				w := contig(ctx, f32(ctx, norm))
+				nd.src[3] = C.ggml_reshape_2d(ctx, w, cD, C.int64_t(numel(norm.shape)/D))
+				*(*C.float)(unsafe.Pointer(&nd.op_params[2])) = C.float(normEps)
+			}
 			return C.ggml_reshape_3d(ctx, nd, cD, cn, cL)
 		}
 		g := C.ggml_tanh(ctx, x)
