@@ -97,10 +97,28 @@ func (s *Server) awaitArrivals() {
 	if !awaitArrivalsOn || s.batch.arriving.Load() == 0 {
 		return
 	}
-	end := time.Now().Add(arrivalWait)
+	t0 := time.Now()
+	end := t0.Add(arrivalWait)
 	for s.batch.arriving.Load() > 0 && time.Now().Before(end) {
 		runtime.Gosched()
 	}
+	zzWaits.Add(1)
+	zzWaited.Add(int64(time.Since(t0)))
+	if s.batch.arriving.Load() > 0 {
+		zzTimeouts.Add(1)
+	}
+}
+
+var zzWaits, zzWaited, zzTimeouts atomic.Int64
+
+func init() {
+	go func() {
+		for range time.Tick(2 * time.Second) {
+			if n := zzWaits.Swap(0); n > 0 {
+				log.Printf("zz awaitArrivals: %d waits, %.1f ms, %d timed out", n, float64(zzWaited.Swap(0))/1e6, zzTimeouts.Swap(0))
+			}
+		}
+	}()
 }
 
 // chatBatched is ChatStream on b: the request joins the batch loop's queue,
