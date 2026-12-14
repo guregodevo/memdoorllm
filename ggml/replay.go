@@ -1062,6 +1062,7 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 		}
 		C.ggml_build_forward_expand(g, C.ggml_cpy(ctx, src, rs.carry[i].t))
 	}
+	zzNorms(g)
 	galloc := C.ggml_gallocr_new(b.buft)
 	for !C.ggml_gallocr_alloc_graph(galloc, g) {
 		C.ggml_gallocr_free(galloc)
