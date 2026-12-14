@@ -142,6 +142,14 @@ Since #131 memdoorllm resolves these when it opens a model (`defaults.go`, `reso
 | `MEMDOORLLM_ROWS_BETWEEN_ANY=1` (rows in place, Qwen3.5 family) | on: any step runs between a prompt's slices. Off, only a recorded step run again | | | off | a step that stacked rows there read a freed pool: a nil pointer (finding 157) |
 | `MEMDOORLLM_GGML_MXFP8=q8_0` | 8-bit float experts as Q8_0 | −3.6 GB idle; off by 0.54–0.59% of the weights' norm (finding 12); without it at 40 streams with the six others, out of memory (finding 103, r78) | no: the next token within KL 0.0014 nats, the same top token (r78) | on, CUDA, Inkling 2 family | as today |
 
+## Library patches with no switch
+
+A constant of ggml's kernel tables is compiled in: it has no switch at run time. Removing the patch and rebuilding the library (`scripts/fetch-ggml.sh --cuda`) undoes it.
+
+| Patch | What it does | Measured | Same bits | Applies to |
+|---|---|---|---|---|
+| `mmq-nvfp4-rows.py` | MMQ's NVFP4 products of 8 and 16 columns take tiles of 64 weight rows on 4 warps, not 128 rows on 8 | Inkling 2 Mini: 12 short prompts 817.2 → 822.6 tok/s (mean of 6), 40 short 1,766.8 → 1,774.8; 4 streams, a burst of 8 and 8 agents level (finding 306) | yes: a tile partitions output rows; each value's sum over the inputs runs in the same order (the GPU against the CPU differs by the same amount, to every printed digit, on both builds) | NVFP4 weights on Blackwell |
+
 ## Debug switches (no default to choose)
 
 | Flag | Prints |
