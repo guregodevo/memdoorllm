@@ -404,6 +404,11 @@ func (c *ctx) slideFresh(caches []*VisitCache, slot int, window engine.Tensor, n
 		for j := range caches {
 			lens[c.rowLen(j, n)]++
 		}
+		if len(lens) > 1 && gatherTails() {
+			all := c.gatheredTails(caches, window, n, k)
+			c.keepTails(caches, slot, window, n, k, func(int) engine.Tensor { return all })
+			return
+		}
 		if len(lens) < B {
 			for l := range lens {
 				tails := c.Slice(window, 1, l, l+k-1) // [B, k-1, ch]
@@ -411,17 +416,47 @@ func (c *ctx) slideFresh(caches []*VisitCache, slot int, window engine.Tensor, n
 			}
 		}
 	}
+	if len(byLen) > 0 {
+		c.keepTails(caches, slot, window, n, k, func(l int) engine.Tensor { return byLen[l] })
+		return
+	}
 	for j, cache := range caches {
 		l := c.rowLen(j, n)
-		win := c.Slice(c.Slice(window, 0, j, j+1), 1, 0, k-1+l)
-		if all, ok := byLen[l]; ok {
-			if cache.last != nil && !cache.last.light {
-				cache.last.windows[slot], cache.last.tail = win, k-1
-			}
-			cache.Conv[slot] = c.Slice(all, 0, j, j+1)
-			continue
+		cache.slide(c, slot, c.Slice(c.Slice(window, 0, j, j+1), 1, 0, k-1+l), k)
+	}
+}
+
+// gatherTails (MEMDOORLLM_INKLING_GATHER_TAILS, on by default) has rows of
+// different lengths read together take their tails from one gather of every
+// row's last kernel-1 inputs: continuations of conversations read in place
+// differ in length, and a row at a time is six operations a row, convolution
+// and visit, two thirds of such a read's (finding 323).
+func gatherTails() bool { return envvar.Getenv("MEMDOORLLM_INKLING_GATHER_TAILS") != "0" }
+
+// gatheredTails is every row's tail as the cache keeps it, [B, ch, k]: row
+// j's last k-1 inputs of window [B, k-1+n, ch], gathered in one operation.
+func (c *ctx) gatheredTails(caches []*VisitCache, window engine.Tensor, n, k int) engine.Tensor {
+	B, ch, w := len(caches), window.Shape()[2], window.Shape()[1]
+	idx := make([]int32, 0, B*(k-1))
+	for j := range caches {
+		l := c.rowLen(j, n)
+		for t := l; t < l+k-1; t++ {
+			idx = append(idx, int32(j*w+t))
 		}
-		cache.slide(c, slot, win, k)
+	}
+	tails := c.Reshape(c.TakeAxis(c.Reshape(window, B*w, ch), c.FromInt32(idx, len(idx)), 0), B, k-1, ch)
+	return c.Concat(zeros(c, B, ch, 1), c.Transpose(tails, 0, 2, 1), 2)
+}
+
+// keepTails gives each cache its row of the tails all(l) of its length l, and
+// the window of a forward it keeps whole.
+func (c *ctx) keepTails(caches []*VisitCache, slot int, window engine.Tensor, n, k int, all func(int) engine.Tensor) {
+	for j, cache := range caches {
+		l := c.rowLen(j, n)
+		if cache.last != nil && !cache.last.light {
+			cache.last.windows[slot], cache.last.tail = c.Slice(c.Slice(window, 0, j, j+1), 1, 0, k-1+l), k-1
+		}
+		cache.Conv[slot] = c.Slice(all(l), 0, j, j+1)
 	}
 }
 
