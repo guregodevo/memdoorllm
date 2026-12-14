@@ -3998,6 +3998,7 @@ func (b *Backend) QuantMatmul(x, w, scales, biases engine.Tensor, transpose bool
 		return b.MatMul(x, b.Dequantize(w, scales, biases, groupSize, bits))
 	}
 	tx := as(x)
+	zzQM(tx, as(w), bits)
 	var q *tensor
 	if tw := as(w); affine8On && bits == 8 && groupSize%32 == 0 && len(tw.shape) == 2 {
 		q = b.affine8(tw, as(scales), as(biases), groupSize)
