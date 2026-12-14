@@ -11,9 +11,9 @@ sequence, f16 keys and values of 128 that are read through kv_rows, and 3 query 
 key: each holds 16 of its dimensions and those of the 3 queries, the score is the sum of the 8 lanes' and each
 group of 8 keeps its own running softmax; the 16 groups of the block join at the end with the sinks, as the
 vector kernel joins its splits. A block reads to the last column the row's mask leaves visible. The sums are
-the vector kernel's, in another order. Taken when the key heads times the rows fill half the SMs; below, the
-vector kernel's split of the keys spreads a few rows over the card. MEMDOORLLM_GGML_REL_CELLS=0 leaves the
-vector kernel; =2 takes it at any size (tests). Idempotent."""
+the vector kernel's, in another order. Each row's keys are split over blocks until the blocks fill the SMs twice; the last block of a row joins
+the splits, so no second kernel runs (MEMDOORLLM_GGML_REL_CELLS_SPLIT fixes the split, for tests). MEMDOORLLM_GGML_REL_CELLS=0 leaves the
+vector kernel. Idempotent."""
 import pathlib, sys
 
 src = pathlib.Path(sys.argv[1]) / "ggml/src/ggml-cuda"
@@ -25,13 +25,14 @@ KERNEL = r'''
 #define MRC_PER 3
 #define MRC_U   4
 #define MRC_NG  16
+#define MRC_CNT 8192
 
 struct memdoorllm_rc_args {
     const float * q; int64_t qH, qB;
     const half * k; const half * v; int64_t kS, kG, vS, vG;
     const int32_t * rows; const half * mask; int64_t mB;
     const float * bias; const int32_t * bins; const float * sinks;
-    float * out;
+    float * out; float * part; unsigned * cnt;
     int n, H, nbins;
     float scale;
 };
@@ -47,10 +48,11 @@ static __device__ __forceinline__ void mrc_h8(float (&f)[8], const uint4 x) {
 
 static __global__ void __launch_bounds__(128) memdoorllm_rel_cells(const memdoorllm_rc_args a) {
     ggml_cuda_pdl_lc();
-    const int g = blockIdx.x, b = blockIdx.y;
+    const int g = blockIdx.x, b = blockIdx.y, S = gridDim.z, sp = blockIdx.z;
     const int tid = threadIdx.x, gl = tid & 7, grp = tid >> 3;
     const int d0 = gl * 16;
     __shared__ int s_kmax;
+    __shared__ bool s_last;
     __shared__ float s_o[MRC_NG][MRC_PER][MRC_D];
     __shared__ float s_m[MRC_NG][MRC_PER], s_l[MRC_NG][MRC_PER];
     if (tid == 0) s_kmax = 0;
@@ -86,7 +88,8 @@ static __global__ void __launch_bounds__(128) memdoorllm_rel_cells(const memdoor
     }
     const uint4 zero = make_uint4(0, 0, 0, 0);
     // the loop runs on a warp's base, the same in its 4 groups: the shuffles below take the whole warp
-    for (int kb = (tid >> 5) * 4 * MRC_U; kb < kmax; kb += MRC_NG * MRC_U) {
+    const int chunk = (kmax + S - 1) / S, kbeg = sp * chunk, kend = min(kmax, kbeg + chunk);
+    for (int kb = kbeg + (tid >> 5) * 4 * MRC_U; kb < kend; kb += MRC_NG * MRC_U) {
         const int k0 = kb + (grp & 3) * MRC_U;
         uint4 kr[MRC_U][2], vr[MRC_U][2];
         float mv[MRC_U];
@@ -94,7 +97,7 @@ static __global__ void __launch_bounds__(128) memdoorllm_rel_cells(const memdoor
 #pragma unroll
         for (int u = 0; u < MRC_U; ++u) {
             const int key = k0 + u;
-            const bool in = key < kmax;
+            const bool in = key < kend;
             const int64_t row = in ? max(rows[key], 0) : 0;
             mv[u] = in ? __half2float(mk[key]) : -INFINITY;
             bn[u] = in ? bins[key] : -1;
@@ -163,10 +166,11 @@ static __global__ void __launch_bounds__(128) memdoorllm_rel_cells(const memdoor
         if (gl == 0) { s_m[grp][h] = m[h]; s_l[grp][h] = l[h]; }
     }
     __syncthreads();
+    // this block's keys joined: an unscaled sum, its largest score and its weight
+    float * mine = a.part + (((int64_t) b * gridDim.x + g) * S + sp) * (MRC_PER * (MRC_D + 2));
     for (int e = tid; e < MRC_PER * MRC_D; e += 128) {
         const int h = e / MRC_D, d = e % MRC_D;
-        const float sink = a.sinks ? a.sinks[g * MRC_PER + h] : -INFINITY;
-        float M = sink;
+        float M = -INFINITY;
         for (int gi = 0; gi < MRC_NG; ++gi) M = fmaxf(M, s_m[gi][h]);
         float L = 0.f, O = 0.f;
         if (M != -INFINITY) {
@@ -175,6 +179,50 @@ static __global__ void __launch_bounds__(128) memdoorllm_rel_cells(const memdoor
                     const float w = expf(s_m[gi][h] - M);
                     L += s_l[gi][h] * w;
                     O += s_o[gi][h][d] * w;
+                }
+            }
+        }
+        if (S == 1) {
+            const float sink = a.sinks ? a.sinks[g * MRC_PER + h] : -INFINITY;
+            const float Mt = fmaxf(M, sink);
+            float w = 0.f;
+            if (Mt != -INFINITY) {
+                w = M == -INFINITY ? 0.f : expf(M - Mt);
+                L = L * w + (a.sinks ? expf(sink - Mt) : 0.f);
+            }
+            a.out[((int64_t) b * a.H + g * MRC_PER + h) * MRC_D + d] = L > 0.f ? O * w / L : 0.f;
+        } else {
+            mine[h * (MRC_D + 2) + d] = O;
+            if (d == 0) { mine[h * (MRC_D + 2) + MRC_D] = M; mine[h * (MRC_D + 2) + MRC_D + 1] = L; }
+        }
+    }
+    if (S == 1) return;
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        unsigned * c = a.cnt + (int64_t) b * gridDim.x + g;
+        const bool last = atomicAdd(c, 1u) == (unsigned) S - 1;
+        if (last) *c = 0;
+        s_last = last;
+    }
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();
+    const float * all = a.part + ((int64_t) b * gridDim.x + g) * S * (MRC_PER * (MRC_D + 2));
+    for (int e = tid; e < MRC_PER * MRC_D; e += 128) {
+        const int h = e / MRC_D, d = e % MRC_D;
+        const float sink = a.sinks ? a.sinks[g * MRC_PER + h] : -INFINITY;
+        float M = sink;
+        for (int si = 0; si < S; ++si) M = fmaxf(M, __ldcg(all + si * (MRC_PER * (MRC_D + 2)) + h * (MRC_D + 2) + MRC_D));
+        float L = 0.f, O = 0.f;
+        if (M != -INFINITY) {
+            for (int si = 0; si < S; ++si) {
+                const float * ps = all + si * (MRC_PER * (MRC_D + 2)) + h * (MRC_D + 2);
+                const float ms = __ldcg(ps + MRC_D);
+                if (ms != -INFINITY) {
+                    const float w = expf(ms - M);
+                    L += __ldcg(ps + MRC_D + 1) * w;
+                    O += __ldcg(ps + d) * w;
                 }
             }
             if (a.sinks) L += expf(sink - M);
@@ -209,8 +257,7 @@ static bool memdoorllm_rel_cells_take(int device, const ggml_tensor * dst) {
         K->nb[0] == sizeof(half) && V->nb[0] == sizeof(half) &&
         K->nb[1] % 16 == 0 && K->nb[2] % 16 == 0 && V->nb[1] % 16 == 0 && V->nb[2] % 16 == 0 &&
         (uintptr_t) K->data % 16 == 0 && (uintptr_t) V->data % 16 == 0 && (uintptr_t) Q->data % 16 == 0 &&
-        ggml_is_contiguous(dst) && dst->ne[0] == MRC_D && dst->ne[1] == Q->ne[2] &&
-        (on == 2 || 2 * K->ne[2] * B >= ggml_cuda_info().devices[device].nsm);
+        ggml_is_contiguous(dst) && dst->ne[0] == MRC_D && dst->ne[1] == Q->ne[2] && K->ne[2] * B <= MRC_CNT;
 }
 
 static void memdoorllm_rel_cells_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -225,7 +272,18 @@ static void memdoorllm_rel_cells_run(ggml_backend_cuda_context & ctx, ggml_tenso
     a.out = (float *) dst->data;
     a.n = rows->ne[0]; a.H = Q->ne[2]; a.nbins = bias->ne[0];
     memcpy(&a.scale, (const float *) dst->op_params + 0, sizeof(float));
-    const ggml_cuda_kernel_launch_params params(dim3(K->ne[2], Q->ne[3], 1), dim3(128, 1, 1), 0, ctx.stream());
+    // the key heads times the rows, times the splits of each row's keys, fill the SMs twice
+    const int64_t blocks = K->ne[2] * Q->ne[3];
+    static const int force = [] { const char * e = getenv("MEMDOORLLM_GGML_REL_CELLS_SPLIT"); return e ? atoi(e) : 0; }();
+    const int S = force > 0 ? force : (int) std::max<int64_t>(1, std::min<int64_t>(8, (2 * ggml_cuda_info().devices[ctx.device].nsm + blocks - 1) / blocks));
+    static unsigned * cnt[GGML_CUDA_MAX_DEVICES] = {};
+    if (!cnt[ctx.device]) {
+        CUDA_CHECK(cudaMalloc(&cnt[ctx.device], MRC_CNT * sizeof(unsigned)));
+        CUDA_CHECK(cudaMemset(cnt[ctx.device], 0, MRC_CNT * sizeof(unsigned)));
+    }
+    ggml_cuda_pool_alloc<float> part(ctx.pool(), S > 1 ? blocks * S * MRC_PER * (MRC_D + 2) : 1);
+    a.part = part.get(); a.cnt = cnt[ctx.device];
+    const ggml_cuda_kernel_launch_params params(dim3(K->ne[2], Q->ne[3], S), dim3(128, 1, 1), 0, ctx.stream());
     ggml_cuda_kernel_launch(memdoorllm_rel_cells, params, a);
     CUDA_CHECK(cudaGetLastError());
 }
