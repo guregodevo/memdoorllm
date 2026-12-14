@@ -89,6 +89,7 @@
 | 4.80 | Compare kernel traces only when they are taken back to back. A 1–2% per-kernel difference between traces hours apart is run-to-run spread. The cell, alternated with main, decides. Count what a change removes in a trace of the new build before running the cell: the syncs it targeted can go and the time stay. | Finding 327 |
 | 4.81 | Rank kernels by what they add to the critical path: a kernel's end less the end of the one before. With programmatic dependent launch a kernel starts before its input is ready, so its duration includes the wait and its start says nothing. Build only what removes more than the cells can resolve, about 0.3% of a step. | Finding 328 |
 | 4.82 | A kernel that reads each key once for all the query heads of its key head is not faster for that alone. At decode the keys of a few rows are a small read; what decides is how many reads are in flight, and a kernel with fewer, larger blocks keeps fewer. Before a rewrite, compare blocks a layer and bytes in flight with the kernel it replaces. | Finding 329 |
+| 4.83 | Do not wait for a graph the host does not read. Compute it asynchronously and wait only before a host read, write or copy of device memory; a copy the device makes goes on the compute stream. The host then records the next graph while the GPU computes this one. | Finding 330 |
 
 ## Common blocks
 

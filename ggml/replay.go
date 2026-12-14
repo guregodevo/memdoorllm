@@ -430,10 +430,12 @@ func (p *stepPipe) free() {
 }
 
 func setInt32(t *tensor, v []int32) {
+	settle()
 	C.ggml_backend_tensor_set(t.t, unsafe.Pointer(&v[0]), 0, C.size_t(4*len(v)))
 }
 
 func setFloat32(t *tensor, v []float32) {
+	settle()
 	C.ggml_backend_tensor_set(t.t, unsafe.Pointer(&v[0]), 0, C.size_t(4*len(v)))
 }
 
@@ -451,6 +453,7 @@ func (b *Backend) BeginStep(offset int, carry []engine.Tensor) []engine.Tensor {
 	for i, c := range carry {
 		x := as(c)
 		t := b.replayInput(x.dt, x.shape...)
+		settle()
 		C.ggml_backend_tensor_copy(x.t, t.t)
 		rs.carry = append(rs.carry, t)
 		moved[i] = t
@@ -615,6 +618,7 @@ func (b *Backend) BeginBatchStep(offsets []int, carry []engine.Tensor) []engine.
 			continue
 		}
 		t := b.replayInput(x.dt, x.shape...)
+		settle()
 		C.ggml_backend_tensor_copy(x.t, t.t)
 		rs.carry = append(rs.carry, t)
 		moved[i] = t
@@ -1100,6 +1104,7 @@ func (s *step) compute() []float32 { return s.computeInto(make([]float32, s.voca
 func (s *step) computeInto(out []float32) []float32 {
 	t0 := time.Now()
 	replayT.t0 = t0
+	settle()
 	if st := C.ggml_backend_graph_compute(s.b.be, s.g); st != C.GGML_STATUS_SUCCESS {
 		panic("ggml: a recorded decode step failed")
 	}
@@ -1111,21 +1116,26 @@ func (s *step) computeInto(out []float32) []float32 {
 		if len(s.tokens) != n {
 			s.tokens = make([]int32, n)
 		}
+		settle()
 		C.ggml_backend_tensor_get(s.sampled, unsafe.Pointer(&s.tokens[0]), 0, C.size_t(4*n))
 	} else if s.readCands {
 		n := int(C.ggml_nelements(s.candIdx))
 		if len(s.candIDs) != n {
 			s.candIDs, s.candVals = make([]int32, n), make([]float32, n)
 		}
+		settle()
 		C.ggml_backend_tensor_get(s.candIdx, unsafe.Pointer(&s.candIDs[0]), 0, C.size_t(4*n))
+		settle()
 		C.ggml_backend_tensor_get(s.candVal, unsafe.Pointer(&s.candVals[0]), 0, C.size_t(4*n))
 		if s.readProbs {
 			if len(s.candProbs) != n {
 				s.candProbs = make([]float32, n)
 			}
+			settle()
 			C.ggml_backend_tensor_get(s.candProb, unsafe.Pointer(&s.candProbs[0]), 0, C.size_t(4*n))
 		}
 	} else {
+		settle()
 		C.ggml_backend_tensor_get(s.logits.t, unsafe.Pointer(&out[0]), 0, C.size_t(4*s.vocab))
 	}
 	if timing {
@@ -1273,6 +1283,7 @@ func (s *step) RunRowsCandidateProbsOn(toks []int32, offs []int, on []bool, invT
 func (s *step) RowLogits(j int) []float32 {
 	V := int(s.logits.t.ne[0])
 	out := make([]float32, V)
+	settle()
 	C.ggml_backend_tensor_get(s.logits.t, unsafe.Pointer(&out[0]), C.size_t(4*V*j), C.size_t(4*V))
 	return out
 }

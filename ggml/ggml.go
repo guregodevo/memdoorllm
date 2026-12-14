@@ -422,6 +422,7 @@ func (b *Backend) Close() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.flushLocked()
+	settle()
 	for wp := range b.tracked {
 		if t := wp.Value(); t != nil {
 			t.free()
@@ -824,6 +825,7 @@ func (b *Backend) newFrom(dt engine.DType, shape []int, raw unsafe.Pointer, size
 	b.noteBuf(buf, heldLeaves)
 	logAlloc("leaf", C.ggml_nbytes(t), shape)
 	if size > 0 {
+		settle()
 		C.ggml_backend_tensor_set(t, raw, 0, C.size_t(size))
 	}
 	out := &tensor{t: t, ctx: ctx, buf: buf, shape: append([]int(nil), shape...), dt: dt}
@@ -840,6 +842,7 @@ func (b *Backend) newFrom(dt engine.DType, shape []int, raw unsafe.Pointer, size
 // (engine.Zeroer).
 func (b *Backend) Zeros(dt engine.DType, shape ...int) engine.Tensor {
 	t := b.newFrom(dt, shape, nil, 0)
+	settle()
 	C.ggml_backend_tensor_memset(t.t, 0, 0, C.ggml_nbytes(t.t))
 	return t
 }
@@ -857,6 +860,7 @@ func (b *Backend) newWeight(typ C.enum_ggml_type, shape []int, raw []byte, what 
 	}
 	b.noteBuf(buf, heldWeights)
 	logAlloc(what, C.ggml_nbytes(t), shape)
+	settle()
 	C.ggml_backend_tensor_set(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
 	return &tensor{t: t, ctx: ctx, buf: buf, shape: shape, dt: engine.F16, pin: true}
 }
@@ -935,6 +939,7 @@ func leafRow(src *tensor, r int) []float32 {
 	switch src.dt {
 	case engine.I32, engine.U32:
 		v := make([]int32, cols)
+		settle()
 		C.ggml_backend_tensor_get(src.t, unsafe.Pointer(&v[0]), C.size_t(r)*C.size_t(src.t.nb[1]), C.size_t(4*cols))
 		out := make([]float32, cols)
 		for i, x := range v {
@@ -943,6 +948,7 @@ func leafRow(src *tensor, r int) []float32 {
 		return out
 	case engine.F16, engine.BF16:
 		v := make([]uint16, cols)
+		settle()
 		C.ggml_backend_tensor_get(src.t, unsafe.Pointer(&v[0]), C.size_t(r)*C.size_t(src.t.nb[1]), C.size_t(2*cols))
 		out := make([]float32, cols)
 		for i, h := range v {
@@ -955,6 +961,7 @@ func leafRow(src *tensor, r int) []float32 {
 		return out
 	}
 	out := make([]float32, cols)
+	settle()
 	C.ggml_backend_tensor_get(src.t, unsafe.Pointer(&out[0]), C.size_t(r)*C.size_t(src.t.nb[1]), C.size_t(4*cols))
 	return out
 }
@@ -1273,7 +1280,16 @@ func (b *Backend) flushLocked() {
 		logAlloc(fmt.Sprintf("batch of %d results, %d held, %.1f MiB without reuse", len(pending), len(live), float64(total)/(1<<20)), b.lastBatch.bytes, nil)
 	}
 	t2 := time.Now()
-	st := C.ggml_backend_graph_compute(b.be, g)
+	var st C.enum_ggml_status
+	if asyncFlush && !prof && !check {
+		settle()
+		st = C.ggml_backend_graph_compute_async(b.be, g)
+		inflight.Lock()
+		inflight.be = b.be
+		inflight.Unlock()
+	} else {
+		st = C.ggml_backend_graph_compute(b.be, g)
+	}
 	if prof && len(pending) == 1 {
 		C.ggml_backend_synchronize(b.be)
 		e := profAcc[pending[0].site]
@@ -1290,6 +1306,7 @@ func (b *Backend) flushLocked() {
 			n := numel(p.shape)
 			vals := make([]float32, n)
 			if n > 0 {
+				settle()
 				C.ggml_backend_tensor_get(p.t, unsafe.Pointer(&vals[0]), 0, C.size_t(n*4))
 			}
 			bad := 0
@@ -1311,6 +1328,7 @@ func (b *Backend) flushLocked() {
 					if d != nil && d.dt == engine.F32 && d.t != nil && d.t.data != nil {
 						dv := make([]float32, numel(d.shape))
 						if len(dv) > 0 {
+							settle()
 							C.ggml_backend_tensor_get(d.t, unsafe.Pointer(&dv[0]), 0, C.size_t(len(dv)*4))
 						}
 						maxAbs, dbad := 0.0, 0
@@ -1774,7 +1792,12 @@ func (b *Backend) ownLocked(x *tensor) {
 		C.ggml_free(ctx)
 		return
 	}
-	C.ggml_backend_tensor_copy(x.t, t)
+	if asyncFlush {
+		C.ggml_backend_tensor_copy_async(b.be, b.be, x.t, t) // after the flush, on its stream
+	} else {
+		settle()
+		C.ggml_backend_tensor_copy(x.t, t)
+	}
 	runtime.KeepAlive(x)
 	memMu.Lock()
 	x.grp.release()
@@ -1830,6 +1853,7 @@ func (b *Backend) Floats(t engine.Tensor) []float32 {
 	}
 	switch x.dt {
 	case engine.F32:
+		settle()
 		C.ggml_backend_tensor_get(x.t, unsafe.Pointer(&out[0]), 0, C.size_t(n*4))
 	case engine.I32, engine.U32:
 		for i, v := range b.Ints(t) {
@@ -1838,6 +1862,7 @@ func (b *Backend) Floats(t engine.Tensor) []float32 {
 	default:
 		c := b.op(engine.F32, x.shape, []*tensor{x}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor { return f32(ctx, x) })
 		b.flush()
+		settle()
 		C.ggml_backend_tensor_get(c.t, unsafe.Pointer(&out[0]), 0, C.size_t(n*4))
 		runtime.KeepAlive(c)
 	}
@@ -1856,6 +1881,7 @@ func (b *Backend) Ints(t engine.Tensor) []int32 {
 		return out
 	}
 	if x.dt == engine.I32 || x.dt == engine.U32 {
+		settle()
 		C.ggml_backend_tensor_get(x.t, unsafe.Pointer(&out[0]), 0, C.size_t(n*4))
 		runtime.KeepAlive(x)
 		return out
@@ -1884,6 +1910,7 @@ func (b *Backend) Bytes(t engine.Tensor) []byte {
 	n := int(C.ggml_nbytes(x.t))
 	out := make([]byte, n)
 	if n > 0 {
+		settle()
 		C.ggml_backend_tensor_get(x.t, unsafe.Pointer(&out[0]), 0, C.size_t(n))
 	}
 	runtime.KeepAlive(x)
@@ -2605,7 +2632,29 @@ var (
 	// memLog (MEMDOORLLM_GGML_MEMLOG=1) prints every device allocation the
 	// backend makes, with its size and what it is for.
 	memLog = envvar.Getenv("MEMDOORLLM_GGML_MEMLOG") == "1"
+	// asyncFlush (MEMDOORLLM_GGML_ASYNC_FLUSH=0 turns it off) leaves a flush
+	// computing while the host records the next one; see settle.
+	asyncFlush = envvar.Getenv("MEMDOORLLM_GGML_ASYNC_FLUSH") != "0"
 )
+
+// inflight is the backend whose last flush may still be computing. ggml-cuda
+// reads, writes and copies a tensor on another stream than the one a graph
+// computes on, so a host access waits for it first (settle). A copy queued on
+// the compute stream (ownLocked) needs no wait.
+var inflight struct {
+	sync.Mutex
+	be C.ggml_backend_t
+}
+
+// settle waits for a flush still computing.
+func settle() {
+	inflight.Lock()
+	if inflight.be != nil {
+		C.ggml_backend_synchronize(inflight.be)
+		inflight.be = nil
+	}
+	inflight.Unlock()
+}
 
 func logAlloc(what string, bytes C.size_t, shape []int) {
 	if memLog {
@@ -2854,6 +2903,7 @@ func (b *Backend) f32Weight(w *tensor) {
 	}
 	n := numel(w.shape)
 	raw := make([]uint16, n)
+	settle()
 	C.ggml_backend_tensor_get(w.t, unsafe.Pointer(&raw[0]), 0, C.size_t(n*2))
 	vals := make([]float32, n)
 	for i, h := range raw {
@@ -3534,6 +3584,7 @@ func (b *Backend) q8_0(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
 	b.noteBuf(buf, heldWeights)
 	logAlloc("Q8_0 weight", C.ggml_nbytes(t), shape)
+	settle()
 	C.ggml_backend_tensor_set(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
 	q := &tensor{t: t, ctx: ctx, buf: buf, shape: shape, dt: engine.F16, pin: true}
 	tw.q4 = q
@@ -3635,6 +3686,7 @@ func (b *Backend) q4_1(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
 	b.noteBuf(buf, heldWeights)
 	logAlloc("Q4_1 weight", C.ggml_nbytes(t), shape)
+	settle()
 	C.ggml_backend_tensor_set(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
 	q := &tensor{t: t, ctx: ctx, buf: buf, shape: shape, dt: engine.F16, pin: true}
 	tw.q4 = q
@@ -3705,6 +3757,7 @@ func (b *Backend) q4K(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	}
 	b.noteBuf(buf, heldWeights)
 	logAlloc("Q4_K weight", C.ggml_nbytes(t), shape)
+	settle()
 	C.ggml_backend_tensor_set(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
 	q := &tensor{t: t, ctx: ctx, buf: buf, shape: shape, dt: engine.F16, pin: true}
 	tw.q4 = q
@@ -3894,6 +3947,7 @@ func (b *Backend) affine8(tw, ts, tb *tensor, groupSize int) *tensor {
 	}
 	b.noteBuf(buf, heldWeights)
 	logAlloc("Q8_0 weight (affine8)", C.ggml_nbytes(t), shape)
+	settle()
 	C.ggml_backend_tensor_set(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
 	q := &tensor{t: t, ctx: ctx, buf: buf, shape: shape, dt: engine.F16, pin: true, offCols: extra}
 	tw.q4 = q
