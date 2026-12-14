@@ -14,9 +14,11 @@ import (
 // scripts/ggml-patches/mmq-few.py.
 //
 // The decode shapes of Qwen3.8-27B (K 5,120 into 2,048 rows, K 17,408 into
-// 1,024) against 4 to 24 rows of input, the range the kernel takes, and 2
-// and 25, which stay on MMVQ and MMQ: each against the pure-Go CPU backend
-// (the oracle), with the few-row kernel on and off.
+// 1,024) and Inkling 2 Mini's K of 2,304, an odd number of 256-value units
+// (into 1,024 and 32 rows; scripts/ggml-patches/mmq-odd-units.py), against
+// 4 to 24 rows of input, the range the kernel takes, and 2 and 25, which
+// stay on MMVQ and MMQ: each against the pure-Go CPU backend (the oracle),
+// with the few-row kernel on and off.
 //
 //	MEMDOORLLM_GGML_DEVICE=gpu go test -tags ggml ./ggml -run FewRow -v
 func TestAFewRowMatmulOfQ41WeightsIsTheCPUs(t *testing.T) {
@@ -28,7 +30,7 @@ func TestAFewRowMatmulOfQ41WeightsIsTheCPUs(t *testing.T) {
 	defer SetMMQFew(SetMMQFew(true))
 	c := cpu.New()
 	const gs, bits = 64, 4
-	for _, sh := range []struct{ out, in int }{{2048, 5120}, {1024, 17408}} {
+	for _, sh := range []struct{ out, in int }{{2048, 5120}, {1024, 17408}, {1024, 2304}, {32, 2304}} {
 		P, G := sh.in*bits/32, sh.in/gs
 		raw := rndPackedU32(sh.out*P, 11)
 		sc, bi := rnd(sh.out*G, 12), rnd(sh.out*G, 13)
