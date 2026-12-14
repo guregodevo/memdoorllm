@@ -7,7 +7,9 @@ and high words, the position: tokens drawn before, top-k, the repetition penalty
 the temperature, top-p and the penalty as f32), src3 each row's last drawn tokens [W, B] i32, a ring by
 position. A block a row: the penalty on the candidates seen in the window, the top-k by logit (ties to the
 lower id), the weights at the temperature in f64, the top-p cut, then the draw at drawUniform(seed,
-position) (splitmix64, the same integer steps as the host). dst [B] i32 the tokens; the token goes into the
+position) (splitmix64, the same integer steps as the host). The weights are taken by one thread a rank (each the
+same exp of the same argument) and summed by one thread in rank order: the sums are those of one thread in turn,
+and GeForce's FP64 at 1/64 rate made the serial exps 45 µs of a one-stream step (finding 307). dst [B] i32 the tokens; the token goes into the
 ring and the position moves on, on the device. op_params[0] 0 runs ARGMAX as it was. Idempotent."""
 import pathlib, sys
 
@@ -44,6 +46,8 @@ static __global__ void memdoorllm_sample_rows(const float * __restrict__ vals, c
     float * v    = (float *) smem;           // [K]
     int *   id   = (int *) (v + K);          // [K]
     int *   rank = id + K;                   // [K]: the candidate at each rank
+    double * wt  = (double *) (((uintptr_t) (rank + K) + 7) & ~(uintptr_t) 7); // [K]: each rank's weight
+    int *   ring_s = (int *) (wt + K);       // [W]: the row's ring, read once
 
     int32_t *   st      = set + (int64_t) row * 8;
     const uint64_t seed = (uint64_t) (uint32_t) st[0] | ((uint64_t) (uint32_t) st[1] << 32);
@@ -55,6 +59,12 @@ static __global__ void memdoorllm_sample_rows(const float * __restrict__ vals, c
     const float    pen   = __int_as_float(st[7]);
     int32_t *      rr    = ring + (int64_t) row * W;
 
+    if (pen > 1.0f && pos > 0) {
+        for (int j = t; j < W; j += blockDim.x) {
+            ring_s[j] = rr[j];
+        }
+        __syncthreads();
+    }
     if (t < K) {
         float x = vals[(int64_t) row * K + t];
         const int tok = ids[(int64_t) row * K + t];
@@ -63,7 +73,7 @@ static __global__ void memdoorllm_sample_rows(const float * __restrict__ vals, c
             int n = lastn <= 0 ? (int) min((int64_t) W, pos) : (int) min((int64_t) min(lastn, W), pos);
             bool seen = false;
             for (int j = 0; j < n && !seen; j++) {
-                seen = rr[(pos - 1 - j) % W] == tok; // pos - 1 - j >= 0: n <= pos
+                seen = ring_s[(pos - 1 - j) % W] == tok; // pos - 1 - j >= 0: n <= pos
             }
             if (seen) {
                 x = x > 0.0f ? x / pen : x * pen;
@@ -75,18 +85,28 @@ static __global__ void memdoorllm_sample_rows(const float * __restrict__ vals, c
     __syncthreads();
     if (t < K) {
         // This candidate's rank: logit down, then token id up.
+        const float vt = v[t];
+        const int   it = id[t];
         int r = 0;
+#pragma unroll 8
         for (int j = 0; j < K; j++) {
-            r += v[j] > v[t] || (v[j] == v[t] && id[j] < id[t]);
+            const float vj = v[j];
+            r += vj > vt || (vj == vt && id[j] < it);
         }
         rank[r] = t;
     }
     __syncthreads();
-    if (t != 0) {
-        return;
-    }
     if (topk <= 0 || topk > K) {
         topk = K;
+    }
+    if (temp > 0.0f && t < topk) {
+        // Each rank's weight at the temperature, one thread each: the same exp
+        // of the same argument as one thread in turn, so the same sums below.
+        wt[t] = exp(((double) v[rank[t]] - (double) v[rank[0]]) * (1.0 / (double) temp));
+    }
+    __syncthreads();
+    if (t != 0) {
+        return;
     }
     if (!(temp > 0.0f)) {
         // Greedy, and the settings of a step's first run, not written yet.
@@ -99,16 +119,14 @@ static __global__ void memdoorllm_sample_rows(const float * __restrict__ vals, c
     if (topp <= 0.0f || topp > 1.0f) {
         topp = 1.0f;
     }
-    const double inv = 1.0 / (double) temp;
-    const double top = (double) v[rank[0]];
     double total = 0.0;
     for (int r = 0; r < topk; r++) {
-        total += exp(((double) v[rank[r]] - top) * inv);
+        total += wt[r];
     }
     double cum = 0.0;
     int    cut = topk;
     for (int r = 0; r < topk; r++) {
-        cum += exp(((double) v[rank[r]] - top) * inv);
+        cum += wt[r];
         if (cum >= (double) topp * total) {
             cut = r + 1;
             break;
@@ -118,7 +136,7 @@ static __global__ void memdoorllm_sample_rows(const float * __restrict__ vals, c
     double       acc = 0.0;
     int          pick = cut - 1;
     for (int r = 0; r < cut; r++) {
-        acc += exp(((double) v[rank[r]] - top) * inv);
+        acc += wt[r];
         if (x <= acc) {
             pick = r;
             break;
@@ -151,7 +169,7 @@ edit('''    const ggml_tensor * src0 = dst->src[0];
         const int W = (int) ring->ne[0];
         GGML_ASSERT(K <= 1024 && ggml_nelements(cid) == (int64_t) K * B && set->ne[0] == 8 && ggml_nrows(set) == B && ggml_nrows(ring) == B && W > 0);
         const int nt = ((K + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE;
-        memdoorllm_sample_rows<<<B, nt, 3 * K * sizeof(int), ctx.stream()>>>((const float *) src0->data, (const int32_t *) cid->data,
+        memdoorllm_sample_rows<<<B, nt, 3 * K * sizeof(int) + 8 + K * sizeof(double) + W * sizeof(int), ctx.stream()>>>((const float *) src0->data, (const int32_t *) cid->data,
             (int32_t *) set->data, (int32_t *) ring->data, (int32_t *) dst->data, K, W);
         return;
     }
