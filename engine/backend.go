@@ -532,6 +532,12 @@ type RelAttention interface {
 	// operation: Conv1dDepthwise over the inputs joined, Add and ScalarMul
 	// give the same.
 	ConvAdd(x, w, tail, plus Tensor, n int, scale float32) Tensor
+	// ConvAddDyn is ConvAdd for one row with a filter each token chooses:
+	// the taps of channel h*D+d at token t are static [H, D, K] plus dyn
+	// [1, L, H*K] at (t, h), both newest first; the products are summed
+	// newest first. Nil where the backend has no such operation: the
+	// slices, Mul and Add of each tap give the same.
+	ConvAddDyn(x, static, dyn, tail Tensor, scale float32) Tensor
 	// Route is an MoE router's choice from logits [1, L, E] and bias [E]:
 	// idx [1, L, k], the k largest of sigmoid(logit) + bias, the largest
 	// first, and weights [1, L, k], the sigmoid of each chosen logit over

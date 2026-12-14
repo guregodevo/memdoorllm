@@ -68,6 +68,10 @@ static int memdoorllm_tail_norm_patched(void) { return memdoorllm_conv_update_ma
 // scripts/ggml-patches/conv-add.py.
 static int memdoorllm_conv_add_patched(void) { return memdoorllm_conv_update_marker("memdoorllm_conv_add_v1"); }
 
+// memdoorllm_conv_add_dyn_patched reports whether conv-add.py takes a
+// filter each token adds (src4).
+static int memdoorllm_conv_add_dyn_patched(void) { return memdoorllm_conv_update_marker("memdoorllm_conv_add_v2"); }
+
 // memdoorllm_graph_uid gives g a uid of its own where the library has
 // scripts/ggml-patches/graph-uid.py: 1 when it did, 0 without the patch.
 static int memdoorllm_graph_uid(struct ggml_cgraph *g) {
@@ -281,13 +285,14 @@ func graphUIDPatched() bool { return C.memdoorllm_graph_uid(nil) == 1 }
 // waiting (RTX 5090). The library does not change once loaded, and a
 // backend not on the CPU has loaded it.
 var (
-	routeMarker     = sync.OnceValue(func() bool { return C.memdoorllm_route_patched() == 1 })
-	routeOneMarker  = sync.OnceValue(func() bool { return C.memdoorllm_route_one_patched() == 1 })
-	relOneMarker    = sync.OnceValue(func() bool { return C.memdoorllm_rel_one_patched() == 1 })
-	gateTailMarker  = sync.OnceValue(func() bool { return C.memdoorllm_gate_tail_patched() == 1 })
-	tailNormMarker  = sync.OnceValue(func() bool { return C.memdoorllm_tail_norm_patched() == 1 })
-	convAddMarker   = sync.OnceValue(func() bool { return C.memdoorllm_conv_add_patched() == 1 })
-	fattnLiveMarker = sync.OnceValue(func() bool { return C.memdoorllm_fattn_live_patched() == 1 })
+	routeMarker      = sync.OnceValue(func() bool { return C.memdoorllm_route_patched() == 1 })
+	routeOneMarker   = sync.OnceValue(func() bool { return C.memdoorllm_route_one_patched() == 1 })
+	relOneMarker     = sync.OnceValue(func() bool { return C.memdoorllm_rel_one_patched() == 1 })
+	gateTailMarker   = sync.OnceValue(func() bool { return C.memdoorllm_gate_tail_patched() == 1 })
+	tailNormMarker   = sync.OnceValue(func() bool { return C.memdoorllm_tail_norm_patched() == 1 })
+	convAddMarker    = sync.OnceValue(func() bool { return C.memdoorllm_conv_add_patched() == 1 })
+	convAddDynMarker = sync.OnceValue(func() bool { return C.memdoorllm_conv_add_dyn_patched() == 1 })
+	fattnLiveMarker  = sync.OnceValue(func() bool { return C.memdoorllm_fattn_live_patched() == 1 })
 )
 
 // routePatched reports whether this backend's ggml has route.py.
@@ -306,6 +311,8 @@ func (b *Backend) tailNormPatched() bool { return !b.cpu && tailNormMarker() }
 
 // convAddPatched reports whether this backend's ggml has conv-add.py.
 func (b *Backend) convAddPatched() bool { return !b.cpu && convAddMarker() }
+
+func (b *Backend) convAddDynPatched() bool { return !b.cpu && convAddDynMarker() }
 
 // fattnLivePatched reports whether this backend's ggml skips the blocks of
 // keys a flash attention's mask hides (scripts/ggml-patches/fattn-live.py):
