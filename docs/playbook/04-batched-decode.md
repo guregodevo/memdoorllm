@@ -101,6 +101,7 @@
 | 4.92 | Count a read's copy kernels against the reference server's: a framework's generic copy of a strided view computes every value's index and can cost as much as a small matmul. Copy a row or a tile at a time, or remove the copy by fusing it into its consumer. | Finding 340 |
 | 4.93 | A layer fused for decode may still run op by op for a prompt. List a prompt read's kernels by layer type and check that every op fused in the decode step has a prompt counterpart. | Finding 341 |
 | 4.94 | Build a value only on the path that reads it. A whole input kept for a rare rewind cost a full copy of every prompt; when only its last rows are needed, take them from the input and let the unread node drop out of the graph. | Finding 342 |
+| 4.95 | A helper kernel sized for decode can serialise a prompt. Check each small kernel's time a call at prompt size: a one-warp block that walks n items is fine at 96 and slow at 9,104; give it a block and a scan above a threshold. | Finding 343 |
 
 ## Common blocks
 
