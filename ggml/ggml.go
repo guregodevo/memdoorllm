@@ -2937,7 +2937,16 @@ func thinMul(ctx *C.struct_ggml_context, w, x *C.struct_ggml_tensor) *C.struct_g
 		!bool(C.ggml_is_contiguous(x)) || !bool(C.ggml_is_contiguous(w)) || envvar.Getenv("MEMDOORLLM_GGML_THIN_ROWS") != "1" {
 		return C.ggml_mul_mat(ctx, w, x)
 	}
-	cols := C.ggml_reshape_4d(ctx, x, x.ne[0], 1, L, x.ne[2])     // ne (K, 1, L, n)
+	k := C.int64_t(1)
+	if c, err := strconv.Atoi(envvar.Getenv("MDTHIN")); err == nil {
+		for d := C.int64_t(c); d > 1; d-- {
+			if L%d == 0 {
+				k = d
+				break
+			}
+		}
+	}
+	cols := C.ggml_reshape_4d(ctx, x, x.ne[0], k, L/k, x.ne[2])   // ne (K, k, L/k, n)
 	ww := C.ggml_reshape_4d(ctx, w, w.ne[0], w.ne[1], 1, w.ne[2]) // ne (K, R, 1, n)
 	return C.ggml_reshape_3d(ctx, C.ggml_mul_mat(ctx, ww, cols), w.ne[1], L, x.ne[2])
 }
