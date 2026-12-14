@@ -1131,6 +1131,7 @@ func (b *Backend) op(dt engine.DType, shape []int, inputs []*tensor, fn func(ctx
 	if out.via != nil {
 		out.via.deps = out.deps
 	}
+	zzSite()
 	ref := pendingRef{node: node, wp: weak.Make(out), bytes: C.ggml_nbytes(node)}
 	if check {
 		ref.strong = out

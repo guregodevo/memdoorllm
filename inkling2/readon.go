@@ -1,6 +1,7 @@
 package inkling2
 
 import (
+	"fmt"
 	"log"
 	"math"
 	"time"
@@ -256,8 +257,14 @@ func (m *Model) readOn(b engine.Backend, rb *rowBatch, caches [][]qwen.LayerCach
 	}
 	c.on, c.lens = on, on.lens
 	defer func() { c.on, c.lens = nil, nil }()
+	if zz, ok := b.(interface{ ZZSitesDump(string) }); ok {
+		zz.ZZSitesDump("before")
+	}
 	t0 := time.Now()
 	h := m.hiddenRows(c.FromInt32(ids, B*n), B*n, pos, caches, nil)
+	if zz, ok := b.(interface{ ZZSitesDump(string) }); ok {
+		zz.ZZSitesDump(fmt.Sprintf("read on %d", B))
+	}
 	t1 := time.Now()
 	ts := []engine.Tensor{h}
 	for _, cs := range caches {
