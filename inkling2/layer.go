@@ -311,7 +311,6 @@ func (l *Layer) forwardRows(c *ctx, h engine.Tensor, blocks []engine.Tensor, cac
 		}
 	}
 	hf := c.f32(h)
-	normed := c.rms(hf, defaultEps)
 
 	q, k, v := h, h, h
 	var in engine.Tensor // the mix for the attention: one row, or three on a full layer
@@ -363,7 +362,7 @@ func (l *Layer) forwardRows(c *ctx, h engine.Tensor, blocks []engine.Tensor, cac
 	var residual engine.Tensor
 	if l.Boundary {
 		residual = c.shortConvRowsPlus(a, l.AttnConv, caches, 2, nil)
-		blocks = append(blocks[:len(blocks):len(blocks)], normed)
+		blocks = append(blocks[:len(blocks):len(blocks)], c.rms(hf, defaultEps))
 	} else {
 		residual = c.shortConvRowsPlus(a, l.AttnConv, caches, 2, hf)
 	}
