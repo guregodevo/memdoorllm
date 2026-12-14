@@ -44,6 +44,40 @@ func (b *Backend) RelAttendCells(q, kc, vc, rel, relProj, sinks, idx, hidden, ce
 	})
 }
 
+// RelReadCells is engine.RelCells' read of n tokens a conversation: one
+// ggml_flash_attn_ext_rows whose slice j is conversation j's n queries over
+// its cells, so each conversation's keys and values are read once for its
+// n queries, not once for each (RelAttendCells with a row a token).
+func (b *Backend) RelReadCells(q, kc, vc, rel, relProj, sinks, idx, hidden, cells engine.Tensor, n int, scale, relScale float32) engine.Tensor {
+	tq, tk, tv, tr, tp, tsk, ti, th, tc := as(q), as(kc), as(vc), as(rel), as(relProj), as(sinks), as(idx), as(hidden), as(cells)
+	L, H, D := tq.shape[0], tq.shape[1], tq.shape[3]
+	B, m := tc.shape[0], tc.shape[1]
+	dr, R1 := tp.shape[0], tp.shape[1]
+	zero := b.zeroSinks(H)
+	proj, projS := b.relProjT(tp, relScale), b.relProjTSinkFor(tp, relScale)
+	return b.op(engine.F32, []int{L, H, 1, D}, []*tensor{tq, tk, tv, tr, tp, proj, projS, tsk, ti, th, tc, zero}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		cn, cm, cH, cD, cB, cL := C.int64_t(n), C.int64_t(m), C.int64_t(H), C.int64_t(D), C.int64_t(B), C.int64_t(L)
+		var pT *C.struct_ggml_tensor
+		if proj != nil {
+			pT = proj.t
+		} else {
+			pT = C.ggml_scale(ctx, C.ggml_cont(ctx, C.ggml_transpose(ctx, f32(ctx, tp))), C.float(relScale))
+		}
+		bias := sinkBias(ctx, pT, madeT(projS), tr, tsk, dr, cH*cL)
+		bias = C.ggml_reshape_3d(ctx, bias, C.int64_t(R1), cH, cL)
+		mask := C.ggml_cast(ctx, C.ggml_reshape_4d(ctx, th.t, cm, cn, 1, cB), C.GGML_TYPE_F16)
+		// The queries where they are, token after token with the heads of
+		// each together: ne (D, n, H, B) through a permuted view.
+		qq := C.ggml_permute(ctx, C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tq)), cD, cH, cn, cB), 0, 2, 1, 3)
+		r := C.ggml_flash_attn_ext_rows(ctx, qq, cellsOf(tk), cellsOf(tv), mask, C.ggml_reshape_2d(ctx, tc.t, cm, cB), C.float(scale), 0, 0)
+		C.ggml_prec_set_acc(r, C.GGML_PREC_F32)
+		C.ggml_flash_attn_ext_set_sinks(r, zero.t)
+		C.ggml_flash_attn_ext_set_bias(r, bias, C.ggml_reshape_2d(ctx, ti.t, cm, cL))
+		// ne (D, H, n, B): each token's heads together, as RelAttendCells'.
+		return C.ggml_reshape_4d(ctx, r, cD, 1, cH, cL)
+	})
+}
+
 // cellsOf is a store of cells as the kernel reads it, ne (D, cells, G, 1):
 // a pool's whole buffer, or the tensor.
 func cellsOf(t *tensor) *C.struct_ggml_tensor {

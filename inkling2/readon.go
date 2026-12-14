@@ -36,16 +36,31 @@ type onCells struct {
 	// each visit they were 24 uploads of the forward's whole table and
 	// mask, 125 ms of a read of 6 conversations (finding 261).
 	atT, tableT, hiddenT, idxT engine.Tensor
+	// With byConv (readGrouped) the queries of a conversation read its
+	// cells together (RelReadCells): conv the cells of conversation j's
+	// span slots, oldest first, seen the mask of each query over them, and
+	// dist the column of the bias each query takes for each slot.
+	byConv              bool
+	span                int
+	conv, dist          []int32
+	seen                []float32
+	convT, distT, seenT engine.Tensor
 }
+
+// readGrouped reports whether a conversation's tokens of a forward read
+// its cells in one pass (on by default; MEMDOORLLM_INKLING_READ_GROUPED=0
+// reads them a token at a time, each over all the cells it sees).
+func readGrouped() bool { return envvar.Getenv("MEMDOORLLM_INKLING_READ_GROUPED") != "0" }
 
 // cellsFor gives the forward's tokens their cells in the visits of rc's
 // kind, once, and returns the lists a read of cols slots takes.
-func (on *readOn) cellsFor(rc *rowCells, cols int) *onCells {
+func (on *readOn) cellsFor(rc *rowCells, cols, extent int) *onCells {
 	if oc := on.kinds[rc]; oc != nil {
 		return oc
 	}
 	B, n := len(on.rows), on.n
 	oc := &onCells{at: make([]int32, B*n), table: make([]int32, B*n*cols), hidden: make([]float32, B*n*cols), cols: cols}
+	spans, helds := make([][]int32, B), make([]int, B)
 	ninf := float32(math.Inf(-1))
 	for i := range oc.hidden {
 		oc.hidden[i] = ninf
@@ -57,6 +72,11 @@ func (on *readOn) cellsFor(rc *rowCells, cols int) *onCells {
 			rc.rows[row] = append(rc.rows[row], rc.take(row))
 		}
 		r := rc.rows[row]
+		first := 0
+		if rc.window > 0 {
+			first = max(0, held-(rc.window-1))
+		}
+		spans[j], helds[j] = r[first:], held-first
 		for i := 0; i < on.lens[j]; i++ {
 			t := j*n + i
 			own := held + i // the token's place among the row's cells
@@ -78,8 +98,45 @@ func (on *readOn) cellsFor(rc *rowCells, cols int) *onCells {
 		}
 		rc.park(row)
 	}
+	if n > 1 && readGrouped() {
+		oc.listConv(spans, helds, on.lens, n, rc.window, extent)
+	}
 	on.kinds[rc] = oc
 	return oc
+}
+
+// listConv lists, for the queries of each conversation read together, the
+// cells of conversation j's span (spans[j], the token of helds[j] slots
+// past its first the forward's first) and each query's mask and bias
+// column over them: slot s is visible from query i when 0 <= d < window
+// for d = helds[j] + i - s, and takes column min(d, extent).
+func (oc *onCells) listConv(spans [][]int32, helds, lens []int, n, window, extent int) {
+	m := 0
+	for _, s := range spans {
+		m = max(m, len(s))
+	}
+	m = (m + cellCols - 1) / cellCols * cellCols
+	B := len(spans)
+	ReadsTogether++
+	oc.byConv, oc.span = true, m
+	oc.conv, oc.dist, oc.seen = make([]int32, B*m), make([]int32, B*n*m), make([]float32, B*n*m)
+	ninf := float32(math.Inf(-1))
+	for i := range oc.seen {
+		oc.seen[i] = ninf
+	}
+	for j, sp := range spans {
+		copy(oc.conv[j*m:], sp)
+		for i := 0; i < lens[j]; i++ {
+			row := (j*n + i) * m
+			for s := range sp {
+				d := helds[j] + i - s
+				if d < 0 || (window > 0 && d >= window) {
+					continue
+				}
+				oc.seen[row+s], oc.dist[row+s] = 0, int32(min(d, extent))
+			}
+		}
+	}
 }
 
 // attendOn is the attention of a forward read on cells: every token's keys
@@ -88,7 +145,7 @@ func (on *readOn) cellsFor(rc *rowCells, cols int) *onCells {
 func (a *Attention) attendOn(c *ctx, cfg Config, caches []*VisitCache, k, v, qUnit, relUnit, sinks engine.Tensor) engine.Tensor {
 	on := c.on
 	vr := on.rb.visits[caches[0].parked.visit]
-	oc := on.cellsFor(vr.cells, min(vr.cols, (on.most+cellCols-1)/cellCols*cellCols))
+	oc := on.cellsFor(vr.cells, min(vr.cols, (on.most+cellCols-1)/cellCols*cellCols), a.RelExtent)
 	L, H, D, cols := len(oc.at), a.Heads, a.HeadDim, oc.cols
 	rc := c.rows.(engine.RelCells)
 	if oc.atT == nil {
@@ -98,6 +155,11 @@ func (a *Attention) attendOn(c *ctx, cfg Config, caches []*VisitCache, k, v, qUn
 		}
 		oc.atT, oc.tableT = c.FromInt32(oc.at, L), c.FromInt32(oc.table, L, cols)
 		oc.hiddenT, oc.idxT = c.FromFloats(oc.hidden, L, 1, 1, cols), c.FromInt32(idx, cols)
+		if oc.byConv {
+			B := len(on.rows)
+			oc.convT, oc.distT = c.FromInt32(oc.conv, B, oc.span), c.FromInt32(oc.dist, L, oc.span)
+			oc.seenT = c.FromFloats(oc.seen, B, on.n, 1, oc.span)
+		}
 	}
 	rc.RelCellsWrite(vr.kp, vr.vp, k, v, oc.atT)
 	q, rel := qUnit, relUnit
@@ -113,8 +175,14 @@ func (a *Attention) attendOn(c *ctx, cfg Config, caches []*VisitCache, k, v, qUn
 	}
 	q = c.Transpose(c.Reshape(q, L, 1, H, D), 0, 2, 1, 3)
 	rel = c.Reshape(rel, L, 1, H, cfg.DRel)
-	out := rc.RelAttendCells(q, vr.kp, vr.vp, rel, a.RelProjFar, c.Reshape(c.f32(sinks), L, 1, H), oc.idxT,
-		oc.hiddenT, oc.tableT, a.scale()*cfg.QKClip, cfg.RelClip)
+	var out engine.Tensor
+	if oc.byConv {
+		out = rc.RelReadCells(q, vr.kp, vr.vp, rel, a.RelProjFar, c.Reshape(c.f32(sinks), L, 1, H), oc.distT,
+			oc.seenT, oc.convT, on.n, a.scale()*cfg.QKClip, cfg.RelClip)
+	} else {
+		out = rc.RelAttendCells(q, vr.kp, vr.vp, rel, a.RelProjFar, c.Reshape(c.f32(sinks), L, 1, H), oc.idxT,
+			oc.hiddenT, oc.tableT, a.scale()*cfg.QKClip, cfg.RelClip)
+	}
 	return c.Reshape(c.Transpose(out, 0, 2, 1, 3), 1, L, H*D)
 }
 
@@ -216,6 +284,10 @@ func (m *Model) readOn(b engine.Backend, rb *rowBatch, caches [][]qwen.LayerCach
 
 // ReadsOn counts the forwards read on a batch's cells, for the tests.
 var ReadsOn int
+
+// ReadsTogether counts the kinds of visits whose tokens a forward read on
+// the cells reads a conversation at a time (listConv), for the tests.
+var ReadsTogether int
 
 // ReadsInPlace reports whether a prompt that goes on with the conversation
 // of caches is read where its keys and values are: the conversation is a
