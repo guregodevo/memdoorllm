@@ -1131,6 +1131,7 @@ func (b *Backend) op(dt engine.DType, shape []int, inputs []*tensor, fn func(ctx
 	if out.via != nil {
 		out.via.deps = out.deps
 	}
+	zzSite()
 	ref := pendingRef{node: node, wp: weak.Make(out), bytes: C.ggml_nbytes(node)}
 	if check {
 		ref.strong = out
@@ -1153,6 +1154,11 @@ func (b *Backend) op(dt engine.DType, shape []int, inputs []*tensor, fn func(ctx
 // its sources would make a later graph walk (and recompute) the whole
 // history across every earlier context. Called with b.mu held.
 func (b *Backend) flushLocked() {
+	if zzSitesOn && len(b.pending) > 1000 {
+		ZZSitesDump(fmt.Sprintf("flush of %d", len(b.pending)))
+	} else if zzSitesOn {
+		ZZSitesDump("small")
+	}
 	if (len(b.pending) == 0 && len(b.extra) == 0) || b.rec == nil {
 		return
 	}
