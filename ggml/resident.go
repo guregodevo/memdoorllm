@@ -70,6 +70,7 @@ func freeBuf(buf C.ggml_backend_buffer_t) {
 	if buf == nil {
 		return
 	}
+	zzCount("freeBuf")
 	ledger.Lock()
 	delete(ledger.bufs, buf)
 	ledger.Unlock()
@@ -98,6 +99,7 @@ func freeGalloc(g C.ggml_gallocr_t) {
 	if g == nil {
 		return
 	}
+	zzCount("freeGalloc")
 	ledger.Lock()
 	delete(ledger.gallocs, g)
 	ledger.Unlock()

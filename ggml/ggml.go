@@ -586,6 +586,7 @@ func (b *Backend) takeOwned(buft C.ggml_backend_buffer_type_t, size C.size_t) C.
 		b.relabel(buf, heldSurvivors)
 		return buf
 	}
+	zzCount("takeOwned-new")
 	buf := C.ggml_backend_buft_alloc_buffer(buft, size)
 	b.noteBuf(buf, heldSurvivors)
 	return buf
@@ -1412,6 +1413,7 @@ func allocGraph(galloc C.ggml_gallocr_t, g *C.struct_ggml_cgraph) bool {
 		failAllocs--
 		return false
 	}
+	zzCount("allocGraph")
 	return bool(C.ggml_gallocr_alloc_graph(galloc, g))
 }
 
