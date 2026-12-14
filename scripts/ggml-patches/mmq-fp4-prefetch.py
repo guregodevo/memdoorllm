@@ -110,6 +110,8 @@ NEW = MARK + """
             if (kb0 + blocks_per_iter < kb0_stop) {
                 fetch(offset_x + kb0 + blocks_per_iter);
             }
+            // the loads are issued here, not moved down to the stores that read them
+            asm volatile("" ::: "memory");
 
             vec_dot(tile_x, tile_y, sum, 0);
 
