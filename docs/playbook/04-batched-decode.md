@@ -97,6 +97,7 @@
 | 4.88 | Compare a kernel with its counterpart by projection and over the same kind of load, not by its mean over a step: the expert matmul's mean hid a gate/up and a down call each 10% slower. A micro-benchmark that repeats one weight reads it from L2 and measures nothing. | Finding 336 |
 | 4.89 | Check that a kernel's K step divides the model's rows. A step past a row's end loads data the padding multiplies by zero; mask it. Expect less than the work removed when the extra loads hit L2. | Finding 337 |
 | 4.90 | Split a turn's gap into the time to the first token and the time a token, and count the prompt tokens each server read before blaming reuse. Fewer kernels shorten a read only when the host is what the GPU waits on: check that the GPU is idle in the read's span first. | Finding 338 |
+| 4.91 | Prompts read together pay only when the forward's memory a token is small enough to fit several on the card beside the caches. Measure a forward's graph buffer a token before raising the tokens a forward takes, and size that room at launch, as vLLM does. | Finding 339 |
 
 ## Common blocks
 
