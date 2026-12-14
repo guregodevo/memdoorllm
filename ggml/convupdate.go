@@ -82,6 +82,8 @@ static int memdoorllm_graph_uid(struct ggml_cgraph *g) {
 import "C"
 
 import (
+	"sync"
+
 	"github.com/guregodevo/memdoorllm/envvar"
 
 	"github.com/guregodevo/memdoorllm/engine"
@@ -268,23 +270,38 @@ func (b *Backend) staticGraph(g *C.struct_ggml_cgraph) bool {
 // scripts/ggml-patches/graph-uid.py: for the tests.
 func graphUIDPatched() bool { return C.memdoorllm_graph_uid(nil) == 1 }
 
-// routePatched reports whether this backend's ggml has route.py.
-func (b *Backend) routePatched() bool { return !b.cpu && C.memdoorllm_route_patched() == 1 }
+// The markers of the patches the graph builders ask for, looked up once a
+// process: each lookup is a dlopen, a dlsym and a dlclose, and the
+// builders asked on every node they built, 0.34 s of a 12 s CPU profile of
+// bursts of 8 prompts of 1,139 tokens on Inkling 2 Mini, with the device
+// waiting (RTX 5090). The library does not change once loaded, and a
+// backend not on the CPU has loaded it.
+var (
+	routeMarker     = sync.OnceValue(func() bool { return C.memdoorllm_route_patched() == 1 })
+	routeOneMarker  = sync.OnceValue(func() bool { return C.memdoorllm_route_one_patched() == 1 })
+	relOneMarker    = sync.OnceValue(func() bool { return C.memdoorllm_rel_one_patched() == 1 })
+	gateTailMarker  = sync.OnceValue(func() bool { return C.memdoorllm_gate_tail_patched() == 1 })
+	convAddMarker   = sync.OnceValue(func() bool { return C.memdoorllm_conv_add_patched() == 1 })
+	fattnLiveMarker = sync.OnceValue(func() bool { return C.memdoorllm_fattn_live_patched() == 1 })
+)
 
-func (b *Backend) routeOnePatched() bool { return !b.cpu && C.memdoorllm_route_one_patched() == 1 }
+// routePatched reports whether this backend's ggml has route.py.
+func (b *Backend) routePatched() bool { return !b.cpu && routeMarker() }
+
+func (b *Backend) routeOnePatched() bool { return !b.cpu && routeOneMarker() }
 
 // relOnePatched reports whether this backend's ggml has rel-one.py.
-func (b *Backend) relOnePatched() bool { return !b.cpu && C.memdoorllm_rel_one_patched() == 1 }
+func (b *Backend) relOnePatched() bool { return !b.cpu && relOneMarker() }
 
 // gateTailPatched reports whether this backend's ggml has gate-tail.py.
-func (b *Backend) gateTailPatched() bool { return !b.cpu && C.memdoorllm_gate_tail_patched() == 1 }
+func (b *Backend) gateTailPatched() bool { return !b.cpu && gateTailMarker() }
 
 // convAddPatched reports whether this backend's ggml has conv-add.py.
-func (b *Backend) convAddPatched() bool { return !b.cpu && C.memdoorllm_conv_add_patched() == 1 }
+func (b *Backend) convAddPatched() bool { return !b.cpu && convAddMarker() }
 
 // fattnLivePatched reports whether this backend's ggml skips the blocks of
 // keys a flash attention's mask hides (scripts/ggml-patches/fattn-live.py):
 // for tests; a ggml without it reads every key of a node that asks.
 func (b *Backend) fattnLivePatched() bool {
-	return !b.cpu && C.memdoorllm_fattn_live_patched() == 1
+	return !b.cpu && fattnLiveMarker()
 }
