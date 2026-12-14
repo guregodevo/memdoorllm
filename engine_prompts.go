@@ -27,6 +27,16 @@ var promptRowsTokens = func() int {
 	return 2048
 }()
 
+// roundPromptTokens is MEMDOORLLM_ROUND_PROMPT_TOKENS: the prompt tokens one
+// BeginChats begins before the rest go back to the queue (ErrNotBegun), so
+// the replies begun decode a step before the next prompts are read; 0, the
+// default, begins every prompt that has room. vLLM's scheduler reads at
+// most max_num_batched_tokens of prompts a step, beside the decodes.
+var roundPromptTokens = func() int {
+	n, _ := strconv.Atoi(envvar.Getenv("MEMDOORLLM_ROUND_PROMPT_TOKENS"))
+	return max(n, 0)
+}()
+
 // promptBudget is the tokens a forward of prompts read together takes:
 // promptRowsTokens, halved each time such a forward found no room on the
 // device (beginGroup). At 4,096 tokens a forward a burst of 40 prompts of
@@ -97,10 +107,26 @@ func (e *Engine) beginAll(qs []encodedChat, errs []error) ([]Reply, []error) {
 	// the first 9 joins, 2.3 s of 11 (RTX 5090).
 	waiting := e.promptsWaiting
 	defer func() { e.promptsWaiting = max(waiting-len(qs), 0) + sentBack(errs) }()
+	begun := 0 // prompt tokens begun this call (roundPromptTokens)
 	for i, q := range qs {
 		e.promptsWaiting = max(waiting-i-1, 0)
 		if errs[i] != nil {
 			continue
+		}
+		if roundPromptTokens > 0 {
+			read := len(q.ids)
+			if slot := e.pickSlot(q.ids); slot >= 0 {
+				read, _ = e.leftToRead(slot, q.ids)
+			}
+			if begun > 0 && begun+read > roundPromptTokens {
+				for j := i; j < len(qs); j++ {
+					if errs[j] == nil {
+						errs[j] = ErrNotBegun
+					}
+				}
+				break
+			}
+			begun += read
 		}
 		if grp != nil {
 			read := len(q.ids)
