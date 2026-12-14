@@ -537,13 +537,20 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			inTokens += s.current.NumTokens(m.Content)
 		}
 		gen := s.current
+		// joined tells the batch loop this request is in its queue, once:
+		// it counted the request as arriving when its set-up ran here.
+		var joined func()
+		if s.batched(req, msgs) != nil {
+			s.batch.arriving.Add(1)
+			joined = sync.OnceFunc(func() { s.batch.arriving.Add(-1) })
+		}
 		chatFn := func(msgs []llm.Message, opts llm.Options, onDelta func(string)) (string, error) {
 			meter.begin()
 			return gen.ChatStream(msgs, opts, onDelta), nil
 		}
 		if b := s.batched(req, msgs); b != nil {
 			chatFn = func(msgs []llm.Message, opts llm.Options, onDelta func(string)) (string, error) {
-				reply, err := s.chatBatched(ctx, b, msgs, opts, onDelta, meter.begin)
+				reply, err := s.chatBatched(ctx, b, msgs, opts, onDelta, meter.begin, joined)
 				if err != nil && ctx.Err() == nil {
 					s.logf("batched reply: %v", err)
 					return reply, err
@@ -587,7 +594,10 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		if s.batched(req, msgs) != nil {
-			later = answer
+			later = func() {
+				defer joined() // a request that ends before it joins the queue
+				answer()
+			}
 			return
 		}
 		answer()
