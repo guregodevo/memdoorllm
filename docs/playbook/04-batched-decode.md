@@ -84,6 +84,7 @@
 | 4.75 | Before porting a faster kernel, run it on your own data layout. A kernel's speed can come from its layout: the same GEMM reading interleaved blocks in place lost 67% on one shape. And a scheduler's budget only helps with the step that goes with it: reading fewer prompts a round without mixing prompt chunks into the decode step spread the first tokens out and slowed everything. | Finding 320 |
 | 4.76 | A change to the scheduler changes who is read with whom, and a cell that was not measured pays for it. Run every cell of the comparison before a scheduling change goes in by default, not only the cells it was made for: a 2 ms wait that gained 0.8% on one cell cost another 17%. | Finding 321 |
 | 4.77 | Count kernels, not operations, where a forward is launch bound. A view is an operation with no kernel: removing thousands of them saved nothing on a read whose compute was 15 µs a launch. Trace the kernels first, then remove the ones that run. | Finding 323 |
+| 4.78 | In a step whose kernels overlap, rank by wall time, not by summed kernel time. A trace's per-kernel times add up to more than the step: fusing away a kernel of a few µs saves about 1 µs. Before fusing small kernels, compare the step's wall time to the reference's and find the large kernel that holds the difference. | Finding 325 |
 
 ## Common blocks
 
