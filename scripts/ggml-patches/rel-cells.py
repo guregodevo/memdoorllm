@@ -23,11 +23,11 @@ KERNEL = r'''
 // memdoorllm_rel_cells: decode attention over each row's cells, a block a (key head, row) (scripts/ggml-patches/rel-cells.py).
 #define MRC_D   128
 #define MRC_PER 3
-#define MRC_U   2
-#define MRC_T   (MRC_NG * MRC_U)
-#define MRC_SMEM (4 * MRC_T * MRC_D * 2 + 2 * MRC_T * 6)
-#define MRC_NG  16
+#define MRC_W   4
+#define MRC_T   64
+#define MRC_PAD 8
 #define MRC_CNT 8192
+#define MRC_SMEM (4 * MRC_T * (MRC_D + MRC_PAD) * 2 + 2 * MRC_T * 6)
 
 struct memdoorllm_rc_args {
     const float * q; int64_t qH, qB;
@@ -35,72 +35,81 @@ struct memdoorllm_rc_args {
     const int32_t * rows; const half * mask; int64_t mB;
     const float * bias; const int32_t * bins; const float * sinks;
     float * out; float * part; unsigned * cnt;
-    int n, H, nbins, noscan;
+    int n, H, nbins;
     float scale;
 };
 
-static __device__ __forceinline__ void mrc_h8(float (&f)[8], const uint4 x) {
-    const half2 * h = (const half2 *) &x;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float2 t = __half22float2(h[i]);
-        f[2*i] = t.x; f[2*i + 1] = t.y;
-    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+static __device__ __forceinline__ void mrc_mma(float c[4], const unsigned a[4], const unsigned b[2]) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
-static __global__ void __launch_bounds__(128) memdoorllm_rel_cells(const memdoorllm_rc_args a) {
+static __device__ __forceinline__ unsigned mrc_pack(float x, float y) {
+    half2 h = __floats2half2_rn(x, y);
+    return *(unsigned *) &h;
+}
+
+static __device__ __forceinline__ unsigned mrc_pack_h(half x, half y) {
+    half2 h = __halves2half2(x, y);
+    return *(unsigned *) &h;
+}
+#endif
+
+// A block a (key head, row, split of the row's keys): 4 warps, each takes 16 keys of a tile of 64 that the
+// block gathers through the row's cells into shared memory, two tiles in flight. The 3 query heads of the key
+// head are rows 0 to 2 of the m16n8k16 products, as rel-one.py holds a token's heads.
+static __global__ void __launch_bounds__(MRC_W * 32) memdoorllm_rel_cells(const memdoorllm_rc_args a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
     ggml_cuda_pdl_lc();
     const int g = blockIdx.x, b = blockIdx.y, S = gridDim.z, sp = blockIdx.z;
-    const int tid = threadIdx.x, gl = tid & 7, grp = tid >> 3;
-    const int d0 = gl * 16;
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, gr = lane >> 2, c = lane & 3;
+    const float L2E = 1.4426950408889634f;
+    extern __shared__ __align__(16) half mrc_smem[];
+    typedef half Tile[MRC_T][MRC_D + MRC_PAD];
+    Tile * Ks = (Tile *) mrc_smem;
+    Tile * Vs = Ks + 2;
+    int (*Bs)[MRC_T] = (int (*)[MRC_T]) (Ks + 4);
+    half (*Ms)[MRC_T] = (half (*)[MRC_T]) (Bs + 2);
     __shared__ int s_kmax;
     __shared__ bool s_last;
-    __shared__ float s_m[MRC_NG][MRC_PER], s_l[MRC_NG][MRC_PER];
-    // two stages of a tile's keys, values, bins and mask; the stages hold the groups' sums at the end
-    extern __shared__ __align__(16) half mrc_smem[];
-    half (*Ks)[MRC_T][MRC_D] = (half (*)[MRC_T][MRC_D]) mrc_smem;
-    half (*Vs)[MRC_T][MRC_D] = (half (*)[MRC_T][MRC_D]) (mrc_smem + 2 * MRC_T * MRC_D);
-    int (*Bs)[MRC_T] = (int (*)[MRC_T]) (mrc_smem + 4 * MRC_T * MRC_D);
-    half (*Ms)[MRC_T] = (half (*)[MRC_T]) (Bs + 2);
-    float (*s_o)[MRC_PER][MRC_D] = (float (*)[MRC_PER][MRC_D]) mrc_smem;
+    __shared__ float s_o[MRC_W][MRC_PER][MRC_D];
+    __shared__ float s_m[MRC_W][MRC_PER], s_l[MRC_W][MRC_PER];
     if (tid == 0) s_kmax = 0;
     ggml_cuda_pdl_sync();
     __syncthreads();
     const half * mk = a.mask + (int64_t) b * a.mB;
     int kmax = 0;
-    if (a.noscan) {
-        kmax = a.n;
-    } else {
-        for (int i = tid; i < a.n; i += 128) {
-            if (__half2float(mk[i]) != -INFINITY) kmax = i + 1;
-        }
+    for (int i = tid; i < a.n; i += MRC_W * 32) {
+        if (__half2float(mk[i]) != -INFINITY) kmax = i + 1;
     }
     atomicMax(&s_kmax, kmax);
-    float q[MRC_PER][16];
+    const bool hrow = gr < MRC_PER;
+    const float * qrow = a.q + (int64_t) b * a.qB + (int64_t) (g * MRC_PER + (hrow ? gr : 0)) * a.qH;
+    unsigned qa[8][4];
 #pragma unroll
-    for (int h = 0; h < MRC_PER; ++h) {
-        const float4 * qp = (const float4 *) (a.q + (int64_t) b * a.qB + (int64_t) (g * MRC_PER + h) * a.qH + d0);
+    for (int ks = 0; ks < 8; ++ks) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const float4 t = qp[i];
-            q[h][4*i] = t.x * a.scale; q[h][4*i + 1] = t.y * a.scale; q[h][4*i + 2] = t.z * a.scale; q[h][4*i + 3] = t.w * a.scale;
+            const int col = ks * 16 + 2 * c + (i >> 1) * 8;
+            float x = 0.f, y = 0.f;
+            if ((i & 1) == 0 && hrow) { x = qrow[col]; y = qrow[col + 1]; }
+            qa[ks][i] = mrc_pack(x, y);
         }
     }
     __syncthreads();
     kmax = s_kmax;
     const int32_t * rows = a.rows + (int64_t) b * a.n;
     const int32_t * bins = a.bins + (int64_t) b * a.n;
-    const float * bias = a.bias + ((int64_t) b * a.H + g * MRC_PER) * a.nbins;
-    float m[MRC_PER], l[MRC_PER], o[MRC_PER][16];
+    const float * bias = a.bias + ((int64_t) b * a.H + g * MRC_PER + (hrow ? gr : 0)) * a.nbins;
+    float o[16][4];
 #pragma unroll
-    for (int h = 0; h < MRC_PER; ++h) {
-        m[h] = -INFINITY; l[h] = 0.f;
-#pragma unroll
-        for (int i = 0; i < 16; ++i) o[h][i] = 0.f;
-    }
+    for (int i = 0; i < 16; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
     const int chunk = ((kmax + S - 1) / S + MRC_T - 1) / MRC_T * MRC_T, kbeg = sp * chunk, kend = min(kmax, kbeg + chunk);
     auto load = [&](int t0, int st) {
-        for (int ch = tid; ch < MRC_T * MRC_D / 8; ch += 128) {
+        for (int ch = tid; ch < MRC_T * MRC_D / 8; ch += MRC_W * 32) {
             const int key = ch / (MRC_D / 8), d8 = ch % (MRC_D / 8) * 8;
             const bool in = t0 + key < kend;
             const int64_t row = in ? max(rows[t0 + key], 0) : 0;
@@ -120,6 +129,7 @@ static __global__ void __launch_bounds__(128) memdoorllm_rel_cells(const memdoor
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
+    const int kw = warp * 16;
     int st = 0;
     if (kbeg < kend) load(kbeg, 0);
     for (int t0 = kbeg; t0 < kend; t0 += MRC_T, st ^= 1) {
@@ -130,98 +140,98 @@ static __global__ void __launch_bounds__(128) memdoorllm_rel_cells(const memdoor
             asm volatile("cp.async.wait_group 0;\n" ::);
         }
         __syncthreads();
-        float s[MRC_U][MRC_PER], mv[MRC_U];
-        int bn[MRC_U];
+        float s[2][4];
 #pragma unroll
-        for (int u = 0; u < MRC_U; ++u) {
-            const int kt = grp * MRC_U + u;
-            const bool in = t0 + kt < kend;
-            mv[u] = in ? __half2float(Ms[st][kt]) : -INFINITY;
-            bn[u] = Bs[st][kt];
-            float kf[16];
-            mrc_h8(*(float (*)[8]) &kf[0], *(const uint4 *) &Ks[st][kt][d0]);
-            mrc_h8(*(float (*)[8]) &kf[8], *(const uint4 *) &Ks[st][kt][d0 + 8]);
+        for (int nt = 0; nt < 2; ++nt) {
+            s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
 #pragma unroll
-            for (int h = 0; h < MRC_PER; ++h) {
-                float acc = 0.f;
-#pragma unroll
-                for (int i = 0; i < 16; ++i) acc += q[h][i] * kf[i];
-                s[u][h] = acc;
+            for (int ks = 0; ks < 8; ++ks) {
+                unsigned bk[2];
+                bk[0] = *(const unsigned *) &Ks[st][kw + nt * 8 + gr][ks * 16 + 2 * c];
+                bk[1] = *(const unsigned *) &Ks[st][kw + nt * 8 + gr][ks * 16 + 2 * c + 8];
+                mrc_mma(s[nt], qa[ks], bk);
             }
         }
+        float bm[2] = {-INFINITY, -INFINITY};
 #pragma unroll
-        for (int u = 0; u < MRC_U; ++u) {
+        for (int nt = 0; nt < 2; ++nt) {
 #pragma unroll
-            for (int h = 0; h < MRC_PER; ++h) {
-                s[u][h] += __shfl_xor_sync(0xffffffff, s[u][h], 1);
-                s[u][h] += __shfl_xor_sync(0xffffffff, s[u][h], 2);
-                s[u][h] += __shfl_xor_sync(0xffffffff, s[u][h], 4);
-                const bool hit = bn[u] >= 0 && bn[u] < a.nbins;
-                s[u][h] = mv[u] == -INFINITY ? -INFINITY : s[u][h] + mv[u] + (hit ? __ldg(bias + h * a.nbins + bn[u]) : 0.f);
+            for (int e = 0; e < 4; ++e) {
+                const int kt = kw + nt * 8 + 2 * c + (e & 1);
+                const float mv = __half2float(Ms[st][kt]);
+                const int bn = Bs[st][kt];
+                const bool ok = (e >> 1) == 0 && hrow && t0 + kt < kend && mv != -INFINITY;
+                s[nt][e] = ok ? (s[nt][e] * a.scale + mv + (bn >= 0 && bn < a.nbins ? __ldg(bias + bn) : 0.f)) * L2E : -INFINITY;
+                bm[e >> 1] = fmaxf(bm[e >> 1], s[nt][e]);
             }
         }
+        float alpha[2];
 #pragma unroll
-        for (int h = 0; h < MRC_PER; ++h) {
-            float mx = m[h];
+        for (int row = 0; row < 2; ++row) {
+            bm[row] = fmaxf(bm[row], __shfl_xor_sync(0xffffffff, bm[row], 1));
+            bm[row] = fmaxf(bm[row], __shfl_xor_sync(0xffffffff, bm[row], 2));
+            const float mn = fmaxf(m[row], bm[row]);
+            const float ms = mn == -INFINITY ? 0.f : mn;
+            alpha[row] = exp2f(m[row] - ms);
+            m[row] = mn;
+            l[row] *= alpha[row];
+            bm[row] = ms;
+        }
+        unsigned pa[4];
 #pragma unroll
-            for (int u = 0; u < MRC_U; ++u) mx = fmaxf(mx, s[u][h]);
-            if (mx == -INFINITY) continue;
-            const float alpha = m[h] == -INFINITY ? 0.f : expf(m[h] - mx);
-            float p[MRC_U];
-            float ps = 0.f;
+        for (int nt = 0; nt < 2; ++nt) {
+            const float p0 = exp2f(s[nt][0] - bm[0]), p1 = exp2f(s[nt][1] - bm[0]);
+            const float p2 = exp2f(s[nt][2] - bm[1]), p3 = exp2f(s[nt][3] - bm[1]);
+            l[0] += p0 + p1; l[1] += p2 + p3;
+            pa[nt * 2 + 0] = mrc_pack(p0, p1);
+            pa[nt * 2 + 1] = mrc_pack(p2, p3);
+        }
 #pragma unroll
-            for (int u = 0; u < MRC_U; ++u) {
-                p[u] = s[u][h] == -INFINITY ? 0.f : expf(s[u][h] - mx);
-                ps += p[u];
-            }
-            l[h] = l[h] * alpha + ps;
-            m[h] = mx;
-#pragma unroll
-            for (int i = 0; i < 16; ++i) o[h][i] *= alpha;
-#pragma unroll
-            for (int u = 0; u < MRC_U; ++u) {
-                const int kt = grp * MRC_U + u;
-                float vf[16];
-                mrc_h8(*(float (*)[8]) &vf[0], *(const uint4 *) &Vs[st][kt][d0]);
-                mrc_h8(*(float (*)[8]) &vf[8], *(const uint4 *) &Vs[st][kt][d0 + 8]);
-#pragma unroll
-                for (int i = 0; i < 16; ++i) o[h][i] += p[u] * vf[i];
-            }
+        for (int dt = 0; dt < 16; ++dt) {
+            o[dt][0] *= alpha[0]; o[dt][1] *= alpha[0]; o[dt][2] *= alpha[1]; o[dt][3] *= alpha[1];
+            unsigned bv[2];
+            bv[0] = mrc_pack_h(Vs[st][kw + 2 * c][dt * 8 + gr],     Vs[st][kw + 2 * c + 1][dt * 8 + gr]);
+            bv[1] = mrc_pack_h(Vs[st][kw + 2 * c + 8][dt * 8 + gr], Vs[st][kw + 2 * c + 9][dt * 8 + gr]);
+            mrc_mma(o[dt], pa, bv);
         }
         __syncthreads();
     }
+    l[0] += __shfl_xor_sync(0xffffffff, l[0], 1);
+    l[0] += __shfl_xor_sync(0xffffffff, l[0], 2);
+    if (hrow) {
 #pragma unroll
-    for (int h = 0; h < MRC_PER; ++h) {
-#pragma unroll
-        for (int i = 0; i < 16; ++i) s_o[grp][h][d0 + i] = o[h][i];
-        if (gl == 0) { s_m[grp][h] = m[h]; s_l[grp][h] = l[h]; }
+        for (int dt = 0; dt < 16; ++dt) {
+            s_o[warp][gr][dt * 8 + 2 * c]     = o[dt][0];
+            s_o[warp][gr][dt * 8 + 2 * c + 1] = o[dt][1];
+        }
+        if (c == 0) { s_m[warp][gr] = m[0]; s_l[warp][gr] = l[0]; }
     }
     __syncthreads();
-    // this block's keys joined: an unscaled sum, its largest score and its weight
+    // the warps joined: an unscaled sum, its largest score (base 2) and its weight
     float * mine = a.part + (((int64_t) b * gridDim.x + g) * S + sp) * (MRC_PER * (MRC_D + 2));
-    for (int e = tid; e < MRC_PER * MRC_D; e += 128) {
+    for (int e = tid; e < MRC_PER * MRC_D; e += MRC_W * 32) {
         const int h = e / MRC_D, d = e % MRC_D;
         float M = -INFINITY;
-        for (int gi = 0; gi < MRC_NG; ++gi) M = fmaxf(M, s_m[gi][h]);
+        for (int w = 0; w < MRC_W; ++w) M = fmaxf(M, s_m[w][h]);
         float L = 0.f, O = 0.f;
         if (M != -INFINITY) {
-            for (int gi = 0; gi < MRC_NG; ++gi) {
-                if (s_m[gi][h] != -INFINITY) {
-                    const float w = expf(s_m[gi][h] - M);
-                    L += s_l[gi][h] * w;
-                    O += s_o[gi][h][d] * w;
+            for (int w = 0; w < MRC_W; ++w) {
+                if (s_m[w][h] != -INFINITY) {
+                    const float f = exp2f(s_m[w][h] - M);
+                    L += s_l[w][h] * f;
+                    O += s_o[w][h][d] * f;
                 }
             }
         }
         if (S == 1) {
-            const float sink = a.sinks ? a.sinks[g * MRC_PER + h] : -INFINITY;
+            const float sink = a.sinks ? a.sinks[g * MRC_PER + h] * L2E : -INFINITY;
             const float Mt = fmaxf(M, sink);
-            float w = 0.f;
+            float f = 0.f;
             if (Mt != -INFINITY) {
-                w = M == -INFINITY ? 0.f : expf(M - Mt);
-                L = L * w + (a.sinks ? expf(sink - Mt) : 0.f);
+                f = M == -INFINITY ? 0.f : exp2f(M - Mt);
+                L = L * f + (a.sinks ? exp2f(sink - Mt) : 0.f);
             }
-            a.out[((int64_t) b * a.H + g * MRC_PER + h) * MRC_D + d] = L > 0.f ? O * w / L : 0.f;
+            a.out[((int64_t) b * a.H + g * MRC_PER + h) * MRC_D + d] = L > 0.f ? O * f / L : 0.f;
         } else {
             mine[h * (MRC_D + 2) + d] = O;
             if (d == 0) { mine[h * (MRC_D + 2) + MRC_D] = M; mine[h * (MRC_D + 2) + MRC_D + 1] = L; }
@@ -231,18 +241,18 @@ static __global__ void __launch_bounds__(128) memdoorllm_rel_cells(const memdoor
     __threadfence();
     __syncthreads();
     if (tid == 0) {
-        unsigned * c = a.cnt + (int64_t) b * gridDim.x + g;
-        const bool last = atomicAdd(c, 1u) == (unsigned) S - 1;
-        if (last) *c = 0;
+        unsigned * cn = a.cnt + (int64_t) b * gridDim.x + g;
+        const bool last = atomicAdd(cn, 1u) == (unsigned) S - 1;
+        if (last) *cn = 0;
         s_last = last;
     }
     __syncthreads();
     if (!s_last) return;
     __threadfence();
     const float * all = a.part + ((int64_t) b * gridDim.x + g) * S * (MRC_PER * (MRC_D + 2));
-    for (int e = tid; e < MRC_PER * MRC_D; e += 128) {
+    for (int e = tid; e < MRC_PER * MRC_D; e += MRC_W * 32) {
         const int h = e / MRC_D, d = e % MRC_D;
-        const float sink = a.sinks ? a.sinks[g * MRC_PER + h] : -INFINITY;
+        const float sink = a.sinks ? a.sinks[g * MRC_PER + h] * L2E : -INFINITY;
         float M = sink;
         for (int si = 0; si < S; ++si) M = fmaxf(M, __ldcg(all + si * (MRC_PER * (MRC_D + 2)) + h * (MRC_D + 2) + MRC_D));
         float L = 0.f, O = 0.f;
@@ -251,15 +261,19 @@ static __global__ void __launch_bounds__(128) memdoorllm_rel_cells(const memdoor
                 const float * ps = all + si * (MRC_PER * (MRC_D + 2)) + h * (MRC_D + 2);
                 const float ms = __ldcg(ps + MRC_D);
                 if (ms != -INFINITY) {
-                    const float w = expf(ms - M);
-                    L += __ldcg(ps + MRC_D + 1) * w;
-                    O += __ldcg(ps + d) * w;
+                    const float f = exp2f(ms - M);
+                    L += __ldcg(ps + MRC_D + 1) * f;
+                    O += __ldcg(ps + d) * f;
                 }
             }
-            if (a.sinks) L += expf(sink - M);
+            if (a.sinks) L += exp2f(sink - M);
         }
         a.out[((int64_t) b * a.H + g * MRC_PER + h) * MRC_D + d] = L > 0.f ? O / L : 0.f;
     }
+#else
+    GGML_UNUSED(a);
+    NO_DEVICE_CODE;
+#endif
 }
 
 static bool memdoorllm_rel_cells_take(int device, const ggml_tensor * dst) {
@@ -277,7 +291,7 @@ static bool memdoorllm_rel_cells_take(int device, const ggml_tensor * dst) {
     memcpy(&softcap,  (const float *) dst->op_params + 2, sizeof(float));
     const int64_t B = Q->ne[3], n = rows->ne[0];
     const int cc = ggml_cuda_info().devices[device].cc;
-    return GGML_CUDA_CC_IS_NVIDIA(cc) && max_bias == 0.0f && softcap == 0.0f &&
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE && max_bias == 0.0f && softcap == 0.0f &&
         Q->type == GGML_TYPE_F32 && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 && mask->type == GGML_TYPE_F16 &&
         bias->type == GGML_TYPE_F32 && bins->type == GGML_TYPE_I32 && rows->type == GGML_TYPE_I32 &&
         (!sinks || sinks->type == GGML_TYPE_F32) &&
@@ -301,8 +315,6 @@ static void memdoorllm_rel_cells_run(ggml_backend_cuda_context & ctx, ggml_tenso
     a.rows = (const int32_t *) rows->data; a.mask = (const half *) mask->data; a.mB = mask->nb[3] / sizeof(half);
     a.bias = (const float *) bias->data; a.bins = (const int32_t *) bins->data; a.sinks = sinks ? (const float *) sinks->data : nullptr;
     a.out = (float *) dst->data;
-    static const int noscan = getenv("ZZ_NOSCAN") != nullptr;
-    a.noscan = noscan;
     a.n = rows->ne[0]; a.H = Q->ne[2]; a.nbins = bias->ne[0];
     memcpy(&a.scale, (const float *) dst->op_params + 0, sizeof(float));
     // the key heads times the rows, times the splits of each row's keys, fill the SMs twice
@@ -316,8 +328,12 @@ static void memdoorllm_rel_cells_run(ggml_backend_cuda_context & ctx, ggml_tenso
     }
     ggml_cuda_pool_alloc<float> part(ctx.pool(), S > 1 ? blocks * S * MRC_PER * (MRC_D + 2) : 1);
     a.part = part.get(); a.cnt = cnt[ctx.device];
-    static_assert(MRC_SMEM >= MRC_NG * MRC_PER * MRC_D * 4, "the stages hold the groups' sums");
-    const ggml_cuda_kernel_launch_params params(dim3(K->ne[2], Q->ne[3], S), dim3(128, 1, 1), MRC_SMEM, ctx.stream());
+    static bool attr[GGML_CUDA_MAX_DEVICES] = {};
+    if (!attr[ctx.device]) {
+        CUDA_CHECK(cudaFuncSetAttribute(memdoorllm_rel_cells, cudaFuncAttributeMaxDynamicSharedMemorySize, MRC_SMEM));
+        attr[ctx.device] = true;
+    }
+    const ggml_cuda_kernel_launch_params params(dim3(K->ne[2], Q->ne[3], S), dim3(MRC_W * 32, 1, 1), MRC_SMEM, ctx.stream());
     ggml_cuda_kernel_launch(memdoorllm_rel_cells, params, a);
     CUDA_CHECK(cudaGetLastError());
 }
