@@ -156,6 +156,7 @@ A constant of ggml's kernel tables is compiled in: it has no switch at run time.
 | Patch | What it does | Measured | Same bits | Applies to |
 |---|---|---|---|---|
 | `mmq-nvfp4-rows.py` | MMQ's NVFP4 products of 8 and 16 columns take tiles of 64 weight rows on 4 warps, not 128 rows on 8 | Inkling 2 Mini: 12 short prompts 817.2 → 822.6 tok/s (mean of 6), 40 short 1,766.8 → 1,774.8; 4 streams, a burst of 8 and 8 agents level (finding 306) | yes: a tile partitions output rows; each value's sum over the inputs runs in the same order (the GPU against the CPU differs by the same amount, to every printed digit, on both builds) | NVFP4 weights on Blackwell |
+| `mmq-ktail.py` | MMQ's NVFP4 products stop each weight row at its end: blocks past it are zeros in shared memory, and a half K step wholly past it is skipped | Inkling 2 Mini: expert matmuls −1% a call; 8 agents 583.5 → 587.3 tok/s, 12 and 40 short level (finding 337) | yes: the terms left out are products with the activations' zero padding; greedy replies identical | NVFP4 weights on Blackwell |
 
 ## Debug switches (no default to choose)
 

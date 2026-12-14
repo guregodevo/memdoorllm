@@ -95,6 +95,7 @@
 | 4.86 | Measure a fold before you make it exact. A fold into a kernel with a small grid can be slower than the separate kernel it removes: the norm then runs in the fused kernel's blocks, after its own work. | Finding 334 |
 | 4.87 | On a full card, memory kept for reuse is memory a new conversation cannot join with. Keep a buffer only when the room it takes is budgeted at launch with the rest. | Finding 335 |
 | 4.88 | Compare a kernel with its counterpart by projection and over the same kind of load, not by its mean over a step: the expert matmul's mean hid a gate/up and a down call each 10% slower. A micro-benchmark that repeats one weight reads it from L2 and measures nothing. | Finding 336 |
+| 4.89 | Check that a kernel's K step divides the model's rows. A step past a row's end loads data the padding multiplies by zero; mask it. Expect less than the work removed when the extra loads hit L2. | Finding 337 |
 
 ## Common blocks
 
