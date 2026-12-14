@@ -51,6 +51,56 @@ func TestDepthMixRMSIsTheDepthMixOfTheBlocksAndTheNorm(t *testing.T) {
 	}
 }
 
+// THE DEPTH MIX'S WEIGHTED NORM IS THE NORM OF THE MIX.
+//
+// A layer normalizes its mix of one query by a weight row (InputNorm,
+// PostNorm); on CUDA the depth mix kernel takes that norm too
+// (scripts/ggml-patches/depth-mix-weighted-norm.py). 1 and 5 blocks of 256, a
+// token alone, 12 and 37: the mix's RMSNorm with a weight is within 1e-5 of
+// the largest output of the mix, normalized and weighted, computed in Go;
+// with MEMDOORLLM_GGML_DEPTH_MIX_NORM=0 (the norm a kernel of its own) too.
+func TestTheDepthMixsWeightedNormIsTheNormOfTheMix(t *testing.T) {
+	const D, eps, normEps = 256, 1e-6, 1e-5
+	for _, off := range []bool{false, true} {
+		for _, B := range []int{1, 5} {
+			for _, L := range []int{1, 12, 37} {
+				t.Run(fmt.Sprintf("off%v-B%d-L%d", off, B, L), func(t *testing.T) {
+					if off {
+						t.Setenv("MEMDOORLLM_GGML_DEPTH_MIX_NORM", "0")
+					}
+					g := New()
+					defer g.Close()
+					bv := rnd(L*B*D, int64(7*B+1))
+					x := rnd(L*D, int64(11*L+B))
+					qv := rnd(D, 13)
+					w := rnd(D, 17)
+					queryT, wt := g.FromFloats(qv, D, 1), g.FromFloats(w, D)
+					g.Pin(queryT, wt)
+					mix := g.DepthMixRMS(g.FromFloats(bv, 1, L, B, D), g.FromFloats(x, 1, L, D), eps, queryT)
+					if mix == nil {
+						t.Skip("no fused depth mix on the CPU")
+					}
+					got := g.Floats(g.RMSNorm(mix, wt, normEps))
+					want := depthMixInGo(bv, x, qv, L, B, D, 1, eps)
+					for l := 0; l < L; l++ {
+						row := want[l*D : (l+1)*D]
+						ss := 0.0
+						for _, v := range row {
+							ss += float64(v) * float64(v)
+						}
+						r := 1 / math.Sqrt(ss/D+normEps)
+						for d := range row {
+							row[d] = float32(float64(row[d]) * r * float64(w[d]))
+						}
+					}
+					_, largest := maxAbs(want)
+					diffOK(t, "the mix's norm", 1e-5*largest, got, want)
+				})
+			}
+		}
+	}
+}
+
 // depthMixInGo is the depth mix in float64 -> [L, Q, D].
 func depthMixInGo(blocks, x, queryT []float32, L, B, D, Q int, eps float64) []float32 {
 	out := make([]float32, L*Q*D)
