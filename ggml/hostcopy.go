@@ -142,6 +142,7 @@ func (b *Backend) ToHostNow(t engine.Tensor) engine.HostCopy {
 		return nil
 	}
 	C.ggml_backend_synchronize(b.be)
+	settle()
 	C.ggml_backend_tensor_get(x.t, mem, 0, C.size_t(n))
 	h.raw = unsafe.Slice((*byte)(mem), n)
 	runtime.SetFinalizer(h, func(h *hostCopy) {

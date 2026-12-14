@@ -31,15 +31,18 @@ func weightFloats(w *tensor) []float32 {
 	out := make([]float32, n)
 	switch w.dt {
 	case engine.F32:
+		settle()
 		C.ggml_backend_tensor_get(w.t, unsafe.Pointer(&out[0]), 0, C.size_t(n*4))
 	case engine.BF16:
 		raw := make([]uint16, n)
+		settle()
 		C.ggml_backend_tensor_get(w.t, unsafe.Pointer(&raw[0]), 0, C.size_t(n*2))
 		for i, h := range raw {
 			out[i] = math.Float32frombits(uint32(h) << 16)
 		}
 	case engine.F16:
 		raw := make([]uint16, n)
+		settle()
 		C.ggml_backend_tensor_get(w.t, unsafe.Pointer(&raw[0]), 0, C.size_t(n*2))
 		C.ggml_fp16_to_fp32_row((*C.ggml_fp16_t)(unsafe.Pointer(&raw[0])), (*C.float)(unsafe.Pointer(&out[0])), C.int64_t(n))
 	default:
