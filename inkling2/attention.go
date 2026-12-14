@@ -256,8 +256,9 @@ func (a *Attention) dynamicConv(c *ctx, x, chosen, static engine.Tensor, cache *
 	}
 	tail := cache.tail(c, slot)
 	if c.rel != nil && L > 1 {
-		if out := c.rel.ConvAddDyn(c.f32(x), static, chosen, tail, float32(1/math.Sqrt(float64(2*K+1)))); out != nil {
-			cache.slide(c, slot, c.Slice(c.convWindow(x, tail, K), 1, 0, K-1+own), K)
+		x32 := c.f32(x)
+		if out := c.rel.ConvAddDyn(x32, static, chosen, tail, float32(1/math.Sqrt(float64(2*K+1)))); out != nil {
+			cache.slideInput(c, slot, x32, tail, own, K)
 			return c.model(out)
 		}
 	}

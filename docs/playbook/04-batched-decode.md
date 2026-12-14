@@ -100,6 +100,7 @@
 | 4.91 | Prompts read together pay only when the forward's memory a token is small enough to fit several on the card beside the caches. Measure a forward's graph buffer a token before raising the tokens a forward takes, and size that room at launch, as vLLM does. | Finding 339 |
 | 4.92 | Count a read's copy kernels against the reference server's: a framework's generic copy of a strided view computes every value's index and can cost as much as a small matmul. Copy a row or a tile at a time, or remove the copy by fusing it into its consumer. | Finding 340 |
 | 4.93 | A layer fused for decode may still run op by op for a prompt. List a prompt read's kernels by layer type and check that every op fused in the decode step has a prompt counterpart. | Finding 341 |
+| 4.94 | Build a value only on the path that reads it. A whole input kept for a rare rewind cost a full copy of every prompt; when only its last rows are needed, take them from the input and let the unread node drop out of the graph. | Finding 342 |
 
 ## Common blocks
 
