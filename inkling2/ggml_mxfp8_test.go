@@ -4,6 +4,7 @@ package inkling2
 
 import (
 	"math"
+	"runtime"
 	"testing"
 
 	"github.com/guregodevo/memdoorllm/ggml"
@@ -30,7 +31,11 @@ func TestGGMLMxfp8ExpertsAsQ8_0(t *testing.T) {
 		ids := wantTokens(t, want)
 		ref = wantFloats(t, want, "logits")
 		logits := b.Floats(m.logits(m.hidden(b.FromInt32(ids, len(ids)), len(ids), 0, m.newCaches(), nil)))
-		return logits, b.Resident().By["weights, repacked"]
+		held := b.Resident().By["weights, repacked"]
+		// Unread after the forward, the model's tensors could be collected
+		// and their buffers freed before the count (GOMAXPROCS=2, as on CI).
+		runtime.KeepAlive(m)
+		return logits, held
 	}
 	f16, f16Bytes := run("")
 	q8, q8Bytes := run("q8_0")
