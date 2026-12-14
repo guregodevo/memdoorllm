@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"strconv"
 	"time"
 
@@ -179,20 +180,32 @@ func (g *promptGroup) full(n int) bool {
 // takes reports whether the prompt for slot is read with the group: a
 // conversation that begins (the slot holds another, or none, and nothing
 // marked is shared with any slot), on the device, within the budget.
-func (g *promptGroup) takes(e *Engine, slot int, ids []int32, maxTok int) bool {
+func (g *promptGroup) takes(e *Engine, slot int, ids []int32, maxTok int) (ok bool) {
 	read, on := e.leftToRead(slot, ids)
+	why := ""
+	defer func() {
+		if os.Getenv("ZZ_TAKES") == "1" {
+			log.Printf("zz takes slot %d read %d on %v inPlace %v group %d: %v %s", slot, read, on, e.readsInPlace(slot), len(g.replies), ok, why)
+		}
+	}()
 	if len(ids) < 3 || maxTok < 1 || read > g.budget || g.full(read) || e.slots[slot].Parked() {
+		why = fmt.Sprintf("basic: full %v parked %v budget %d", g.full(read), e.slots[slot].Parked(), g.budget)
 		return false
 	}
 	if len(g.replies) > 0 && g.on != on {
+		why = "on differs"
 		return false // padded to the longest: whole prompts and what is left of others are not read together
 	}
 	if len(g.replies) > 0 && on && g.inPlace != e.readsInPlace(slot) {
+		why = "inPlace differs"
 		return false // one forward reads on the batch's cells, or on caches of their own
 	}
 	if on {
-		return e.roomToGoOn(g, slot, len(ids))
+		ok = e.roomToGoOn(g, slot, len(ids))
+		why = "room"
+		return ok
 	}
+	why = "not on: shared prefix check"
 	least := qwen.MarkMinTokens()
 	for i, s := range e.slots {
 		if s == nil {
