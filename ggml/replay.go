@@ -182,7 +182,6 @@ type recording struct {
 	// A batched step (BeginBatchStep): row j at offs[j], offset is -1.
 	offs   []int
 	posB   *tensor            // I32 [B]: each row's RoPE position
-	rowsB  []*tensor          // I32 [1] per row: its token's row in a key cache
 	colsB  map[[3]int]*tensor // per (row, capacity, m): its elements in a transposed value cache
 	masksB map[[2]int]*tensor // F32 [bucket] per (row, bucket)
 	limits []int              // per row: the least room of the caches it writes
@@ -600,7 +599,6 @@ func (b *Backend) BeginBatchStep(offsets []int, carry []engine.Tensor) []engine.
 	rs.row = b.replayInput(engine.I32, 1)
 	rs.posB = b.replayInput(engine.I32, B)
 	for j := range offsets {
-		rs.rowsB = append(rs.rowsB, b.replayInput(engine.I32, 1))
 		rs.limits[j] = math.MaxInt
 	}
 	rs.soft = slices.Repeat([]int{math.MaxInt}, B)
@@ -696,7 +694,6 @@ func (rs *recording) fillRows(offs []int) {
 	p := make([]int32, len(offs))
 	for j, o := range offs {
 		p[j] = int32(o)
-		rs.setI(rs.rowsB[j], []int32{int32(o)})
 	}
 	rs.setI(rs.posB, p)
 	for k, t := range rs.colsB {
@@ -867,7 +864,10 @@ func (b *Backend) recordAppend(grp *batch, tb *tensor, shape []int, axis int) (*
 		dst = base
 		idx = b.replayRow(grp.off).t
 		if rs.offs != nil {
-			idx = rs.rowsB[rs.cur].t
+			// The row's token goes to its position's row: one value of posB,
+			// not an input of its own written each run.
+			idx = C.ggml_view_1d(b.rec, rs.posB.t, 1, C.size_t(4*rs.cur))
+			C.ggml_backend_view_init(idx)
 		}
 	}
 	if src._type != C.GGML_TYPE_F32 {
@@ -1544,9 +1544,6 @@ func (rs *recording) free() {
 	}
 	if rs.offs != nil {
 		rs.posB.free()
-		for _, t := range rs.rowsB {
-			t.free()
-		}
 		for _, t := range rs.colsB {
 			t.free()
 		}
