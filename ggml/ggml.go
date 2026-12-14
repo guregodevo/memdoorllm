@@ -1387,9 +1387,7 @@ func (b *Backend) flushLocked() {
 			held += C.ggml_nbytes(t.t)
 		}
 		if waste := int64(b.lastBatch.bytes - min(held, b.lastBatch.bytes)); 2*held < b.lastBatch.bytes && 16*waste > b.devFree() {
-			for _, t := range live {
-				b.ownLocked(t)
-			}
+			b.ownAll(live)
 		}
 	}
 	if len(live) == 0 {
@@ -1752,8 +1750,52 @@ func (b *Backend) FlushOwned() { b.flush() }
 
 // ownLocked is own for a computed result. Called with b.mu held.
 func (b *Backend) ownLocked(x *tensor) {
+	if g := b.ownCopy(x, false); g != nil {
+		memMu.Lock()
+		g.release()
+		memMu.Unlock()
+	}
+}
+
+// ownAll is ownLocked for every result a flush leaves held. The copies are
+// queued on the backend's stream, after the compute that made them, and
+// waited for once; the batches they leave go after that wait. One at a time
+// each copy waited for its own: 1,568 copies a read of 7 agents' turns,
+// the GPU idle between them (Inkling 2 Mini, RTX 5090, 2026-12-14).
+// MEMDOORLLM_GGML_OWN_ASYNC=0 copies them one at a time.
+func (b *Backend) ownAll(live []*tensor) {
+	if !ownAsync() {
+		for _, t := range live {
+			b.ownLocked(t)
+		}
+		return
+	}
+	var left []*batch
+	for _, t := range live {
+		if g := b.ownCopy(t, true); g != nil {
+			left = append(left, g)
+		}
+	}
+	if len(left) == 0 {
+		return
+	}
+	C.ggml_backend_synchronize(b.be)
+	memMu.Lock()
+	for _, g := range left {
+		g.release()
+	}
+	memMu.Unlock()
+}
+
+func ownAsync() bool { return envvar.Getenv("MEMDOORLLM_GGML_OWN_ASYNC") != "0" }
+
+// ownCopy copies x into a buffer of its own and returns the batch it left,
+// for the caller to release once the copy is done; nil when x already owns
+// its memory or there is no room. async queues the copy on the backend's
+// stream: the caller synchronizes before the release.
+func (b *Backend) ownCopy(x *tensor, async bool) *batch {
 	if x.grp == nil || x.t == nil || x.grp.base != nil {
-		return // a leaf, or a cache view: both already own their memory
+		return nil // a leaf, or a cache view: both already own their memory
 	}
 	ctx := C.memdoorllm_ctx(ctxMem)
 	n := ne(x.shape)
@@ -1765,21 +1807,24 @@ func (b *Backend) ownLocked(x *tensor) {
 	logAlloc("survivor", size, x.shape)
 	if buf == nil {
 		C.ggml_free(ctx)
-		return // no room for the copy: it stays in its batch
+		return nil // no room for the copy: it stays in its batch
 	}
 	if C.ggml_backend_tensor_alloc(buf, t, C.ggml_backend_buffer_get_base(buf)) != C.GGML_STATUS_SUCCESS {
 		memMu.Lock()
 		giveOwned(buf)
 		memMu.Unlock()
 		C.ggml_free(ctx)
-		return
+		return nil
 	}
-	C.ggml_backend_tensor_copy(x.t, t)
+	if async {
+		C.ggml_backend_tensor_copy_async(b.be, b.be, x.t, t)
+	} else {
+		C.ggml_backend_tensor_copy(x.t, t)
+	}
 	runtime.KeepAlive(x)
-	memMu.Lock()
-	x.grp.release()
-	memMu.Unlock()
+	g := x.grp
 	x.grp, x.t, x.ctx, x.buf, x.pooled = nil, t, ctx, buf, true
+	return g
 }
 
 func (b *Backend) Unpin(ts ...engine.Tensor) {
