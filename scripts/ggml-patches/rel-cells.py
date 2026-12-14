@@ -62,7 +62,6 @@ static __device__ __forceinline__ unsigned mrc_pack_h(half x, half y) {
 // head are rows 0 to 2 of the m16n8k16 products, as rel-one.py holds a token's heads.
 static __global__ void __launch_bounds__(MRC_W * 32) memdoorllm_rel_cells(const memdoorllm_rc_args a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
-    ggml_cuda_pdl_lc();
     const int g = blockIdx.x, b = blockIdx.y, S = gridDim.z, sp = blockIdx.z;
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, gr = lane >> 2, c = lane & 3;
     const float L2E = 1.4426950408889634f;
@@ -196,6 +195,7 @@ static __global__ void __launch_bounds__(MRC_W * 32) memdoorllm_rel_cells(const 
         }
         __syncthreads();
     }
+    ggml_cuda_pdl_lc();
     l[0] += __shfl_xor_sync(0xffffffff, l[0], 1);
     l[0] += __shfl_xor_sync(0xffffffff, l[0], 2);
     if (hrow) {
