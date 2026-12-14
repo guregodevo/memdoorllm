@@ -92,6 +92,7 @@
 | 4.83 | Do not wait for a graph the host does not read. Compute it asynchronously and wait only before a host read, write or copy of device memory; a copy the device makes goes on the compute stream. The host then records the next graph while the GPU computes this one. | Finding 330 |
 | 4.84 | A CUDA graph pays only when it runs more than once. Instantiating a graph costs about what launching its kernels one at a time does; for a graph that never repeats, cut the kernels or the host's work per kernel instead. | Finding 331 |
 | 4.85 | Fold a norm into the kernel that makes its input, and match the reference kernel's rounding from its SASS: fast math lets nvcc contract the same source into different FMAs in two kernels. Write each product and sum the reference rounds on its own with `__fmul_rn`, `__fadd_rn` and `__fmaf_rn`, then test to the bit. | Finding 333 |
+| 4.86 | Measure a fold before you make it exact. A fold into a kernel with a small grid can be slower than the separate kernel it removes: the norm then runs in the fused kernel's blocks, after its own work. | Finding 334 |
 
 ## Common blocks
 
