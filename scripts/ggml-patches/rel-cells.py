@@ -85,7 +85,9 @@ static __global__ void __launch_bounds__(128) memdoorllm_rel_cells(const memdoor
         for (int i = 0; i < 16; ++i) o[h][i] = 0.f;
     }
     const uint4 zero = make_uint4(0, 0, 0, 0);
-    for (int k0 = grp * MRC_U; k0 < kmax; k0 += MRC_NG * MRC_U) {
+    // the loop runs on a warp's base, the same in its 4 groups: the shuffles below take the whole warp
+    for (int kb = (tid >> 5) * 4 * MRC_U; kb < kmax; kb += MRC_NG * MRC_U) {
+        const int k0 = kb + (grp & 3) * MRC_U;
         uint4 kr[MRC_U][2], vr[MRC_U][2];
         float mv[MRC_U];
         int bn[MRC_U];
