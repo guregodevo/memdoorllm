@@ -330,6 +330,7 @@ func (a *Attention) forwardRows(c *ctx, qIn, kIn, vIn engine.Tensor, caches []*V
 		return c.joinRows(parts)
 	}
 	var keys, values engine.Tensor
+	normed := false // keys clipped and values normalized by their convolution
 	switch {
 	case a.KVConv != nil:
 		// The keys' and the values' convolutions as one, over both sets of
@@ -340,7 +341,11 @@ func (a *Attention) forwardRows(c *ctx, qIn, kIn, vIn engine.Tensor, caches []*V
 		} else {
 			kv = c.Concat(c.f32(a.K.Forward(c, kIn)), c.f32(a.V.Forward(c, vIn)), 2)
 		}
-		kv = c.model(c.shortConvRowsPlus(kv, a.KVConv, caches, 0, nil))
+		if out := c.shortConvPoolNorm(kv, a.KVConv, caches, D, G*D, cfg.QKClip, eps); out != nil {
+			kv, normed = out, true
+		} else {
+			kv = c.model(c.shortConvRowsPlus(kv, a.KVConv, caches, 0, nil))
+		}
 		ch := G * D
 		// Views: the keys' clip and the values' norm read them through
 		// their strides (finding 294).
@@ -372,8 +377,13 @@ func (a *Attention) forwardRows(c *ctx, qIn, kIn, vIn engine.Tensor, caches []*V
 	if a.qIn != nil {
 		a.qIn.in, a.qIn.out = nil, nil // the four cuts are taken
 	}
-	k := c.model(c.l2clip(c.Reshape(keys, 1, L, G, D), nil, cfg.QKClip))
-	v := c.model(c.rms(c.f32(c.Reshape(values, 1, L, G, D)), eps))
+	var k, v engine.Tensor
+	if normed {
+		k, v = c.model(c.Reshape(keys, 1, L, G, D)), c.model(c.Reshape(values, 1, L, G, D))
+	} else {
+		k = c.model(c.l2clip(c.Reshape(keys, 1, L, G, D), nil, cfg.QKClip))
+		v = c.model(c.rms(c.f32(c.Reshape(values, 1, L, G, D)), eps))
+	}
 
 	// A backend that has the attention as an operation: it reads the caches
 	// in place, gathers the bias itself and takes the two clips' thresholds

@@ -202,6 +202,7 @@ type Backend struct {
 	noRoom           func() []engine.Tensor // OnNoRoom
 	convSkips        bool                   // the patch skips rows (memdoorllm_conv_update_v2)
 	convPlus         bool                   // the window mode adds a residual (memdoorllm_conv_update_v4)
+	convNorms        bool                   // the window mode normalizes keys and values (memdoorllm_conv_update_v5)
 	convWindows      bool                   // the patch shifts windows of K inputs (memdoorllm_conv_update_v3)
 	gdnInPlaceOK     bool
 	// kvQ8 is MEMDOORLLM_KV=q8_0, read at New: the caches that can be are Q8_0

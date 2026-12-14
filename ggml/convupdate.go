@@ -40,6 +40,8 @@ static int memdoorllm_conv_update_windows(void) { return memdoorllm_conv_update_
 // result (src4).
 static int memdoorllm_conv_update_plus(void) { return memdoorllm_conv_update_marker("memdoorllm_conv_update_v4"); }
 
+static int memdoorllm_conv_update_norms(void) { return memdoorllm_conv_update_marker("memdoorllm_conv_update_v5"); }
+
 // memdoorllm_fattn_live_patched reports whether the library has
 // scripts/ggml-patches/fattn-live.py.
 static int memdoorllm_fattn_live_patched(void) { return memdoorllm_conv_update_marker("memdoorllm_fattn_live_v1"); }
@@ -83,6 +85,7 @@ import "C"
 
 import (
 	"sync"
+	"unsafe"
 
 	"github.com/guregodevo/memdoorllm/envvar"
 
@@ -116,6 +119,7 @@ func (b *Backend) convUpdatePatched() bool {
 		b.convSkips = b.convPatched && C.memdoorllm_conv_update_skips() == 1
 		b.convWindows = b.convPatched && C.memdoorllm_conv_update_windows() == 1
 		b.convPlus = b.convWindows && C.memdoorllm_conv_update_plus() == 1
+		b.convNorms = b.convWindows && C.memdoorllm_conv_update_norms() == 1
 	})
 	return b.convPatched
 }
@@ -218,7 +222,37 @@ func (b *Backend) ShiftConvTapsPlus(window, x, taps, plus engine.Tensor) engine.
 // residual is added inside its short convolution (ShiftConvTapsPlus).
 func convPlus() bool { return envvar.Getenv("MEMDOORLLM_GGML_CONV_PLUS") != "0" }
 
+// convNorms is MEMDOORLLM_GGML_CONV_NORMS, on unless 0: a decode step's
+// keys and values are normalized inside their short convolution
+// (ShiftConvTapsNorm), finding 325.
+func convNorms() bool { return envvar.Getenv("MEMDOORLLM_GGML_CONV_NORMS") != "0" }
+
+// ShiftConvTapsNorm is ShiftConvTaps with each head of d channels of the
+// result normalized in the same kernel: the channels below split clipped to
+// L2 norm clip (L2Clip), the rest RMS normalized with eps (RMS). A K and V
+// convolution's keys and values as the attention reads them, with no kernel
+// of their own. nil where ShiftConvTaps is, when MEMDOORLLM_GGML_CONV_NORMS
+// is 0, when the backend's ggml has no norm mode, or for d other than 128
+// or channels not a multiple of it.
+func (b *Backend) ShiftConvTapsNorm(window, x, taps engine.Tensor, d, split int, clip, eps float32) engine.Tensor {
+	if !convNorms() || !b.convUpdatePatched() || !b.convNorms || d != 128 {
+		return nil
+	}
+	if C_ := as(window).shape[1]; len(as(window).shape) != 3 || C_%d != 0 || split%d != 0 || split > C_ {
+		return nil
+	}
+	return b.shiftConvTapsWith(window, x, taps, nil, func(r *C.struct_ggml_tensor) {
+		r.op_params[2], r.op_params[3] = C.int32_t(d), C.int32_t(split)
+		*(*C.float)(unsafe.Pointer(&r.op_params[4])) = C.float(clip)
+		*(*C.float)(unsafe.Pointer(&r.op_params[5])) = C.float(eps)
+	})
+}
+
 func (b *Backend) shiftConvTaps(window, x, taps engine.Tensor, tp *tensor) engine.Tensor {
+	return b.shiftConvTapsWith(window, x, taps, tp, nil)
+}
+
+func (b *Backend) shiftConvTapsWith(window, x, taps engine.Tensor, tp *tensor, params func(*C.struct_ggml_tensor)) engine.Tensor {
 	if !convWindow() || !b.convUpdatePatched() || !b.convWindows {
 		return nil
 	}
@@ -248,6 +282,9 @@ func (b *Backend) shiftConvTaps(window, x, taps engine.Tensor, tp *tensor) engin
 			r.src[4] = C.ggml_reshape_2d(ctx, contig(ctx, tp.t), C.int64_t(C_), C.int64_t(rows))
 		}
 		r.op_params[0] = C.int32_t(convUpdateOp)
+		if params != nil {
+			params(r)
+		}
 		return C.ggml_reshape_3d(ctx, r, C.int64_t(C_), C.int64_t(rows), 1)
 	})
 }

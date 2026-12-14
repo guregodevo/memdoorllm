@@ -1040,6 +1040,30 @@ func (c *ctx) shortConvPoolPlus(x, w engine.Tensor, caches []*VisitCache, slot i
 	return nil
 }
 
+// shortConvPoolNorm is shortConvPool for a K and V convolution, its result's
+// heads of d channels normalized in the same kernel (windowShifterNorm): the
+// first split channels, the keys, clipped to L2 norm clip, the values RMS
+// normalized with eps, as the attention reads them. Nil off a pool or on a
+// backend without it.
+func (c *ctx) shortConvPoolNorm(x, w engine.Tensor, caches []*VisitCache, d, split int, clip, eps float32) engine.Tensor {
+	sn, ok := c.rel.(windowShifterNorm)
+	if !ok || c.dtype != engine.F32 {
+		return nil
+	}
+	if _, vr := pooledRows(caches); vr != nil {
+		if out := sn.ShiftConvTapsNorm(vr.conv[0], c.f32(x), w, d, split, clip, eps); out != nil {
+			return c.model(out)
+		}
+	}
+	return nil
+}
+
+// windowShifterNorm is windowShifter with the result's heads normalized in
+// the same op (ggml's ShiftConvTapsNorm).
+type windowShifterNorm interface {
+	ShiftConvTapsNorm(window, x, taps engine.Tensor, d, split int, clip, eps float32) engine.Tensor
+}
+
 // windowShifterPlus is windowShifter with a residual added to the result
 // in the same op (ggml's ShiftConvTapsPlus).
 type windowShifterPlus interface {

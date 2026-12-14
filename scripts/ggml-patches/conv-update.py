@@ -15,7 +15,11 @@ was. A src0 of K inputs a row [C, K, slots], not K-1, is a window (memdoorllm_co
 and the new one are convolved, and it is shifted in place, the new input last; its channels and inputs may lie at any
 stride (Inkling's windows [B, C, K], taps innermost, read through a permuted view). src4, when set, an f32 [C, B]
 with channels contiguous, is added to each row's result in the same pass (memdoorllm_conv_update_v4): a residual
-added after the convolution, plus + result, its bits as an ADD node's, without a kernel of its own. Idempotent."""
+added after the convolution, plus + result, its bits as an ADD node's, without a kernel of its own. op_params[2], when
+not 0, is a head's channels D (memdoorllm_conv_update_v5): each head's results are normalized in the same pass, the
+channels below op_params[3] clipped to L2 norm op_params[4] (as ggml_l2_norm with that epsilon, then scaled by it) and
+the rest RMS normalized with epsilon op_params[5] (as ggml_rms_norm): a K and V convolution's keys and values, two
+kernels fewer a visit. A block is one head of one row then: D == 128, the channels a multiple of it. Idempotent."""
 import pathlib, sys
 
 root = pathlib.Path(sys.argv[1]) / "ggml/src/ggml-cuda"
@@ -54,7 +58,8 @@ static __global__ void memdoorllm_conv_update_f32(float * __restrict__ pool, con
                                              const int64_t pool_nb2, const int64_t w_nb1, const int64_t x_nb1,
                                              const int64_t x_off, const int64_t y_nb2, const bool apply_silu,
                                              const int64_t pool_nb0, const bool window,
-                                             const float * __restrict__ plus, const int64_t plus_nb1) {
+                                             const float * __restrict__ plus, const int64_t plus_nb1,
+                                             const int norm_d, const int norm_split, const float clip, const float eps) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int b = blockIdx.y;
     if (c >= C) {
@@ -84,7 +89,25 @@ static __global__ void memdoorllm_conv_update_f32(float * __restrict__ pool, con
     }
     float * yr = (float *) ((char *) y + (int64_t) b * y_nb2);
     const float o = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
-    yr[c]      = plus ? p + o : o;
+    float val = plus ? p + o : o;
+    if (norm_d > 0) { // the block is one head of this row: its sum of squares, then its norm
+        __shared__ float part[32];
+        float sq = val * val;
+#pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            sq += __shfl_xor_sync(0xffffffff, sq, m, 32);
+        }
+        if (threadIdx.x % 32 == 0) {
+            part[threadIdx.x / 32] = sq;
+        }
+        __syncthreads();
+        float sum = 0.0f;
+        for (int i = 0; i < (int) blockDim.x / 32; i++) {
+            sum += part[i];
+        }
+        val *= c < norm_split ? rsqrtf(fmaxf(sum, clip * clip)) * clip : rsqrtf(sum / norm_d + eps);
+    }
+    yr[c]      = val;
 
 #pragma unroll
     for (int j = 0; j < K - 1; j++) {
@@ -102,6 +125,10 @@ static void memdoorllm_conv_update(ggml_backend_cuda_context & ctx, ggml_tensor 
     const ggml_tensor * slots = dst->src[3];
     const ggml_tensor * plus  = dst->src[4];
     const ggml_tensor * out   = silu_dst ? silu_dst : dst;
+    const int   norm_d     = ggml_get_op_params_i32(dst, 2);
+    const int   norm_split = ggml_get_op_params_i32(dst, 3);
+    const float clip       = ggml_get_op_params_f32(dst, 4);
+    const float eps        = ggml_get_op_params_f32(dst, 5);
 
     const int     K     = (int) w->ne[0];
     const int     C     = (int) w->ne[1];
@@ -121,6 +148,7 @@ static void memdoorllm_conv_update(ggml_backend_cuda_context & ctx, ggml_tensor 
     GGML_ASSERT((slots != nullptr && !by_mask) || pool->ne[2] >= B);
 
     const int    threads = 128;
+    GGML_ASSERT(norm_d == 0 || (norm_d == threads && C % threads == 0));
     const dim3   blocks((C + threads - 1) / threads, (unsigned) B, 1);
     cudaStream_t stream  = ctx.stream();
     float *      pd      = (float *) pool->data;
@@ -134,12 +162,12 @@ static void memdoorllm_conv_update(ggml_backend_cuda_context & ctx, ggml_tensor 
         case 3:
             memdoorllm_conv_update_f32<3><<<blocks, threads, 0, stream>>>(pd, wd, xd, sd, od, yd, C, pool->nb[1], pool->nb[2],
                                                                      w->nb[1], x->nb[1], x_off, out->nb[2], silu,
-                                                                     pool->nb[0], window, pl, pl_nb1);
+                                                                     pool->nb[0], window, pl, pl_nb1, norm_d, norm_split, clip, eps);
             break;
         case 4:
             memdoorllm_conv_update_f32<4><<<blocks, threads, 0, stream>>>(pd, wd, xd, sd, od, yd, C, pool->nb[1], pool->nb[2],
                                                                      w->nb[1], x->nb[1], x_off, out->nb[2], silu,
-                                                                     pool->nb[0], window, pl, pl_nb1);
+                                                                     pool->nb[0], window, pl, pl_nb1, norm_d, norm_split, clip, eps);
             break;
         default:
             GGML_ABORT("memdoorllm conv-update: kernel size %d", K);
@@ -159,6 +187,10 @@ extern "C" __attribute__((visibility("default"))) int memdoorllm_conv_update_v3(
 }
 
 extern "C" __attribute__((visibility("default"))) int memdoorllm_conv_update_v4(void) {
+    return 1;
+}
+
+extern "C" __attribute__((visibility("default"))) int memdoorllm_conv_update_v5(void) {
     return 1;
 }
 
