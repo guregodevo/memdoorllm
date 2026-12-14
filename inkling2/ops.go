@@ -369,6 +369,21 @@ func (c *ctx) tails(caches []*VisitCache, slot, k, ch int) engine.Tensor {
 	if fresh {
 		return zeros(c, len(caches), k-1, ch)
 	}
+	if caches[0].rel != nil && tailsOnce() {
+		var all engine.Tensor
+		for _, cache := range caches {
+			t := cache.Conv[slot]
+			if t == nil {
+				t = zeros(c, 1, ch, k)
+			}
+			if all == nil {
+				all = t
+			} else {
+				all = c.Concat(all, t, 0)
+			}
+		}
+		return c.Transpose(c.Slice(all, 2, 1, k), 0, 2, 1)
+	}
 	var out engine.Tensor
 	for _, cache := range caches {
 		t := cache.tail(c, slot)
@@ -386,6 +401,11 @@ func (c *ctx) tails(caches []*VisitCache, slot, k, ch int) engine.Tensor {
 
 // freshTails is MEMDOORLLM_INKLING_FRESH_TAILS=1: the convolution tails of
 // prompts read together are made for every row at once (slideFresh).
+// tailsOnce (MEMDOORLLM_INKLING_TAILS_ONCE, on by default) joins the tails
+// of the conversations of a forward as the caches keep them and cuts them
+// once, not a row at a time: a slice and a concat a row (finding 323).
+func tailsOnce() bool { return envvar.Getenv("MEMDOORLLM_INKLING_TAILS_ONCE") != "0" }
+
 func freshTails() bool { return envvar.Getenv("MEMDOORLLM_INKLING_FRESH_TAILS") == "1" }
 
 // slideFresh is slide for each of the conversations of a forward of fresh
