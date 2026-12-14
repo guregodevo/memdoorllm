@@ -90,7 +90,7 @@ LOOP_OLD = """    for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_it
         load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);"""
 LOOP_NEW = """    // """ + MARK + """: the next K step's NVFP4 weights in registers while this one's are multiplied.
 #if defined(BLACKWELL_MMA_AVAILABLE)
-    constexpr bool prefetch = type == GGML_TYPE_NVFP4 && prec_src1 == GGML_PREC_Q4;
+    constexpr bool prefetch = type == GGML_TYPE_NVFP4 && prec_src1 == GGML_PREC_Q4 && J <= 16;
 #else
     constexpr bool prefetch = false;
 #endif // defined(BLACKWELL_MMA_AVAILABLE)
