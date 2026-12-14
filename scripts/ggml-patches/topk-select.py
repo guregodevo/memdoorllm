@@ -6,6 +6,10 @@ an RTX 5090, more than the 0.9 ms of logits a step it saved reading (2026-11-30)
 k-th largest value's key byte by byte (four histograms of 256 bins over the row), then writes every index
 whose value is larger, and as many equal to it as k needs, the lowest indices first: the set of indices the
 stable descending sort's first k gives, in another order. op_params[1] 0, the default, runs TOP_K as it was.
+op_params[1] 8 selects in two stages (topk-two): a block of 256 threads a chunk of 4,096 values selects the
+chunk's k largest from shared memory, then one block a row selects the k largest of those candidates. One
+block a row reads the row from memory five times on one SM a row; Inkling 2's 201,088 logits at k 256
+went 106 -> 32 us at one row, 111 -> 41 at 12 (finding 308). Up to 64 rows, where the two are level.
 Idempotent."""
 import pathlib, sys
 
@@ -264,7 +268,7 @@ edit('''    const int64_t    k     = dst->ne[0];
         // topk-two: a block a chunk of the row, then a block a row over the chunks' candidates.
         constexpr int CH = 4096;
         const int64_t nch = (ncols + CH - 1) / CH;
-        if (k <= 1024 && nch >= 4 && nch * k <= ncols / 2 && nrows <= 65535) {
+        if (k <= 1024 && nch >= 4 && nch * k <= ncols / 2 && nrows <= 64) { // 64 rows: level with one block (finding 308)
             ggml_cuda_pool_alloc<float> cval(pool, nrows * nch * k);
             ggml_cuda_pool_alloc<int>   cidx(pool, nrows * nch * k);
             memdoorllm_topk_chunk<256, CH><<<dim3((unsigned) nch, (unsigned) nrows), 256, 0, stream>>>(src0_d, cval.get(), cidx.get(), (int) ncols, (int) k);
