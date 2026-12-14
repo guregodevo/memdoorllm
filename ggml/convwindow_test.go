@@ -105,3 +105,58 @@ func TestAResidualAddedInsideTheShiftedConvolutionIsTheAddAfterIt(t *testing.T) 
 		}
 	}
 }
+
+// KEYS AND VALUES NORMALIZED INSIDE THE SHIFTED CONVOLUTION ARE THE NORMS
+// AFTER IT (scripts/ggml-patches/conv-update.py's op_params[2..5],
+// MEMDOORLLM_GGML_CONV_NORMS): ShiftConvTapsNorm of 4 rows' windows of 8 heads
+// gives the first 4 heads of ShiftConvTaps' result clipped by L2Clip and the
+// last 4 normalized by RMS, within float rounding, and shifts the windows as
+// ShiftConvTaps. Skipped where ggml has no norm mode (the CPU among them).
+//
+//	MEMDOORLLM_GGML_DEVICE=gpu go test -tags ggml ./ggml -run NormalizedInside -v
+func TestKeysAndValuesNormalizedInsideTheShiftedConvolutionAreTheNormsAfterIt(t *testing.T) {
+	b := New()
+	defer b.Close()
+	if !b.convUpdatePatched() || !b.convNorms {
+		t.Skip("no conv-update norm mode in this ggml")
+	}
+	t.Setenv("MEMDOORLLM_GGML_CONV_WINDOW", "1")
+	const B, rows, D, K = 6, 4, 128, 4
+	const C, split = 8 * D, 4 * D
+	const clip, eps = 2.5, 1e-6
+	taps := b.FromFloats(rnd(C*K, 81), 1, C, K)
+	b.Pin(taps)
+	b.Floats(taps)
+	start, xs := rnd(B*C*K, 82), rnd(rows*C, 83)
+
+	win := b.FromFloats(start, B, C, K)
+	conv := b.ShiftConvTaps(win, b.FromFloats(xs, 1, rows, C), taps)
+	keys := b.Floats(b.L2Clip(b.Reshape(b.Slice(conv, 2, 0, split), 1, rows, split/D, D), clip))
+	values := b.Floats(b.RMS(b.Reshape(b.Slice(conv, 2, split, C), 1, rows, (C-split)/D, D), eps))
+	wantWin := b.Floats(win)
+
+	win = b.FromFloats(start, B, C, K)
+	out := b.ShiftConvTapsNorm(win, b.FromFloats(xs, 1, rows, C), taps, D, split, clip, eps)
+	if out == nil {
+		t.Fatal("ShiftConvTapsNorm refused the window")
+	}
+	got, after := b.Floats(out), b.Floats(win)
+	for r := 0; r < rows; r++ {
+		for ch := 0; ch < C; ch++ {
+			var want float64
+			if ch < split {
+				want = float64(keys[r*split+ch])
+			} else {
+				want = float64(values[r*(C-split)+ch-split])
+			}
+			if d := math.Abs(float64(got[r*C+ch]) - want); d > 1e-5*math.Max(1, math.Abs(want)) {
+				t.Fatalf("row %d channel %d: %v in the convolution, %v after it", r, ch, got[r*C+ch], want)
+			}
+		}
+	}
+	for i := range after {
+		if after[i] != wantWin[i] {
+			t.Fatalf("window value %d: %v, %v by ShiftConvTaps", i, after[i], wantWin[i])
+		}
+	}
+}
