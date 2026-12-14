@@ -79,6 +79,7 @@
 | 4.70 | When a fast kernel exists for a shape class, list the calls that miss it and why. Log the eligibility check's failing branch for the shapes in the trace: one divisibility rule (a ring stage of 2 units against a K of 9) sent 92 products a step to the slower kernel and its fixups. Pick the kernel's variant that meets the rule before writing a new one. | Finding 314 |
 | 4.71 | A library GEMM on a skinny product pays for its generality: at a K of 17 cuBLAS picked a TF32 kernel and a split-K reduce at 12 rows, and needed the inputs concatenated first. A kernel that reads the inputs where they are and writes the product is one launch. Measure where the library's choice changes: at 40 rows cuBLAS stopped splitting and won, so the fusion takes the shapes it beats and no more. | Finding 315 |
 | 4.72 | Each staged input is a copy on the stream, and the GPU pays a couple of microseconds for each one even when the host is far ahead. Before merging copies, remove the inputs that repeat a value already copied: a view of the existing input costs nothing. | Finding 316 |
+| 4.73 | A batch is only as large as the queue the scheduler sees. Where a request's set-up and its joining the queue are two steps on two threads, the scheduler can read the queue between them and start a pass with a fraction of a burst; the rest wait a whole pass. Count the requests in between and let the scheduler wait for them, bounded. Read the trace of passes, not only the first token: here the passes halved and the first token did not move. | Finding 318 |
 
 ## Common blocks
 

@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"github.com/guregodevo/memdoorllm/envvar"
 	"log"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	llm "github.com/guregodevo/memdoorllm"
@@ -73,13 +75,39 @@ type queue struct {
 	// sentBack is how many of the prompts startMany last began went back
 	// to the queue (no room): the engine thread's own.
 	sentBack int
+	// arriving counts the requests whose set-up ran on the engine thread
+	// and that have not joined waiting yet (awaitArrivals).
+	arriving atomic.Int64
+}
+
+// awaitArrivalsOn is MEMDOORLLM_AWAIT_ARRIVALS, on unless 0.
+var awaitArrivalsOn = envvar.Getenv("MEMDOORLLM_AWAIT_ARRIVALS") != "0"
+
+// arrivalWait bounds awaitArrivals: a request's goroutine joins the queue
+// microseconds after its set-up.
+var arrivalWait = 2 * time.Millisecond
+
+// awaitArrivals waits, up to arrivalWait, for the requests whose set-up
+// runQueued just ran to join waiting, so the prompts read next include
+// them. A request sets itself up on the engine thread and joins the queue
+// from its own goroutine after: taken at once, the queue held only those
+// that had got there, and 12 prompts sent together were read in passes of
+// 1, 2 and 9, each pass every expert's weights again.
+func (s *Server) awaitArrivals() {
+	if !awaitArrivalsOn || s.batch.arriving.Load() == 0 {
+		return
+	}
+	end := time.Now().Add(arrivalWait)
+	for s.batch.arriving.Load() > 0 && time.Now().Before(end) {
+		runtime.Gosched()
+	}
 }
 
 // chatBatched is ChatStream on b: the request joins the batch loop's queue,
 // starting the loop if it is not running, and returns its reply once the
 // loop has decoded it. ctx done before the request got a slot is ctx.Err().
 // began is told when the engine starts on the prompt.
-func (s *Server) chatBatched(ctx context.Context, b Batcher, msgs []llm.Message, opts llm.Options, onDelta func(string), began func()) (string, error) {
+func (s *Server) chatBatched(ctx context.Context, b Batcher, msgs []llm.Message, opts llm.Options, onDelta func(string), began func(), joined ...func()) (string, error) {
 	pc := &pendingChat{ctx: ctx, msgs: msgs, opts: opts, onDelta: onDelta, done: make(chan struct{}), arrived: time.Now(), began: began}
 	if firstTokenLog && onDelta != nil {
 		pc.onDelta = func(d string) {
@@ -104,6 +132,9 @@ func (s *Server) chatBatched(ctx context.Context, b Batcher, msgs []llm.Message,
 	start := !s.batch.running
 	s.batch.running = true
 	s.batch.mu.Unlock()
+	for _, f := range joined {
+		f()
+	}
 	if start {
 		go s.onEngine(func() { s.runBatch(b) })
 	}
@@ -186,6 +217,7 @@ func (s *Server) runBatch(b Batcher) {
 		s.runQueued()
 		if len(replies) < b.Slots() && (full == 0 || len(replies) < full) {
 			if rb, ok := b.(rowsBatcher); ok && rb.PromptRows() {
+				s.awaitArrivals()
 				var pcs []*pendingChat
 				for len(replies)+len(pcs) < b.Slots() {
 					pc := s.nextWaiting(len(replies) == 0 && len(pcs) == 0)
@@ -347,6 +379,7 @@ func (s *Server) startMany(b rowsBatcher, pcs []*pendingChat, replies *[]llm.Rep
 func (s *Server) startArrived(b rowsBatcher, replies *[]llm.Reply, owners *[]*pendingChat, starting *[]*pendingChat) bool {
 	for pass := 1; pass < startPasses && s.batch.sentBack == 0 && len(*replies) < b.Slots(); pass++ {
 		s.runQueued()
+		s.awaitArrivals()
 		var more []*pendingChat
 		for len(*replies)+len(more) < b.Slots() {
 			pc := s.nextWaiting(false)
