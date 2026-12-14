@@ -1443,9 +1443,18 @@ var topKSelect = envvar.Getenv("MEMDOORLLM_GGML_TOPK_SELECT") != "0"
 // topKSelected asks a TOP_K node for the radix select (topKSelect).
 func topKSelected(n *C.struct_ggml_tensor) {
 	if topKSelect {
-		n.op_params[1] = 1
+		n.op_params[1] = topKMode
 	}
 }
+
+// topKMode is the radix select's op_params[1]: 8 selects in two stages (a block a chunk of the row, then a
+// block a row over the chunks' candidates, topk-two), 1 in one block a row. MEMDOORLLM_GGML_TOPK_TWO=0 is 1.
+var topKMode C.int32_t = func() C.int32_t {
+	if envvar.Getenv("MEMDOORLLM_GGML_TOPK_TWO") == "0" {
+		return 1
+	}
+	return 8
+}()
 
 // topK is the indices of each row's k largest values of x [rows, cols]
 // (ggml_top_k), selected or sorted (topKSelect): for the tests.
@@ -1455,7 +1464,7 @@ func (b *Backend) topK(x engine.Tensor, k int, sel bool) engine.Tensor {
 	return b.op(engine.I32, []int{rows, k}, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		n := C.ggml_top_k(ctx, contig(ctx, f32(ctx, tx)), C.int(k))
 		if sel {
-			n.op_params[1] = 1
+			n.op_params[1] = topKMode
 		}
 		return n
 	})
