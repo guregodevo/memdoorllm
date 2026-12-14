@@ -23,7 +23,9 @@ KERNEL = r'''
 // memdoorllm_rel_cells: decode attention over each row's cells, a block a (key head, row) (scripts/ggml-patches/rel-cells.py).
 #define MRC_D   128
 #define MRC_PER 3
-#define MRC_U   4
+#define MRC_U   2
+#define MRC_T   (MRC_NG * MRC_U)
+#define MRC_SMEM (4 * MRC_T * MRC_D * 2 + 2 * MRC_T * 6)
 #define MRC_NG  16
 #define MRC_CNT 8192
 
@@ -53,8 +55,14 @@ static __global__ void __launch_bounds__(128) memdoorllm_rel_cells(const memdoor
     const int d0 = gl * 16;
     __shared__ int s_kmax;
     __shared__ bool s_last;
-    __shared__ float s_o[MRC_NG][MRC_PER][MRC_D];
     __shared__ float s_m[MRC_NG][MRC_PER], s_l[MRC_NG][MRC_PER];
+    // two stages of a tile's keys, values, bins and mask; the stages hold the groups' sums at the end
+    extern __shared__ __align__(16) half mrc_smem[];
+    half (*Ks)[MRC_T][MRC_D] = (half (*)[MRC_T][MRC_D]) mrc_smem;
+    half (*Vs)[MRC_T][MRC_D] = (half (*)[MRC_T][MRC_D]) (mrc_smem + 2 * MRC_T * MRC_D);
+    int (*Bs)[MRC_T] = (int (*)[MRC_T]) (mrc_smem + 4 * MRC_T * MRC_D);
+    half (*Ms)[MRC_T] = (half (*)[MRC_T]) (Bs + 2);
+    float (*s_o)[MRC_PER][MRC_D] = (float (*)[MRC_PER][MRC_D]) mrc_smem;
     if (tid == 0) s_kmax = 0;
     ggml_cuda_pdl_sync();
     __syncthreads();
@@ -86,32 +94,49 @@ static __global__ void __launch_bounds__(128) memdoorllm_rel_cells(const memdoor
 #pragma unroll
         for (int i = 0; i < 16; ++i) o[h][i] = 0.f;
     }
-    const uint4 zero = make_uint4(0, 0, 0, 0);
-    // the loop runs on a warp's base, the same in its 4 groups: the shuffles below take the whole warp
-    const int chunk = (kmax + S - 1) / S, kbeg = sp * chunk, kend = min(kmax, kbeg + chunk);
-    for (int kb = kbeg + (tid >> 5) * 4 * MRC_U; kb < kend; kb += MRC_NG * MRC_U) {
-        const int k0 = kb + (grp & 3) * MRC_U;
-        uint4 kr[MRC_U][2], vr[MRC_U][2];
-        float mv[MRC_U];
+    const int chunk = ((kmax + S - 1) / S + MRC_T - 1) / MRC_T * MRC_T, kbeg = sp * chunk, kend = min(kmax, kbeg + chunk);
+    auto load = [&](int t0, int st) {
+        for (int ch = tid; ch < MRC_T * MRC_D / 8; ch += 128) {
+            const int key = ch / (MRC_D / 8), d8 = ch % (MRC_D / 8) * 8;
+            const bool in = t0 + key < kend;
+            const int64_t row = in ? max(rows[t0 + key], 0) : 0;
+            const unsigned sk = (unsigned) __cvta_generic_to_shared(&Ks[st][key][d8]);
+            const unsigned sv = (unsigned) __cvta_generic_to_shared(&Vs[st][key][d8]);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(sk), "l"(a.k + row * a.kS + g * a.kG + d8), "r"(in ? 16 : 0));
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(sv), "l"(a.v + row * a.vS + g * a.vG + d8), "r"(in ? 16 : 0));
+        }
+        if (tid < MRC_T) {
+            const bool in = t0 + tid < kend;
+            const unsigned sb = (unsigned) __cvta_generic_to_shared(&Bs[st][tid]);
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(sb), "l"(bins + (in ? t0 + tid : 0)), "r"(in ? 4 : 0));
+        } else if (tid < MRC_T + MRC_T / 2) {
+            const int k2 = 2 * (tid - MRC_T), left = a.n - (t0 + k2);
+            const unsigned sm = (unsigned) __cvta_generic_to_shared(&Ms[st][k2]);
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(sm), "l"(mk + (left > 0 ? t0 + k2 : 0)), "r"(left >= 2 ? 4 : left > 0 ? 2 : 0));
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    int st = 0;
+    if (kbeg < kend) load(kbeg, 0);
+    for (int t0 = kbeg; t0 < kend; t0 += MRC_T, st ^= 1) {
+        if (t0 + MRC_T < kend) {
+            load(t0 + MRC_T, st ^ 1);
+            asm volatile("cp.async.wait_group 1;\n" ::);
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::);
+        }
+        __syncthreads();
+        float s[MRC_U][MRC_PER], mv[MRC_U];
         int bn[MRC_U];
 #pragma unroll
         for (int u = 0; u < MRC_U; ++u) {
-            const int key = k0 + u;
-            const bool in = key < kend;
-            const int64_t row = in ? max(rows[key], 0) : 0;
-            mv[u] = in ? __half2float(mk[key]) : -INFINITY;
-            bn[u] = in ? bins[key] : -1;
-            const uint4 * kp = (const uint4 *) (a.k + row * a.kS + g * a.kG + d0);
-            const uint4 * vp = (const uint4 *) (a.v + row * a.vS + g * a.vG + d0);
-            kr[u][0] = in ? kp[0] : zero; kr[u][1] = in ? kp[1] : zero;
-            vr[u][0] = in ? vp[0] : zero; vr[u][1] = in ? vp[1] : zero;
-        }
-        float s[MRC_U][MRC_PER];
-#pragma unroll
-        for (int u = 0; u < MRC_U; ++u) {
+            const int kt = grp * MRC_U + u;
+            const bool in = t0 + kt < kend;
+            mv[u] = in ? __half2float(Ms[st][kt]) : -INFINITY;
+            bn[u] = Bs[st][kt];
             float kf[16];
-            mrc_h8(*(float (*)[8]) &kf[0], kr[u][0]);
-            mrc_h8(*(float (*)[8]) &kf[8], kr[u][1]);
+            mrc_h8(*(float (*)[8]) &kf[0], *(const uint4 *) &Ks[st][kt][d0]);
+            mrc_h8(*(float (*)[8]) &kf[8], *(const uint4 *) &Ks[st][kt][d0 + 8]);
 #pragma unroll
             for (int h = 0; h < MRC_PER; ++h) {
                 float acc = 0.f;
@@ -151,13 +176,15 @@ static __global__ void __launch_bounds__(128) memdoorllm_rel_cells(const memdoor
             for (int i = 0; i < 16; ++i) o[h][i] *= alpha;
 #pragma unroll
             for (int u = 0; u < MRC_U; ++u) {
+                const int kt = grp * MRC_U + u;
                 float vf[16];
-                mrc_h8(*(float (*)[8]) &vf[0], vr[u][0]);
-                mrc_h8(*(float (*)[8]) &vf[8], vr[u][1]);
+                mrc_h8(*(float (*)[8]) &vf[0], *(const uint4 *) &Vs[st][kt][d0]);
+                mrc_h8(*(float (*)[8]) &vf[8], *(const uint4 *) &Vs[st][kt][d0 + 8]);
 #pragma unroll
                 for (int i = 0; i < 16; ++i) o[h][i] += p[u] * vf[i];
             }
         }
+        __syncthreads();
     }
 #pragma unroll
     for (int h = 0; h < MRC_PER; ++h) {
@@ -253,7 +280,7 @@ static bool memdoorllm_rel_cells_take(int device, const ggml_tensor * dst) {
         Q->ne[0] == MRC_D && K->ne[0] == MRC_D && V->ne[0] == MRC_D && Q->ne[1] == 1 && Q->ne[2] == MRC_PER * K->ne[2] &&
         V->ne[2] == K->ne[2] && rows->ne[1] == B && mask->ne[0] == n && mask->ne[3] == B && bins->ne[0] == n &&
         bias->ne[1] == Q->ne[2] && ggml_is_contiguous(bias) && ggml_is_contiguous(bins) && ggml_is_contiguous(rows) &&
-        mask->nb[0] == sizeof(half) && Q->nb[0] == sizeof(float) && Q->nb[2] % 16 == 0 && Q->nb[3] % 16 == 0 &&
+        mask->nb[0] == sizeof(half) && mask->nb[3] % 4 == 0 && (uintptr_t) mask->data % 4 == 0 && (uintptr_t) bins->data % 4 == 0 && Q->nb[0] == sizeof(float) && Q->nb[2] % 16 == 0 && Q->nb[3] % 16 == 0 &&
         K->nb[0] == sizeof(half) && V->nb[0] == sizeof(half) &&
         K->nb[1] % 16 == 0 && K->nb[2] % 16 == 0 && V->nb[1] % 16 == 0 && V->nb[2] % 16 == 0 &&
         (uintptr_t) K->data % 16 == 0 && (uintptr_t) V->data % 16 == 0 && (uintptr_t) Q->data % 16 == 0 &&
@@ -283,7 +310,8 @@ static void memdoorllm_rel_cells_run(ggml_backend_cuda_context & ctx, ggml_tenso
     }
     ggml_cuda_pool_alloc<float> part(ctx.pool(), S > 1 ? blocks * S * MRC_PER * (MRC_D + 2) : 1);
     a.part = part.get(); a.cnt = cnt[ctx.device];
-    const ggml_cuda_kernel_launch_params params(dim3(K->ne[2], Q->ne[3], S), dim3(128, 1, 1), 0, ctx.stream());
+    static_assert(MRC_SMEM >= MRC_NG * MRC_PER * MRC_D * 4, "the stages hold the groups' sums");
+    const ggml_cuda_kernel_launch_params params(dim3(K->ne[2], Q->ne[3], S), dim3(128, 1, 1), MRC_SMEM, ctx.stream());
     ggml_cuda_kernel_launch(memdoorllm_rel_cells, params, a);
     CUDA_CHECK(cudaGetLastError());
 }
