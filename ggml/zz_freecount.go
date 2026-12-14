@@ -7,6 +7,7 @@ import (
 	"os"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -25,7 +26,7 @@ func zzCount(kind string) {
 	key := kind
 	for i := 0; i < 4; i++ {
 		f, more := fr.Next()
-		key += " < " + f.Function[len("github.com/guregodevo/memdoorllm/"):]
+		key += " < " + strings.TrimPrefix(f.Function, "github.com/guregodevo/memdoorllm/")
 		if !more {
 			break
 		}
