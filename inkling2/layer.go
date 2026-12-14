@@ -186,6 +186,31 @@ func (ld *loader) gate(prefix string) *MessageGate {
 	}
 }
 
+// gateMixRowsNorm is the backend's GateMixRows with the norm by weight
+// after it in one step, where it has one; nil otherwise.
+func (c *ctx) gateMixRowsNorm(h, messages engine.Tensor, downT, forgetT, admitT []engine.Tensor, weight engine.Tensor, eps float32) engine.Tensor {
+	r, ok := c.rel.(interface {
+		GateMixRowsNorm(h, messages engine.Tensor, downT, forgetT, admitT []engine.Tensor, eps float32, norm engine.Tensor, normEps float32) engine.Tensor
+	})
+	if !ok {
+		return nil
+	}
+	return r.GateMixRowsNorm(h, messages, downT, forgetT, admitT, defaultEps, weight, eps)
+}
+
+// forwardNorm is norm.Forward(Forward(h, message)), the two in one step
+// where the backend has it, for more than one token.
+func (g *MessageGate) forwardNorm(c *ctx, h, message engine.Tensor, norm *qwen.RMSNorm) engine.Tensor {
+	if L := h.Shape()[1]; c.rel != nil && L > 1 {
+		one := func(t engine.Tensor) []engine.Tensor { return []engine.Tensor{t} }
+		hidden := h.Shape()[2]
+		if out := c.gateMixRowsNorm(c.Reshape(c.f32(h), 1, L, 1, hidden), c.Reshape(message, 1, L, 1, hidden), one(g.DownT), one(g.ForgetT), one(g.AdmitT), norm.Weight, norm.Eps); out != nil {
+			return c.Reshape(out, 1, L, hidden)
+		}
+	}
+	return norm.Forward(c, g.Forward(c, h, message))
+}
+
 // Forward mixes h and message, both [1, L, hidden], in float32.
 func (g *MessageGate) Forward(c *ctx, h, message engine.Tensor) engine.Tensor {
 	h = c.f32(h)
@@ -335,12 +360,20 @@ func (l *Layer) forwardRows(c *ctx, h engine.Tensor, blocks []engine.Tensor, cac
 		for i := range g {
 			downs[i], forgets[i], admits[i] = g[i].DownT, g[i].ForgetT, g[i].AdmitT
 		}
-		if qkv := c.rel.GateMixRows(in, three, downs, forgets, admits, defaultEps); qkv != nil {
-			if l.Sliding {
-				qkv = l.InputNorm.Forward(c, qkv)
-			} else {
-				qkv = c.RMSNorm(qkv, l.QKVNorm, l.QNorm.Eps)
+		var norm engine.Tensor
+		var normEps float32
+		if l.Sliding {
+			norm, normEps = l.InputNorm.Weight, l.InputNorm.Eps
+		} else {
+			norm, normEps = l.QKVNorm, l.QNorm.Eps
+		}
+		qkv := c.gateMixRowsNorm(in, three, downs, forgets, admits, norm, normEps)
+		if qkv == nil {
+			if qkv = c.rel.GateMixRows(in, three, downs, forgets, admits, defaultEps); qkv != nil {
+				qkv = c.RMSNorm(qkv, norm, normEps)
 			}
+		}
+		if qkv != nil {
 			q, k, v, mixed = c.pick(qkv, 0), c.pick(qkv, 1), c.pick(qkv, 2), true
 		}
 	}
@@ -370,9 +403,11 @@ func (l *Layer) forwardRows(c *ctx, h engine.Tensor, blocks []engine.Tensor, cac
 
 	x := c.pick(c.depthAttentionRMS(blocks, residual, l.MLPQueryT), 0)
 	if messages != nil {
-		x = l.MLPGate.Forward(c, x, c.pick(messages, 3))
+		x = l.MLPGate.forwardNorm(c, x, c.pick(messages, 3), l.PostNorm)
+	} else {
+		x = l.PostNorm.Forward(c, x)
 	}
-	x = l.MLP.Forward(c, c.model(l.PostNorm.Forward(c, x)))
+	x = l.MLP.Forward(c, c.model(x))
 	x = c.shortConvRowsPlus(x, l.MLPConv, caches, 3, residual)
 	for j, cache := range caches {
 		if pool == nil || cache.lent != nil {
