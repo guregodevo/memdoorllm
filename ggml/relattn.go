@@ -61,7 +61,13 @@ func (b *Backend) startCache(tb *tensor, vt bool) engine.Tensor {
 		b.newRec()
 	}
 	grp := b.newCacheBuffer(shape, 2, vt, 0)
-	b.writeCache(grp, tb, 0)
+	if t := tb.t; tb.dt == engine.F16 && pendingInput(tb) && t != nil && t.op == C.GGML_OP_CPY && t.src[0] != nil && t.src[0]._type == C.GGML_TYPE_F32 {
+		// A cast to f16 not yet computed: the copy into the cache casts
+		// its f32 source itself, and the cast is not computed (finding 310).
+		b.writeCacheFrom(grp, shape, t.src[0], &tensor{deps: tb.deps, via: tb.via}, 0)
+	} else {
+		b.writeCache(grp, tb, 0)
+	}
 	out := &tensor{shape: shape, dt: engine.F16, grp: grp, cacheLen: shape[2]}
 	memMu.Lock()
 	grp.refs++

@@ -2672,12 +2672,19 @@ func padTokens(shape []int, n int) []int {
 // off along the token axis (nd-2, ggml's ne1), to run first in the next
 // flush.
 func (b *Backend) writeCache(grp *batch, x *tensor, off int) {
-	m := ne(x.shape)
 	base := grp.base
 	if base._type == C.GGML_TYPE_Q8_0 {
 		b.writeQ8(base, -1, x, off)
 		return
 	}
+	b.writeCacheFrom(grp, x.shape, cacheSource(b.rec, x), x, off)
+}
+
+// writeCacheFrom copies src, of shape, into the f16 cache buffer grp at
+// token off; dep holds what src reads until the flush.
+func (b *Backend) writeCacheFrom(grp *batch, shape []int, src *C.struct_ggml_tensor, dep *tensor, off int) {
+	m := ne(shape)
+	base := grp.base
 	var dst *C.struct_ggml_tensor
 	if grp.vt {
 		d := C.ggml_view_4d(b.rec, base, m[1], m[0], m[2], m[3], base.nb[1], base.nb[2], base.nb[3], C.size_t(off)*C.size_t(base.nb[0]))
@@ -2687,8 +2694,8 @@ func (b *Backend) writeCache(grp *batch, x *tensor, off int) {
 		dst = C.ggml_view_4d(b.rec, base, m[0], m[1], m[2], m[3], base.nb[1], base.nb[2], base.nb[3], C.size_t(off)*C.size_t(base.nb[1]))
 	}
 	C.ggml_backend_view_init(dst)
-	b.extra = append(b.extra, C.ggml_cpy(b.rec, cacheSource(b.rec, x), dst))
-	b.extraDeps = append(b.extraDeps, x)
+	b.extra = append(b.extra, C.ggml_cpy(b.rec, src, dst))
+	b.extraDeps = append(b.extraDeps, dep)
 }
 
 func (b *Backend) Slice(x engine.Tensor, axis, start, end int) engine.Tensor {
