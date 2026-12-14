@@ -684,7 +684,13 @@ func (b *Backend) relAttendRows(tq, tk, tv, tr, tp, proj, tsk *tensor, pos, wind
 	}
 	var parts []part
 	inputs := []*tensor{tq, tk, tv, tr, tp, proj, tsk}
-	for l0 := 0; l0 < L; l0 += piece {
+	f32read := envvar.Getenv("MEMDOORLLM_GGML_REL_F32") == "1"
+	// The kernel copies keys and values 16 bytes at a time: rows that start
+	// on 16 bytes, else the pieces (a node it refused would go to the CPU).
+	kb, vb := tk.grp.base, tv.grp.base
+	one := relOne() && D == 128 && b.relOnePatched() && relFlash(f32read, kb, vb) &&
+		kb.nb[1]%16 == 0 && kb.nb[2]%16 == 0 && vb.nb[1]%16 == 0 && vb.nb[2]%16 == 0
+	for l0 := 0; l0 < L && !one; l0 += piece {
 		pt := part{l0: l0, ql: min(piece, L-l0)}
 		end := pos + l0 + pt.ql // one past the piece's last query
 		pt.base = off
@@ -696,7 +702,6 @@ func (b *Backend) relAttendRows(tq, tk, tv, tr, tp, proj, tsk *tensor, pos, wind
 		parts = append(parts, pt)
 		inputs = append(inputs, pt.idx, pt.hidden)
 	}
-	f32read := envvar.Getenv("MEMDOORLLM_GGML_REL_F32") == "1"
 	outShape := []int{1, H, L, D}
 	if tokens {
 		if !relFlash(f32read, tk.grp.base, tv.grp.base) || !(b.cpu || D == 64 || D == 128) {
@@ -719,6 +724,23 @@ func (b *Backend) relAttendRows(tq, tk, tv, tr, tp, proj, tsk *tensor, pos, wind
 			pT = proj.t
 		} else {
 			pT = C.ggml_scale(ctx, C.ggml_cont(ctx, C.ggml_transpose(ctx, f32(ctx, tp))), C.float(relScale))
+		}
+		if one {
+			var m *C.struct_ggml_tensor
+			if minus != nil {
+				m = minus.t
+			}
+			// The views begin at the cache's first slot, aligned; the kernel
+			// skips the keys a window hides.
+			n := pos + L - off
+			if tokens {
+				q := C.ggml_permute(ctx, C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tq)), cD, cH, cL), 0, 2, 1, 3)
+				out := relFlashOne(ctx, q, tr, tsk, pT, m, kb, vb, zero.t, off, off, n, pos, window, H, L, D, G, dr, extent, scale)
+				return C.ggml_reshape_3d(ctx, out, cD*cH, cL, 1)
+			}
+			q := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tq)), cD, cL, cH)
+			out := relFlashOne(ctx, q, tr, tsk, pT, m, kb, vb, zero.t, off, off, n, pos, window, H, L, D, G, dr, extent, scale)
+			return C.ggml_reshape_4d(ctx, C.ggml_cont(ctx, C.ggml_permute(ctx, out, 0, 2, 1, 3)), cD, cL, cH, 1)
 		}
 		if relFlash(f32read, kb, vb) && (b.cpu || D == 64 || D == 128) {
 			fp := make([]flashPart, len(parts))
@@ -1474,6 +1496,53 @@ type flashPart struct {
 	idx, hidden     *C.struct_ggml_tensor
 }
 
+// relBiasRows is the bias of each head at each distance for each query,
+// ne (extent+1, H, L), less the query's sink logit. With minus, a row of
+// extent+1 -1s, the sink is one more term of the product (relSinkRow).
+func relBiasRows(ctx *C.struct_ggml_context, tr, tsk *tensor, pT, minus *C.struct_ggml_tensor, H, L, dr, extent int) *C.struct_ggml_tensor {
+	cL, cH, cE := C.int64_t(L), C.int64_t(H), C.int64_t(extent+1)
+	rows := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tr)), C.int64_t(dr), cH*cL) // ne (dr, H*L)
+	sinks := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tsk)), 1, cH*cL)
+	var bias *C.struct_ggml_tensor // ne (extent+1, H*L)
+	if minus != nil {
+		bias = C.ggml_mul_mat(ctx, C.ggml_concat(ctx, pT, C.ggml_reshape_2d(ctx, minus, 1, cE), 0), C.ggml_concat(ctx, rows, sinks, 0))
+	} else {
+		bias = C.ggml_sub(ctx, C.ggml_mul_mat(ctx, pT, rows), sinks)
+	}
+	return C.ggml_reshape_3d(ctx, bias, cE, cH, cL)
+}
+
+// relOne is MEMDOORLLM_GGML_REL_ONE=1 (a default for Inkling 2 on CUDA,
+// finding 303): a prompt's attention in one call a layer on
+// scripts/ggml-patches/rel-one.py's kernel (relFlashOne), where its ggml
+// has it. Read at each call.
+func relOne() bool { return envvar.Getenv("MEMDOORLLM_GGML_REL_ONE") == "1" }
+
+// relOneMark is rel-one.py's marker in a FLASH_ATTN_EXT node's op_params[10].
+const relOneMark = 0x72656c31
+
+// relFlashOne is relAttendRows' attention in one call (rel-one.py): the
+// L queries at positions pos.. over the n slots holding positions base..,
+// the distance of a query to a slot and its bias row computed in the
+// kernel, which reads the bias of relBiasRows by distance: no mask, no
+// index, no pieces. q is ne (D, L, H), of any strides; out ne (D, H, L).
+func relFlashOne(ctx *C.struct_ggml_context, q *C.struct_ggml_tensor, tr, tsk *tensor, pT, minus, kb, vb, zero *C.struct_ggml_tensor, off, base, n, pos, window, H, L, D, G, dr, extent int, scale float32) *C.struct_ggml_tensor {
+	cD, cG, cn := C.int64_t(D), C.int64_t(G), C.int64_t(n)
+	bias := relBiasRows(ctx, tr, tsk, pT, minus, H, L, dr, extent)
+	kk := C.ggml_view_3d(ctx, kb, cD, cn, cG, kb.nb[1], kb.nb[2], C.size_t(base-off)*C.size_t(kb.nb[1]))
+	C.ggml_backend_view_init(kk)
+	vT := C.ggml_view_3d(ctx, vb, cn, cD, cG, vb.nb[1], vb.nb[2], C.size_t(base-off)*C.size_t(vb.nb[0]))
+	C.ggml_backend_view_init(vT)
+	// ne (D, n, G), the keys innermost as the cache keeps them: read in place.
+	r := C.ggml_flash_attn_ext(ctx, q, kk, C.ggml_transpose(ctx, vT), nil, C.float(scale), 0, 0) // ne (D, H, L)
+	C.ggml_prec_set_acc(r, C.GGML_PREC_F32)
+	C.ggml_flash_attn_ext_set_sinks(r, zero)
+	r.src[6] = bias
+	p := (*[16]C.int32_t)(unsafe.Pointer(&r.op_params[0]))
+	p[10], p[11], p[12], p[13], p[14] = relOneMark, C.int32_t(pos), C.int32_t(base), C.int32_t(window), C.int32_t(extent)
+	return r
+}
+
 // relFlashParts is relAttendRows' attention for its pieces by flash
 // attention: the bias of each head at each distance for each query, ne
 // (extent+1, H, L), less the query's sink logit, indexed per slot by the
@@ -1483,15 +1552,7 @@ type flashPart struct {
 // token's heads together, as ggml's flash attention writes them.
 func relFlashParts(ctx *C.struct_ggml_context, q *C.struct_ggml_tensor, tr, tsk *tensor, pT, minus, kb, vb, zero *C.struct_ggml_tensor, parts []flashPart, off, H, L, D, G, dr, extent int, scale float32) *C.struct_ggml_tensor {
 	cL, cH, cG, cD, cE := C.int64_t(L), C.int64_t(H), C.int64_t(G), C.int64_t(D), C.int64_t(extent+1)
-	rows := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tr)), C.int64_t(dr), cH*cL) // ne (dr, H*L)
-	sinks := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tsk)), 1, cH*cL)
-	var bias *C.struct_ggml_tensor // ne (extent+1, H*L)
-	if minus != nil {
-		bias = C.ggml_mul_mat(ctx, C.ggml_concat(ctx, pT, C.ggml_reshape_2d(ctx, minus, 1, cE), 0), C.ggml_concat(ctx, rows, sinks, 0))
-	} else {
-		bias = C.ggml_sub(ctx, C.ggml_mul_mat(ctx, pT, rows), sinks)
-	}
-	bias = C.ggml_reshape_3d(ctx, bias, cE, cH, cL)
+	bias := relBiasRows(ctx, tr, tsk, pT, minus, H, L, dr, extent)
 	first, last := parts[0].base, parts[0].base+parts[0].n
 	for _, pt := range parts {
 		first, last = min(first, pt.base), max(last, pt.base+pt.n)
