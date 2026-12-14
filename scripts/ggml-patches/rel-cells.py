@@ -35,7 +35,7 @@ struct memdoorllm_rc_args {
     const int32_t * rows; const half * mask; int64_t mB;
     const float * bias; const int32_t * bins; const float * sinks;
     float * out; float * part; unsigned * cnt;
-    int n, H, nbins;
+    int n, H, nbins, noscan;
     float scale;
 };
 
@@ -68,8 +68,12 @@ static __global__ void __launch_bounds__(128) memdoorllm_rel_cells(const memdoor
     __syncthreads();
     const half * mk = a.mask + (int64_t) b * a.mB;
     int kmax = 0;
-    for (int i = tid; i < a.n; i += 128) {
-        if (__half2float(mk[i]) != -INFINITY) kmax = i + 1;
+    if (a.noscan) {
+        kmax = a.n;
+    } else {
+        for (int i = tid; i < a.n; i += 128) {
+            if (__half2float(mk[i]) != -INFINITY) kmax = i + 1;
+        }
     }
     atomicMax(&s_kmax, kmax);
     float q[MRC_PER][16];
@@ -297,6 +301,8 @@ static void memdoorllm_rel_cells_run(ggml_backend_cuda_context & ctx, ggml_tenso
     a.rows = (const int32_t *) rows->data; a.mask = (const half *) mask->data; a.mB = mask->nb[3] / sizeof(half);
     a.bias = (const float *) bias->data; a.bins = (const int32_t *) bins->data; a.sinks = sinks ? (const float *) sinks->data : nullptr;
     a.out = (float *) dst->data;
+    static const int noscan = getenv("ZZ_NOSCAN") != nullptr;
+    a.noscan = noscan;
     a.n = rows->ne[0]; a.H = Q->ne[2]; a.nbins = bias->ne[0];
     memcpy(&a.scale, (const float *) dst->op_params + 0, sizeof(float));
     // the key heads times the rows, times the splits of each row's keys, fill the SMs twice
