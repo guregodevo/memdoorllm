@@ -87,6 +87,7 @@
 | 4.78 | In a step whose kernels overlap, rank by wall time, not by summed kernel time. A trace's per-kernel times add up to more than the step: fusing away a kernel of a few µs saves about 1 µs. Before fusing small kernels, compare the step's wall time to the reference's and find the large kernel that holds the difference. | Finding 325 |
 | 4.79 | Compare kernels format by format, and check the bytes first. A layer stored at more bits reads more: count its weights' bytes and divide by the call's time before tuning its tiles. At the card's bandwidth, a new tile shape changes nothing. Match calls to layers by position or by the kernel's name, never by the slowest share of calls. | Finding 326 |
 | 4.80 | Compare kernel traces only when they are taken back to back. A 1–2% per-kernel difference between traces hours apart is run-to-run spread. The cell, alternated with main, decides. Count what a change removes in a trace of the new build before running the cell: the syncs it targeted can go and the time stay. | Finding 327 |
+| 4.81 | Rank kernels by what they add to the critical path: a kernel's end less the end of the one before. With programmatic dependent launch a kernel starts before its input is ready, so its duration includes the wait and its start says nothing. Build only what removes more than the cells can resolve, about 0.3% of a step. | Finding 328 |
 
 ## Common blocks
 
