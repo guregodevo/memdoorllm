@@ -15,7 +15,7 @@ if MARK in s:
 for J in ("  8", " 16"):
     for fallback in ("true", "false"):
         old = f"CASE(GGML_TYPE_NVFP4, 256, 1, 128, {J}, GGML_CUDA_MMQ_SRAM_LAYOUT_FP4, MMQ_ITER_K_FP4, true, {fallback});"
-        new = f"CASE(GGML_TYPE_NVFP4, 128, 1,  64, {J}, GGML_CUDA_MMQ_SRAM_LAYOUT_FP4, MMQ_ITER_K_FP4, true, {fallback});"
+        new = f"CASE(GGML_TYPE_NVFP4, 128, 1,  64, {J}, GGML_CUDA_MMQ_SRAM_LAYOUT_FP4, 2*MMQ_ITER_K_FP4, true, {fallback});"
         if s.count(old) != 1:
             sys.exit(f"mmq-nvfp4-rows: not found once in {f.name}: {old!r}")
         s = s.replace(old, new)
