@@ -1,6 +1,7 @@
 package inkling2
 
 import (
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
 
 	"github.com/guregodevo/memdoorllm/engine"
@@ -105,6 +106,16 @@ func loadAttention(c *ctx, st *safetensors.File, prefix string, cfg Config, slid
 		a.VStatic = static(prefix + ".v_sconv.static_weight")
 		a.KDyn = ld.linear(prefix + ".k_sconv.weight_proj")
 		a.VDyn = ld.linear(prefix + ".v_sconv.weight_proj")
+		if c.rel != nil && ld.err == nil && joinDyn() {
+			// The keys and their convolution's weights read one input, the
+			// values and theirs another: one product each (finding 324).
+			if j := join(c, true, a.K, a.KDyn); j != nil {
+				a.K, a.KDyn = j.part(0), j.part(1)
+			}
+			if j := join(c, true, a.V, a.VDyn); j != nil {
+				a.V, a.VDyn = j.part(0), j.part(1)
+			}
+		}
 	}
 	if c.rel != nil && ld.err == nil && sliding {
 		a.KVConv = c.Concat(c.f32(a.KConv), c.f32(a.VConv), 0)
@@ -112,6 +123,10 @@ func loadAttention(c *ctx, st *safetensors.File, prefix string, cfg Config, slid
 	}
 	return a, ld.err
 }
+
+// joinDyn (MEMDOORLLM_INKLING_JOIN_DYN, on by default) joins a full
+// visit's key and value projections with their dynamic convolutions'.
+func joinDyn() bool { return envvar.Getenv("MEMDOORLLM_INKLING_JOIN_DYN") != "0" }
 
 // joined is several quantized projections of one input as one: the rows of
 // their weights one after the other, each projection a cut of the output.
