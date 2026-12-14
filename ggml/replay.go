@@ -404,6 +404,7 @@ func (b *Backend) newPipe(rows int) *stepPipe {
 	}
 	p := &stepPipe{size: pipeSlot, head: (4*rows + 255) &^ 255}
 	for i := range p.buf {
+		zzCount("stepPipe.alloc")
 		p.buf[i] = C.ggml_backend_buft_alloc_buffer(buft, C.size_t(p.size))
 		p.ev[i] = C.ggml_backend_event_new(dev)
 		if p.buf[i] == nil || p.ev[i] == nil {
@@ -423,6 +424,7 @@ func (p *stepPipe) free() {
 			p.ev[i] = nil
 		}
 		if p.buf[i] != nil {
+			zzCount("stepPipe.free")
 			C.ggml_backend_buffer_free(p.buf[i])
 			p.buf[i] = nil
 		}
