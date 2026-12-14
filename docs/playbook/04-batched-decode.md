@@ -85,6 +85,7 @@
 | 4.76 | A change to the scheduler changes who is read with whom, and a cell that was not measured pays for it. Run every cell of the comparison before a scheduling change goes in by default, not only the cells it was made for: a 2 ms wait that gained 0.8% on one cell cost another 17%. | Finding 321 |
 | 4.77 | Count kernels, not operations, where a forward is launch bound. A view is an operation with no kernel: removing thousands of them saved nothing on a read whose compute was 15 µs a launch. Trace the kernels first, then remove the ones that run. | Finding 323 |
 | 4.78 | In a step whose kernels overlap, rank by wall time, not by summed kernel time. A trace's per-kernel times add up to more than the step: fusing away a kernel of a few µs saves about 1 µs. Before fusing small kernels, compare the step's wall time to the reference's and find the large kernel that holds the difference. | Finding 325 |
+| 4.79 | Compare kernels format by format, and check the bytes first. A layer stored at more bits reads more: count its weights' bytes and divide by the call's time before tuning its tiles. At the card's bandwidth, a new tile shape changes nothing. Match calls to layers by position or by the kernel's name, never by the slowest share of calls. | Finding 326 |
 
 ## Common blocks
 
