@@ -76,3 +76,65 @@ func TestAPromptsConvolutionAsOneKernelIsTheFives(t *testing.T) {
 		same(t, g.ConvAdd(x, w, nil, plus, n, scale), five)
 	})
 }
+
+// A DYNAMIC CONVOLUTION AS ONE KERNEL IS ITS TAPS', TO THE BIT.
+//
+// conv-add.py with a filter each token adds per head, on a GPU: a prompt
+// of 5 and of 70 tokens of 8 heads of 32 channels, 4 taps, with the inputs
+// before it or none. Its values are those of Inkling 2's dynamicConv: the
+// static and the chosen taps added, each tap's slice of the inputs times
+// its slice of the filter, newest first, summed in that order, the input
+// added and the sum scaled.
+func TestADynamicConvolutionAsOneKernelIsItsTaps(t *testing.T) {
+	const H, D, K = 8, 32, 4
+	const C = H * D
+	g := New()
+	defer g.Close()
+	if !g.convAddDynPatched() {
+		t.Skip("conv-add.py is a CUDA patch")
+	}
+	t.Setenv("MEMDOORLLM_GGML_CONV_ADD", "1")
+	scale := float32(1 / math.Sqrt(2*K+1))
+	static := g.FromFloats(rnd(C*K, 3), H, D, K)
+	g.Pin(static)
+	for _, L := range []int{5, 70} {
+		for _, withTail := range []bool{false, true} {
+			t.Run(fmt.Sprintf("L=%d tail=%v", L, withTail), func(t *testing.T) {
+				x := g.FromFloats(rnd(L*C, 5), 1, L, C)
+				chosen := g.FromFloats(rnd(L*H*K, 9), 1, L, H*K)
+				var tail engine.Tensor
+				before := g.FromFloats(make([]float32, (K-1)*C), 1, K-1, C)
+				if withTail {
+					tail = g.FromFloats(rnd((K-1)*C, 7), 1, K-1, C)
+					before = tail
+				}
+				weights := g.Add(g.Reshape(chosen, 1, L, H, 1, K), static)
+				window := g.Concat(before, x, 1)
+				var taps engine.Tensor
+				for lag := 0; lag < K; lag++ {
+					at := K - 1 - lag
+					term := g.Mul(g.Reshape(g.Slice(window, 1, at, at+L), 1, L, H, D), g.Reshape(g.Slice(weights, 4, lag, lag+1), 1, L, H, D))
+					if taps == nil {
+						taps = term
+					} else {
+						taps = g.Add(taps, term)
+					}
+				}
+				want := g.Floats(g.ScalarMul(g.Add(g.Reshape(taps, 1, L, C), x), scale))
+				one := g.ConvAddDyn(x, static, chosen, tail, scale)
+				if one == nil {
+					t.Fatal("no ConvAddDyn")
+				}
+				got := g.Floats(one)
+				if len(got) != len(want) {
+					t.Fatalf("%d values, want %d", len(got), len(want))
+				}
+				for i := range want {
+					if got[i] != want[i] {
+						t.Fatalf("element %d: one kernel %.9g, taps %.9g", i, got[i], want[i])
+					}
+				}
+			})
+		}
+	}
+}

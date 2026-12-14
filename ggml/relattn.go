@@ -277,6 +277,55 @@ func (b *Backend) ConvAdd(x, w, tail, plus engine.Tensor, n int, scale float32) 
 	})
 }
 
+// ConvAddDyn is ConvAdd for a filter each token chooses per head
+// (engine.RelAttention): static [H, D, K] and dyn [1, L, H*K], taps newest
+// first, one row of L tokens. The static taps are put in the kernel's
+// order, oldest first, once.
+func (b *Backend) ConvAddDyn(x, static, dyn, tail engine.Tensor, scale float32) engine.Tensor {
+	tx, ts, td := as(x), as(static), as(dyn)
+	if !convAddOn() || !b.convAddDynPatched() || len(tx.shape) != 3 || len(ts.shape) != 3 {
+		return nil
+	}
+	L, Cn := tx.shape[0]*tx.shape[1], tx.shape[2]
+	H, D, K := ts.shape[0], ts.shape[1], ts.shape[2]
+	if !slices.Contains([]int{2, 3, 4, 5, 7, 9, 15}, K) || H*D != Cn || numel(td.shape) != L*H*K {
+		return nil
+	}
+	w := b.madeOf(ts, "taps oldest first", func(v []float32) ([]float32, []int) {
+		out := make([]float32, len(v))
+		for c := 0; c < Cn; c++ {
+			for k := 0; k < K; k++ {
+				out[c*K+k] = v[c*K+K-1-k]
+			}
+		}
+		return out, []int{Cn, K}
+	})
+	if w == nil {
+		return nil
+	}
+	deps := []*tensor{tx, w, td}
+	var tt *tensor
+	if tail != nil {
+		tt = as(tail)
+		deps = append(deps, tt)
+	}
+	return b.op(engine.F32, tx.shape, deps, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		cC, cL := C.int64_t(Cn), C.int64_t(L)
+		nd := C.ggml_top_k(ctx, C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tx)), cC, cL), C.int(Cn))
+		nd._type = C.GGML_TYPE_F32
+		nd.op_params[1] = 6
+		*(*C.float)(unsafe.Pointer(&nd.op_params[2])) = C.float(scale)
+		nd.op_params[3] = C.int32_t(L)
+		nd.src[1] = C.ggml_reshape_2d(ctx, w.t, C.int64_t(K), cC)
+		if tt != nil {
+			nd.src[2] = C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tt)), cC, C.int64_t(K-1))
+		}
+		nd.src[4] = C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, td)), C.int64_t(K), C.int64_t(H), cL)
+		m := ne(tx.shape)
+		return C.ggml_reshape_4d(ctx, nd, m[0], m[1], m[2], m[3])
+	})
+}
+
 // RouteWeights is the chosen experts' scores over their sum, scaled
 // (engine.RelAttention).
 func (b *Backend) RouteWeights(scores, idx engine.Tensor, scale float32) engine.Tensor {

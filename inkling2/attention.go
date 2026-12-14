@@ -254,9 +254,16 @@ func (a *Attention) dynamicConv(c *ctx, x, chosen, static engine.Tensor, cache *
 			return c.model(out)
 		}
 	}
+	tail := cache.tail(c, slot)
+	if c.rel != nil && L > 1 {
+		if out := c.rel.ConvAddDyn(c.f32(x), static, chosen, tail, float32(1/math.Sqrt(float64(2*K+1)))); out != nil {
+			cache.slide(c, slot, c.Slice(c.convWindow(x, tail, K), 1, 0, K-1+own), K)
+			return c.model(out)
+		}
+	}
 	weights := c.Reshape(chosen, 1, L, H, 1, K)
 	weights = c.Add(weights, static) // [1, L, H, D, K]
-	window := c.convWindow(x, cache.tail(c, slot), K)
+	window := c.convWindow(x, tail, K)
 	var out engine.Tensor
 	for lag := 0; lag < K; lag++ {
 		at := K - 1 - lag
