@@ -1277,6 +1277,9 @@ func (b *Backend) ConvTapsDyn(window, static, dyn engine.Tensor) engine.Tensor {
 		b.mu.Unlock()
 	}
 	scale := float32(1 / math.Sqrt(float64(2*K+1)))
+	if out := b.convTapsDynOne(tw, w, td, H, D, K, scale); out != nil {
+		return out
+	}
 	if B := tw.shape[0]; B > 1 {
 		return b.convTapsDynRows(tw, w, td, B, H, D, K, scale)
 	}
@@ -1287,6 +1290,36 @@ func (b *Backend) ConvTapsDyn(window, static, dyn engine.Tensor) engine.Tensor {
 		win := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tw)), cK, cD, cH)
 		sum := C.ggml_scale(ctx, C.ggml_sum_rows(ctx, C.ggml_mul(ctx, win, filter)), C.float(scale)) // ne (1, D, H)
 		return C.ggml_reshape_3d(ctx, sum, C.int64_t(C_), 1, 1)
+	})
+}
+
+// convTaps is MEMDOORLLM_GGML_CONV_TAPS=1, on for Inkling 2 on CUDA
+// (defaults.go): a decode step's dynamic convolution as one kernel
+// (scripts/ggml-patches/conv-taps.py).
+func convTaps() bool { return envvar.Getenv("MEMDOORLLM_GGML_CONV_TAPS") == "1" }
+
+// convTapsDynOne is ConvTapsDyn as one node (convTaps) for windows of at
+// most shortRowSum taps: the gather of the chosen taps, the add of the
+// static ones, the products, the sum and the scale in one kernel, with
+// the bits of those nine; nil where it does not apply.
+func (b *Backend) convTapsDynOne(tw, w, td *tensor, H, D, K int, scale float32) engine.Tensor {
+	if !convTaps() || !b.convTapsPatched() || K > shortRowSum || w.t._type != C.GGML_TYPE_F32 {
+		return nil
+	}
+	B, C_ := tw.shape[0], H*D
+	return b.op(engine.F32, []int{1, B, C_}, []*tensor{tw, w, td}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		win := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tw)), C.int64_t(K), C.int64_t(C_), C.int64_t(B))
+		// TOP_K's shape from a view of the windows: the kernel reads only
+		// its srcs.
+		shape := C.ggml_view_2d(ctx, win, C.int64_t(C_), C.int64_t(B), C.size_t(C_*4), 0)
+		nd := C.ggml_top_k(ctx, shape, C.int(C_))
+		nd._type = C.GGML_TYPE_F32
+		nd.op_params[1] = 12
+		*(*C.float)(unsafe.Pointer(&nd.op_params[2])) = C.float(scale)
+		nd.src[1] = win
+		nd.src[2] = contig(ctx, f32(ctx, td))
+		nd.src[3] = w.t
+		return C.ggml_reshape_3d(ctx, nd, C.int64_t(C_), C.int64_t(B), 1)
 	})
 }
 
