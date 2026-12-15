@@ -16,7 +16,8 @@ A change is tried, measured against the path it replaces, given a verdict with n
 | Access | `ssh -p PORT root@HOST`; filter the vast banner from output |
 | Checkout | `/root/fr`: `git fetch -q https://github.com/guregodevo/memdoorllm.git main && git checkout -q -f -B main FETCH_HEAD && git clean -qf scripts ggml inkling2 cmd engine`, then `git apply` the change's diff |
 | CUDA library | `bash scripts/fetch-ggml.sh --cuda > build.log`; the flavor is `grep -o "cuda-[0-9]*" build.log \| tail -1`; the library is `ggml/third_party/build-cuda-FLAVOR-b13070/build/bin/libggml-cuda.so.1.2.0` |
-| A binary to measure | its own directory: `go build -tags ggml -o DIR/bin ./cmd/memdoorllm`, the library copied beside it as `libggml-cuda.so`. Replace a file by a new name and `mv -f`, never `cp` over it |
+| A binary to measure | its own directory: `go build -tags ggml -o DIR/bin ./cmd/memdoorllm`. Replace a file by a new name and `mv -f`, never `cp` over it |
+| Which library a server runs | the binary loads `libggml.so.1` through its RUNPATH, `ggml/third_party/ubuntu-x64/lib`, which holds the flavor `fetch-ggml.sh` built last; ggml-cuda comes from there. A `libggml-cuda.so` beside the binary is not loaded (ggml's backend loader finds no `ggml_backend_init` in it). Two libraries in one A/B: each arm's env sets `LD_LIBRARY_PATH=ggml/third_party/build-cuda-FLAVOR-b13070/build/bin`. Check with `grep libggml-cuda /proc/PID/maps`. An env switch inside one library needs none of this |
 | Disk | a CUDA flavor is ~1 GB: delete flavors no longer used before a build; traces are ~5 MB each |
 | One job at a time | one measurement or one build on the GPU at a time; no build during a measurement |
 | Long jobs | over 10 minutes: `nohup bash -c "...; echo DONE" > OUT 2>&1 < /dev/null &` on the host, then wait for `DONE`. A job tied to an ssh session dies with it |
