@@ -108,6 +108,7 @@
 | 4.99 | A kernel with fewer blocks than the card has multiprocessors is bound by what one multiprocessor reads: split its rows across blocks, and limit the split to the shapes measured (decode, not prompts). Call a loss only when it repeats: one round of a burst moves 4%. | Finding 348 |
 | 4.100 | A library's dispatch limits are tuned on other shapes: measure where it switches kernels for the model's own (ggml's vector kernel for experts up to 8 tokens; for Inkling 2 MMQ from 5 was faster). Price a switch by bandwidth, then measure it: the 8-row MMQ did not reach its 12-row rate. | Finding 353 |
 | 4.101 | Kernels of your own join the library's launch mechanism. ggml launches through programmatic dependent launch; a kernel of ours launched with `<<<>>>` ended the overlap at every boundary it touched, 600 of 2,100 a step. Converted, each waiting first thing for the kernel before: one stream +3.4%, 4 streams +2.9%. A kernel launched with PDL must wait before its first read, or it races. | Finding 355 |
+| 4.102 | A fused kernel takes the launch shape of the kernel it replaces. The gates' norms and down projections fused with one warp a weight row filled 8 to 24 blocks on 170 multiprocessors and lost 7–11%; one block of 256 threads a row, as ggml's matrix-vector kernel, gained 0.6–2.2%. Fewer kernels gain only if each still fills the card. | Finding 358 |
 
 ## Common blocks
 
