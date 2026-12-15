@@ -105,6 +105,7 @@
 | 4.96 | With programmatic dependent launch a kernel starts before its predecessor ends and its recorded time includes the wait. Compare a step by exclusive time, each kernel from the previous end to its own, never by summed durations; a kernel that keeps its time when its work shrinks is waiting, not working. | Finding 344 |
 | 4.97 | A fused node removes the nodes it replaces only if nothing holds their results. Where the graph computes every result still held, keep alive what the replaced nodes read, not the nodes; then check in a trace that the old kernels are gone before measuring. | Finding 345 |
 | 4.98 | A decode kernel that walks slots is bound by the latency of its loads, not by their bytes. Issue the loads of many slots before using any (8 rows in flight, the masked ones read and dropped), and size the splits by measurement: more blocks than that only add idle warps. Make a small per-slot table in the kernel from its inputs rather than building it for every bin. | Finding 346 |
+| 4.99 | A kernel with fewer blocks than the card has multiprocessors is bound by what one multiprocessor reads: split its rows across blocks, and limit the split to the shapes measured (decode, not prompts). Call a loss only when it repeats: one round of a burst moves 4%. | Finding 348 |
 
 ## Common blocks
 
