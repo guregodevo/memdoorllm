@@ -8,6 +8,7 @@ package ggml
 import "C"
 
 import (
+	"strconv"
 	"sync/atomic"
 	"unsafe"
 
@@ -37,11 +38,24 @@ func (b *Backend) RelAttendCells(q, kc, vc, rel, relProj, sinks, idx, hidden, ce
 		} else {
 			pT = C.ggml_scale(ctx, C.ggml_cont(ctx, C.ggml_transpose(ctx, f32(ctx, tp))), C.float(relScale))
 		}
+		qq := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tq)), cD, 1, cH, cB)
+		cellsRows := func() *C.struct_ggml_tensor { return C.ggml_reshape_2d(ctx, tc.t, cn, cB) }
+		maskF32 := func() *C.struct_ggml_tensor { return C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, th)), cn, cB) }
+		slotBins := func() *C.struct_ggml_tensor { return C.ggml_reshape_1d(ctx, ti.t, cn) }
+		if projS != nil && cellAttnBias() {
+			rel := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tr)), C.int64_t(dr), cH*cB)
+			sk := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tsk)), 1, cH*cB)
+			if nd := b.cellAttn(ctx, qq, cellsOf(tk), cellsOf(tv), cellsRows(), maskF32(), projS.t, slotBins(), scale, rel, sk); nd != nil {
+				return nd
+			}
+		}
 		bias := sinkBias(ctx, pT, madeT(projS), tr, tsk, dr, cH*cB)
 		bias = C.ggml_reshape_3d(ctx, bias, C.int64_t(R1), cH, cB)
+		if nd := b.cellAttn(ctx, qq, cellsOf(tk), cellsOf(tv), cellsRows(), maskF32(), bias, slotBins(), scale, nil, nil); nd != nil {
+			return nd
+		}
 		bins := C.ggml_get_rows(ctx, C.ggml_reshape_2d(ctx, ti.t, cn, 1), rowsOf.t) // ne (n, B)
 		mask := C.ggml_cast(ctx, C.ggml_reshape_4d(ctx, th.t, cn, 1, 1, cB), C.GGML_TYPE_F16)
-		qq := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tq)), cD, 1, cH, cB)
 		r := C.ggml_flash_attn_ext_rows(ctx, qq, cellsOf(tk), cellsOf(tv), mask, C.ggml_reshape_2d(ctx, tc.t, cn, cB), C.float(scale), 0, 0)
 		C.ggml_prec_set_acc(r, C.GGML_PREC_F32)
 		C.ggml_flash_attn_ext_set_sinks(r, zero.t)
@@ -222,3 +236,58 @@ func kvWrite(ctx *C.struct_ggml_context, k, v, kc, vc, cells *C.struct_ggml_tens
 	nd.src[1], nd.src[2], nd.src[3], nd.src[4] = y, kc, vc, cells
 	return nd
 }
+
+// cellAttnOn is MEMDOORLLM_GGML_CELL_ATTN=1 (on by default for Inkling 2 on
+// CUDA, defaults.go): a decode step's attention over cells by
+// scripts/ggml-patches/cell-attn.py, the query heads of a key head reading
+// its cells once, the sums in f32 (finding 346).
+func cellAttnOn() bool { return envvar.Getenv("MEMDOORLLM_GGML_CELL_ATTN") == "1" }
+
+// cellAttnTarget is the blocks the splits of the slots aim at: two for
+// each of an RTX 5090's 170 multiprocessors. At 12 rows that is 4 splits,
+// the fastest of 2, 3, 4, 8 and 16 there (finding 346);
+// MEMDOORLLM_GGML_CELL_ATTN_SPLITS sets the splits.
+const cellAttnTarget = 340
+
+// cellAttnMinSplits is the fewest splits past 21 rows: at 40 rows 2 splits
+// lost 1.1% on a burst of 40, 3 none (finding 346).
+const cellAttnMinSplits = 3
+
+// cellAttn is the node of cell-attn.py for queries q ne (D, 1, H, B), the
+// stores kc and vc ne (D, cells, G), each row's cells ne (n, B), the mask
+// ne (n, B) in f32, the bias table ne (R, H, B) and each slot's bin ne (n);
+// ne (D, 1, H, B). With rel and sinks, bias is the projection ne (K, R)
+// with the sink row (relProjTSink), rel ne (K-1, H*B) and sinks ne (1, H*B):
+// the kernel makes each slot's bias from its bin, no table. Nil without the
+// patch, off, or for a shape it does not run.
+func (b *Backend) cellAttn(ctx *C.struct_ggml_context, q, kc, vc, cells, mask, bias, bins *C.struct_ggml_tensor, scale float32, rel, sinks *C.struct_ggml_tensor) *C.struct_ggml_tensor {
+	if !cellAttnOn() || !b.cellAttnPatched() {
+		return nil
+	}
+	D, H, B, G, n := int(q.ne[0]), int(q.ne[2]), int(q.ne[3]), int(kc.ne[2]), int(cells.ne[0])
+	if D != 128 || H%G != 0 || !map[int]bool{1: true, 2: true, 3: true, 4: true, 8: true}[H/G] ||
+		kc._type != C.GGML_TYPE_F16 || vc._type != C.GGML_TYPE_F16 || !bool(C.ggml_is_contiguous(bias)) ||
+		(rel != nil && (bias.ne[0] > cellAttnMaxK || rel.ne[0] != bias.ne[0]-1)) {
+		return nil
+	}
+	S := max(1, min(max(cellAttnMinSplits, (cellAttnTarget+B*G-1)/(B*G)), n/64))
+	if v, err := strconv.Atoi(envvar.Getenv("MEMDOORLLM_GGML_CELL_ATTN_SPLITS")); err == nil && v > 0 {
+		S = v
+	}
+	nd := C.ggml_top_k(ctx, q, C.int(D))
+	nd._type = C.GGML_TYPE_F32
+	nd.op_params[1] = 10
+	*(*C.float)(unsafe.Pointer(&nd.op_params[2])) = C.float(scale)
+	nd.op_params[3] = C.int32_t(S)
+	nd.src[1], nd.src[2], nd.src[3], nd.src[4], nd.src[5], nd.src[6] = kc, vc, cells, mask, bias, bins
+	nd.src[7], nd.src[8] = rel, sinks
+	return nd
+}
+
+// cellAttnMaxK is MEMDOORLLM_CA_MAXK of cell-attn.py: the longest
+// projection row the kernel takes.
+const cellAttnMaxK = 32
+
+// cellAttnBias is MEMDOORLLM_GGML_CELL_ATTN_BIAS, on unless "0": the cell
+// kernel makes each slot's bias from the projection, no table.
+func cellAttnBias() bool { return envvar.Getenv("MEMDOORLLM_GGML_CELL_ATTN_BIAS") != "0" }
