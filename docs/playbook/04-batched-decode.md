@@ -106,6 +106,7 @@
 | 4.97 | A fused node removes the nodes it replaces only if nothing holds their results. Where the graph computes every result still held, keep alive what the replaced nodes read, not the nodes; then check in a trace that the old kernels are gone before measuring. | Finding 345 |
 | 4.98 | A decode kernel that walks slots is bound by the latency of its loads, not by their bytes. Issue the loads of many slots before using any (8 rows in flight, the masked ones read and dropped), and size the splits by measurement: more blocks than that only add idle warps. Make a small per-slot table in the kernel from its inputs rather than building it for every bin. | Finding 346 |
 | 4.99 | A kernel with fewer blocks than the card has multiprocessors is bound by what one multiprocessor reads: split its rows across blocks, and limit the split to the shapes measured (decode, not prompts). Call a loss only when it repeats: one round of a burst moves 4%. | Finding 348 |
+| 4.100 | A library's dispatch limits are tuned on other shapes: measure where it switches kernels for the model's own (ggml's vector kernel for experts up to 8 tokens; for Inkling 2 MMQ from 5 was faster). Price a switch by bandwidth, then measure it: the 8-row MMQ did not reach its 12-row rate. | Finding 353 |
 
 ## Common blocks
 
