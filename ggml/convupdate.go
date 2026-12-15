@@ -76,6 +76,10 @@ static int memdoorllm_conv_add_patched(void) { return memdoorllm_conv_update_mar
 // scripts/ggml-patches/cell-attn.py.
 static int memdoorllm_cell_attn_patched(void) { return memdoorllm_conv_update_marker("memdoorllm_cell_attn_v1"); }
 
+// memdoorllm_cell_unit_patched reports whether the library has
+// scripts/ggml-patches/cell-attn.py's unit mode.
+static int memdoorllm_cell_unit_patched(void) { return memdoorllm_conv_update_marker("memdoorllm_cell_unit_v1"); }
+
 // memdoorllm_kv_write_patched reports whether the library has
 // scripts/ggml-patches/kv-write.py.
 static int memdoorllm_kv_write_patched(void) { return memdoorllm_conv_update_marker("memdoorllm_kv_write_v1"); }
@@ -305,6 +309,7 @@ var (
 	tailNormMarker   = sync.OnceValue(func() bool { return C.memdoorllm_tail_norm_patched() == 1 })
 	convAddMarker    = sync.OnceValue(func() bool { return C.memdoorllm_conv_add_patched() == 1 })
 	cellAttnMarker   = sync.OnceValue(func() bool { return C.memdoorllm_cell_attn_patched() == 1 })
+	cellUnitMarker   = sync.OnceValue(func() bool { return C.memdoorllm_cell_unit_patched() == 1 })
 	kvWriteMarker    = sync.OnceValue(func() bool { return C.memdoorllm_kv_write_patched() == 1 })
 	convAddDynMarker = sync.OnceValue(func() bool { return C.memdoorllm_conv_add_dyn_patched() == 1 })
 	fattnLiveMarker  = sync.OnceValue(func() bool { return C.memdoorllm_fattn_live_patched() == 1 })
@@ -335,6 +340,10 @@ func (b *Backend) convAddDynPatched() bool { return !b.cpu && convAddDynMarker()
 func (b *Backend) kvWritePatched() bool { return !b.cpu && kvWriteMarker() }
 
 func (b *Backend) cellAttnPatched() bool { return !b.cpu && cellAttnMarker() }
+
+// cellUnitPatched reports whether this backend's ggml has cell-attn.py's
+// unit mode.
+func (b *Backend) cellUnitPatched() bool { return !b.cpu && cellUnitMarker() }
 
 // fattnLivePatched reports whether this backend's ggml skips the blocks of
 // keys a flash attention's mask hides (scripts/ggml-patches/fattn-live.py):

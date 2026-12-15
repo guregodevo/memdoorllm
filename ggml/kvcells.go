@@ -261,13 +261,12 @@ const cellAttnMinSplits = 3
 // the kernel makes each slot's bias from its bin, no table. Nil without the
 // patch, off, or for a shape it does not run.
 func (b *Backend) cellAttn(ctx *C.struct_ggml_context, q, kc, vc, cells, mask, bias, bins *C.struct_ggml_tensor, scale float32, rel, sinks *C.struct_ggml_tensor) *C.struct_ggml_tensor {
-	if !cellAttnOn() || !b.cellAttnPatched() {
-		return nil
-	}
 	D, H, B, G, n := int(q.ne[0]), int(q.ne[2]), int(q.ne[3]), int(kc.ne[2]), int(cells.ne[0])
-	if D != 128 || H%G != 0 || !map[int]bool{1: true, 2: true, 3: true, 4: true, 8: true}[H/G] ||
-		kc._type != C.GGML_TYPE_F16 || vc._type != C.GGML_TYPE_F16 || !bool(C.ggml_is_contiguous(bias)) ||
-		(rel != nil && (bias.ne[0] > cellAttnMaxK || rel.ne[0] != bias.ne[0]-1)) {
+	relK := -1
+	if rel != nil {
+		relK = int(rel.ne[0])
+	}
+	if !b.cellAttnFits(D, H, kc, vc, bias, relK) {
 		return nil
 	}
 	S := max(1, min(max(cellAttnMinSplits, (cellAttnTarget+B*G-1)/(B*G)), n/64))
@@ -282,6 +281,71 @@ func (b *Backend) cellAttn(ctx *C.struct_ggml_context, q, kc, vc, cells, mask, b
 	nd.src[1], nd.src[2], nd.src[3], nd.src[4], nd.src[5], nd.src[6] = kc, vc, cells, mask, bias, bins
 	nd.src[7], nd.src[8] = rel, sinks
 	return nd
+}
+
+// cellAttnFits reports whether cellAttn makes its node for queries of D
+// and H heads over stores kc and vc, with bias as cellAttn's and relK the
+// length of rel's rows, -1 for no rel.
+func (b *Backend) cellAttnFits(D, H int, kc, vc, bias *C.struct_ggml_tensor, relK int) bool {
+	G := int(kc.ne[2])
+	return cellAttnOn() && b.cellAttnPatched() && D == 128 && H%G == 0 && map[int]bool{1: true, 2: true, 3: true, 4: true, 8: true}[H/G] &&
+		kc._type == C.GGML_TYPE_F16 && vc._type == C.GGML_TYPE_F16 && bool(C.ggml_is_contiguous(bias)) &&
+		(relK < 0 || (bias.ne[0] <= cellAttnMaxK && int64(relK) == int64(bias.ne[0])-1))
+}
+
+// cellUnit is MEMDOORLLM_GGML_CELL_UNIT=1, on for Inkling 2 on CUDA
+// (defaults.go): the cell kernel takes a decode step's queries before their
+// clips and the full layers' query scale (RelAttendCellsUnit, finding 359).
+func cellUnit() bool { return envvar.Getenv("MEMDOORLLM_GGML_CELL_UNIT") == "1" }
+
+// RelAttendCellsUnit is RelAttendCells for the queries before their clips:
+// q [1, B, H, D] and rel [1, B, H, d_rel] f32 as their projections gave
+// them, each head's floats together, and tau (F32, B values) the factor of
+// row j after the clips, or nil. The cell kernel takes the clips, ggml's
+// l2_norm with eps qClip and relClip, and the factor (cell-attn.py's unit
+// mode). Nil, nothing recorded, where that kernel does not run (cellUnit
+// off, no patch, a shape or layout it does not take): the caller clips the
+// queries and calls RelAttendCells.
+func (b *Backend) RelAttendCellsUnit(q, kc, vc, rel, relProj, sinks, idx, hidden, cells, tau engine.Tensor, scale, relScale, qClip, relClip float32) engine.Tensor {
+	if !cellUnit() || !cellAttnBias() || !b.cellUnitPatched() {
+		return nil
+	}
+	tq, tk, tv, tr, tp, tsk, ti, th, tc := as(q), as(kc), as(vc), as(rel), as(relProj), as(sinks), as(idx), as(hidden), as(cells)
+	B, H, D := tq.shape[1], tq.shape[2], tq.shape[3]
+	dr := tr.shape[3]
+	projS := b.relProjTSinkFor(tp, relScale)
+	if projS == nil || tq.dt != engine.F32 || tr.dt != engine.F32 || tq.t.nb[0] != 4 || tq.t.nb[1] != C.size_t(4*D) ||
+		tr.t.nb[0] != 4 || tr.t.nb[1] != C.size_t(4*dr) || !b.cellAttnFits(D, H, cellsOf(tk), cellsOf(tv), projS.t, dr) {
+		return nil
+	}
+	ins := []*tensor{tq, tk, tv, tr, tp, projS, tsk, ti, th, tc}
+	var tt *tensor
+	if tau != nil {
+		tt = as(tau)
+		if tt.dt != engine.F32 || !bool(C.ggml_is_contiguous(tt.t)) || int(C.ggml_nelements(tt.t)) != B {
+			return nil
+		}
+		ins = append(ins, tt)
+	}
+	n := tc.shape[1]
+	return b.op(engine.F32, []int{B, H, 1, D}, ins, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		cn, cH, cD, cB, cR := C.int64_t(n), C.int64_t(H), C.int64_t(D), C.int64_t(B), C.int64_t(dr)
+		qq := C.ggml_view_4d(ctx, tq.t, cD, 1, cH, cB, tq.t.nb[1], tq.t.nb[1], tq.t.nb[2], 0)
+		rr := C.ggml_view_3d(ctx, tr.t, cR, cH, cB, tr.t.nb[1], tr.t.nb[2], 0)
+		sk := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tsk)), 1, cH*cB)
+		nd := b.cellAttn(ctx, qq, cellsOf(tk), cellsOf(tv), C.ggml_reshape_2d(ctx, tc.t, cn, cB),
+			C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, th)), cn, cB), projS.t, C.ggml_reshape_1d(ctx, ti.t, cn), scale, rr, sk)
+		if nd == nil {
+			panic("ggml: the cell kernel refused what cellAttnFits took")
+		}
+		nd.op_params[4] = 1
+		*(*C.float)(unsafe.Pointer(&nd.op_params[5])) = C.float(qClip)
+		*(*C.float)(unsafe.Pointer(&nd.op_params[6])) = C.float(relClip)
+		if tt != nil {
+			nd.src[9] = tt.t
+		}
+		return nd
+	})
 }
 
 // cellAttnMaxK is MEMDOORLLM_CA_MAXK of cell-attn.py: the longest

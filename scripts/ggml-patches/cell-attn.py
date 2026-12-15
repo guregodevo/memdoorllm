@@ -10,7 +10,13 @@ none (a bin outside 0..R-1 adds nothing). With src7, src5 is instead a projectio
 for head h of row b is the dot of its bin's K values with src7's (K-1 per head, f32 ne (K-1, H*B)) then src8's (1 per
 head, f32 ne (1, H*B)): Inkling 2's relative logits and its sink, the table never made. op_params[2] is the scale (f32), [3] the splits of the slots. dst is f32
 ne (D, 1, H, B). Two kernels: the splits' partial sums, then their merge with the sink. memdoorllm_cell_attn_v1,
-exported, tells memdoorllm the patch is in. Idempotent; independent of the other TOP_K modes."""
+exported, tells memdoorllm the patch is in. Idempotent; independent of the other TOP_K modes.
+
+With op_params[4] == 1 (unit), src0 and src7 are the queries and relative queries as their projections gave them:
+src0 ne (D, 1, H, B) with heads of D floats together and nb[3] a token's stride, src7 ne (K-1, H, B) with nb[2] a
+token's stride. The kernel takes each head's L2 norm as ggml's l2_norm with eps op_params[5] (queries) and [6] (relative
+queries) does, the same lanes summing the same floats, and multiplies by src9 (f32, one a row), when set: Inkling 2's
+clips and the full layers' query scale, four to six kernels a layer before. memdoorllm_cell_unit_v1 tells it is in."""
 import pathlib, sys
 
 p = pathlib.Path(sys.argv[1]) / "ggml/src/ggml-cuda/top-k.cu"
@@ -24,6 +30,10 @@ if s.count(ANCHOR) != 1:
 
 KERNEL = MARK + r'''
 extern "C" __attribute__((visibility("default"))) int memdoorllm_cell_attn_v1(void) {
+    return 1;
+}
+
+extern "C" __attribute__((visibility("default"))) int memdoorllm_cell_unit_v1(void) {
     return 1;
 }
 
@@ -42,7 +52,8 @@ static __global__ void memdoorllm_cell_attn_part(const float * __restrict__ q, c
         float2 * __restrict__ meta, const int n, const int H, const int R, const float scale,
         const int64_t k1, const int64_t k2, const int64_t v1, const int64_t v2,
         const float * __restrict__ proj, const float * __restrict__ rel, const float * __restrict__ sink, const int K,
-        const int64_t rel1, const int64_t sink1) {
+        const int64_t rel1, const int64_t sink1, const int64_t qb1, const int64_t lb1, const float qclip,
+        const float lclip, const float * __restrict__ tau, const int unit) {
     constexpr int D = 128;
     const int split = blockIdx.x, g = blockIdx.y, b = blockIdx.z, S = gridDim.x;
     const int warp = threadIdx.x / WARP_SIZE, lane = threadIdx.x % WARP_SIZE;
@@ -53,13 +64,39 @@ static __global__ void memdoorllm_cell_attn_part(const float * __restrict__ q, c
     __shared__ int   slive[MEMDOORLLM_CA_WARPS];
     __shared__ float sf[GQ][MEMDOORLLM_CA_MAXK];
     for (int i = threadIdx.x; i < GQ*D; i += blockDim.x) {
-        sq[i / D][i % D] = q[((int64_t) b*H + g*GQ)*D + i];
+        sq[i / D][i % D] = unit ? q[(int64_t) b*qb1 + (int64_t) g*GQ*D + i] : q[((int64_t) b*H + g*GQ)*D + i];
     }
     if (proj) {
         for (int i = threadIdx.x; i < GQ*K; i += blockDim.x) {
             const int64_t hb = (int64_t) b*H + g*GQ + i / K;
             const int k = i % K;
-            sf[i / K][k] = k < K - 1 ? rel[hb*rel1 + k] : sink[hb*sink1];
+            sf[i / K][k] = k >= K - 1 ? sink[hb*sink1] :
+                unit ? rel[(int64_t) b*lb1 + (int64_t) (g*GQ + i / K)*(K - 1) + k] : rel[hb*rel1 + k];
+        }
+    }
+    if (unit) {
+        // ggml's l2_norm of a row, a warp a head: lane i sums floats i, i + 32, ..., then the warp's sum.
+        __syncthreads();
+        const float tb = tau ? tau[b] : 1.0f;
+        for (int h = warp; h < GQ; h += MEMDOORLLM_CA_WARPS) {
+            float t = 0.0f;
+            for (int d = lane; d < D; d += WARP_SIZE) {
+                t += sq[h][d]*sq[h][d];
+            }
+            t = warp_reduce_sum(t);
+            const float sc = rsqrtf(fmaxf(t, qclip*qclip));
+            for (int d = lane; d < D; d += WARP_SIZE) {
+                sq[h][d] = tau ? (sc*sq[h][d])*tb : sc*sq[h][d];
+            }
+            float u = 0.0f;
+            for (int k = lane; k < K - 1; k += WARP_SIZE) {
+                u += sf[h][k]*sf[h][k];
+            }
+            u = warp_reduce_sum(u);
+            const float sl = rsqrtf(fmaxf(u, lclip*lclip));
+            for (int k = lane; k < K - 1; k += WARP_SIZE) {
+                sf[h][k] = tau ? (sl*sf[h][k])*tb : sl*sf[h][k];
+            }
         }
     }
     int live = 0;
@@ -294,7 +331,9 @@ static __global__ void memdoorllm_cell_attn_merge(const float * __restrict__ par
         const ggml_tensor * bins = dst->src[6];
         const int D = (int) q->ne[0], H = (int) q->ne[2], B = (int) q->ne[3];
         const int G = (int) kc->ne[2], n = (int) rows->ne[0];
-        GGML_ASSERT(D == 128 && q->type == GGML_TYPE_F32 && ggml_is_contiguous(q) && q->ne[1] == 1);
+        const bool unit = ggml_get_op_params_i32(dst, 4) == 1;
+        GGML_ASSERT(D == 128 && q->type == GGML_TYPE_F32 && q->ne[1] == 1 &&
+            (unit ? q->nb[0] == 4 && q->nb[2] == (size_t) D*4 && q->nb[3] % 4 == 0 : ggml_is_contiguous(q)));
         GGML_ASSERT(kc->type == GGML_TYPE_F16 && vc->type == GGML_TYPE_F16 && kc->nb[0] == 2 && vc->nb[0] == 2);
         GGML_ASSERT(rows->type == GGML_TYPE_I32 && mk->type == GGML_TYPE_F32 && rows->ne[1] == B && mk->ne[0] == n && mk->ne[1] == B);
         GGML_ASSERT(H % G == 0 && ggml_is_contiguous(rows) && ggml_is_contiguous(mk));
@@ -306,7 +345,17 @@ static __global__ void memdoorllm_cell_attn_merge(const float * __restrict__ par
         GGML_ASSERT(!bias || (bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias) && bins && bins->ne[0] == n));
         GGML_ASSERT(byproj || !bias || (bias->ne[1] == H && bias->ne[2] == B));
         GGML_ASSERT(!byproj || (sk && K <= MEMDOORLLM_CA_MAXK && rel->type == GGML_TYPE_F32 && sk->type == GGML_TYPE_F32 &&
-            rel->ne[0] == K - 1 && rel->ne[1] == (int64_t) H*B && sk->ne[1] == (int64_t) H*B && rel->nb[0] == 4 && sk->nb[0] == 4));
+            rel->ne[0] == K - 1 && sk->ne[1] == (int64_t) H*B && rel->nb[0] == 4 && sk->nb[0] == 4 &&
+            (unit ? rel->ne[1] == H && rel->ne[2] == B && rel->nb[1] == (size_t) (K - 1)*4 && rel->nb[2] % 4 == 0
+                  : rel->ne[1] == (int64_t) H*B)));
+        GGML_ASSERT(!unit || byproj);
+        const ggml_tensor * tau = dst->src[9];
+        GGML_ASSERT(!tau || (unit && tau->type == GGML_TYPE_F32 && ggml_is_contiguous(tau) && ggml_nelements(tau) == B));
+        const int64_t qb1 = unit ? (int64_t) (q->nb[3] / 4) : 0;
+        const int64_t lb1 = unit ? (int64_t) (rel->nb[2] / 4) : 0;
+        const float qclip = unit ? ggml_get_op_params_f32(dst, 5) : 0.0f;
+        const float lclip = unit ? ggml_get_op_params_f32(dst, 6) : 0.0f;
+        const float * tp = tau ? (const float *) tau->data : nullptr;
         const float scale = ggml_get_op_params_f32(dst, 2);
         const int S = max(1, ggml_get_op_params_i32(dst, 3));
         cudaStream_t stream = ctx.stream();
@@ -322,7 +371,7 @@ static __global__ void memdoorllm_cell_attn_merge(const float * __restrict__ par
 #define MEMDOORLLM_CA_LAUNCH(GQ) memdoorllm_cell_attn_part<GQ><<<grid, MEMDOORLLM_CA_WARPS*WARP_SIZE, 0, stream>>>( \\
             (const float *) q->data, (const char *) kc->data, (const char *) vc->data, (const int32_t *) rows->data, \\
             (const float *) mk->data, bp, ip, part.get(), meta.get(), n, H, R, scale, kc->nb[1], kc->nb[2], vc->nb[1], vc->nb[2], \\
-            pp, lp, sp, K, l1, s1)
+            pp, lp, sp, K, l1, s1, qb1, lb1, qclip, lclip, tp, unit ? 1 : 0)
         switch (H / G) {
             case 1: MEMDOORLLM_CA_LAUNCH(1); break;
             case 2: MEMDOORLLM_CA_LAUNCH(2); break;
