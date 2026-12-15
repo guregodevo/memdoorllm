@@ -114,6 +114,7 @@
 | 4.105 | A fusion that keeps every rounding of the kernels it replaces is tested by bits. Write the products and adds with `__fmul_rn` and `__fadd_rn`, in the replaced kernels' order, so the compiler does not contract them to FMAs: then one comparison of every value settles it, with no tolerance and no accuracy question. Check the gain on the cells, not only on the step: a step 2.2% shorter at 8 rows gave 0.2–0.6% of throughput. | Finding 361 |
 | 4.106 | A recorded step computes only what every run reads. A value some runs read goes after the run, on demand, from the step's own outputs: the full-vocabulary softmax of every 40-row step was 0.11 ms that greedy, top-k and device-drawn rows never read. | Finding 362 |
 | 4.107 | A wait moved is not a wait removed. Before deferring a call that synchronizes (`cudaFree`, a readback), check that the host has other work to do in the time it frees: a prompt read's frees held the host 8 ms each, and deferring them to the next sync gained nothing, because the next read could not start before the sync either. | Finding 363 |
+| 4.108 | Price a host saving against the cell that measures it before building it. A saving in a prompt read moves the first token by its share of the read and the throughput by its share of the whole request: 15 ms a burst of 8 is 2% of the first token and 0.2% of a burst writing 512 tokens a stream. | Finding 364 |
 
 ## Common blocks
 
