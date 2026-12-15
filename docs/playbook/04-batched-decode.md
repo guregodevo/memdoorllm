@@ -113,6 +113,7 @@
 | 4.104 | A load-pattern gain measured alone is a ceiling, not a forecast. Check it in the kernel that runs before building on it: where several blocks are resident on each multiprocessor, the hardware already overlaps one block's loads with another's work, and a pipeline inside the block adds little. | Finding 360: two-stage `cp.async` read the expert weights 10.6% faster alone and moved the expert products 0–1%. |
 | 4.105 | A fusion that keeps every rounding of the kernels it replaces is tested by bits. Write the products and adds with `__fmul_rn` and `__fadd_rn`, in the replaced kernels' order, so the compiler does not contract them to FMAs: then one comparison of every value settles it, with no tolerance and no accuracy question. Check the gain on the cells, not only on the step: a step 2.2% shorter at 8 rows gave 0.2–0.6% of throughput. | Finding 361 |
 | 4.106 | A recorded step computes only what every run reads. A value some runs read goes after the run, on demand, from the step's own outputs: the full-vocabulary softmax of every 40-row step was 0.11 ms that greedy, top-k and device-drawn rows never read. | Finding 362 |
+| 4.107 | A wait moved is not a wait removed. Before deferring a call that synchronizes (`cudaFree`, a readback), check that the host has other work to do in the time it frees: a prompt read's frees held the host 8 ms each, and deferring them to the next sync gained nothing, because the next read could not start before the sync either. | Finding 363 |
 
 ## Common blocks
 
