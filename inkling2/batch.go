@@ -336,7 +336,7 @@ func (d *BatchDecoder) KeepsCaches() bool { return true }
 // StepRowsProbs is StepRowsCandidates reading the candidates'
 // probabilities among every token as well (qwen.RowProbStepper), when the
 // step was recorded with them (MEMDOORLLM_GGML_TOPK_PROBS).
-func (d *BatchDecoder) StepRowsProbs(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, on []bool, k int, invT []float32) (ids []int32, vals, probs []float32, n int, row func(j int) []float32, ok bool) {
+func (d *BatchDecoder) StepRowsProbs(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, on []bool, k int, invT []float32, need bool) (ids []int32, vals, probs []float32, n int, row func(j int) []float32, ok bool) {
 	if !d.replaysCandidates(caches, offsets, on) {
 		return nil, nil, nil, 0, nil, false
 	}
@@ -345,7 +345,7 @@ func (d *BatchDecoder) StepRowsProbs(b engine.Backend, toks []int32, offsets []i
 	if !can || !ps.HasProbs() || ps.Candidates() < k {
 		return nil, nil, nil, 0, nil, false // the step over the first rows is still to be recorded: StepFirst
 	}
-	if ids, vals, probs, n, ok = ps.RunRowsCandidateProbsOn(toks[:p], offsets[:p], firstOf(on, p), invT[:p]); !ok {
+	if ids, vals, probs, n, ok = ps.RunRowsCandidateProbsOn(toks[:p], offsets[:p], firstOf(on, p), invT[:p], need); !ok {
 		return nil, nil, nil, 0, nil, false
 	}
 	d.rows.advance()

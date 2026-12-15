@@ -640,7 +640,7 @@ func pinRows(b engine.Backend, sessions []*Session, prev []engine.Tensor, kept b
 // candidates do not reach. At least k candidates a row, else ok false and
 // nothing run.
 type RowProbStepper interface {
-	StepRowsProbs(b engine.Backend, toks []int32, offsets []int, caches [][]LayerCache, on []bool, k int, invT []float32) (ids []int32, vals, probs []float32, n int, row func(j int) []float32, ok bool)
+	StepRowsProbs(b engine.Backend, toks []int32, offsets []int, caches [][]LayerCache, on []bool, k int, invT []float32, need bool) (ids []int32, vals, probs []float32, n int, row func(j int) []float32, ok bool)
 }
 
 // probsFor is how many candidates a row, with their probabilities, draw
@@ -794,7 +794,7 @@ func StepRows(b engine.Backend, st RowStepper, sessions []*Session, gens []*Gen)
 				live = append(live, g)
 			}
 		}
-		if k, inv, _, ok := probsFor(live); ok {
+		if k, inv, need, ok := probsFor(live); ok {
 			at := 0
 			for i := range gens {
 				if on[i] {
@@ -802,14 +802,18 @@ func StepRows(b engine.Backend, st RowStepper, sessions []*Session, gens []*Gen)
 					at++
 				}
 			}
-			if cands, vals, probs, m, row, ok := ps.StepRowsProbs(b, ids, offsets, caches, on, k, invT); ok {
+			if cands, vals, probs, m, row, ok := ps.StepRowsProbs(b, ids, offsets, caches, on, k, invT, need); ok {
 				pinRows(b, sessions, prev, keeps)
 				for i, g := range gens {
 					if !on[i] {
 						continue
 					}
 					g.valid++ // seen: no logits hook (probsFor)
-					g.tok = g.drawCandidates(cands[i*m:(i+1)*m], vals[i*m:(i+1)*m], probs[i*m:(i+1)*m], func() []float32 { return row(i) })
+					var p []float32
+					if probs != nil {
+						p = probs[i*m : (i+1)*m]
+					}
+					g.tok = g.drawCandidates(cands[i*m:(i+1)*m], vals[i*m:(i+1)*m], p, func() []float32 { return row(i) })
 					g.commit()
 				}
 				return
