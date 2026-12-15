@@ -24,6 +24,7 @@ type fixedCase struct {
 	after  int // the case before it on the slot, -1 for none
 	turn   bool
 	unsure bool // the caches are not told the reply's length (qwen.LengthHinter)
+	p      qwen.SampleParams
 }
 
 // decodeOnFixedRows decodes the cases greedily on fixed rows as the
@@ -37,6 +38,29 @@ type fixedCase struct {
 // "pooled" the batches the rows were lent to and "relend failed" the
 // replies that did not join a row in place.
 func decodeOnFixedRows(t *testing.T, b *ggml.Backend, m *Model, slots int, cases []fixedCase) map[string]int {
+	t.Helper()
+	ran, prompts, replies := runOnFixedRows(t, b, m, slots, cases)
+	alone := make([]*qwen.Session, slots)
+	for i, fc := range cases {
+		if alone[fc.slot] == nil || !fc.turn {
+			alone[fc.slot] = m.NewBatchSession()
+		}
+		want := alone[fc.slot].Generate(b, prompts[i], fc.gen, fc.p)
+		if fmt.Sprint(replies[i]) != fmt.Sprint(want) {
+			gap, ok := partsAtANearTie(b, m, prompts[i], replies[i], want)
+			if !ok {
+				t.Errorf("reply %d (slot %d, %d tokens of prompt): on fixed rows %v\nalone %v", i, fc.slot, len(prompts[i]), replies[i], want)
+				continue
+			}
+			t.Logf("reply %d (slot %d): parts from the reply alone at a near tie, logits %.3g apart", i, fc.slot, gap)
+		}
+	}
+	return ran
+}
+
+// runOnFixedRows decodes the cases on fixed rows (decodeOnFixedRows) and
+// returns how the steps ran, each case's prompt and its reply.
+func runOnFixedRows(t *testing.T, b *ggml.Backend, m *Model, slots int, cases []fixedCase) (map[string]int, [][]int32, [][]int32) {
 	t.Helper()
 	sessions := make([]*qwen.Session, slots)
 	for i := range sessions {
@@ -68,7 +92,7 @@ func decodeOnFixedRows(t *testing.T, b *ggml.Backend, m *Model, slots int, cases
 			for held < min(len(sessions[fc.slot].IDs), len(prompts[i])) && sessions[fc.slot].IDs[held] == prompts[i][held] {
 				held++
 			}
-			g := sessions[fc.slot].BeginLate(b, prompts[i], fc.gen, qwen.SampleParams{})
+			g := sessions[fc.slot].BeginLate(b, prompts[i], fc.gen, fc.p)
 			if g == nil {
 				t.Fatalf("reply %d did not begin", i)
 			}
@@ -126,22 +150,7 @@ func decodeOnFixedRows(t *testing.T, b *ggml.Backend, m *Model, slots int, cases
 	}
 	d.Settle()
 	qwen.Release(b, sessions)
-	alone := make([]*qwen.Session, slots)
-	for i, fc := range cases {
-		if alone[fc.slot] == nil || !fc.turn {
-			alone[fc.slot] = m.NewBatchSession()
-		}
-		want := alone[fc.slot].Generate(b, prompts[i], fc.gen, qwen.SampleParams{})
-		if fmt.Sprint(replies[i]) != fmt.Sprint(want) {
-			gap, ok := partsAtANearTie(b, m, prompts[i], replies[i], want)
-			if !ok {
-				t.Errorf("reply %d (slot %d, %d tokens of prompt): on fixed rows %v\nalone %v", i, fc.slot, len(prompts[i]), replies[i], want)
-				continue
-			}
-			t.Logf("reply %d (slot %d): parts from the reply alone at a near tie, logits %.3g apart", i, fc.slot, gap)
-		}
-	}
-	return ran
+	return ran, prompts, replies
 }
 
 // partsAtANearTie reports whether a reply on fixed rows (got) and the reply
@@ -470,7 +479,7 @@ func TestGGMLOnFixedRowsRepliesFromCandidatesAreTheRepliesAlone(t *testing.T) {
 	m, want := loadTiny(t, b, "f32", false)
 	b.PinAll()
 	ids := wantTokens(t, want)
-	before := ggml.CandidateSteps()
+	before, probs := ggml.CandidateSteps(), ggml.ProbSteps()
 	ran := decodeOnFixedRows(t, b, m, 3, []fixedCase{
 		{slot: 0, prompt: ids[:12], gen: 14, after: -1},
 		{slot: 1, prompt: ids[:9], gen: 12, join: 1, after: -1},
@@ -479,6 +488,52 @@ func TestGGMLOnFixedRowsRepliesFromCandidatesAreTheRepliesAlone(t *testing.T) {
 	t.Logf("%v", ran)
 	if got := ggml.CandidateSteps() - before; got < 8 {
 		t.Errorf("%d steps read candidates (the steps ran %v), want most of them", got, ran)
+	}
+	if got := ggml.ProbSteps() - probs; got != 0 {
+		t.Errorf("%d runs computed probabilities that greedy replies do not read", got)
+	}
+}
+
+// ON FIXED ROWS, REPLIES DRAWN AT A TEMPERATURE FROM CANDIDATES ARE THE REPLIES FROM EVERY LOGIT.
+//
+// A reply drawn at a temperature with no top-k (Inkling 2's own sampling)
+// draws from its row's candidates and their probabilities among every
+// token, computed after the run that needs them from its logits
+// (MEMDOORLLM_GGML_TOPK_PROBS): the softmax over every logit was 0.11 ms of
+// every 40-row step, needed or not (RTX 5090, finding 362). Three replies
+// at temperatures 0.7, 1 and 1.3, seeded, each the reply the same rows draw
+// from every logit on the host. Not the reply alone: at a temperature the
+// batched logits' rounding moves a draw (the step before computed the
+// probabilities in its graph and parted the same way).
+func TestGGMLOnFixedRowsRepliesDrawnAtATemperatureFromCandidatesAreTheRepliesFromEveryLogit(t *testing.T) {
+	t.Setenv("MEMDOORLLM_GGML_REL_F32", "1")
+	t.Setenv("MEMDOORLLM_INKLING_ROWS", "1")
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
+	b := ggml.New()
+	defer b.Close()
+	m, want := loadTiny(t, b, "f32", false)
+	b.PinAll()
+	ids := wantTokens(t, want)
+	cases := []fixedCase{
+		{slot: 0, prompt: ids[:12], gen: 14, after: -1, p: qwen.SampleParams{Temp: 0.7, Seed: 1}},
+		{slot: 1, prompt: ids[:9], gen: 12, join: 1, after: -1, p: qwen.SampleParams{Temp: 1, Seed: 2}},
+		{slot: 2, prompt: ids[:15], gen: 10, join: 2, after: -1, p: qwen.SampleParams{Temp: 1.3, Seed: 3}},
+	}
+	_, _, all := runOnFixedRows(t, b, m, 3, cases)
+	ggml.SetFastPath("MEMDOORLLM_GGML_TOPK", true, 16)
+	ggml.SetFastPath("MEMDOORLLM_GGML_TOPK_PROBS", true, 1)
+	defer ggml.SetFastPath("MEMDOORLLM_GGML_TOPK", false, 0)
+	defer ggml.SetFastPath("MEMDOORLLM_GGML_TOPK_PROBS", false, 0)
+	before := ggml.ProbSteps()
+	ran, _, got := runOnFixedRows(t, b, m, 3, cases)
+	t.Logf("%v", ran)
+	for i := range cases {
+		if fmt.Sprint(got[i]) != fmt.Sprint(all[i]) {
+			t.Errorf("reply %d: from candidates %v\nfrom every logit %v", i, got[i], all[i])
+		}
+	}
+	if n := ggml.ProbSteps() - before; n < 8 {
+		t.Errorf("%d runs computed their candidates' probabilities (the steps ran %v), want most of them", n, ran)
 	}
 }
 

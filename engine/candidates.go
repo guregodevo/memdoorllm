@@ -22,12 +22,13 @@ type HeldCandidateStep interface {
 // ProbCandidateStep is a HeldCandidateStep that can also read each
 // candidate's probability among every token at its row's temperature
 // (MEMDOORLLM_GGML_TOPK_PROBS): invT[j] is 1 over row j's temperature.
+// need is whether a row reads the probabilities: probs is nil without it.
 // RowLogits is one row's logits of the run before, for the draw the
 // candidates do not reach.
 type ProbCandidateStep interface {
 	HeldCandidateStep
 	HasProbs() bool
-	RunRowsCandidateProbsOn(toks []int32, offs []int, on []bool, invT []float32) (ids []int32, vals, probs []float32, n int, ok bool)
+	RunRowsCandidateProbsOn(toks []int32, offs []int, on []bool, invT []float32, need bool) (ids []int32, vals, probs []float32, n int, ok bool)
 	RowLogits(j int) []float32
 }
 
