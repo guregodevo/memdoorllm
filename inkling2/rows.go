@@ -1063,17 +1063,29 @@ func (a *Attention) dynamicConvPool(c *ctx, rb *rowBatch, vr *visitRows, x, chos
 	return c.model(out)
 }
 
+// queries are a batch's queries and relative queries [1, B, H, D] and
+// [1, B, H, d_rel] as their projections gave them, with the clips' scales
+// where they were not folded into the projections' rows.
+type queries struct{ raw, relRaw, qScale, relScale engine.Tensor }
+
+// unitCells is a backend whose cell attention takes the queries before
+// their clips (ggml's RelAttendCellsUnit): nil where it does not, nothing
+// recorded.
+type unitCells interface {
+	RelAttendCellsUnit(q, kc, vc, rel, relProj, sinks, idx, hidden, cells, tau engine.Tensor, scale, relScale, qClip, relClip float32) engine.Tensor
+}
+
 // attendPool is the attention of the B rows of a batch, each row's new key
-// and value k, v [1, B, G, D] written at the batch's slot, the queries
-// qUnit [1, B, H, D] and relUnit [1, B, H, d_rel] clipped to unit norm
-// (l2unit) and sinks [1, B, H]: the rows read the slots from the window's
+// and value k, v [1, B, G, D] written at the batch's slot, the queries qs
+// (clipped to unit norm by l2unit, here or in the cell kernel) and sinks
+// [1, B, H]: the rows read the slots from the window's
 // start (from 0 on a full layer) to the end of the bucket, each one
 // masked where it holds no key or its query does not reach. It returns
 // [1, B, H*D] float32.
-func (a *Attention) attendPool(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, k, v, qUnit, relUnit, sinks engine.Tensor) engine.Tensor {
+func (a *Attention) attendPool(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, k, v engine.Tensor, qs *queries, sinks engine.Tensor) engine.Tensor {
 	B, G, D := rb.width(), a.KVHeads, a.HeadDim
 	if vr.cells != nil {
-		return a.attendCells(c, cfg, rb, vr, k, v, qUnit, relUnit, sinks)
+		return a.attendCells(c, cfg, rb, vr, k, v, qs, sinks)
 	}
 	room := vr.room
 	slot := func(offs []int) int { return rb.slot(vr, offs) }
@@ -1096,7 +1108,7 @@ func (a *Attention) attendPool(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, 
 	}, B*G*D)
 	c.rows.RelPoolWrite(vr.kp, vr.vp, k, v, slotT, colsT)
 	if vr.ring {
-		return a.attendRing(c, cfg, rb, vr, geo, qUnit, relUnit, sinks)
+		return a.attendRing(c, cfg, rb, vr, geo, qs, sinks)
 	}
 
 	// The slots read are those to the end of the bucket the next token is
@@ -1147,14 +1159,14 @@ func (a *Attention) attendPool(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, 
 		return out
 	}, B, 1, 1, n)
 
-	return a.attendRead(c, cfg, rb, vr, qUnit, relUnit, sinks, idx, hidden, from, to)
+	return a.attendRead(c, cfg, rb, vr, qs, sinks, idx, hidden, from, to)
 }
 
 // attendCells is attendPool over a store of cells: the step's keys and
 // values go to a cell a row, and the read lists each row's cells, the
 // newest token first, so that a slot is at the same distance in every row
 // and a row's slots with no token are its last.
-func (a *Attention) attendCells(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, k, v, qUnit, relUnit, sinks engine.Tensor) engine.Tensor {
+func (a *Attention) attendCells(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, k, v engine.Tensor, qs *queries, sinks engine.Tensor) engine.Tensor {
 	B, n, extent, rc := rb.width(), vr.cols, a.RelExtent, vr.cells
 	step := func() {
 		rc.step(rb.t, func(j int) bool { return rb.rows[j] != nil })
@@ -1172,7 +1184,7 @@ func (a *Attention) attendCells(c *ctx, cfg Config, rb *rowBatch, vr *visitRows,
 	}, n)
 	hidden := rb.floats(key+"hidden", func([]int) []float32 { step(); return rc.hidden(B, n) }, B, 1, 1, n)
 	vr.to = vr.room
-	return a.attendOver(c, cfg, rb, vr, qUnit, relUnit, sinks, idx, hidden, table, 0, n)
+	return a.attendOver(c, cfg, rb, vr, qs, sinks, idx, hidden, table, 0, n)
 }
 
 // attendRing is attendPool's read of a ring: every slot, each at its
@@ -1180,7 +1192,7 @@ func (a *Attention) attendCells(c *ctx, cfg Config, rb *rowBatch, vr *visitRows,
 // holds no key yet or the window does not reach. Every step reads the
 // same slots: the step is recorded again only for the full visits, unless
 // they are rings too (fixed rows), whose window is the whole ring.
-func (a *Attention) attendRing(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, geo string, qUnit, relUnit, sinks engine.Tensor) engine.Tensor {
+func (a *Attention) attendRing(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, geo string, qs *queries, sinks engine.Tensor) engine.Tensor {
 	B, room, extent, window := rb.width(), vr.room, a.RelExtent, a.Window
 	slot := func(offs []int) int { return rb.slot(vr, offs) }
 	dist := func(s, i int) int { return ((s-i)%room + room) % room }
@@ -1207,27 +1219,36 @@ func (a *Attention) attendRing(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, 
 		}
 		return out
 	}, B, 1, 1, room)
-	return a.attendRead(c, cfg, rb, vr, qUnit, relUnit, sinks, idx, hidden, 0, room)
+	return a.attendRead(c, cfg, rb, vr, qs, sinks, idx, hidden, 0, room)
 }
 
 // attendRead is attendPool's attention over the slots from..to-1 of the
 // pool, idx each slot's bias column and hidden the rows' masks.
-func (a *Attention) attendRead(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, qUnit, relUnit, sinks, idx, hidden engine.Tensor, from, to int) engine.Tensor {
-	return a.attendOver(c, cfg, rb, vr, qUnit, relUnit, sinks, idx, hidden, nil, from, to)
+func (a *Attention) attendRead(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, qs *queries, sinks, idx, hidden engine.Tensor, from, to int) engine.Tensor {
+	return a.attendOver(c, cfg, rb, vr, qs, sinks, idx, hidden, nil, from, to)
 }
 
 // attendOver is attendRead, through the rows' cells when cells lists them.
-func (a *Attention) attendOver(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, qUnit, relUnit, sinks, idx, hidden, cells engine.Tensor, from, to int) engine.Tensor {
+func (a *Attention) attendOver(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, qs *queries, sinks, idx, hidden, cells engine.Tensor, from, to int) engine.Tensor {
 	B, H, D := rb.width(), a.Heads, a.HeadDim
-	q, rel := qUnit, relUnit
+	var tau engine.Tensor
 	if a.Window == 0 {
-		tau := rb.floats("tau", func(offs []int) []float32 {
+		tau = rb.floats("tau", func(offs []int) []float32 {
 			out := make([]float32, len(offs))
 			for j, p := range offs {
 				out[j] = cfg.queryScale(p)
 			}
 			return out
 		}, 1, B, 1, 1)
+	}
+	if u, ok := c.rows.(unitCells); ok && cells != nil && qs.qScale == nil && qs.relScale == nil {
+		if out := u.RelAttendCellsUnit(qs.raw, vr.kp, vr.vp, qs.relRaw, a.RelProjFar, c.Reshape(c.f32(sinks), B, 1, H), idx, hidden,
+			cells, tau, a.scale()*cfg.QKClip, cfg.RelClip, cfg.QKClip, cfg.RelClip); out != nil {
+			return c.Reshape(c.Transpose(out, 0, 2, 1, 3), 1, B, H*D)
+		}
+	}
+	q, rel := c.l2unit(qs.raw, qs.qScale, cfg.QKClip), c.l2unit(qs.relRaw, qs.relScale, cfg.RelClip)
+	if tau != nil {
 		q, rel = c.Mul(q, tau), c.Mul(rel, tau)
 	}
 	q = c.Transpose(c.Reshape(q, B, 1, H, D), 0, 2, 1, 3)

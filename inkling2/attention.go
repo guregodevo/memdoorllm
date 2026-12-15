@@ -388,16 +388,17 @@ func (a *Attention) forwardRows(c *ctx, qIn, kIn, vIn engine.Tensor, caches []*V
 	// with its scales.
 	fused := c.rel != nil && a.RelProjFar != nil
 	var qUnit, relUnit engine.Tensor
-	if fused {
-		qUnit, relUnit = c.l2unit(qRaw, a.QScale, cfg.QKClip), c.l2unit(relRaw, a.RelScale, cfg.RelClip)
-	}
 	if pool != nil {
 		if !fused {
 			panic("inkling2: pooled rows on a backend without RelAttend")
 		}
-		out := a.attendPool(c, cfg, rb, pool, k, v, qUnit, relUnit, sinks)
+		qs := &queries{raw: qRaw, relRaw: relRaw, qScale: a.QScale, relScale: a.RelScale}
+		out := a.attendPool(c, cfg, rb, pool, k, v, qs, sinks)
 		out = c.Mul(out, c.Sigmoid(c.f32(gate)))
 		return a.O.Forward(c, c.model(out))
+	}
+	if fused {
+		qUnit, relUnit = c.l2unit(qRaw, a.QScale, cfg.QKClip), c.l2unit(relRaw, a.RelScale, cfg.RelClip)
 	}
 	if c.on != nil {
 		out := a.attendOn(c, cfg, caches, k, v, qUnit, relUnit, sinks)
