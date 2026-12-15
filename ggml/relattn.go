@@ -1897,20 +1897,28 @@ func (b *Backend) gateMixInPlace(th, tm *tensor, downT []engine.Tensor, gates *t
 			}
 			return thinMul(ctx, w, x)
 		}
-		sm := gateMul(dm.t, C.ggml_rms_norm(ctx, mg, C.float(eps))) // ne (rank, L, n)
 		h := f32(ctx, th)
-		var sh *C.struct_ggml_tensor
-		if shared {
-			// One h: one matmul for the n gates, its small result put in
-			// the gates' order.
-			hs := C.ggml_rms_norm(ctx, h, C.float(eps)) // ne (D, L)
-			sh = C.ggml_reshape_3d(ctx, thinMul(ctx, dh.t, hs), cR, cn, cL)
-			sh = C.ggml_cont(ctx, C.ggml_permute(ctx, sh, 0, 2, 1, 3)) // ne (rank, L, n)
-			h = C.ggml_reshape_3d(ctx, contig(ctx, h), cD, 1, cL)
+		var down *C.struct_ggml_tensor // ne (rank, L, n)
+		if down = gateDownNode(ctx, b, h, m, dh.t, dm.t, D, rank, L, n, shared, eps); down != nil {
+			if shared {
+				h = C.ggml_reshape_3d(ctx, contig(ctx, h), cD, 1, cL)
+			}
 		} else {
-			sh = gateMul(dh.t, C.ggml_rms_norm(ctx, C.ggml_permute(ctx, h, 0, 2, 1, 3), C.float(eps)))
+			sm := gateMul(dm.t, C.ggml_rms_norm(ctx, mg, C.float(eps))) // ne (rank, L, n)
+			var sh *C.struct_ggml_tensor
+			if shared {
+				// One h: one matmul for the n gates, its small result put in
+				// the gates' order.
+				hs := C.ggml_rms_norm(ctx, h, C.float(eps)) // ne (D, L)
+				sh = C.ggml_reshape_3d(ctx, thinMul(ctx, dh.t, hs), cR, cn, cL)
+				sh = C.ggml_cont(ctx, C.ggml_permute(ctx, sh, 0, 2, 1, 3)) // ne (rank, L, n)
+				h = C.ggml_reshape_3d(ctx, contig(ctx, h), cD, 1, cL)
+			} else {
+				sh = gateMul(dh.t, C.ggml_rms_norm(ctx, C.ggml_permute(ctx, h, 0, 2, 1, 3), C.float(eps)))
+			}
+			down = C.ggml_add(ctx, sh, sm)
 		}
-		x := gatesTimes(ctx, gates.t, C.ggml_add(ctx, sh, sm), L) // ne (2D, L, n)
+		x := gatesTimes(ctx, gates.t, down, L) // ne (2D, L, n)
 		if tail {
 			// The tanh, the two products and the two sums as one kernel,
 			// written in the tokens' order.
@@ -1934,6 +1942,38 @@ func (b *Backend) gateMixInPlace(th, tm *tensor, downT []engine.Tensor, gates *t
 		out := C.ggml_add(ctx, C.ggml_mul(ctx, forget, h), h)
 		return C.ggml_add(ctx, out, C.ggml_mul(ctx, admit, m))
 	})
+}
+
+// gateDown is MEMDOORLLM_GGML_GATE_DOWN=1, on for Inkling 2 on CUDA
+// (defaults.go): a decode step's message gates take their inputs' norms and
+// down projections in one kernel (scripts/ggml-patches/gate-down.py).
+func gateDown() bool { return envvar.Getenv("MEMDOORLLM_GGML_GATE_DOWN") == "1" }
+
+// gateDownNode is rms(h) times Dh plus rms(m) times Dm, ne (rank, L, n), as
+// one node (gateDown): h ne (D, n, L), or (D, L) for one shared by the n
+// gates, m ne (D, n, L), dh and dm f32 rows of D, gate i's row r at i*rank
+// + r. nil where the kernel does not apply.
+func gateDownNode(ctx *C.struct_ggml_context, b *Backend, h, m, dh, dm *C.struct_ggml_tensor, D, rank, L, n int, shared bool, eps float32) *C.struct_ggml_tensor {
+	if !gateDown() || !b.gateDownPatched() || L > thinRowsMax || D%128 != 0 || dh._type != C.GGML_TYPE_F32 || dm._type != C.GGML_TYPE_F32 ||
+		!bool(C.ggml_is_contiguous(dh)) || !bool(C.ggml_is_contiguous(dm)) || h.nb[0] != 4 || m.nb[0] != 4 {
+		return nil
+	}
+	cD, cL, cn, cR := C.int64_t(D), C.int64_t(L), C.int64_t(n), C.int64_t(rank)
+	hh := h
+	if shared {
+		hh = C.ggml_reshape_3d(ctx, contig(ctx, h), cD, 1, cL)
+	}
+	// TOP_K's shape from a view of a weight: the kernel reads only its srcs.
+	shape := C.ggml_view_3d(ctx, dm, cR, cL, cn, C.size_t(rank*4), C.size_t(rank*L*4), 0)
+	nd := C.ggml_top_k(ctx, shape, C.int(rank))
+	nd._type = C.GGML_TYPE_F32
+	nd.op_params[1] = 11
+	*(*C.float)(unsafe.Pointer(&nd.op_params[2])) = C.float(eps)
+	nd.src[1] = hh
+	nd.src[2] = m
+	nd.src[3] = dh
+	nd.src[4] = dm
+	return nd
 }
 
 // RelAttendTokens is RelAttend for a prompt's queries in the tokens' order
