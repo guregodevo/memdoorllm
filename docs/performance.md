@@ -16,7 +16,7 @@ A decode step makes one token for each of the B conversations decoding together.
 | $/M | $/h ÷ (3,600 · box tok/s) · 10⁶ |
 | share | measured tok/s ÷ ceiling |
 
-`hyperscalr speed MODEL --batch N --context C --gpu "CARD"` (guregodevo/hyperscalr) computes it from the model's safetensors headers and the card's vast offer (measured `gpu_mem_bw`, `gpu_ram`). `--split tensor|layers` covers several GPUs; `--openrouter ID` prints the cheapest API host's prices beside it.
+`hyperscalr speed MODEL --batch N --context C --gpu "CARD"` computes it from the model's safetensors headers and the card's vast offer (measured `gpu_mem_bw`, `gpu_ram`). `--split tensor|layers` covers several GPUs; `--openrouter ID` prints the cheapest API host's prices beside it.
 
 ## The models
 
