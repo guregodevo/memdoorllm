@@ -111,6 +111,7 @@
 | 4.102 | A fused kernel takes the launch shape of the kernel it replaces. The gates' norms and down projections fused with one warp a weight row filled 8 to 24 blocks on 170 multiprocessors and lost 7–11%; one block of 256 threads a row, as ggml's matrix-vector kernel, gained 0.6–2.2%. Fewer kernels gain only if each still fills the card. | Finding 358 |
 | 4.103 | A small op on a kernel's input goes into the kernel that loads it. The queries' clips were 112 kernels a step before a kernel that loads the queries into shared memory anyway; done there, in the separate kernel's order of sums, they cost 0.03 ms and gained 0.2–2.7% with the same bits. | Finding 359 |
 | 4.104 | A load-pattern gain measured alone is a ceiling, not a forecast. Check it in the kernel that runs before building on it: where several blocks are resident on each multiprocessor, the hardware already overlaps one block's loads with another's work, and a pipeline inside the block adds little. | Finding 360: two-stage `cp.async` read the expert weights 10.6% faster alone and moved the expert products 0–1%. |
+| 4.105 | A fusion that keeps every rounding of the kernels it replaces is tested by bits. Write the products and adds with `__fmul_rn` and `__fadd_rn`, in the replaced kernels' order, so the compiler does not contract them to FMAs: then one comparison of every value settles it, with no tolerance and no accuracy question. Check the gain on the cells, not only on the step: a step 2.2% shorter at 8 rows gave 0.2–0.6% of throughput. | Finding 361 |
 
 ## Common blocks
 

@@ -55,7 +55,7 @@ Write one line with numbers before keeping or dropping anything: "f32-vec: 4 str
 | Trap | What happened |
 |---|---|
 | A script that prefixes the binary's path | `cells.sh /root/b-x` ran `/root//root/b-x`: 80 minutes measured nothing. The scripts here take a path; check the first line of output before waiting |
-| A kernel of ours under nsys's per-node graph trace | "unspecified launch failure" under `--cuda-graph-trace=node` only (cell-attn's first rewrite, depth-mix-split); the same build ran clean with graphs on, with `CUDA_LAUNCH_BLOCKING=1`, and under nsys with `GGML_CUDA_DISABLE_GRAPHS=1`. Trace such a build with graphs off and run `cells.sh` with graphs on; find the cause before landing |
+| A kernel of ours under nsys's per-node graph trace | "unspecified launch failure" under `--cuda-graph-trace=node` only (cell-attn's first rewrite, depth-mix-split); the same build ran clean with graphs on, with `CUDA_LAUNCH_BLOCKING=1`, and under nsys with `GGML_CUDA_DISABLE_GRAPHS=1`. Trace such a build with graphs off and run `cells.sh` with graphs on; find the cause before landing. A patch applied by hand onto an already built source misses zz-pdl.py (it skips a file that has its mark): the new kernel has no PDL sync and is launched with `<<<>>>`, which fails this way and breaks the PDL chain (conv-taps, finding 361). Apply zz-pdl's conversion to that kernel too |
 | `compute-sanitizer --kernel-name regex:X` | refused: the key is `kns=X`. Its error went to the log and the server never started |
 | A test binary under `nsys profile` | no kernels: use `nsys launch` and `start`/`stop`, or time inside the test |
 | A Go GPU test that times nothing | `Eval` does not hold its arguments: hold the results (`runtime.KeepAlive`) and read one back |

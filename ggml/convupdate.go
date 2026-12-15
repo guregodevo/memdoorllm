@@ -64,6 +64,10 @@ static int memdoorllm_gate_tail_patched(void) { return memdoorllm_conv_update_ma
 // scripts/ggml-patches/gate-down.py.
 static int memdoorllm_gate_down_patched(void) { return memdoorllm_conv_update_marker("memdoorllm_gate_down_v1"); }
 
+// memdoorllm_conv_taps_patched reports whether the library has
+// scripts/ggml-patches/conv-taps.py.
+static int memdoorllm_conv_taps_patched(void) { return memdoorllm_conv_update_marker("memdoorllm_conv_taps_v1"); }
+
 // memdoorllm_tail_norm_patched reports whether the library has
 // scripts/ggml-patches/tail-norm.py.
 static int memdoorllm_tail_norm_patched(void) { return memdoorllm_conv_update_marker("memdoorllm_tail_norm_v1"); }
@@ -306,6 +310,7 @@ var (
 	relOneMarker     = sync.OnceValue(func() bool { return C.memdoorllm_rel_one_patched() == 1 })
 	gateTailMarker   = sync.OnceValue(func() bool { return C.memdoorllm_gate_tail_patched() == 1 })
 	gateDownMarker   = sync.OnceValue(func() bool { return C.memdoorllm_gate_down_patched() == 1 })
+	convTapsMarker   = sync.OnceValue(func() bool { return C.memdoorllm_conv_taps_patched() == 1 })
 	tailNormMarker   = sync.OnceValue(func() bool { return C.memdoorllm_tail_norm_patched() == 1 })
 	convAddMarker    = sync.OnceValue(func() bool { return C.memdoorllm_conv_add_patched() == 1 })
 	cellAttnMarker   = sync.OnceValue(func() bool { return C.memdoorllm_cell_attn_patched() == 1 })
@@ -328,6 +333,9 @@ func (b *Backend) gateTailPatched() bool { return !b.cpu && gateTailMarker() }
 
 // gateDownPatched reports whether this backend's ggml has gate-down.py.
 func (b *Backend) gateDownPatched() bool { return !b.cpu && gateDownMarker() }
+
+// convTapsPatched reports whether this backend's ggml has conv-taps.py.
+func (b *Backend) convTapsPatched() bool { return !b.cpu && convTapsMarker() }
 
 // tailNormPatched reports whether this backend's ggml has tail-norm.py.
 func (b *Backend) tailNormPatched() bool { return !b.cpu && tailNormMarker() }
