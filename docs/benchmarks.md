@@ -83,6 +83,40 @@ at 91%) and where prompts arrive while others decode: it reads prompt chunks
 inside its decode steps, so a stream stops 0.17 s for a new prompt where
 memdoorllm's stops 0.45 s.
 
+Inkling 2 Mini next to vLLM 0.34.1rc0 on the same host on 2026-12-15, last,
+memdoorllm main 524242b (findings 358 and 359 after main 80e7ecc: the gates'
+down projection in one kernel, the queries' clips in the cell kernel) with no
+flag set, alternated twice, the same procedure (finding 332). Ahead in both
+rounds: one stream, by 15.5–15.7%, the burst of 40, by 13.4–13.7%, and 4
+streams, by 4.0–6.0%. Every cell vLLM leads moved 0.6–3.5 points closer. The
+host's load average was 2.0 and 1.2 during memdoorllm's rounds, 1.3 and 1.2
+during vLLM's.
+
+| Inkling 2 Mini, RTX 5090, 2026-12-15 | memdoorllm main 524242b | vLLM 0.34.1rc0 | memdoorllm / vLLM |
+|---|---:|---:|---:|
+| One stream | **198.1 / 197.8 tok/s** | 171.2 / 171.2 tok/s | 115.5–115.7% |
+| The same: a stream's own rate | **208.5 / 208.4 tok/s** | 175.6 / 175.7 tok/s | 118.6–118.7% |
+| The same: first token | 0.13 / 0.13 s | **0.08 / 0.08 s** | |
+| 4 streams | **466.5 / 459.6 tok/s** | 440.1 / 442.0 tok/s | 104.0–106.0% |
+| The same: first token, median | 0.44 / 0.43 s | **0.27 / 0.26 s** | |
+| A burst of 8 | 635.5 / 632.7 tok/s | **680.7 / 703.5 tok/s** | 89.9–93.4% |
+| The same: a stream's own rate | 91.5 / 91.1 tok/s | **92.4 / 95.7 tok/s** | |
+| The same: first token, median | 0.84 / 0.85 s | **0.49 / 0.49 s** | |
+| A burst of 40 | **1,306.0 / 1,311.8 tok/s** | 1,151.9 / 1,153.7 tok/s | 113.4–113.7% |
+| The same: first token, median | 4.03 / 4.03 s | **1.49 / 1.49 s** | |
+| The same: first token, last stream | **4.04 / 4.04 s** | 12.21 / 12.27 s | |
+| 40 short prompts (100 tokens, 500 out) | 1,887.6 / 1,890.8 tok/s | **2,145.2 / 2,151.6 tok/s** | 87.9–88.0% |
+| The same: first token, median | 0.82 / 0.81 s | **0.33 / 0.33 s** | |
+| 12 short prompts | 932.8 / 930.9 tok/s | **1,032.5 / 1,034.8 tok/s** | 90.0–90.3% |
+| The same: a stream's own rate | 82.3 / 82.1 tok/s | **87.9 / 88.1 tok/s** | |
+| The same: first token, median | 0.32 / 0.33 s | **0.13 / 0.13 s** | |
+| 20 requests, one a second | 416.9 / 417.4 tok/s | **444.3 / 444.6 tok/s** | 93.8–93.9% |
+| The same: first token, median | 0.16 / 0.16 s | **0.10 / 0.10 s** | |
+| The same: a stream's longest gap, median | 0.123 / 0.122 s | **0.044 / 0.044 s** | |
+| 8 agents, 6 turns of 96 tokens | 627.8 / 620.4 tok/s | **736.8 / 748.7 tok/s** | 82.9–85.2% |
+| The same: a turn, median | 1.22 / 1.23 s | **1.05 / 1.03 s** | |
+| GPU memory at the end | 27,906 / 27,932 MiB | 28,566 / 28,566 MiB | |
+
 Inkling 2 Mini next to vLLM 0.34.1rc0 on the same host on 2026-12-15, later,
 memdoorllm main 80e7ecc (finding 355 after main 625a39c: memdoorllm's own
 kernels launched with programmatic dependent launch) with no flag set,
