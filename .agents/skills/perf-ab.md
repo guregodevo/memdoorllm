@@ -41,7 +41,7 @@ Scripts are in `scripts/bench/`; copy the directory to the host. They take a bin
 |---|---|
 | Exclusive time, never summed durations | with programmatic dependent launch a kernel's recorded time includes its wait on the one before (finding 344) |
 | Compare a trace with a trace of the same build and switch | a cell's tok/s moves 1–2% between rounds on the same binary; one round is not a verdict |
-| A low round is not a regression until it repeats | 8 agents read 549 then 595 tok/s on one binary (2026-12-15) |
+| A low round is not a regression until it repeats | 8 agents read 549 then 595 tok/s on one binary; the first burst of 40 on a fresh server reads ~4% low in every setting (finding 348). Alternate off and on twice before calling a loss |
 | Price before building | a kernel's share of the step bounds the gain: 0.8 ms of a 12.8 ms step is at most 6% |
 | Count launches | a kernel of ~1 µs is its launch; a chain of them costs its count, not its arithmetic (6.22) |
 
