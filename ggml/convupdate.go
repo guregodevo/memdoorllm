@@ -68,6 +68,10 @@ static int memdoorllm_tail_norm_patched(void) { return memdoorllm_conv_update_ma
 // scripts/ggml-patches/conv-add.py.
 static int memdoorllm_conv_add_patched(void) { return memdoorllm_conv_update_marker("memdoorllm_conv_add_v1"); }
 
+// memdoorllm_kv_write_patched reports whether the library has
+// scripts/ggml-patches/kv-write.py.
+static int memdoorllm_kv_write_patched(void) { return memdoorllm_conv_update_marker("memdoorllm_kv_write_v1"); }
+
 // memdoorllm_conv_add_dyn_patched reports whether conv-add.py takes a
 // filter each token adds (src4).
 static int memdoorllm_conv_add_dyn_patched(void) { return memdoorllm_conv_update_marker("memdoorllm_conv_add_v2"); }
@@ -291,6 +295,7 @@ var (
 	gateTailMarker   = sync.OnceValue(func() bool { return C.memdoorllm_gate_tail_patched() == 1 })
 	tailNormMarker   = sync.OnceValue(func() bool { return C.memdoorllm_tail_norm_patched() == 1 })
 	convAddMarker    = sync.OnceValue(func() bool { return C.memdoorllm_conv_add_patched() == 1 })
+	kvWriteMarker    = sync.OnceValue(func() bool { return C.memdoorllm_kv_write_patched() == 1 })
 	convAddDynMarker = sync.OnceValue(func() bool { return C.memdoorllm_conv_add_dyn_patched() == 1 })
 	fattnLiveMarker  = sync.OnceValue(func() bool { return C.memdoorllm_fattn_live_patched() == 1 })
 )
@@ -313,6 +318,8 @@ func (b *Backend) tailNormPatched() bool { return !b.cpu && tailNormMarker() }
 func (b *Backend) convAddPatched() bool { return !b.cpu && convAddMarker() }
 
 func (b *Backend) convAddDynPatched() bool { return !b.cpu && convAddDynMarker() }
+
+func (b *Backend) kvWritePatched() bool { return !b.cpu && kvWriteMarker() }
 
 // fattnLivePatched reports whether this backend's ggml skips the blocks of
 // keys a flash attention's mask hides (scripts/ggml-patches/fattn-live.py):

@@ -7,7 +7,13 @@ package ggml
 */
 import "C"
 
-import "github.com/guregodevo/memdoorllm/engine"
+import (
+	"sync/atomic"
+	"unsafe"
+
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/envvar"
+)
 
 // RelAttendCells is RelAttendPool over keys and values kept as cells every
 // row shares (llama.cpp's kv_rows, ggml_flash_attn_ext_rows): kc and vc
@@ -118,6 +124,16 @@ func (b *Backend) RelCellsWrite(kc, vc, k, v, cells engine.Tensor) {
 		}
 		return C.ggml_cont(ctx, C.ggml_permute(ctx, x, 0, 2, 1, 3))
 	}
+	if kvWriteOn() && b.kvWritePatched() {
+		if nd := kvWrite(ctx, tk.t, tv.t, tkc.grp.base, tvc.grp.base, tc.t, D, G, B); nd != nil {
+			// What the clip and the norm read is held, not their results:
+			// a result held is computed though nothing reads it.
+			kvWrites.Add(1)
+			b.extra = append(b.extra, nd)
+			b.extraDeps = append(b.extraDeps, &tensor{deps: tk.deps, via: tk.via}, &tensor{deps: tv.deps, via: tv.via}, tc, tkc, tvc)
+			return
+		}
+	}
 	idx := C.ggml_reshape_3d(ctx, tc.t, cB, 1, 1)
 	b.extra = append(b.extra, C.ggml_set_rows(ctx, tkc.grp.base, rows(tk), idx))
 	b.extra = append(b.extra, C.ggml_set_rows(ctx, tvc.grp.base, rows(tv), idx))
@@ -156,4 +172,53 @@ func (b *Backend) RelCellsRow(kc, vc engine.Tensor, runs [][2]int, first int) (e
 // pool is read by flash attention with the indexed bias (engine.RelCells).
 func (b *Backend) CellsOn(D int) bool {
 	return b.relFlashPool(D, C.GGML_TYPE_F16)
+}
+
+// kvWriteOn is MEMDOORLLM_GGML_KV_WRITE=1, on for Inkling 2 on CUDA
+// (defaults.go): a decode step's keys clipped and values normed are written
+// into the store of cells by one kernel (scripts/ggml-patches/kv-write.py).
+// kvWrites counts the steps written by the one kernel.
+var kvWrites atomic.Int64
+
+func kvWriteOn() bool { return envvar.Getenv("MEMDOORLLM_GGML_KV_WRITE") == "1" }
+
+func opF32(t *C.struct_ggml_tensor, i int) float32 {
+	return float32(*(*C.float)(unsafe.Pointer(&t.op_params[i])))
+}
+
+// unreshaped is t past the reshapes that made it.
+func unreshaped(t *C.struct_ggml_tensor) *C.struct_ggml_tensor {
+	for t.op == C.GGML_OP_RESHAPE {
+		t = t.src[0]
+	}
+	return t
+}
+
+// kvWrite is the node that writes k = ggml_scale(ggml_l2_norm(x, eps), s)
+// and v = ggml_rms_norm(y, eps) into the stores kc and vc at cells, from
+// x and y, ne (D, G, B) with rows of D float32 together; nil when k and v
+// are not those.
+func kvWrite(ctx *C.struct_ggml_context, k, v, kc, vc, cells *C.struct_ggml_tensor, D, G, B int) *C.struct_ggml_tensor {
+	sk, rv := unreshaped(k), unreshaped(v)
+	if sk.op != C.GGML_OP_SCALE || opF32(sk, 1) != 0 || rv.op != C.GGML_OP_RMS_NORM {
+		return nil
+	}
+	nk := unreshaped(sk.src[0])
+	if nk.op != C.GGML_OP_L2_NORM {
+		return nil
+	}
+	x, y := nk.src[0], rv.src[0]
+	fits := func(t *C.struct_ggml_tensor) bool {
+		return t._type == C.GGML_TYPE_F32 && t.nb[0] == 4 && int(t.ne[0]) == D && int(t.ne[1]) == G && int(t.ne[2]) == B && t.ne[3] == 1
+	}
+	if !fits(x) || !fits(y) || D > 128 || D%4 != 0 || y.nb[1]%16 != 0 || y.nb[2]%16 != 0 {
+		return nil
+	}
+	nd := C.ggml_top_k(ctx, x, 1)
+	nd.op_params[1] = 9
+	*(*C.float)(unsafe.Pointer(&nd.op_params[2])) = C.float(opF32(nk, 0))
+	*(*C.float)(unsafe.Pointer(&nd.op_params[3])) = C.float(opF32(sk, 0))
+	*(*C.float)(unsafe.Pointer(&nd.op_params[4])) = C.float(opF32(rv, 0))
+	nd.src[1], nd.src[2], nd.src[3], nd.src[4] = y, kc, vc, cells
+	return nd
 }
