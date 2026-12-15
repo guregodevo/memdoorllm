@@ -55,14 +55,14 @@ Each row is one host, one server at a time, 4-bit weights. Every row, the versio
 | Qwen3.8-27B, RTX 5090: 8 coding agents, 300 s, calls (v0.1.30) | 144, 149, 149 | vLLM 0.34.0: 80, 80, 83 |
 | Qwen3.8-27B, RTX 5090: 20 streams, 1,024 tokens out (v0.1.30) | 707.0 tok/s | vLLM 0.34.0: 776.4 tok/s |
 | Qwen3.8-27B, RTX 5090: one stream (v0.1.30) | 78.0 tok/s | vLLM 0.34.0: 75.7 tok/s |
-| Inkling 2 Mini, RTX 5090: one stream, 1,100 in, 512 out (main 4cc7fa2) | **179.8 / 179.0 tok/s** | vLLM 0.34.1rc0: 171.2 / 171.2 tok/s |
-| Inkling 2 Mini, RTX 5090: 4 streams (main 4cc7fa2) | 434.7 / 428.5 tok/s | vLLM 0.34.1rc0: 446.0 / 439.5 tok/s |
-| Inkling 2 Mini, RTX 5090: a burst of 40, 1,100 in, 512 out (main 4cc7fa2) | **1,310.2 / 1,297.6 tok/s**, first token median 3.92 / 4.03 s, last 3.93 / 4.04 s | vLLM 0.34.1rc0: 1,154.4 / 1,152.7 tok/s, 1.48 / 1.48 s, last 12.24 / 12.30 s |
-| Inkling 2 Mini, RTX 5090: 20 requests one a second (main 4cc7fa2) | 410.1 / 409.7 tok/s | vLLM 0.34.1rc0: 445.4 / 444.1 tok/s |
-| Inkling 2 Mini, RTX 5090: 8 agents, 6 turns of 96 tokens (main 4cc7fa2) | 573.4 / 576.7 tok/s | vLLM 0.34.1rc0: 735.0 / 741.6 tok/s |
+| Inkling 2 Mini, RTX 5090: one stream, 1,100 in, 512 out (main 506381c) | **180.1 / 181.0 tok/s** | vLLM 0.34.1rc0: 171.3 / 171.3 tok/s |
+| Inkling 2 Mini, RTX 5090: 4 streams (main 506381c) | 439.4 / 437.6 tok/s | vLLM 0.34.1rc0: 438.8 / 445.2 tok/s |
+| Inkling 2 Mini, RTX 5090: a burst of 40, 1,100 in, 512 out (main 506381c) | **1,309.6 / 1,307.4 tok/s**, first token median 3.92 / 3.93 s, last 3.93 / 3.94 s | vLLM 0.34.1rc0: 1,152.5 / 1,159.3 tok/s, 1.48 / 1.48 s, last 12.2 / 12.2 s |
+| Inkling 2 Mini, RTX 5090: 20 requests one a second (main 506381c) | 410.5 / 415.8 tok/s | vLLM 0.34.1rc0: 445.4 / 445.0 tok/s |
+| Inkling 2 Mini, RTX 5090: 8 agents, 6 turns of 96 tokens (main 506381c) | 549.3 / 594.9 tok/s | vLLM 0.34.1rc0: 734.1 / 740.5 tok/s |
 | Inkling 2 Mini, RTX 5090: 64 prompts of 100 tokens, 500 out, `MEMDOORLLM_PARALLEL=64` (main b59e18d) | 1,083.9 / 1,021.2 tok/s | vLLM 0.34.1rc0: 2,453.3 tok/s |
 
-The Inkling 2 rows are main 4cc7fa2 next to vLLM on one host, alternated, on 2026-12-15 (two rounds each, vLLM's compile cache warm); the 64-prompt row is main b59e18d on 2026-12-10 ([benchmarks](docs/benchmarks.md), findings 198, 304, 332, 344). Ahead in both rounds: one stream, by 4.6–5.0% (its first token 0.13 s against 0.08), and the burst of 40, by 12.6–13.5%. memdoorllm is at 97.5% of vLLM on 4 streams, 92.1–92.3% on arrivals one a second, 85.7–87.1% on a burst of 8, 84.4–85.8% on 12 short prompts, 84.9–85.4% on 40 short prompts and 77.8–78.0% with 8 agents. memdoorllm draws from the 40 most likely tokens by default and vLLM from the whole vocabulary. Both keep keys and values in blocks a conversation takes as it grows; vLLM reads prompt chunks inside its decode steps, memdoorllm between steps. The burst row is the same prompts as vLLM's.
+The Inkling 2 rows are main 506381c next to vLLM on one host, alternated, on 2026-12-15 (two rounds each, vLLM's compile cache warm); the 64-prompt row is main b59e18d on 2026-12-10 ([benchmarks](docs/benchmarks.md), findings 198, 304, 332, 345, 346). Ahead in both rounds: one stream, by 5.1–5.7% (its first token 0.13 s against 0.08), and the burst of 40, by 12.8–13.6%. memdoorllm is at 98.3–100.1% of vLLM on 4 streams, 92.2–93.4% on arrivals one a second, 85.6–86.4% on a burst of 8, 87.5–88.0% on 12 short prompts, 87.1–88.9% on 40 short prompts and 74.8–80.3% with 8 agents. memdoorllm draws from the 40 most likely tokens by default and vLLM from the whole vocabulary. Both keep keys and values in blocks a conversation takes as it grows; vLLM reads prompt chunks inside its decode steps, memdoorllm between steps. The burst row is the same prompts as vLLM's.
 
 Where llama.cpp, Ollama or vLLM is the better choice: [docs/benchmarks.md](docs/benchmarks.md#when-to-use-something-else).
 
