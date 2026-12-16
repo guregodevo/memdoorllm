@@ -54,6 +54,40 @@ How to find a copy and prove its removal:
 | Before porting a faster kernel, time it with the missing part left out | 4.57 |
 | Idle GPU time in a trace is not host wait: replay the graph before moving work off the launch path | 4.58 |
 
+## What the Inkling 2 work taught
+
+From 2026-12-13 to 2026-12-15 Inkling 2 Mini went from no cell ahead of vLLM 0.34.1rc0 to three of eight ahead in both rounds, on one RTX 5090. The rules below are written for any model; the evidence is Inkling 2's.
+
+| Date | Main | One stream | Burst of 40 | 4 streams | Finding |
+|---|---|---|---|---|---|
+| 2026-12-13 | 2a252b9 | 95–96% | 97% | 91% | 283 |
+| 2026-12-14 | e809650 | 100.2–100.5% | 106.6–107.3% | 94–95% | 304 |
+| 2026-12-14 | 5e6e6f3 | 104.0–104.1% | 110.3–110.6% | 96.9–99.2% | 332 |
+| 2026-12-15 | 64b5fb3 | 116.1–116.2% | 114.8–115.4% | 105.5–105.8% | 362, [benchmarks](../benchmarks.md) |
+
+The two servers load different checkpoints. memdoorllm's keeps the attention projections in 4 bits, vLLM's in BF16, and most of the lead at one and four streams is that (finding 368, 2.18). The lead at a burst of 40 is not explained yet: vLLM's last first token there is 12.2 s against a median of 1.5 s.
+
+| Rule | What it took | Principles |
+|---|---|---|
+| Count a step's kernels before timing any one of them. A chain of small kernels costs its launches: fuse each chain into one kernel that reads its inputs once | The keys' and values' write 4 kernels to 1 (finding 345), the dynamic convolution 9 to 1, 144 kernels a step (361), the gates' start 5 to 1 (358), the norm after the gates (333), the relative bias table (315) | 6.22, 4.60, 4.71, 4.85, 4.97, 4.102, 4.105 |
+| Port the leading engine's kernel design, not the library's general kernel | vLLM's `_rel_attention_kernel` in CUDA: a prompt read 99.5 → 86.1 ms, its attention 18.6 → 7.2 ms (303); its grouping in decode, 3 query heads reading a key head's cells once (346) | 4.64, 4.98 |
+| A kernel of your own joins the library's launch chain. One launched outside it breaks programmatic dependent launch | 23 of our kernels broke the chain about 600 times a step; PDL is worth 2.1% at one stream (355) | 4.101 |
+| Everything a step computes must have a reader, at the precision the card runs fast | The sampler took FP64 `exp` on GeForce (1/64 rate): 54 µs a step (307); the top-k read each row 5 times: 108 µs (308); a softmax no run read (362) | 4.66, 4.67, 4.106 |
+| A kernel does no work past the end of its data | ggml's NVFP4 MMQ multiplied 11–33% padding past a row's end (337) | 4.89 |
+| Read the library's dispatch limits against your shapes. They were tuned on other models | Few-row MMQ stopped at 24 rows (284); odd K units refused it (314); the expert vector kernel's limit of 8 rows (353) | 4.55, 4.70, 4.100 |
+| Products that share an input share its quantize | Keys with their convolution weights, values with theirs: one product each (324) | 4.112 |
+| GPU idle between kernels is host work: find it with a CPU profile, cache it, overlap it | A dlopen a node: 0.34 s of 12 s (319); a flush computes while the host records the next (330); a staged input that was a copy of another, now a view (316) | 4.58, 4.72, 4.74, 4.83 |
+| Copy free, read once (Rule 1) | Prompt read 85.4 → 78.0 ms from copies, the dynamic convolution, the convolution tail and the expert sort (340–343) | Rule 1 |
+
+What did not work, each measured:
+
+| Tried | Measured | Finding, principle |
+|---|---|---|
+| Kept allocators across batches | 8 agents −4%: kept buffers took the room a prompt joins with | 335, 4.87 |
+| A new expert kernel modelled on vLLM's | as fast as ggml's on the same routing; nothing to win | 366, 4.110 |
+| Mixed prefill and decode | 8 agents −3 to −6%: a read already touches every expert | 367, 4.111 |
+| A graph captured the first time it runs | the host's launch time moved to graph instantiation: reads 156–161 → 156–175 ms | 331, 4.84 |
+
 ## How to add to it
 
 | Step | Rule |

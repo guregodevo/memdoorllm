@@ -91,7 +91,11 @@ stream, by 16.1–16.2%, the burst of 40, by 14.8–15.4%, and 4 streams, by
 5.5–5.8%. Every cell is within the spread of the rounds on 64ae117. With 8
 agents memdoorllm was ahead in the first round and behind in the second:
 vLLM's first round had a turn of 2.54 s. The host's load average was 2.1 and
-2.2 during memdoorllm's rounds, 1.3 and 1.5 during vLLM's.
+2.2 during memdoorllm's rounds, 1.3 and 1.5 during vLLM's. The two servers load different checkpoints: memdoorllm's
+(`mlx-community/Inkling-2-Mini-4bit`) keeps the attention projections in 4
+bits, vLLM's (`thinkingmachines/Inkling-2-Mini`) in BF16. Both are bound by
+the GPU at one and four streams, and most of the lead there is the smaller
+reads of the 4-bit projections (finding 368).
 
 | Inkling 2 Mini, RTX 5090, 2026-12-15 | memdoorllm main 64b5fb3 | vLLM 0.34.1rc0 | memdoorllm / vLLM |
 |---|---:|---:|---:|
