@@ -118,6 +118,7 @@
 | 4.109 | Measure a default on every traffic shape it serves. A step launched ahead gains 5% on 40 short streams, whose rows stay for 512 steps, and costs 7–12% on 8 agents, whose rows change every turn. | Finding 365 |
 | 4.110 | Time the library's kernel and the rival's on the same inputs before writing a third. A per-call gap between two traces mixes the kernel with what it was fed: the expert products' 6.8% at 40 rows was 0% on the same routing. | Finding 366 |
 | 4.111 | Mixing decode rows into a prompt read saves only what the read does not already pay. When the read touches every expert, the rows riding along save the step's non-expert work, not its weight reads: price the saving from the decode step's share outside the experts, not from the whole step. | Finding 367 |
+| 4.112 | Products that take the same input are one product. Each quantized product quantizes its own input first, so two products of one input quantize it twice and launch twice. Log a step's products by input, join those that share one, and read each result as a view. The joined product sums in another order: check greedy replies, not bits. | Finding 324: 16 products and 16 quantizes fewer a 12-row step, 40 short +0.45%, 12 short +0.16% |
 
 ## Common blocks
 
