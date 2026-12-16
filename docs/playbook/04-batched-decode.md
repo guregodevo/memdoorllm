@@ -116,6 +116,7 @@
 | 4.107 | A wait moved is not a wait removed. Before deferring a call that synchronizes (`cudaFree`, a readback), check that the host has other work to do in the time it frees: a prompt read's frees held the host 8 ms each, and deferring them to the next sync gained nothing, because the next read could not start before the sync either. | Finding 363 |
 | 4.108 | Price a host saving against the cell that measures it before building it. A saving in a prompt read moves the first token by its share of the read and the throughput by its share of the whole request: 15 ms a burst of 8 is 2% of the first token and 0.2% of a burst writing 512 tokens a stream. | Finding 364 |
 | 4.109 | Measure a default on every traffic shape it serves. A step launched ahead gains 5% on 40 short streams, whose rows stay for 512 steps, and costs 7–12% on 8 agents, whose rows change every turn. | Finding 365 |
+| 4.110 | Time the library's kernel and the rival's on the same inputs before writing a third. A per-call gap between two traces mixes the kernel with what it was fed: the expert products' 6.8% at 40 rows was 0% on the same routing. | Finding 366 |
 
 ## Common blocks
 
