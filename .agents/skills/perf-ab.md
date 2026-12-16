@@ -1,6 +1,6 @@
 ---
 name: perf-ab
-description: How a speedup is proven on a rented GPU host and landed - the ladder from a trace to the full comparison with vLLM, the bench scripts in scripts/bench, the verdict before any change, the traps that cost runs, and what a gain's PR carries
+description: How a speedup is proven on a rented GPU host and landed - the ladder from a trace to the full comparison with vLLM, how a lead or gap against another engine is explained for any model (same weights first), the bench scripts in scripts/bench, the verdict before any change, the traps that cost runs, and what a gain's PR carries
 user-invocable: true
 disable-model-invocation: false
 ---
@@ -36,6 +36,17 @@ Scripts are in `scripts/bench/`; copy the directory to the host. They take a bin
 | 5. Cells | `cells.sh BIN "X=0"` then `"X=1"` (nohup) | 4 streams, burst of 8, 12 short, 40 short, burst of 40 | a cell loses more than 1–2% (try the knob that cell depends on: `burst40.sh` for splits at 40 rows) |
 | 6. vLLM | `vs-vllm.sh BIN` (nohup, ~1 h) after the merge | 8 cells against vLLM, two rounds | — |
 
+## Explaining a cell against another engine
+
+These principles hold for any model and any engine compared (vLLM, llama.cpp, SGLang). Before saying why a cell leads or trails, check them in this order. Each check can end the question. The examples are Inkling 2 Mini against vLLM.
+
+| Principle | How to check | Example |
+|---|---|---|
+| 1. Same weights before same engine. Compare every tensor family's dtype and bits in both checkpoints. A decode step at few rows is bound by the bytes it reads, so a lower-bit checkpoint wins those cells on its own. State the difference with any lead or gap | `stdt.py MODEL_DIR` reads any safetensors checkpoint's headers (edit its layer filter for another model's names) | memdoorllm's 4-bit checkpoint keeps the attention projections 4-bit, vLLM's official one BF16: most of the lead at 1 and 4 streams (finding 368) |
+| 2. Find which side decides the step. Trace a steady decode on both servers. Idle near zero on both: the GPU work decides it, so compare kernel families (dense products, experts, attention, norms, launches). Large idle: the host decides it | `trace.sh BIN N TAG ""`, `vltrace.sh N TAG` (`VL_MODEL`, `VL_ARGS` for another model), then `stepcmp.py SQLITE MARKER`. A marker is any kernel run once a step: `memdoorllm_sample_rows`, vLLM's `_prepare_pos_seq_lens_kernel`. Without one it lists candidates | one stream: 4.75 against 5.72 ms a step, both 0.1 ms idle; dense 1.0 against 3.06 ms at 4 streams (finding 368) |
+| 3. A kernel gap between two traces is not a kernel gap until both kernels are timed on the same inputs (shapes, routing, rows). A trace mixes the kernel with what it was fed | each engine's kernel alone at the model's shapes. For a MoE: `vl-experts.py T K [N [HOT]]` and `eb-nsys.sh T K` (Inkling's shapes: set E, N, K, top-k for another model); `xg/xg.cu` for a kernel of our own | the experts' 6.8% at 40 rows was 0% on the same routing, and a new kernel had nothing to win (finding 366) |
+| 4. Price a schedule change from the part it can remove, not from the whole step. Work two paths already share is not saved by merging them | `agprice.py SQLITE` (stretches between decode runs and GPU busy in them), `readk.py SQLITE` (the reads' kernels) | decode rows mixed into a prompt read that already touches every expert save only the step's non-expert work: priced 3.4%, measured −3 to −6% (finding 367) |
+
 ## Reading the numbers
 
 | Rule | Why |
@@ -57,7 +68,7 @@ Write one line with numbers before keeping or dropping anything: "f32-vec: 4 str
 | A script that prefixes the binary's path | `cells.sh /root/b-x` ran `/root//root/b-x`: 80 minutes measured nothing. The scripts here take a path; check the first line of output before waiting |
 | A kernel of ours under nsys's per-node graph trace | "unspecified launch failure" under `--cuda-graph-trace=node` only (cell-attn's first rewrite, depth-mix-split); the same build ran clean with graphs on, with `CUDA_LAUNCH_BLOCKING=1`, and under nsys with `GGML_CUDA_DISABLE_GRAPHS=1`. Trace such a build with graphs off and run `cells.sh` with graphs on; find the cause before landing. A patch applied by hand onto an already built source misses zz-pdl.py (it skips a file that has its mark): the new kernel has no PDL sync and is launched with `<<<>>>`, which fails this way and breaks the PDL chain (conv-taps, finding 361). Apply zz-pdl's conversion to that kernel too |
 | `compute-sanitizer --kernel-name regex:X` | refused: the key is `kns=X`. Its error went to the log and the server never started |
-| A test binary under `nsys profile` | no kernels: use `nsys launch` and `start`/`stop`, or time inside the test |
+| A test binary under `nsys profile` | no kernels: a Go test exits before CUPTI flushes. Capture a window while it runs (`--delay=3 --duration=4` with enough rounds, as `eb-nsys.sh` does), use `nsys launch` and `start`/`stop`, or time inside the test |
 | A Go GPU test that times nothing | `Eval` does not hold its arguments: hold the results (`runtime.KeepAlive`) and read one back |
 | A test whose fused path never ran | count the fused path in the test (an atomic counter) and assert it moved |
 | ncu | not allowed on vast (`ERR_NVGPUCTRPERM`): time variants of the kernel instead |
