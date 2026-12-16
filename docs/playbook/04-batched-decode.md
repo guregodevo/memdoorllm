@@ -117,6 +117,7 @@
 | 4.108 | Price a host saving against the cell that measures it before building it. A saving in a prompt read moves the first token by its share of the read and the throughput by its share of the whole request: 15 ms a burst of 8 is 2% of the first token and 0.2% of a burst writing 512 tokens a stream. | Finding 364 |
 | 4.109 | Measure a default on every traffic shape it serves. A step launched ahead gains 5% on 40 short streams, whose rows stay for 512 steps, and costs 7–12% on 8 agents, whose rows change every turn. | Finding 365 |
 | 4.110 | Time the library's kernel and the rival's on the same inputs before writing a third. A per-call gap between two traces mixes the kernel with what it was fed: the expert products' 6.8% at 40 rows was 0% on the same routing. | Finding 366 |
+| 4.111 | Mixing decode rows into a prompt read saves only what the read does not already pay. When the read touches every expert, the rows riding along save the step's non-expert work, not its weight reads: price the saving from the decode step's share outside the experts, not from the whole step. | Finding 367 |
 
 ## Common blocks
 
