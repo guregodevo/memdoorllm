@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"math"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/guregodevo/memdoorllm/engine"
@@ -155,6 +156,20 @@ func checkRepliesTogether(t *testing.T, b engine.Backend, m *Model, ids []int32,
 				}
 			}
 			toks[j] = argmax(row)
+			if a := aloneLogits[j][n]; toks[j] != argmax(a) && len(together[j]) == n+1 && slices.Equal(together[j], alone[j][:n+1]) {
+				// A split: a near tie (AGENTS.md rule 16) when the alone
+				// step's two best tokens stand closer than the two steps
+				// differ, and the reply goes on with the alone token; else
+				// it stays split and fails below. Qwen4-35B-A3B's third
+				// conversation at its first step: 0.080 apart, the steps
+				// 0.326 (RTX 5090, ggml-cuda with vecdot-subnormal).
+				diff, _ := maxDiff(row, a)
+				gap := a[argmax(a)] - a[toks[j]]
+				t.Logf("step %d, conversation %d splits: %d together, %d alone; the steps %.3g apart, the alone step's best two %.3g", n, j, toks[j], argmax(a), diff, gap)
+				if float64(gap) <= diff {
+					toks[j] = argmax(a)
+				}
+			}
 			offsets[j]++
 			pin(caches[j])
 		}
