@@ -217,3 +217,108 @@ func TestGGMLDenseRowsBench(t *testing.T) {
 	}
 	t.Logf("ggml's product, device clock, cold L2:\n%s", sum.String())
 }
+
+// The few-row kernel gives the CPU's f32 matmul's values to the rounding
+// of its 8-bit inputs, as ggml's kernel does, for every variant.
+func TestTheJITFewKernelIsTheMatmulsValues(t *testing.T) {
+	g := New()
+	defer g.Close()
+	if !g.JITAvailable() {
+		t.Skip("needs ggml-cuda with jit.py and NVRTC")
+	}
+	c := cpu.New()
+	const gs, bits = 64, 4
+	for _, sh := range []struct{ in, out int }{{2048, 1000}, {4096, 2048}} {
+		P, G := sh.in*bits/32, sh.in/gs
+		raw := rndPackedU32(sh.out*P, 71)
+		sc, bi := rnd(sh.out*G, 72), rnd(sh.out*G, 73)
+		for i := range sc {
+			sc[i] *= 0.02
+			bi[i] *= 0.1
+		}
+		gW, cW := g.FromRaw(engine.U32, raw, sh.out, P), c.FromRaw(engine.U32, raw, sh.out, P)
+		gS, gB := g.Cast(g.FromFloats(sc, sh.out, G), engine.F16), g.Cast(g.FromFloats(bi, sh.out, G), engine.F16)
+		cS, cB := c.FromFloats(f16Round(sc), sh.out, G), c.FromFloats(f16Round(bi), sh.out, G)
+		for _, M := range []int{1, 5, 8, 20, 40} {
+			t.Run(fmt.Sprintf("in=%d out=%d M=%d", sh.in, sh.out, M), func(t *testing.T) {
+				x := rnd(M*sh.in, 74)
+				want := c.Floats(c.QuantMatmul(c.FromFloats(x, 1, M, sh.in), cW, cS, cB, true, gs, bits))
+				off := func(got []float32) float64 {
+					worst, scale := 0.0, 0.0
+					for i := range want {
+						scale = max(scale, math.Abs(float64(want[i])))
+						worst = max(worst, math.Abs(float64(got[i]-want[i])))
+					}
+					return worst / scale
+				}
+				base := off(g.Floats(g.QuantMatmul(g.FromFloats(x, 1, M, sh.in), gW, gS, gB, true, gs, bits)))
+				for _, v := range jitFewVariants {
+					y, err := g.JITFew(g.FromFloats(x, 1, M, sh.in), gW, gS, gB, gs, bits, v)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got := off(g.Floats(y)); got > max(2*base, 1e-4) {
+						t.Errorf("%v: %.2g off the CPU, ggml %.2g", v, got, base)
+					}
+				}
+				t.Logf("ggml %.2g off the CPU", base)
+			})
+		}
+	}
+}
+
+// TestGGMLFewRowsBench times the few-row kernel's variants against ggml's
+// product on the 27B's weights: FEW_BENCH=1.
+func TestGGMLFewRowsBench(t *testing.T) {
+	if os.Getenv("FEW_BENCH") != "1" {
+		t.Skip("FEW_BENCH=1 runs it")
+	}
+	g := New()
+	defer g.Close()
+	if !g.JITAvailable() {
+		t.Skip("needs ggml-cuda with jit.py (the device clock)")
+	}
+	defer SetMMQFew(SetMMQFew(true))
+	defer SetMMQFewRows(SetMMQFewRows(40))
+	rows := []int{1, 8, 20, 32}
+	if v := os.Getenv("FEW_BENCH_ROWS"); v != "" {
+		rows = nil
+		for _, f := range strings.Split(v, ",") {
+			var n int
+			fmt.Sscan(f, &n)
+			rows = append(rows, n)
+		}
+	}
+	const gs, bits = 64, 4
+	var sum strings.Builder
+	for _, sh := range [][2]int{{34816, 5120}, {5120, 17408}, {16480, 5120}, {5120, 6144}, {248320, 5120}} {
+		out, in := sh[0], sh[1]
+		P, G := in*bits/32, in/gs
+		sc, bi := rnd(out*G, 2), rnd(out*G, 3)
+		for i := range sc {
+			sc[i] *= 0.02
+			bi[i] *= 0.1
+		}
+		w := g.FromRaw(engine.U32, rndPackedU32(out*P, 1), out, P)
+		s := g.Cast(g.FromFloats(sc, out, G), engine.F16)
+		b := g.Cast(g.FromFloats(bi, out, G), engine.F16)
+		st := g.newSiteTimer(jitSite{In: in, Out: out, E: 1, K: 1, A1: true, Dense: true}, w, s, b, gs, bits)
+		bytes := float64(out) * float64(in) * 20 / 32
+		for _, T := range rows {
+			st.few = nil
+			base := st.time(nil, T, 0)
+			best, bv := math.Inf(1), jitFewVariant{}
+			for _, v := range jitFewVariants {
+				v := v
+				st.few = &v
+				if us := st.time(nil, T, 0); us < best {
+					best, bv = us, v
+				}
+			}
+			fmt.Fprintf(&sum, "%6dx%-6d %2d rows: ggml %6.1f us %5.0f GB/s | few %6.1f us %5.0f GB/s (%v)\n",
+				out, in, T, base, bytes/base/1e3, best, bytes/best/1e3, bv)
+		}
+		g.Eval()
+	}
+	t.Logf("device clock, cold L2:\n%s", sum.String())
+}

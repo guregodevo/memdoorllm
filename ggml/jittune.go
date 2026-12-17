@@ -352,6 +352,7 @@ type siteTimer struct {
 	r               *rand.Rand
 	made            map[int]siteInputs
 	evict           engine.Tensor
+	few             *jitFewVariant // times the few-row kernel (JITFew) in place of the matmul
 }
 
 type siteInputs struct {
@@ -442,7 +443,13 @@ func (st *siteTimer) time(v *jitMoEVariant, T int, bound float64) float64 {
 		for i := range ys {
 			ev := b.JITEvict(st.evict)
 			c0[i] = b.JITClock(ev)
-			if s.Dense {
+			if st.few != nil {
+				y, err := b.JITFew(data.xs[i], st.w, st.sc, st.bi, st.groupSize, st.bits, *st.few)
+				if err != nil {
+					panic(err)
+				}
+				ys[i] = y
+			} else if s.Dense {
 				ys[i] = b.denseBase(data.xs[i], st.w, st.sc, st.bi, st.groupSize, st.bits, v == nil)
 			} else {
 				ys[i] = b.gatherBase(data.xs[i], st.w, st.sc, st.bi, data.ids[i], st.groupSize, st.bits, v == nil)
