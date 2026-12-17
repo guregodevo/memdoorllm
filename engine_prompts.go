@@ -42,7 +42,49 @@ func (e *Engine) promptBudget() int {
 // fixed rows with MEMDOORLLM_INKLING_PROMPT_ROWS=1, which the server sets
 // on CUDA (defaults.go).
 func (e *Engine) promptRowsOn() bool {
+	if e.q4 != nil {
+		return e.Slots() > 1 && promptRows()
+	}
 	return e.ink2 != nil && e.fixedRowsOn() && envvar.Getenv("MEMDOORLLM_INKLING_PROMPT_ROWS") == "1"
+}
+
+// promptRows is MEMDOORLLM_PROMPT_ROWS=1, opt-in for Qwen4 (slower on 8
+// agents, docs/performance.md finding 370): the prompts waiting are read in one forward
+// (qwen4.Model.PrefillRows), their tokens end to end, and each reply's
+// first token is its next step's. Read at each call.
+func promptRows() bool { return envvar.Getenv("MEMDOORLLM_PROMPT_ROWS") == "1" }
+
+// startsBeforeStep is how many of the requests BeginChats is given begin
+// before the next step, the rest sent back to wait for it, as the server
+// begins MEMDOORLLM_PREFILL_ALL requests a round when it reads them one at
+// a time; 0 for no bound. Qwen4 only: begun all at once, a burst of 40
+// prompts of 1,213 tokens held 40 conversations' caches of their own
+// before a step stacked them, the device ran out of room 17 to 51 times,
+// and the burst fell from 1,257 to 1,142 tok/s (RTX 5090).
+func (e *Engine) startsBeforeStep() int {
+	if e.q4 == nil {
+		return 0
+	}
+	if n, err := strconv.Atoi(envvar.Getenv("MEMDOORLLM_PREFILL_ALL")); err == nil && n > 0 {
+		return n
+	}
+	return max(defaultPrefillAll, 0)
+}
+
+// rowsPrefiller is the model that reads several prompts in one forward.
+func (e *Engine) rowsPrefiller() qwen.RowsPrefiller {
+	if e.q4 != nil {
+		return e.q4
+	}
+	return e.ink2
+}
+
+// promptRoom reports whether the device has room for a forward of n
+// tokens of prompts read together, before it is taken (AGENTS.md rule 19).
+// True for a model whose forward asks elsewhere (Inkling 2: stackRoom,
+// roomToGoOn) and where the device does not say what is free.
+func (e *Engine) promptRoom(n int) bool {
+	return e.q4 == nil || deviceRoom(e.bk, e.q4.PromptBytes(n))
 }
 
 // PromptRows reports whether BeginChats reads prompts together
@@ -79,10 +121,10 @@ func (e *Engine) beginAll(qs []encodedChat, errs []error) ([]Reply, []error) {
 	var grp *promptGroup
 	at := map[*chatGen]int{}
 	if e.promptRowsOn() {
-		grp = &promptGroup{budget: e.promptBudget()}
+		grp = &promptGroup{budget: e.promptBudget(), endToEnd: e.q4 != nil}
 		grp.flush = func() {
 			noRoom := e.beginGroup(grp, rs, errs, at) || grp.noRoom
-			*grp = promptGroup{budget: e.promptBudget(), flush: grp.flush, noRoom: noRoom}
+			*grp = promptGroup{budget: e.promptBudget(), endToEnd: grp.endToEnd, flush: grp.flush, noRoom: noRoom}
 		}
 	}
 	// The server counts the whole group among the prompts waiting
@@ -97,9 +139,14 @@ func (e *Engine) beginAll(qs []encodedChat, errs []error) ([]Reply, []error) {
 	// the first 9 joins, 2.3 s of 11 (RTX 5090).
 	waiting := e.promptsWaiting
 	defer func() { e.promptsWaiting = max(waiting-len(qs), 0) + sentBack(errs) }()
+	limit := e.startsBeforeStep()
 	for i, q := range qs {
 		e.promptsWaiting = max(waiting-i-1, 0)
 		if errs[i] != nil {
+			continue
+		}
+		if limit > 0 && i >= limit {
+			errs[i] = fmt.Errorf("%w: %d prompts begin before a step (MEMDOORLLM_PREFILL_ALL)", ErrNoRoomUntilStep, limit)
 			continue
 		}
 		if grp != nil {
@@ -146,16 +193,19 @@ func sentBack(errs []error) int {
 // promptGroup is the prompts set aside on their slots to be read in one
 // forward (BeginChats).
 type promptGroup struct {
-	flush   func() // reads the prompts set aside and empties the group
-	noRoom  bool   // a group read before found no room
-	budget  int
-	longest int  // the most tokens a prompt set aside has left to read
-	on      bool // the prompts go on with the conversations their slots hold
-	inPlace bool // and are read where their keys and values are (readsInPlace)
-	replies []*chatGen
-	prompts [][]int32
-	nGen    []int
-	ps      []qwen.SampleParams
+	flush  func() // reads the prompts set aside and empties the group
+	noRoom bool   // a group read before found no room
+	budget int
+	// endToEnd: the forward lays the prompts' tokens end to end, none
+	// padded (Qwen4), so the budget counts their sum.
+	endToEnd bool
+	longest  int  // the most tokens a prompt set aside has left to read
+	on       bool // the prompts go on with the conversations their slots hold
+	inPlace  bool // and are read where their keys and values are (readsInPlace)
+	replies  []*chatGen
+	prompts  [][]int32
+	nGen     []int
+	ps       []qwen.SampleParams
 }
 
 // tokens is the tokens of the prompts set aside, not read yet; 0 for nil.
@@ -173,6 +223,9 @@ func (g *promptGroup) tokens() int {
 // full reports whether a prompt of n tokens would pass the group's budget,
 // every prompt padded to the longest.
 func (g *promptGroup) full(n int) bool {
+	if g.endToEnd {
+		return len(g.replies) > 0 && g.tokens()+n > g.budget
+	}
 	return len(g.replies) > 0 && (len(g.replies)+1)*max(g.longest, n) > g.budget
 }
 
@@ -183,6 +236,20 @@ func (g *promptGroup) takes(e *Engine, slot int, ids []int32, maxTok int) bool {
 	read, on := e.leftToRead(slot, ids)
 	if len(ids) < 3 || maxTok < 1 || read > g.budget || g.full(read) || e.slots[slot].Parked() {
 		return false
+	}
+	if e.q4 != nil && len(ids)-1 > e.q4.Cfg.IdxBudget {
+		return false // past the indexer's budget PrefillRows reads nothing, and the whole group is read one at a time
+	}
+	if g.endToEnd && 2*read > g.budget {
+		// A prompt that leaves no room for a second is read as one is read
+		// alone (beginSlot): set aside, each of a burst of 40 prompts of
+		// 1,213 tokens was a group of one, its slot taken back from the
+		// batch first, and 17 to 51 of them found no room on the device
+		// (Qwen4-35B-A3B, RTX 5090: first token p50 2.9 s to 4.1 s).
+		return false
+	}
+	if !e.promptRoom(g.tokens() + read) {
+		return false // read after the group, alone, where a prompt asks for its own room
 	}
 	if len(g.replies) > 0 && g.on != on {
 		return false // padded to the longest: whole prompts and what is left of others are not read together
@@ -253,6 +320,11 @@ func (e *Engine) leftToRead(slot int, ids []int32) (int, bool) {
 // 411 read one at a time (Inkling 2 Mini, RTX 5090). True where the device
 // does not say what is free.
 func (e *Engine) roomToGoOn(g *promptGroup, slot, n int) bool {
+	if e.q4 != nil {
+		// Its conversation copied out of the batch's stacks, beside the
+		// group's forward.
+		return deviceRoom(e.bk, int64(n)*e.q4.Cfg.CacheBytesPerToken()+e.q4.PromptBytes(g.tokens()+n))
+	}
 	if e.ink2 == nil || e.readsInPlace(slot) {
 		return true // read where its keys and values are: nothing is copied
 	}
@@ -269,7 +341,10 @@ func (e *Engine) goOn(slot, read int) {
 		e.slotStats.add("marks to host", time.Since(t))
 		t = time.Now()
 	}
-	if !e.readsInPlace(slot) {
+	if e.moveRowsOn() {
+		e.settleStep(slot) // as beginSlot: the step in flight taken in, the row out of the stacks
+		e.slotStats.add("settle", time.Since(t))
+	} else if !e.readsInPlace(slot) {
 		e.reclaimSlot(slot)
 		e.slotStats.add("reclaim", time.Since(t))
 	}
@@ -313,6 +388,9 @@ func (e *Engine) setAside(slot int, ids []int32) {
 		// the cells, 8.9 ms each, for a prompt that shares nothing with
 		// it (finding 281).
 		e.slotStats.add("drop parked", time.Since(t))
+	} else if e.moveRowsOn() {
+		e.settleStep(slot) // as beginSlot: the step in flight taken in, the row out of the stacks
+		e.slotStats.add("settle", time.Since(t))
 	} else {
 		e.reclaimSlot(slot)
 		e.slotStats.add("reclaim", time.Since(t))
@@ -390,7 +468,7 @@ func (e *Engine) lateRowsOrNoRoom(sessions []*qwen.Session, g *promptGroup) (gen
 		gens, together, err = nil, false, errors.Join(ErrNoRoom, errors.New(r.(string)))
 	}()
 	if len(sessions) > 1 || e.readsInPlace(g.replies[0].slot) {
-		if gens = qwen.BeginLateRows(e.bk, e.ink2, sessions, g.prompts, g.nGen, g.ps); gens != nil {
+		if gens = qwen.BeginLateRows(e.bk, e.rowsPrefiller(), sessions, g.prompts, g.nGen, g.ps); gens != nil {
 			return gens, true, nil
 		}
 	}

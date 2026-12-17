@@ -16,9 +16,10 @@ import (
 // panic was the only thing that could bypass it).
 func TestAMultimodalNestedConfigErrorsInsteadOfPanicking(t *testing.T) {
 	dir := t.TempDir()
+	// A type with no config class known (hfconfig) and no heads anywhere.
 	cfg := `{
-		"model_type": "qwen3_vl",
-		"text_config": {"num_attention_heads": 16, "hidden_size": 4096},
+		"model_type": "some_future_vl",
+		"text_config": {"vocab_size": 1000},
 		"vision_config": {}
 	}`
 	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(cfg), 0o644); err != nil {
@@ -34,7 +35,7 @@ func TestAMultimodalNestedConfigErrorsInsteadOfPanicking(t *testing.T) {
 	if err == nil {
 		t.Fatal("an unsupported nested config loaded without error")
 	}
-	for _, want := range []string{"text_config", "not supported"} {
+	for _, want := range []string{"attention heads"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the error should name the cause (%q): %v", want, err)
 		}

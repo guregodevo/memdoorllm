@@ -1,0 +1,337 @@
+package llm
+
+import (
+	"errors"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/qwen4"
+	"github.com/guregodevo/memdoorllm/safetensors"
+)
+
+// qwen4Engine is an Engine on the tiny Qwen4 model of qwen4's tests, on
+// this build's backend, with no tokenizer: the slots are driven by their
+// sessions.
+func qwen4Engine(t *testing.T) *Engine {
+	t.Helper()
+	dir := filepath.Join("qwen4", "testdata", "tiny-f32")
+	cfg, err := qwen4.LoadConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := safetensors.OpenModel(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := newBackend()
+	if c, ok := b.(interface{ Close() }); ok {
+		t.Cleanup(c.Close)
+	}
+	m, err := qwen4.LoadModel(b, st, cfg)
+	if err != nil {
+		t.Skip(err)
+	}
+	pinAll(b)
+	return &Engine{bk: b, q4: m, session: m.NewSession()}
+}
+
+// QWEN4 READS THE PROMPTS WAITING IN ONE FORWARD, AND ASKS FOR ITS ROOM.
+//
+// With MEMDOORLLM_PROMPT_ROWS=1 the prompts BeginChats is given are set
+// aside and read in one forward (qwen4.Model.PrefillRows), each reply's
+// first token its next step's. Four requests on three slots: three are
+// read together, the fourth finds no slot. The replies are the ones the
+// prompts read one at a time give.
+//
+// The forward's memory is asked of the device before it is taken
+// (promptRoom, AGENTS.md rule 19): with room for one prompt's tokens and
+// not two, no prompt is set aside with another, each is read alone, and
+// the replies are the same. With MEMDOORLLM_PREFILL_ALL=2 two begin and the
+// others wait for the next step (startsBeforeStep).
+func TestQwen4ReadsThePromptsWaitingInOneForwardAndAsksForItsRoom(t *testing.T) {
+	t.Setenv("MEMDOORLLM_MOE_RESIDENT", "1")
+	e := qwen4Engine(t)
+	withParallel(t, 3)
+	oldLate := beginLate
+	beginLate = true
+	oldFree := stackFree
+	t.Cleanup(func() { beginLate, stackFree = oldLate, oldFree })
+	mlxComputeMu.Lock()
+	e.slotSessions()
+	mlxComputeMu.Unlock()
+	promptOf := func(n, seed int) []int32 {
+		ids := make([]int32, n)
+		for i := range ids {
+			ids[i] = int32((i*seed + 3) % 120)
+		}
+		return ids
+	}
+	qs := []encodedChat{
+		{ids: promptOf(12, 7), maxTok: 3},
+		{ids: promptOf(7, 8), maxTok: 6},
+		{ids: promptOf(10, 9), maxTok: 5},
+		{ids: promptOf(9, 5), maxTok: 4},
+	}
+	decode := func(together string) ([][]int32, []error, int) {
+		t.Setenv("MEMDOORLLM_PROMPT_ROWS", together)
+		read := e.readTogether
+		mlxComputeMu.Lock()
+		rs, errs := e.beginAll(qs, make([]error, len(qs)))
+		mlxComputeMu.Unlock()
+		got := make([][]int32, len(qs))
+		var live []Reply
+		at := map[Reply]int{}
+		for i, r := range rs {
+			if errs[i] == nil && r != nil {
+				live = append(live, r)
+				at[r] = i
+			}
+		}
+		for steps := 0; len(live) > 0; steps++ {
+			if steps > 100 {
+				t.Fatal("the replies do not end")
+			}
+			e.StepChats(live)
+			for i := len(live) - 1; i >= 0; i-- {
+				if c := live[i].(*chatGen); c.Done() {
+					got[at[live[i]]] = e.finishSlot(c)
+					live = append(live[:i], live[i+1:]...)
+				}
+			}
+		}
+		return got, errs, e.readTogether - read
+	}
+	want, wantErrs, n := decode("0")
+	if n != 0 {
+		t.Fatalf("with the flag off %d prompts were read together", n)
+	}
+	check := func(name string, got [][]int32, errs []error) {
+		t.Helper()
+		for i := range qs {
+			if (errs[i] == nil) != (wantErrs[i] == nil) {
+				t.Errorf("%s, request %d: error %v, read one at a time %v", name, i, errs[i], wantErrs[i])
+			} else if !slices.Equal(got[i], want[i]) {
+				t.Errorf("%s, request %d: reply %v, read one at a time %v", name, i, got[i], want[i])
+			}
+		}
+	}
+	got, errs, n := decode("1")
+	if n != 3 {
+		t.Errorf("%d prompts read together, want 3", n)
+	}
+	check("read together", got, errs)
+
+	// Room for the working reserve and 13 tokens: any one prompt, no two.
+	stackFree = func(engine.Backend) int64 { return int64(workingBytes) + e.q4.PromptBytes(13) }
+	got, errs, n = decode("1")
+	if n != 0 {
+		t.Errorf("with no room for two prompts, %d were read together", n)
+	}
+	check("no room for two", got, errs)
+
+	// MEMDOORLLM_PREFILL_ALL=2: two requests begin before a step, the
+	// others are sent back to wait for it, as the server begins two a
+	// round when it reads prompts one at a time.
+	stackFree = oldFree
+	t.Setenv("MEMDOORLLM_PREFILL_ALL", "2")
+	got, errs, n = decode("1")
+	if n != 2 {
+		t.Errorf("two begun before a step: %d read together, want 2", n)
+	}
+	for i := range qs {
+		if i < 2 {
+			if !slices.Equal(got[i], want[i]) {
+				t.Errorf("two begun before a step, request %d: reply %v, read one at a time %v", i, got[i], want[i])
+			}
+		} else if !errors.Is(errs[i], ErrNoRoomUntilStep) {
+			t.Errorf("two begun before a step, request %d: %v, want ErrNoRoomUntilStep", i, errs[i])
+		}
+	}
+}
+
+// QWEN4 READS TOGETHER THE TURNS THAT GO ON WITH THEIR CONVERSATIONS.
+//
+// Agents send each turn as the conversation so far and a few tokens more:
+// with MEMDOORLLM_PROMPT_ROWS=1 such turns waiting together are read in one
+// forward, each after what its slot holds (leftToRead, qwen.BeginLateRows),
+// its row taken out of the batch's stacks first as beginSlot takes it. Three
+// conversations begun, then a turn on each of 3 to 5 new tokens, all
+// within the tiny model's indexer budget of 16 (past it PrefillRows reads
+// nothing): read together, the replies of both rounds are the ones read
+// one at a time give, on engines of their own.
+func TestQwen4ReadsTogetherTheTurnsThatGoOn(t *testing.T) {
+	t.Setenv("MEMDOORLLM_MOE_RESIDENT", "1")
+	withParallel(t, 3)
+	oldLate, oldMin := beginLate, qwen.SetMarkMinTokens(4)
+	beginLate = true
+	t.Cleanup(func() { beginLate = oldLate; qwen.SetMarkMinTokens(oldMin) })
+	promptOf := func(n, seed int) []int32 {
+		ids := make([]int32, n)
+		for i := range ids {
+			ids[i] = int32((i*seed + 3) % 120)
+		}
+		return ids
+	}
+	first := []encodedChat{
+		{ids: promptOf(6, 7), maxTok: 3},
+		{ids: promptOf(4, 8), maxTok: 4},
+		{ids: promptOf(5, 9), maxTok: 3},
+	}
+	run := func(together string) (replies [2][][]int32, read [2]int) {
+		t.Setenv("MEMDOORLLM_PROMPT_ROWS", together)
+		e := qwen4Engine(t)
+		mlxComputeMu.Lock()
+		e.slotSessions()
+		mlxComputeMu.Unlock()
+		qs := first
+		for round := range 2 {
+			before := e.readTogether
+			mlxComputeMu.Lock()
+			rs, errs := e.beginAll(qs, make([]error, len(qs)))
+			mlxComputeMu.Unlock()
+			got := make([][]int32, len(qs))
+			var live []Reply
+			at := map[Reply]int{}
+			for i, r := range rs {
+				if errs[i] != nil {
+					t.Fatalf("%s, round %d, request %d: %v", together, round, i, errs[i])
+				}
+				live = append(live, r)
+				at[r] = i
+			}
+			for steps := 0; len(live) > 0; steps++ {
+				if steps > 100 {
+					t.Fatal("the replies do not end")
+				}
+				e.StepChats(live)
+				for i := len(live) - 1; i >= 0; i-- {
+					if c := live[i].(*chatGen); c.Done() {
+						got[at[live[i]]] = e.finishSlot(c)
+						live = append(live[:i], live[i+1:]...)
+					}
+				}
+			}
+			replies[round], read[round] = got, e.readTogether-before
+			// The next turn: the conversation so far, a few tokens more.
+			next := make([]encodedChat, len(qs))
+			for i, q := range qs {
+				ids := append(slices.Clone(q.ids), got[i]...)
+				next[i] = encodedChat{ids: append(ids, promptOf(3+i, 11+i)...), maxTok: 3}
+			}
+			qs = next
+		}
+		return replies, read
+	}
+	want, alone := run("0")
+	got, together := run("1")
+	if alone != [2]int{} || together != [2]int{3, 3} {
+		t.Errorf("prompts read together by round: %v off, %v on; want none, and 3 and 3", alone, together)
+	}
+	for round := range 2 {
+		for i := range want[round] {
+			if !slices.Equal(got[round][i], want[round][i]) {
+				t.Errorf("round %d, conversation %d: together %v, one at a time %v", round, i, got[round][i], want[round][i])
+			}
+		}
+	}
+}
+
+// ON FIXED ROWS QWEN4'S REPLIES JOIN AND LEAVE THEIR ROWS IN PLACE.
+//
+// MEMDOORLLM_FIXED_ROWS, 3 slots: every slot keeps a row of the batch's
+// stacks and pools, a reply that begins is written into its row and the
+// recorded step stays (qwen.Relend). Qwen4's conversation holds a cache
+// with nothing on the device, its tokens read (histCache, qwen.HostOnly),
+// which no stack has a row of: once it made every join fail, every row was
+// taken back and stacked again for each prompt (restackSlots), and each
+// step then ran plain. Three conversations begin; as each ends, the next
+// turn of one of them or a new conversation takes its slot while the
+// others decode. No row is stacked again, and each reply is the one moving
+// rows give (engine.MoveRows, each joining row copied out and in).
+func TestQwen4OnFixedRowsRepliesJoinAndLeaveInPlace(t *testing.T) {
+	t.Setenv("MEMDOORLLM_MOE_RESIDENT", "1")
+	withParallel(t, 3)
+	oldLate, oldFixed, oldMove := beginLate, fixedRows, engine.MoveRows
+	t.Cleanup(func() { beginLate, fixedRows, engine.MoveRows = oldLate, oldFixed, oldMove })
+	promptOf := func(n, seed int) []int32 {
+		ids := make([]int32, n)
+		for i := range ids {
+			ids[i] = int32((i*seed + 3) % 120)
+		}
+		return ids
+	}
+	pools := false
+	run := func(fixed bool) ([][]int32, int) {
+		beginLate, fixedRows, engine.MoveRows = true, fixed, !fixed
+		e := qwen4Engine(t)
+		_, pools = e.bk.(engine.KVPooler)
+		mlxComputeMu.Lock()
+		e.slotSessions()
+		mlxComputeMu.Unlock()
+		// Every conversation stays under the tiny model's indexer budget of
+		// 16 tokens: past it a step computes each row alone (rowsAlone),
+		// its rows taken back.
+		queue := []encodedChat{
+			{ids: promptOf(4, 7), maxTok: 3}, {ids: promptOf(3, 8), maxTok: 5}, {ids: promptOf(5, 9), maxTok: 7},
+			{ids: promptOf(4, 11), maxTok: 5}, {ids: promptOf(5, 13), maxTok: 4},
+		}
+		var got [][]int32
+		var live []Reply
+		begin := func() {
+			for len(queue) > 0 && len(live) < 3 {
+				mlxComputeMu.Lock()
+				r, err := e.beginEncoded(queue[0], nil)
+				mlxComputeMu.Unlock()
+				if err != nil {
+					t.Fatalf("fixed %v: begin: %v", fixed, err)
+				}
+				queue = queue[1:]
+				live = append(live, r)
+			}
+		}
+		begin()
+		first := true
+		for steps := 0; len(live) > 0; steps++ {
+			if steps > 200 {
+				t.Fatal("the replies do not end")
+			}
+			e.StepChats(live)
+			for i := len(live) - 1; i >= 0; i-- {
+				c := live[i].(*chatGen)
+				if !c.Done() {
+					continue
+				}
+				toks := e.finishSlot(c)
+				got = append(got, toks)
+				live = append(live[:i], live[i+1:]...)
+				if first {
+					// The first to end goes on: its turn, a few tokens more.
+					first = false
+					ids := append(append(slices.Clone(e.slots[c.slot].IDs), toks...), promptOf(2, 17)...)
+					queue = append([]encodedChat{{ids: ids, maxTok: 4}}, queue...)
+				}
+			}
+			begin()
+		}
+		return got, e.restacks
+	}
+	want, _ := run(false)
+	got, restacks := run(true)
+	// The three prompts begun before the first step find no row stacked to
+	// join: the first step stacks them. Past those, none, on a backend whose
+	// pools take a row (ggml); on MLX every join stacks the rows again.
+	if pools && restacks != 3 {
+		t.Errorf("on fixed rows every row was stacked again %d times; want 3, for the prompts before the first step", restacks)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("%d replies on fixed rows, %d on moving rows", len(got), len(want))
+	}
+	for i := range want {
+		if !slices.Equal(got[i], want[i]) {
+			t.Errorf("reply %d: %v on fixed rows, %v on moving rows", i, got[i], want[i])
+		}
+	}
+}

@@ -1,0 +1,439 @@
+package llm
+
+import (
+	"fmt"
+	"math"
+	"os"
+	"strings"
+
+	"github.com/guregodevo/memdoorllm/blocks"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/envvar"
+	"github.com/guregodevo/memdoorllm/inkling2"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/qwen4"
+	"github.com/guregodevo/memdoorllm/tokenizer"
+)
+
+// hasFamily: the model type has a family of its own. Any other model is
+// described from its checkpoint (blocks.InferDir) and runs on the blocks
+// the library has, with nothing written for it. Gemma 2 is described: its
+// family's prompt read from a reused prefix masked [L, L] scores of
+// [L, offset+L] (a ggml assert, the server down), and it decoded one
+// conversation at a time.
+func hasFamily(t string) bool {
+	switch t {
+	case "qwen2", "qwen3", "qwen3_moe", "llama", "qwen3_5":
+		return true
+	}
+	return inkling2.Handles(t) || qwen4.Handles(t)
+}
+
+// describedFamilies are the types the qwen family's code runs whose
+// forward from their description is the family's
+// (TestAModelAFamilyRunsRunsTheSameFromItsDescription: Llama 3.2 1B, Qwen3
+// 0.6B and 8B to one bf16 step of the logits, the same perplexity).
+var describedFamilies = map[string]bool{"qwen2": true, "qwen3": true, "qwen3_moe": true, "llama": true}
+
+// describedByDefault are the types of describedFamilies that take their
+// description with nothing set on CUDA: qwen3_moe's family streams its
+// experts from disk there, and a request to Qwen3-30B-A3B-Instruct-2507
+// hung 11 minutes, where its description answered at once and right
+// (RTX 5090, 2026-12-17). Elsewhere the family runs, as before.
+var describedByDefault = map[string]bool{"qwen3_moe": true}
+
+// describedFamily is whether a model of type t, which has a family, takes
+// its forward from its description on Qwen3.5's stack, which batches
+// conversations, its chat still its family's: with MEMDOORLLM_DESCRIBED=1,
+// for the types in describedFamilies; with it unset, describedByDefault's
+// on CUDA; never with it 0. Otherwise opt-in: the bits are not the
+// family's (AGENTS.md rules 1, 9).
+func describedFamily(t string, b engine.Backend) bool {
+	switch envvar.Getenv("MEMDOORLLM_DESCRIBED") {
+	case "1":
+		return describedFamilies[t]
+	case "0":
+		return false
+	}
+	c, ok := b.(interface{ IsCUDA() bool })
+	return describedByDefault[t] && ok && c.IsCUDA()
+}
+
+// describe fits cfg to a model with no family from what its checkpoint
+// says, and returns its description: refused, naming why, when a config
+// key or a tensor needs a block the library does not have, or a layer is
+// not attention and an MLP (the blocks that run outside their family so
+// far).
+func describe(dir string, cfg *qwen.Config) (blocks.Model, error) {
+	c, err := blocks.ReadConfig(dir)
+	if err != nil {
+		return blocks.Model{}, err
+	}
+	if u := c.Unread(); len(u) > 0 {
+		return blocks.Model{}, fmt.Errorf("%s: config keys no block reads: %v", cfg.ModelType, u)
+	}
+	d, err := blocks.InferDir(dir)
+	if err != nil {
+		return blocks.Model{}, fmt.Errorf("%s: %w", cfg.ModelType, err)
+	}
+	for i, l := range d.Layers {
+		if l.Mixer.Kind != blocks.Attention && l.Mixer.Kind != blocks.FusedAttention && l.Mixer.Kind != blocks.MLAttention && l.Mixer.Kind != blocks.ShortConv && l.Mixer.Kind != blocks.Mamba2 ||
+			l.FFN.Kind != "" && l.FFN.Kind != blocks.MLP && l.FFN.Kind != blocks.FusedMLP && l.FFN.Kind != blocks.PlainMLP && l.FFN.Kind != blocks.RoutedExperts {
+			return blocks.Model{}, fmt.Errorf("%s: layer %d is %s and %s; outside their families only attention, latent attention, a short convolution, Mamba-2, an MLP and routed experts run so far", cfg.ModelType, i, l.Mixer.Kind, l.FFN.Kind)
+		}
+	}
+	cfg.QKNorm, cfg.AttentionBias = d.QKNorm, d.QKVBias
+	// The stack's layers as the description pairs them: Nemotron-H's
+	// mixers and MLPs, each a layer in the checkpoint, are one here.
+	cfg.Layers = len(d.Layers)
+	// The heads the caches hold are the description's (a latent attention's
+	// are nope+rope wide, not hidden/heads).
+	if d.Dims.HeadDim > 0 {
+		cfg.HeadDim, cfg.NKVHeads = d.Dims.HeadDim, d.Dims.KVHeads
+	}
+	return d, nil
+}
+
+// fittable is a described model the self-check measures.
+type fittable interface {
+	SetRopeTraditional(pairs bool)
+	// TypePartial: a layer type rotating its own share of the head, as its
+	// first dimensions or the whole head's halves (SetZeroTail).
+	TypePartial() bool
+	SetZeroTail(b engine.Backend, on bool)
+	// Rotates: some layer applies RoPE (else its layout is not searched).
+	Rotates() bool
+	// NormsHeads: per-head q and k norms, before or after RoPE
+	// (SetQKNormAfterRope); MixesWindows: windowed and global attention,
+	// the global layers rotating or not (SetGlobalNoRope).
+	NormsHeads() bool
+	SetQKNormAfterRope(on bool)
+	MixesWindows() bool
+	SetGlobalNoRope(on bool)
+	// StateBesideRope: attention rotating beside Mamba-2 mixers, which may
+	// rotate nothing (SetNoRope's all); MambaGroups: a Mamba-2 gated norm
+	// over each group or every channel (SetMambaNormWhole).
+	StateBesideRope() bool
+	SetNoRope(global, all bool)
+	MambaGroups() bool
+	SetMambaNormWhole(b engine.Backend, on bool)
+	// SetNormedValues: attention's value heads normed, q·k unscaled
+	// (searched when NormsHeads).
+	SetNormedValues(b engine.Backend, values, unscaled bool)
+	SetNormOffset(b engine.Backend, on bool)
+	KeepNormOffset()
+	SetEmbedScale(s float32)
+	// NLL is the mean negative log-likelihood of ids[from:].
+	NLL(b engine.Backend, ids []int32, from int) float64
+}
+
+// embedScales are the embedding scales the self-check tries: the
+// config's when it gives one (Granite's embedding_multiplier, in d), else
+// none and sqrt(hidden) (embedScaleOf).
+func embedScales(cfg blocks.Config, d blocks.Model) []float32 {
+	if d.EmbedScale != 0 {
+		return []float32{float32(d.EmbedScale)}
+	}
+	return []float32{1, embedScaleOf(cfg)}
+}
+
+// embedScaleOf is the embedding scale a model may take that its
+// checkpoint does not say, sqrt(hidden) (Gemma's), rounded to the
+// checkpoint's dtype as its forward rounds it.
+func embedScaleOf(cfg blocks.Config) float32 {
+	s := float32(math.Sqrt(float64(cfg.Int("hidden_size"))))
+	if t := cfg.String("torch_dtype"); t == "bfloat16" || cfg.String("dtype") == "bfloat16" {
+		bits := math.Float32bits(s)
+		bits += 0x7FFF + (bits>>16)&1 // to nearest even, as torch rounds
+		s = math.Float32frombits(bits &^ 0xFFFF)
+	}
+	return s
+}
+
+// selfCheckText is read by a described model at load: its perplexity says
+// whether the forward is the model's (no reference is at hand), and picks
+// what the checkpoint does not say, as RoPE's layout.
+const selfCheckText = `The river rises in the hills to the north of the town and runs south through farmland for about forty miles before it reaches the sea. In the spring the water is high and fast, and the old stone bridge near the market has been closed more than once when the current carried branches against its arches. Most of the year, though, the river is calm. Children fish from the banks in the summer, and in the autumn the fields on either side are full of people bringing in the harvest. The town grew up around the bridge because it was the only place for many miles where carts could cross, and the market that began there four hundred years ago is still held every Saturday morning.`
+
+// selfCheckLongText is a text of ~1,700 tokens that refers back to what it
+// said: what attention across distance reads (fitDescribed).
+// longMargin is the share by which a reading of the long text must beat
+// the usual one to replace it: Hy-MT2's q and k normed after RoPE won by
+// 0.9%, Command R7B's global layers not rotating by 9%; LFM2-8B-A1B's
+// norms after RoPE, not its forward, by 0.4%.
+const longMargin = 0.005
+
+// attnMargin is the factor by which another attention than the model's
+// (values normed, q·k unscaled), which no key or tensor says, must read
+// the text below the model's own: Gemma 4 read 77 and 15,000 times lower,
+// a model without it (LFM3) 1.14.
+const attnMargin = 2
+
+// maxLongPerplexity is the most a reading may read the long text at to
+// replace the usual one: a forward that reads it as a model does reads it
+// near 1 (1.12 to 3.3 measured), and a model that does not read a user's
+// text cannot judge by it. gpt-oss-20b reads it at 1,743 (vLLM 2,822,
+// transformers 2,008), and its layers reading every key not rotating, not
+// its forward, at 506.
+const maxLongPerplexity = 10
+
+func selfCheckLongText() string {
+	var ps []string
+	for i := 0; i < 45; i++ {
+		ps = append(ps, fmt.Sprintf("Paragraph %d: the river rises in the hills north of town %d and runs south for %d miles through farmland, past a stone bridge and a market held every Saturday.", i, i, i+40))
+	}
+	return strings.Join(ps, " ")
+}
+
+// maxSelfCheckPerplexity bounds a described model's perplexity on the
+// text: a forward that is not the model's gives thousands. gpt-oss-20b's
+// own reads it at 439 (vLLM 405, transformers 380, MLX 426 on the same
+// checkpoint): a user's text it was not trained to predict.
+const maxSelfCheckPerplexity = 1000
+
+// replyRetryPerplexity is the perplexity past which the self-check reads
+// the text again as the model's reply, and keeps the lower.
+const replyRetryPerplexity = 100
+
+// fitDescribed measures the perplexity of a described model on the
+// self-check's text under the conventions its checkpoint does not say,
+// and keeps the lowest: norms by their weight or by it plus one, the
+// embedding scaled by each of embedScales (embedScales: one when the
+// config gives it), then RoPE rotating halves or adjacent pairs. It refuses the
+// model when even the best is past maxSelfCheckPerplexity.
+//
+// The text is read as the model's chat template opens a user's message
+// (opening): with its BOS when the template writes one (Gemma reads a
+// text without it at perplexity in the hundreds), and only the text's
+// tokens are scored.
+// attnSays is what the self-check read of attention's values and scale.
+func attnSays(vNorm, unscaled bool) string {
+	s := ""
+	if vNorm {
+		s += ", values normed"
+	}
+	if unscaled {
+		s += ", q·k unscaled"
+	}
+	return s
+}
+
+func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer.Tokenizer, opening, replyOpening string, embedScales []float32, window int) error {
+	// What the model asks, before a reading changes it.
+	rotates, mambaGroups, stateRope, qkNormed, partial := m.Rotates(), m.MambaGroups(), m.StateBesideRope(), m.NormsHeads(), m.TypePartial()
+	type reading struct {
+		offset bool
+		scale  float32
+		pairs  bool
+		// zeroTail: a layer type's share of the head rotated as the whole
+		// head's halves (SetZeroTail).
+		zeroTail bool
+		// normLate: q and k normed after RoPE; globalNoRope: the layers
+		// that read every key do not rotate; noRope: no layer rotates.
+		normLate, globalNoRope, noRope bool
+		// mambaWhole: a Mamba-2 gated norm over every channel.
+		mambaWhole bool
+		// vNorm: each value head normed by its RMS; unscaled: q·k at scale
+		// 1 (Gemma 4's, beside its q and k norms).
+		vNorm, unscaled bool
+	}
+	set := func(r reading) {
+		m.SetNormOffset(b, r.offset)
+		m.SetEmbedScale(r.scale)
+		m.SetRopeTraditional(r.pairs)
+		if partial {
+			m.SetZeroTail(b, r.zeroTail)
+		}
+		m.SetQKNormAfterRope(r.normLate)
+		m.SetNoRope(r.globalNoRope, r.noRope)
+		if mambaGroups {
+			m.SetMambaNormWhole(b, r.mambaWhole)
+		}
+		if qkNormed {
+			m.SetNormedValues(b, r.vNorm, r.unscaled)
+		}
+	}
+	// search reads the text after opening under each reading: the best,
+	// its perplexity, what it says, and every perplexity tried.
+	search := func(opening, other string) (reading, float64, string, []string) {
+		from := len(tok.Encode(opening))
+		ids := tok.Encode(opening + selfCheckText)
+		ppl := func(r reading) float64 {
+			set(r)
+			return math.Exp(m.NLL(b, ids, from))
+		}
+		best, bestPPL := reading{scale: embedScales[0]}, math.Inf(1)
+		var tried []string
+		try := func(r reading) {
+			p := ppl(r)
+			tried = append(tried, fmt.Sprintf("%.2f", p))
+			if p < bestPPL || math.IsNaN(bestPPL) {
+				best, bestPPL = r, p
+			}
+		}
+		// Attention that norms its q and k heads may norm its values and read
+		// q·k unscaled (Gemma 4's), which no tensor or key says; with another
+		// attention than the model's the norms and scales read nothing, so
+		// they are searched together.
+		// The model's own attention stays unless another reads the text at
+		// under half its perplexity (attnMargin): Gemma 4's 26.21 against
+		// 2,007 as a reply; LFM3's values normed read 12.07 against 13.75,
+		// and its attention norms none (an independent forward of its
+		// modeling code gave 12.14 and 13.82).
+		attns := []reading{{}}
+		if qkNormed {
+			attns = append(attns, reading{vNorm: true, unscaled: true}, reading{vNorm: true}, reading{unscaled: true})
+		}
+		plain := math.Inf(1)
+		for i, at := range attns {
+			for _, off := range []bool{false, true} {
+				for _, sc := range embedScales {
+					r := reading{offset: off, scale: sc, vNorm: at.vNorm, unscaled: at.unscaled}
+					if i == 0 || math.IsNaN(plain) || math.IsInf(plain, 1) {
+						try(r)
+						continue
+					}
+					p := ppl(r)
+					tried = append(tried, fmt.Sprintf("%.2f", p))
+					if p < plain/attnMargin && p < bestPPL {
+						best, bestPPL = r, p
+					}
+				}
+			}
+			if i == 0 {
+				plain = bestPPL
+			}
+		}
+		layout := "no layer rotates by RoPE"
+		if rotates {
+			r := best
+			r.pairs = true
+			try(r)
+			layout = "RoPE rotates halves"
+			if best.pairs {
+				layout = "RoPE rotates adjacent pairs"
+			}
+			if partial {
+				r := best
+				r.zeroTail = true
+				try(r)
+			}
+		}
+		mambaSays := ""
+		if mambaGroups {
+			// mamba_ssm norms each group (Nemotron-H); a port may norm every
+			// channel.
+			r := best
+			r.mambaWhole = true
+			try(r)
+			mambaSays = map[bool]string{true: ", the Mamba-2 norm over every channel", false: ", the Mamba-2 norm by groups"}[best.mambaWhole]
+		}
+		// Where the q and k norms sit around RoPE, and whether the layers that
+		// read every key rotate: both act on attention across distance, and the
+		// text reads them by less than its noise (Hy-MT2's order 137 against
+		// 145 one way, 142 against 143 on other kernels; Gemma 3 1B's global
+		// layers 70 not rotating against 73, though they rotate). A long text
+		// that refers back reads them apart: 2.94 against 2.95, 1.20 against
+		// 1.36, and 1.12 against 68 where Qwen3 norms before RoPE. The usual
+		// reading (norms before RoPE, every layer rotating) stays unless the
+		// other is clearly better, by longMargin: LFM2-8B-A1B's 1.1828 after
+		// against 1.1873 before was not, and transformers norms before.
+		if rotates && (m.NormsHeads() || m.MixesWindows() || stateRope || partial) {
+			// The long text after each opening: a reading must read it
+			// better by longMargin after one, and no worse after the one
+			// that reads it best as it stands. Each opening alone chose
+			// wrong: in a user's turn LFM3's q and k normed after RoPE read
+			// 6.64 against 8.36 and its own RoPE 8.36 against 2.00 (8.28 in
+			// an independent forward of its modeling code), as its reply
+			// 1.1388 against 1.1358 and 1.1358 against 1.3217; Hy-MT2's
+			// (which transformers norms after RoPE) 0.9% better in a user's
+			// turn, 0.02% as its reply.
+			type longText struct {
+				ids  []int32
+				from int
+			}
+			var texts []longText
+			for _, o := range []string{opening, other} {
+				if o == "" || len(texts) > 0 && o == opening {
+					continue
+				}
+				ids := tok.Encode(o + selfCheckLongText())
+				if window > 0 && len(ids) > window {
+					ids = ids[:window]
+				}
+				texts = append(texts, longText{ids, len(tok.Encode(o))})
+			}
+			long := func(r reading, t longText) float64 {
+				set(r)
+				p := math.Exp(m.NLL(b, t.ids, t.from))
+				tried = append(tried, fmt.Sprintf("long %.4f", p))
+				return p
+			}
+			for _, f := range []struct {
+				asked bool
+				on    func(*reading)
+				says  string
+			}{
+				// A layer type's share, which a text read badly does not
+				// tell apart (LFM3 as a reply: 13.48 against 13.47; as
+				// plain text 13.7 against 41), before whether those layers
+				// rotate at all.
+				{partial, func(r *reading) { r.zeroTail = !r.zeroTail }, ""},
+				{m.NormsHeads(), func(r *reading) { r.normLate = true }, ", q and k normed after it"},
+				{m.MixesWindows(), func(r *reading) { r.globalNoRope = true }, ", the layers reading every key not rotating"},
+				// Beside Mamba-2 layers, attention may read no positions
+				// (Nemotron-H's, whose config gives a rope_theta all the same).
+				{stateRope, func(r *reading) { r.noRope = true }, ""},
+			} {
+				if !f.asked {
+					continue
+				}
+				r := best
+				f.on(&r)
+				wins, worse, read := false, false, math.Inf(1)
+				for _, t := range texts {
+					lr, lb := long(r, t), long(best, t)
+					wins = wins || lr < maxLongPerplexity && lr < lb*(1-longMargin)
+					if lb < read {
+						read, worse = lb, lr > lb
+					}
+				}
+				if wins && !worse {
+					best, layout = r, layout+f.says
+					if r.noRope {
+						layout = "no layer rotates by RoPE (read from a long text)"
+					}
+				}
+			}
+			bestPPL = ppl(best)
+		}
+		if partial && rotates {
+			layout += map[bool]string{true: ", a layer type's share as the whole head's halves", false: ", a layer type's share as its first dimensions"}[best.zeroTail]
+		}
+		return best, bestPPL, layout + mambaSays + attnSays(best.vNorm, best.unscaled), tried
+	}
+	best, bestPPL, layout, tried := search(opening, replyOpening)
+	if (bestPPL > replyRetryPerplexity || math.IsNaN(bestPPL)) && replyOpening != "" && replyOpening != opening {
+		// An instruction model may read a text in a user's turn as
+		// unlikely whatever the forward (Gemma 4 31B: 6,078 at best, and
+		// MLX alike), and reads it as its own reply; where it reads it
+		// badly the readings differ by less than its noise (LFM3: 233 in a
+		// user's turn, 13.8 as plain text, and its long text chose q and k
+		// normed after RoPE and its global layers not rotating, 4.29
+		// against 8.36, which plain text reads 1.151 against 1.139, as an
+		// independent forward of its modeling code does).
+		r, p, l, t := search(replyOpening, opening)
+		tried = append(append(tried, "as a reply:"), t...)
+		if p < bestPPL || math.IsNaN(bestPPL) {
+			best, bestPPL, layout = r, p, l+", the text read as its reply"
+		}
+	}
+	set(best)
+	m.KeepNormOffset()
+	fmt.Fprintf(os.Stderr, "memdoorllm: %s, described from its checkpoint: norms by weight%s, embedding x %g, %s (perplexity %.2f on %d tokens; the readings tried: %v)\n",
+		modelType, map[bool]string{true: " + 1", false: ""}[best.offset], best.scale, layout, bestPPL, len(tok.Encode(selfCheckText)), tried)
+	if bestPPL > maxSelfCheckPerplexity || math.IsNaN(bestPPL) {
+		return fmt.Errorf("%s: the described forward reads a plain text at perplexity %.0f: not this model's forward", modelType, bestPPL)
+	}
+	return nil
+}

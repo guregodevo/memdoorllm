@@ -1,0 +1,167 @@
+//go:build ggml
+
+package ggml
+
+import (
+	"fmt"
+	"math"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/guregodevo/memdoorllm/cpu"
+	"github.com/guregodevo/memdoorllm/engine"
+)
+
+// The dense JIT matmul (the expert kernel with DENSE) at a delta net's and
+// an MLP's shapes, 1 to 40 tokens, every PT, with and without the spread:
+// as close to the CPU's f32 matmul as ggml's kernel is (which rounds the
+// inputs to 8 bits).
+func TestTheJITDenseKernelIsTheMatmulsValues(t *testing.T) {
+	g := New()
+	defer g.Close()
+	if !g.JITAvailable() {
+		t.Skip("needs ggml-cuda with jit.py and NVRTC")
+	}
+	c := cpu.New()
+	const gs, bits = 64, 4
+	for _, sh := range []struct{ in, out int }{{2048, 8192}, {4096, 2048}, {2048, 512}} {
+		P, G := sh.in*bits/32, sh.in/gs
+		raw := rndPackedU32(sh.out*P, 61)
+		sc, bi := rnd(sh.out*G, 62), rnd(sh.out*G, 63)
+		for i := range sc {
+			sc[i] *= 0.02
+			bi[i] *= 0.1
+		}
+		gW, cW := g.FromRaw(engine.U32, raw, sh.out, P), c.FromRaw(engine.U32, raw, sh.out, P)
+		gS, gB := g.Cast(g.FromFloats(sc, sh.out, G), engine.F16), g.Cast(g.FromFloats(bi, sh.out, G), engine.F16)
+		cS, cB := c.FromFloats(f16Round(sc), sh.out, G), c.FromFloats(f16Round(bi), sh.out, G)
+		for _, M := range []int{1, 5, 40} {
+			t.Run(fmt.Sprintf("in=%d out=%d M=%d", sh.in, sh.out, M), func(t *testing.T) {
+				x := rnd(M*sh.in, 64)
+				want := c.Floats(c.QuantMatmul(c.FromFloats(x, 1, M, sh.in), cW, cS, cB, true, gs, bits))
+				run := func(on string) []float32 {
+					t.Setenv("MEMDOORLLM_GGML_JIT_DENSE", on)
+					return g.Floats(g.QuantMatmul(g.FromFloats(x, 1, M, sh.in), gW, gS, gB, true, gs, bits))
+				}
+				off := func(got []float32) float64 {
+					worst, scale := 0.0, 0.0
+					for i := range want {
+						scale = max(scale, math.Abs(float64(want[i])))
+						worst = max(worst, math.Abs(float64(got[i]-want[i])))
+					}
+					return worst / scale
+				}
+				base := off(run("0"))
+				for _, sp := range []string{"0", "1"} {
+					for _, pt := range []string{"1", "2", "4", "8"} {
+						t.Setenv("MEMDOORLLM_GGML_JIT_MOE_PT", pt)
+						t.Setenv("MEMDOORLLM_GGML_JIT_MOE_SPREAD", sp)
+						if _, ok := jitMoEPick(M, 1, 1, sh.in, sh.out, false); !ok {
+							continue
+						}
+						before := jitDenseNodes.Load()
+						jit := off(run("1"))
+						if jitDenseNodes.Load() == before {
+							t.Fatalf("PT=%s spread=%s: the JIT kernel did not run", pt, sp)
+						}
+						if jit > max(base, 1e-5) {
+							t.Errorf("PT=%s spread=%s: JIT %.2g off the CPU, ggml %.2g", pt, sp, jit, base)
+						}
+					}
+				}
+				t.Logf("ggml %.2g off the CPU", base)
+			})
+		}
+	}
+}
+
+// jitBenchShapes are the weights a step of each model reads, (out, in),
+// from its config.json; E > 1 is an expert stack (K experts a token).
+var jitBenchShapes = map[string][]struct {
+	name        string
+	out, in, E  int
+	K           int
+	inputPerTok bool // the input is one a token (gate, up), not one a slot (down)
+}{
+	"qwen3.5-9b": {
+		{"mlp gate/up", 12288, 4096, 1, 1, true}, {"mlp down", 4096, 12288, 1, 1, true},
+		{"delta qkv", 8192, 4096, 1, 1, true}, {"delta z / out", 4096, 4096, 1, 1, true},
+		{"attn q", 8192, 4096, 1, 1, true}, {"attn k/v", 1024, 4096, 1, 1, true},
+	},
+	"qwen3.8-27b": {
+		{"mlp gate/up", 17408, 5120, 1, 1, true}, {"mlp down", 5120, 17408, 1, 1, true},
+		{"delta qkv", 10240, 5120, 1, 1, true}, {"delta z", 6144, 5120, 1, 1, true}, {"delta out / attn o", 5120, 6144, 1, 1, true},
+		{"attn q", 12288, 5120, 1, 1, true}, {"attn k/v", 1024, 5120, 1, 1, true},
+	},
+	"inkling-2-mini": {
+		{"attn q", 3072, 2304, 1, 1, true}, {"attn k/v", 1024, 2304, 1, 1, true}, {"attn o", 2304, 3072, 1, 1, true},
+		{"experts gate/up", 1152, 2304, 64, 8, true}, {"experts down", 2304, 1152, 64, 8, false},
+	},
+	"qwen4-35b-a3b": {
+		{"delta qkv / attn q", 8192, 2048, 1, 1, true}, {"delta z", 4096, 2048, 1, 1, true}, {"delta out / attn o", 2048, 4096, 1, 1, true},
+		{"attn k/v", 512, 2048, 1, 1, true}, {"shared gate/up", 512, 2048, 1, 1, true}, {"shared down", 2048, 512, 1, 1, true},
+		{"experts gate/up", 512, 2048, 256, 8, true}, {"experts down", 2048, 512, 256, 8, false},
+	},
+}
+
+// TestJITKernelBench times ggml's kernel and the tuner's best JIT variant on
+// each model's weight shapes (synthetic weights of the shape, MLX 4-bit
+// with groups of 64), on the device with a cold L2, at 1, 8, 16 and 40
+// tokens: the kernels' own benchmark, before any end-to-end run.
+// JIT_BENCH=1 runs it; JIT_BENCH_MODEL=a,b keeps those models.
+func TestJITKernelBench(t *testing.T) {
+	if os.Getenv("JIT_BENCH") != "1" {
+		t.Skip("JIT_BENCH=1 runs it")
+	}
+	g := New()
+	defer g.Close()
+	if !g.JITAvailable() {
+		t.Skip("needs ggml-cuda with jit.py and NVRTC")
+	}
+	t.Setenv("MEMDOORLLM_GGML_JIT_MOE", "1")
+	t.Setenv("MEMDOORLLM_GGML_JIT_DENSE", "1")
+	t.Setenv("MEMDOORLLM_JIT_CACHE", t.TempDir())
+	saved := jitBuckets
+	jitBuckets = []int{1, 8, 16, 40}
+	defer func() { jitBuckets = saved }()
+	const gs, bits = 64, 4
+	keep := os.Getenv("JIT_BENCH_MODEL")
+	var sum strings.Builder
+	for _, model := range []string{"qwen3.5-9b", "qwen3.8-27b", "inkling-2-mini", "qwen4-35b-a3b"} {
+		if keep != "" && !strings.Contains(keep, model) {
+			continue
+		}
+		for _, sh := range jitBenchShapes[model] {
+			P, G := sh.in*bits/32, sh.in/gs
+			sc, bi := rnd(sh.E*sh.out*G, 2), rnd(sh.E*sh.out*G, 3)
+			for i := range sc {
+				sc[i] *= 0.02
+				bi[i] *= 0.1
+			}
+			lead := []int{sh.out}
+			if sh.E > 1 {
+				lead = []int{sh.E, sh.out}
+			}
+			w := g.FromRaw(engine.U32, rndPackedU32(sh.E*sh.out*P, 1), append(lead, P)...)
+			s := g.Cast(g.FromFloats(sc, append(lead, G)...), engine.F16)
+			b := g.Cast(g.FromFloats(bi, append(lead, G)...), engine.F16)
+			site := jitSite{In: sh.in, Out: sh.out, E: sh.E, K: sh.K, A1: sh.inputPerTok, Dense: sh.E == 1}
+			plan := g.tuneSite(site, w, s, b, gs, bits)
+			fmt.Fprintf(&sum, "%-15s %-20s %6dx%-6d", model, sh.name, sh.out, sh.in)
+			for _, bk := range jitBuckets {
+				c := plan[bk]
+				best, name := c.Times["ggml"], "ggml"
+				for n, us := range c.Times {
+					if n != "ggml" && us < best {
+						best, name = us, n
+					}
+				}
+				fmt.Fprintf(&sum, " | %2d: ggml %6.1f jit %6.1f (%4.2fx) %s", bk, c.Times["ggml"], best, c.Times["ggml"]/best, name)
+			}
+			sum.WriteString("\n")
+			g.Eval()
+		}
+	}
+	t.Logf("us a call, device clock, cold L2; ratio = ggml / best:\n%s", sum.String())
+}

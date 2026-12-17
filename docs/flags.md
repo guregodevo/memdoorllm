@@ -62,6 +62,26 @@ Since #131 memdoorllm resolves these when it opens a model (`defaults.go`, `reso
 | `MEMDOORLLM_GGML_EMBED_ROWS=1` | tokens looked up in the embedding on the device, `ggml_get_rows` on its Q4_1 repack, for prompts and recorded steps; the packed table freed | the forward's recording 30 → 4.6 ms, a prompt −4 to −10 ms; burst +1.5%, staggered +0.1 to +0.4%, peak memory the same (finding 102, r79) | yes: the rows, the next token and a reply the same bits on the 0.8B and the 27B | on, CUDA, Qwen3.5 family; Inkling 2 with 2 slots or more (finding 253) | as today |
 | `MEMDOORLLM_GGML_ASYNC_FLUSH` (`=0` off) | a flush computes while the host records the next one; a host read, write or copy of device memory waits for it first, a kept result is copied on the compute stream | 40 short 1,800.9 → 1,816.9 tok/s, 12 short 864.0 → 867.6, 8 agents 571.6 → 576.0, a turn's first token p50 0.264 → 0.247 s (finding 330) | yes: greedy replies identical | on, every device | as today |
 
+## Qwen4 family (hyper-connections)
+
+Qwen4-35B-A3B (`qwen4_moe`): delta net and indexed attention layers read through 4 hyper-connection streams, an n-gram embedding read on the host, 256 routed experts. `archOf` names it `hyper`; its fast paths are a list of their own (`defaults.go`), all CUDA only. Numbers: `mlx-community/Qwen4-35B-A3B-4bit-text` on an RTX 5090, arms alternated twice on one host (2026-12-16; findings 369–372).
+
+| Flag | What it does | Measured | Today |
+|---|---|---|---|
+| The Qwen3.5 family's paths (`GGML_GQA_ROWS`, `FUSE_PROJ`, `GGML_GDN_INPLACE`, `GGML_FEWER_COPIES`, `GGML_CONV_UPDATE`, `GGML_GDN_FUSE`, `GGML_GDN_PROMPT`, `GGML_FLASH_PROMPT`, `GGML_GDN_MMA`, `PASS_MARK`, `ONE_END_MARK`, `GGML_EMBED_ROWS`, `MMQ_FEW`, `GGML_GPU_SAMPLE`, `GPU_PIPE`, `PARALLEL_SAMPLE`), the router's warp top 8 of 256 (`GGML_TOPK_WARP=1`, `GGML_TOPK=84`) | as in the Qwen3.5 section | one stream of 512 tokens: 150.0 → 156.8 tok/s with the warp top 8, 169.2 with the set; a 1,100-token prompt 150.7 → 170.3, first token 0.34 → 0.31 s. Next tokens against the reference: KL 0.037 nats, 0.031 without | on |
+| `MEMDOORLLM_GGML_MEAN_POOL=1` | the mixers' mean over 4 streams and the experts' sum over 8 as an average pooling (`ggml.meanPool`) | 100-token prompts: one stream 165.8 → 171.9 tok/s, 4 streams 405.0 → 443.5, 8 streams 595.7 → 691.5; a burst of 8 prompts of 1,100 tokens 457.2 → 560.5. KL 0.032 nats (`ggml/mean_pool_test.go`) | on |
+| `MEMDOORLLM_GGML_HC_OPS=1` | the mixers on ggml's hyper-connection ops, as llama.cpp's graph of the model (`ggml.hcOps`) | one stream 172.2 → 181.8 tok/s, a burst of 8 651 → 720, 40 short 1,649 → 1,715, 12 short 907 → 943, a burst of 40 1,177 → 1,211 (first token 5.84 → 5.42 s). KL 0.071 in one pass, 0.031–0.048 in chunks, against 0.032 and 0.049–0.069 without | on |
+| `MEMDOORLLM_MOVE_ROWS=1` | a reply that ends moves the last row into its place, so the step stays recorded | one request on a server of 8 slots 48.5 → 182.7 tok/s, 8 streams 691.5 → 747.0 | on from 2 streams |
+| `MEMDOORLLM_PREFILL_ALL=20` | up to 20 waiting requests begin before the next step (`startsBeforeStep`); begun all at once, a burst of 40 held 40 caches of their own and ran out of room 17 to 51 times (1,257 → 1,142 tok/s) | 40 slots: 40 short 1,183 → 1,574 tok/s, first token 4.52 → 2.02 s; a burst of 40 855 → 1,091, 9.7 → 6.9 s | on from 6 streams |
+| `MEMDOORLLM_MMQ_FEW_ROWS=40` | steps of 25 to 40 replies on the few-row MMQ (49% of a 40-row step's kernel time) | 40 short 1,540 → 1,620 tok/s, a burst of 40 1,057 → 1,104; one stream and 12 short the same | on |
+| The experts on the device (`MEMDOORLLM_MOE_RESIDENT=1`; `MEMDOORLLM_MOE_STREAM=1` keeps them on disk) | resolved when the model opens (`resolveResidentExperts`): on CUDA when the weights the device holds (19.76 GB: the checkpoint less the 11.5 GB n-gram tables, read from disk on the host), the working memory and as much again for caches fit | one stream 26.4 tok/s with the router's choice read on the host, 40.5 on the device, 122 recorded | on where it fits (a 32 GB card) |
+| The tokens the replies hold (`MEMDOORLLM_TOKEN_BUDGET`) | from the config's cache bytes a token (`qwen4.Config.CacheBytesPerToken`) and the weights the device holds (`resolveHyperBudget`) | — | resolved at open |
+| `MEMDOORLLM_PROMPT_ROWS=1` | the prompts waiting read in one forward (`qwen4.Model.PrefillRows`), their tokens end to end | 8 agents 7.7 → 8.8 s: the rows loop begins each continuation as it arrives (row changes 13 → 35, recordings 15 → 37); three long prompts read together 201 ms of kernels against 213 alone, 0.40 s of wall against 0.36 (finding 370) | off |
+| `MEMDOORLLM_FIXED_ROWS=1` and the Qwen3.5 set | rows that stay in place (finding 371: its history cache is `qwen.HostOnly`) | one stream 165.8, 164.4 against 180.8, 178.1; 12 short 896 against 937; a burst of 40's lead was the cell before it (4.30) | off |
+| `MEMDOORLLM_MOE_HOST_ROUTE=1` | the router's choice made on the host where the device would make it (`qwen/moe.go`): the reference's path, for tests | — | off |
+
+Not kept (finding 370): `cudaFree` deferred to the next wait (`GGML_LATE_FREE`), leaves from kept buffers (`GGML_LEAF_POOL`), ended rows dropped in place (`ROWS_DROP_ENDED`); the code is gone.
+
 ## Inkling 2 family
 
 | Flag | What it does | Measured | Same bits | Today | Proposed default |
@@ -177,7 +197,8 @@ A constant of ggml's kernel tables is compiled in: it has no switch at run time.
 | `MEMDOORLLM_GGML_MEMLOG=1` | what device memory each buffer holds (`ggml resident`) |
 | `MEMDOORLLM_GGML_COPYLOG=1` | the bytes each backend method copies, by call site (branch `host-paths`) |
 | `MEMDOORLLM_GGML_HOSTLOG=1` | the host's reads, writes and waits on the device, by call site, with time, every 10 s (branch `host-paths`) |
-| `MEMDOORLLM_PPROF=ADDR` | Go's profiles over HTTP (branch `host-paths`) |
+| `MEMDOORLLM_PPROF=ADDR` | Go's profiles over HTTP (`cmd/memdoorllm/run.go`) |
+| `MEMDOORLLM_QWEN4_MODEL=DIR MEMDOORLLM_QWEN4_EXPECTED=FILE` | `qwen4`'s live test: one prompt on the real checkpoint against the reference's activations, layer by layer (`qwen4/ggml_live_test.go`) |
 | `MEMDOORLLM_PREFILL_TRACE=1`, `MEMDOORLLM_BATCH_STATS=1`, `MEMDOORLLM_GGML_TIMING=1` | where a prefill's and a step's wall time goes |
 
 ## Before a default changes

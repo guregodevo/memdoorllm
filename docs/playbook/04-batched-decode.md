@@ -119,6 +119,7 @@
 | 4.110 | Time the library's kernel and the rival's on the same inputs before writing a third. A per-call gap between two traces mixes the kernel with what it was fed: the expert products' 6.8% at 40 rows was 0% on the same routing. | Finding 366 |
 | 4.111 | Mixing decode rows into a prompt read saves only what the read does not already pay. When the read touches every expert, the rows riding along save the step's non-expert work, not its weight reads: price the saving from the decode step's share outside the experts, not from the whole step. | Finding 367 |
 | 4.112 | Products that take the same input are one product. Each quantized product quantizes its own input first, so two products of one input quantize it twice and launch twice. Log a step's products by input, join those that share one, and read each result as a view. The joined product sums in another order: check greedy replies, not bits. | Finding 324: 16 products and 16 quantizes fewer a 12-row step, 40 short +0.45%, 12 short +0.16% |
+| 4.113 | A new kind of cache takes part in every row operation of the batch (lent, join, move, take back), or says it holds nothing on the device and is skipped by all of them. A cache that answers none of them fails each join silently, and the batch falls back to stacking every row again: count the restacks in a test of replies that join and leave, not only the replies. | Finding 371: Qwen4's token history made every fixed-rows join a restack, each step plain |
 
 ## Common blocks
 

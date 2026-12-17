@@ -7,22 +7,24 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"github.com/guregodevo/memdoorllm/envvar"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/guregodevo/memdoorllm/envvar"
+	"github.com/guregodevo/memdoorllm/hfconfig"
+
+	"github.com/guregodevo/memdoorllm/blocks"
 	"github.com/guregodevo/memdoorllm/chat"
 	"github.com/guregodevo/memdoorllm/engine"
-	"github.com/guregodevo/memdoorllm/gemma"
 	"github.com/guregodevo/memdoorllm/grammar"
 	"github.com/guregodevo/memdoorllm/hostfit"
 	"github.com/guregodevo/memdoorllm/inkling2"
 	"github.com/guregodevo/memdoorllm/qwen"
 	"github.com/guregodevo/memdoorllm/qwen35"
+	"github.com/guregodevo/memdoorllm/qwen4"
 	"github.com/guregodevo/memdoorllm/safetensors"
 	"github.com/guregodevo/memdoorllm/tokenizer"
 )
@@ -140,6 +142,9 @@ type Engine struct {
 	tokTableOnce sync.Once
 	// q35 is the loaded Qwen3.5 text stack (nil for other families).
 	q35 *qwen35.Model
+	// q4 is Qwen4's model: its replies decode together on Qwen3.5's
+	// batched decoder (Engine.deltaRows).
+	q4 *qwen4.Model
 
 	// slots are the sessions BeginChat decodes on together (engine_batch.go),
 	// made on the first BeginChat: slotBusy marks a slot holding a reply,
@@ -200,9 +205,12 @@ type Engine struct {
 	promptsWaiting int
 	slotPacks      int // replies moved to a free slot before them (packSlots)
 	poolGrows      int // times the pools were given more room (growPools)
-	slotDecoder    slotDecoder
-	slotStep       []int // the slots of the last StepChats, in its order
-	rowOrder       []int // the slots in the order of their rows in the batch's stacks (engine.RoomyRows); nil when no row is lent
+	// restacks counts the times every row was taken back and stacked
+	// again (restackSlots).
+	restacks    int
+	slotDecoder slotDecoder
+	slotStep    []int // the slots of the last StepChats, in its order
+	rowOrder    []int // the slots in the order of their rows in the batch's stacks (engine.RoomyRows); nil when no row is lent
 	// stepReplies are the replies of the last StepChats; stepsBetween the
 	// time a prefill in slices gave to their steps (prefillSlice).
 	stepReplies []Reply
@@ -231,19 +239,50 @@ func Open(modelDir string) (*Engine, error) {
 	// shared loader refuses it, so it is read first.
 	var cfg qwen.Config
 	var ink inkling2.Config
+	var q4 qwen4.Config
 	var err error
 	if inkling2.Handles(inkling2.ModelType(modelDir)) {
 		if ink, err = inkling2.LoadConfig(modelDir); err != nil {
 			return nil, err
 		}
 		cfg = qwen.Config{ModelType: ink.ModelType, Vocab: ink.UnpaddedVocab, EosTokens: ink.EosTokens}
+	} else if qwen4.Handles(qwen4.ModelType(modelDir)) {
+		// Qwen4's config nests under text_config too. The shared config
+		// keeps its type, vocabulary and stop tokens only: its architecture
+		// is its own (arch.hyper), with the fast paths measured on it
+		// (AGENTS.md rule 9), not Qwen3.8's.
+		if q4, err = qwen4.LoadConfig(modelDir); err != nil {
+			return nil, err
+		}
+		cfg = qwen.Config{ModelType: q4.Base.ModelType, Vocab: q4.Base.Vocab, EosTokens: q4.Base.EosTokens}
 	} else if cfg, err = qwen.LoadConfig(modelDir); err != nil {
 		return nil, err
 	}
-	e := &Engine{bk: newBackend(), mtype: cfg.ModelType, stops: map[int32]bool{}, vocab: cfg.Vocab, modelDir: modelDir, window: ContextLength(modelDir)}
+	bk := newBackend()
+	described := !hasFamily(cfg.ModelType)
+	onDescription := described || describedFamily(cfg.ModelType, bk)
+	var desc blocks.Model
+	if onDescription {
+		if desc, err = describe(modelDir, &cfg); err != nil {
+			return nil, err
+		}
+	}
+	e := &Engine{bk: bk, mtype: cfg.ModelType, stops: map[int32]bool{}, vocab: cfg.Vocab, modelDir: modelDir, window: ContextLength(modelDir)}
 	b := e.bk
 	a := archOf(cfg, inkling2.Handles(cfg.ModelType))
-	resolveStreams(b, a, modelDir)
+	a.hyper = qwen4.Handles(cfg.ModelType)
+	if onDescription { // on qwen35's stack (below)
+		a.plain, a.tokenBytes, a.stateBytes = true, desc.TokenBytes(), desc.StateBytes()
+	}
+	st, err := safetensors.OpenModel(modelDir)
+	if err != nil {
+		return nil, err
+	}
+	var hostBytes int64 // the weights the device never holds
+	if a.hyper {
+		hostBytes = qwen4.HostBytes(st)
+	}
+	resolveStreams(b, a, modelDir, hostBytes)
 	resolveTokenBudget(b, a, cfg, modelDir)
 	resolveFastPaths(b, a, cfg.ModelType)
 	if qwen35.HostMarks() || (a.relAttn && inkling2.HostMarks()) {
@@ -252,25 +291,41 @@ func Open(modelDir string) (*Engine, error) {
 		}
 	}
 
-	st, err := safetensors.OpenModel(modelDir)
-	if err != nil {
-		return nil, err
-	}
 	var sm sessionMaker
-	switch cfg.ModelType {
+	var describedModel fittable
+	family := cfg.ModelType
+	if onDescription {
+		// Its blocks on Qwen3.5's stack, which batches conversations
+		// (pooled rows, recorded steps).
+		family = "described"
+	}
+	// Attention's q·k in f32 for a model with no family: one whose keys
+	// pass f16's range (Qwen2.5-VL's) reads NaN otherwise (ggml scores).
+	if s, ok := b.(interface{ SetScoresF32(bool) }); ok {
+		s.SetScoresF32(described)
+	}
+	// No cap on the scores but a described model's own (LoadDescribed).
+	if s, ok := b.(interface{ SetAttnSoftcap(float32) }); ok {
+		s.SetAttnSoftcap(0)
+	}
+	switch family {
+	case "described":
+		m, err := qwen35.LoadDescribed(b, st, cfg, desc)
+		if err != nil {
+			return nil, err
+		}
+		sm, e.q35 = m, m
+		if described { // a family's layout and chat are its own
+			describedModel = m
+		}
 	case "qwen2", "qwen3", "qwen3_moe", "llama":
 		m, err := qwen.LoadModel(b, st, cfg)
 		if err != nil {
 			return nil, err
 		}
+		m.TuneExperts(b, func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) })
 		sm = m
 		e.experts = m.Experts
-	case "gemma2":
-		m, err := gemma.LoadModel(b, st, cfg)
-		if err != nil {
-			return nil, err
-		}
-		sm = m
 	case "qwen3_5":
 		m, err := qwen35.LoadModel(b, st, cfg)
 		if err != nil {
@@ -278,6 +333,19 @@ func Open(modelDir string) (*Engine, error) {
 		}
 		sm = m
 		e.q35 = m
+	case qwen4.TypeMoE:
+		resolveResidentExperts(b, modelDir, hostBytes)
+		resolveHyperBudget(b, modelDir, q4.CacheBytesPerToken(), hostBytes)
+		m, err := qwen4.LoadModel(b, st, q4)
+		if err != nil {
+			return nil, err
+		}
+		if len(m.Layers) > 0 && m.Layers[0].MLP != nil {
+			m.Layers[0].MLP.Routed.Tune(b, func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) })
+		}
+		sm = m
+		e.q4 = m
+		e.experts = m.Experts
 	case inkling2.TypeLoop:
 		ink.StreamExperts = streamExperts(inkling2.ExpertBytes(st))
 		ink.ExpertCacheBytes = expertCacheBytes()
@@ -329,7 +397,46 @@ func Open(modelDir string) (*Engine, error) {
 	if e.tok, err = tokenizer.New(modelDir); err != nil {
 		return nil, err
 	}
-	for _, marker := range append([]string{chat.StopMarker(cfg.ModelType)}, chat.ControlMarkers(cfg.ModelType)...) {
+	if describedModel == nil {
+		// A family's chat follows its checkpoint's template where they
+		// differ by model: one with no thinking switch never thinks.
+		if t, err := chat.LoadModelTemplate(modelDir); err == nil && !t.ThinkSwitch {
+			chat.NoThinkSwitch(cfg.ModelType)
+		}
+	}
+	var mt *chat.ModelTemplate // a described model's own template
+	if describedModel != nil {
+		bc, err := blocks.ReadConfig(modelDir)
+		if err != nil {
+			return nil, err
+		}
+		if mt, err = chat.LoadModelTemplate(modelDir); err != nil {
+			return nil, err
+		}
+		// A template the renderer cannot run would prompt every request in
+		// ChatML, another model's format: refused, as a block is.
+		if _, err := mt.Render([]chat.Message{{Role: "system", Content: "Be brief."}, {Role: "user", Content: "Hello."}}, ""); err != nil {
+			return nil, fmt.Errorf("%s: its chat template does not render: %w", cfg.ModelType, err)
+		}
+		if err := fitDescribed(b, describedModel, cfg.ModelType, e.tok, mt.Opening(), mt.ReplyOpening(), embedScales(bc, desc), e.window); err != nil {
+			return nil, err
+		}
+		pinAll(e.bk) // the norms' weights the self-check made (SetNormOffset)
+		recountStreams(b, a, cfg)
+	}
+	markers := append([]string{chat.StopMarker(cfg.ModelType)}, chat.ControlMarkers(cfg.ModelType)...)
+	if describedModel != nil {
+		// Its own template and its own end of turn: the families' markers
+		// are ChatML's, ordinary text in another vocabulary.
+		chat.UseModelTemplate(cfg.ModelType, mt)
+		markers = nil
+		for _, end := range []string{mt.EOS, mt.EndOfTurn()} {
+			if ids := e.tok.Encode(end); end != "" && len(ids) == 1 {
+				e.stops[ids[0]] = true
+			}
+		}
+	}
+	for _, marker := range markers {
 		for _, id := range e.tok.Encode(marker) {
 			e.stops[id] = true
 		}
@@ -383,7 +490,9 @@ func (e *Engine) opensThinking(opts Options) bool {
 func (e *Engine) prompt(msgs []Message, opts Options) string {
 	s := chat.ApplyTemplateEffort(e.mtype, msgs, opts.ReasoningEffort)
 	if e.opensThinking(opts) {
-		s += chat.ThinkOpen
+		s += chat.ThinkOpenFor(e.mtype)
+	} else {
+		s += chat.ThinkSkipped(e.mtype, opts.ReasoningEffort)
 	}
 	return s
 }
@@ -657,21 +766,32 @@ func (e *Engine) replyBudget(opts Options, maxTok, promptLen int) int {
 // and a client guessed 128k for a 262,144-token model). 0 when the file does
 // not say.
 func ContextLength(dir string) int {
-	b, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	b, err := hfconfig.Read(dir)
 	if err != nil {
 		return 0
 	}
-	var cfg struct {
+	type window struct {
 		MaxPositionEmbeddings int `json:"max_position_embeddings"`
-		TextConfig            struct {
-			MaxPositionEmbeddings int `json:"max_position_embeddings"`
-		} `json:"text_config"`
+		// Llama 4's query scale (Ministral 3's) past the original window,
+		// which no attention here applies: the window served is that one.
+		RopeScaling struct {
+			Beta     float64 `json:"llama_4_scaling_beta"`
+			Original int     `json:"original_max_position_embeddings"`
+		} `json:"rope_scaling"`
+	}
+	var cfg struct {
+		window
+		TextConfig window `json:"text_config"`
 	}
 	_ = json.Unmarshal(b, &cfg)
-	if cfg.MaxPositionEmbeddings > 0 {
-		return cfg.MaxPositionEmbeddings
+	w := cfg.window
+	if w.MaxPositionEmbeddings == 0 {
+		w = cfg.TextConfig
 	}
-	return cfg.TextConfig.MaxPositionEmbeddings
+	if r := w.RopeScaling; r.Beta != 0 && r.Original > 0 && r.Original < w.MaxPositionEmbeddings {
+		return r.Original
+	}
+	return w.MaxPositionEmbeddings
 }
 
 func (e *Engine) chat(msgs []Message, opts Options, onDelta func(string), sess *qwen.Session) string {

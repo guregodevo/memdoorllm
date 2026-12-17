@@ -996,6 +996,9 @@ func Relend(b engine.Backend, sessions []*Session, j int) bool {
 		return false
 	}
 	for l, c := range s.Caches {
+		if hostOnly(c) {
+			continue
+		}
 		rj, ok := c.(RowJoiner)
 		if !ok || !rj.CanJoin(b, sessions[sib].Caches[l], j, len(sessions)) {
 			return false
@@ -1004,11 +1007,23 @@ func Relend(b engine.Backend, sessions []*Session, j int) bool {
 	engine.RowsTogether(b, func() {
 		restack(b, sessions, func() {
 			for l, c := range s.Caches {
-				c.(RowJoiner).Join(b, sessions[sib].Caches[l], j)
+				if !hostOnly(c) {
+					c.(RowJoiner).Join(b, sessions[sib].Caches[l], j)
+				}
 			}
 		})
 	})
 	return true
+}
+
+// HostOnly is a cache that holds nothing on the device (qwen4's tokens
+// read, for its n-gram embedding): a batch stacks no row of it, so it is
+// in any row and joins any (Relend), and is lent with the others.
+type HostOnly interface{ HostOnly() }
+
+func hostOnly(c LayerCache) bool {
+	_, ok := c.(HostOnly)
+	return ok
 }
 
 // EmptyRowJoiner is a stepper that keeps its batch's stacks and recorded
@@ -1076,7 +1091,7 @@ func SwapRows(b engine.Backend, sessions []*Session, i, j int) (swapped, joined 
 		return false, false
 	}
 	for _, c := range sj.Caches {
-		if _, ok := c.(RowMover); !ok {
+		if _, ok := c.(RowMover); !ok && !hostOnly(c) {
 			return false, false
 		}
 	}
@@ -1089,6 +1104,9 @@ func SwapRows(b engine.Backend, sessions []*Session, i, j int) (swapped, joined 
 	engine.RowsTogether(b, func() {
 		restack(b, sessions, func() {
 			for _, c := range sj.Caches {
+				if hostOnly(c) {
+					continue
+				}
 				if !c.(RowMover).MoveRow(b, i) {
 					panic("qwen: a row lent to a stack could not move in it")
 				}
@@ -1249,6 +1267,9 @@ func PoolFullAt(sessions []*Session) string {
 // lentAll reports whether every cache is lent to a batch's stack.
 func lentAll(caches []LayerCache) bool {
 	for _, c := range caches {
+		if hostOnly(c) {
+			continue
+		}
 		if l, ok := c.(interface{ Lent() bool }); ok {
 			if !l.Lent() {
 				return false

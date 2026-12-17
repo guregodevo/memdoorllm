@@ -31,7 +31,7 @@ func (d *BatchDecoder) joinAhead(b engine.Backend, caches [][]qwen.LayerCache, o
 }
 
 func (d *BatchDecoder) joinLayers(b engine.Backend, sw engine.Sweeper, kp engine.KVPooler, pools bool, caches [][]qwen.LayerCache, offsets []int, B int, m *qwen.Mover) {
-	for i, blk := range d.m.Blocks {
+	for i, blk := range d.m.JoinLayers() {
 		var old, kept []engine.Tensor
 		switch {
 		case blk.Linear != nil:

@@ -358,6 +358,11 @@ type GatedDeltaNet struct {
 
 	KHeads, VHeads, KDim, VDim, ConvK int
 	Eps                               float32
+
+	// SigmoidGate: the output gate is sigmoid(z), not SiLU(z) (Qwen4's
+	// output_gate_type). The ops that fuse the SiLU gate are then not
+	// taken.
+	SigmoidGate bool
 }
 
 // LoadGatedDeltaNet loads the layer under prefix (".../linear_attn").
@@ -436,17 +441,55 @@ func (d *GatedDeltaNet) Forward(b engine.Backend, x engine.Tensor, cache *Linear
 	S := x.Shape()[1]
 	qkv, z, aProj, bProj, whole := d.project(b, x, S)
 	ys := d.scan(b, qkv, aProj, bProj, []*LinearCache{cache}, S, nil, whole)
-	if gd, ok := b.(engine.GatedDeltaDecoder); ok && whole != nil && S > 1 && d.KDim == d.VDim && promptOutputFused(b) {
+	return d.OutProj.Forward(b, d.promptGated(b, x, ys, z, S, whole))
+}
+
+// promptGated is a prompt's gated output before the output projection,
+// [1, S, Hv*Dv]: Forward's, for S rows of one conversation.
+func (d *GatedDeltaNet) promptGated(b engine.Backend, x, ys, z engine.Tensor, S int, whole engine.Tensor) engine.Tensor {
+	if gd, ok := b.(engine.GatedDeltaDecoder); ok && whole != nil && S > 1 && d.KDim == d.VDim && !d.SigmoidGate && promptOutputFused(b) {
 		// silu(z) * norm(y) in one op, z read where it lies, as vLLM's
 		// fused gated RMS norm.
 		if out := gd.GatedDeltaOutput(ys, whole, d.inRows[0], d.normW32, d.Eps, d.VHeads, d.VDim); out != nil {
 			if rr, ok := b.(engine.RawReader); ok {
 				out = b.Cast(out, rr.DTypeOf(x))
 			}
-			return d.OutProj.Forward(b, b.Reshape(out, 1, S, d.VHeads*d.VDim))
+			return b.Reshape(out, 1, S, d.VHeads*d.VDim)
 		}
 	}
-	return d.output(b, x, ys, z, S, whole)
+	return d.gated(b, x, ys, z, S, whole)
+}
+
+// ForwardPrompts runs the new rows of several conversations, x
+// [1, sum(lens), hidden] with conversation j's lens[j] rows after
+// conversation j-1's: the input and output projections once over every
+// row, and each conversation's convolution and recurrence on its own cache,
+// as Forward runs them. No row is padded: the rows of prompts of any
+// lengths lie end to end. Each conversation's output is the one Forward
+// gives it where the projections' kernels are the same for its rows alone.
+func (d *GatedDeltaNet) ForwardPrompts(b engine.Backend, x engine.Tensor, caches []*LinearCache, lens []int) engine.Tensor {
+	T := x.Shape()[1]
+	qkv, z, aProj, bProj, whole := d.project(b, x, T)
+	rows := func(t engine.Tensor, at, n int) engine.Tensor {
+		if t == nil {
+			return nil
+		}
+		return b.Slice(t, 1, at, at+n)
+	}
+	var out engine.Tensor
+	at := 0
+	for j, n := range lens {
+		w := rows(whole, at, n)
+		ys := d.scan(b, rows(qkv, at, n), rows(aProj, at, n), rows(bProj, at, n), []*LinearCache{caches[j]}, n, nil, w)
+		g := d.promptGated(b, x, ys, rows(z, at, n), n, w)
+		if out == nil {
+			out = g
+		} else {
+			out = b.Concat(out, g, 1)
+		}
+		at += n
+	}
+	return d.OutProj.Forward(b, out)
 }
 
 // promptOutputFused reports whether a prompt's layer output takes the fused
@@ -467,7 +510,7 @@ func (d *GatedDeltaNet) ForwardBatch(b engine.Backend, x engine.Tensor, caches [
 		qkv, z = d.cut(b, whole, 0), b.Reshape(d.cut(b, whole, 1), 1, B, d.VHeads, d.VDim)
 	}
 	ys := d.scan(b, qkv, aProj, bProj, caches, 1, held, whole)
-	if gd, ok := b.(engine.GatedDeltaDecoder); ok && whole != nil && (B > 1 || caches[0].lent != nil) && d.KDim == d.VDim {
+	if gd, ok := b.(engine.GatedDeltaDecoder); ok && whole != nil && (B > 1 || caches[0].lent != nil) && d.KDim == d.VDim && !d.SigmoidGate {
 		// silu(z) * norm(y) in one op, z read where it lies.
 		if out := gd.GatedDeltaOutput(ys, whole, d.inRows[0], d.normW32, d.Eps, d.VHeads, d.VDim); out != nil {
 			if rr, ok := b.(engine.RawReader); ok {
@@ -793,6 +836,164 @@ func stackRows(b engine.Backend, caches []*LinearCache, part func(c *LinearCache
 // (engine.RowHolder): a held row's recurrent state stays as it was.
 type rowsOn struct{ on, off engine.Tensor }
 
+// RowsOn is a batched step's rows on and off, for a model of another
+// package made of this one's layers (BatchForward).
+type RowsOn = rowsOn
+
+// On is 1 for each row on and 0 for each held.
+func (r *rowsOn) On(b engine.Backend) []float32 { return b.Floats(r.on) }
+
+// TailLayer is the layer whose sizes stack the caches TailWindow keeps
+// n rows of width c in (JoinLayer.Linear): a tail [1, n, c] and a
+// placeholder state [1, 1, c, 1].
+func TailLayer(n, c int) *GatedDeltaNet {
+	return &GatedDeltaNet{KHeads: 0, KDim: 1, VHeads: 1, VDim: c, ConvK: n + 1}
+}
+
+// AppendKeys writes B conversations' new keys k [1, B, d] (one token
+// each, a single head) into caches, row j at offsets[j], with no attention
+// over them: into the pool the caches are lent to, or one made for them
+// (engine.KVPooler), as a batched attention writes its own; cache by cache
+// on a backend that pools nothing. The values kept beside them are the
+// keys again. Qwen4's indexer keeps each token's key this way.
+func AppendKeys(b engine.Backend, caches []*qwen.KVCache, k engine.Tensor, offsets []int, d int) {
+	B := len(caches)
+	kp, pools := b.(engine.KVPooler)
+	if _, ok := b.(engine.RowAttention); !ok {
+		pools = false
+	}
+	if pools {
+		a := &Attention{NKVHeads: 1, HeadDim: d}
+		rows := b.Reshape(k, B, 1, 1, d)
+		a.pooled(kp, caches, offsets).Append(rows, rows, offsets)
+		for j, c := range caches {
+			c.Grow(offsets[j] + 1)
+		}
+		return
+	}
+	ra, _ := b.(engine.BatchStepReplayer)
+	for j, c := range caches {
+		if ra != nil {
+			ra.AppendRow(j)
+		}
+		row := b.Reshape(b.Slice(k, 1, j, j+1), 1, 1, 1, d)
+		c.Update(b, row, row)
+	}
+}
+
+// TailWindow is, for conversations whose last n rows of some input a
+// LinearCache keeps as its tail (Conv; its State a placeholder), those
+// rows followed by the new ones x [B, S, C]: [B, n+S, C], what a causal
+// convolution reads. The caches' tails become its last n rows. It keeps
+// them as the delta net's scan keeps its own: one conversation's in its
+// cache, a batch's in a stack the caches are lent rows of, read as it is
+// by the next step of the same conversations; a held row keeps its tail; a
+// mark inside the rows (MarkWithin) is made at its length. Qwen4's n-gram
+// embedding runs its convolution on it.
+func TailWindow(b engine.Backend, caches []*LinearCache, x engine.Tensor, n int, held *RowsOn) engine.Tensor {
+	split := 0
+	if c := caches[0]; x.Shape()[0] == 1 && c.within > 0 {
+		if m := c.within - c.steps; m > 0 && m < x.Shape()[1] {
+			split = m
+		}
+		c.within = 0
+	}
+	C := x.Shape()[2]
+	full, _ := recurWindow(b, caches, x, n, held, split, func() engine.Tensor {
+		return engine.Zeros(b, 1, 1, C, 1) // TailLayer's state
+	}, nil)
+	return full
+}
+
+// recurWindow is TailWindow for a layer that also carries a state through
+// the rows: scan, given the window [B, n+S, C] and the B states, gives the
+// layer's output and the new states, kept as the tails are (a held row
+// keeps its own). With scan nil the state is a placeholder kept as it is,
+// out is the window, and split, when not 0, is a mark's length inside the
+// rows of one conversation. zeroState is one conversation's first state.
+func recurWindow(b engine.Backend, caches []*LinearCache, x engine.Tensor, n int, held *RowsOn, split int,
+	zeroState func() engine.Tensor, scan func(full, state engine.Tensor) (out, newState engine.Tensor)) (full, out engine.Tensor) {
+	sh := x.Shape()
+	B, S, C := sh[0], sh[1], sh[2]
+	batched := B > 1 || (S == 1 && caches[0].lent != nil)
+	var lent *lentRow
+	if batched {
+		lent = caches[0].lentStack(caches)
+	}
+	if lent == nil {
+		for _, c := range caches {
+			c.own()
+		}
+	}
+	first := lent != nil && lent.conv.Shape()[0] > B
+	var tails, state engine.Tensor
+	if lent != nil {
+		tails, state = lent.conv, lent.state
+	} else {
+		tails = stackRows(b, caches, func(c *LinearCache) engine.Tensor { return c.Conv }, func() engine.Tensor {
+			z := engine.Zeros(b, 1, n, C)
+			if rr, ok := b.(engine.RawReader); ok {
+				z = b.Cast(z, rr.DTypeOf(x))
+			}
+			return z
+		})
+		state = stackRows(b, caches, func(c *LinearCache) engine.Tensor { return c.State }, zeroState)
+	}
+	read, readState := tails, state
+	if first {
+		read = b.Slice(tails, 0, 0, B)
+		if scan != nil {
+			readState = b.Slice(state, 0, 0, B)
+		}
+	}
+	full = b.Concat(read, x, 1)
+	out = full
+	newTails, newState := b.Slice(full, 1, S, S+n), state
+	if scan != nil {
+		out, newState = scan(full, readState)
+	}
+	if held != nil && batched {
+		on3, off3 := b.Reshape(held.on, B, 1, 1), b.Reshape(held.off, B, 1, 1)
+		newTails = b.Add(b.Mul(read, off3), b.Mul(newTails, on3))
+		if scan != nil {
+			newState = b.Add(b.Mul(readState, held.off), b.Mul(newState, held.on))
+		}
+	}
+	if first {
+		pw, _ := b.(engine.PrefixWriter)
+		if pw == nil || !pw.WritePrefix(lent.conv, newTails) || scan != nil && !pw.WritePrefix(lent.state, newState) {
+			panic("qwen35: a step over a stack's first rows on a backend that cannot write them")
+		}
+		for _, c := range caches {
+			c.steps += S
+		}
+		return full, out
+	}
+	if batched {
+		if ow, ok := b.(engine.OverWriter); ok && lent != nil && engine.MoveRows {
+			if ow.WriteOver(lent.conv, newTails) {
+				newTails = lent.conv
+			}
+			if scan != nil && ow.WriteOver(lent.state, newState) {
+				newState = lent.state
+			}
+		}
+		for j, c := range caches {
+			c.Conv, c.State, c.steps = nil, nil, c.steps+S
+			c.lent = &lentRow{b: b, conv: newTails, state: newState, row: j}
+		}
+		return full, out
+	}
+	c := caches[0]
+	if split > 0 {
+		c.Conv, c.State, c.steps = b.Slice(full, 1, split, split+n), state, c.steps+split
+		c.Mark()
+		S -= split
+	}
+	c.Conv, c.State, c.steps = newTails, newState, c.steps+S
+	return full, out
+}
+
 // lentStack is the stack caches decoded in together last step, rows in
 // caches' order; nil when they did not. With engine.RowPrefix the caches
 // may be the stack's first rows.
@@ -816,16 +1017,25 @@ func (c *LinearCache) lentStack(caches []*LinearCache) *lentRow {
 // nil, is the fused projection z was cut from: a prompt's gate is read from
 // it where it lies (engine.CutSiLUMuler).
 func (d *GatedDeltaNet) output(b engine.Backend, x, ys, z engine.Tensor, S int, whole engine.Tensor) engine.Tensor {
+	return d.OutProj.Forward(b, d.gated(b, x, ys, z, S, whole))
+}
+
+// gated is output before the output projection: [1, S, Hv*Dv].
+func (d *GatedDeltaNet) gated(b engine.Backend, x, ys, z engine.Tensor, S int, whole engine.Tensor) engine.Tensor {
 	yn := b.RMSNorm(ys, d.NormW, d.Eps)
 	var out engine.Tensor
-	if cm, ok := b.(engine.CutSiLUMuler); ok && whole != nil && S > 1 {
+	if cm, ok := b.(engine.CutSiLUMuler); ok && whole != nil && S > 1 && !d.SigmoidGate {
 		out = cm.SiLUMulCut(whole, d.inRows[0], d.VHeads*d.VDim, yn) // [1, S, Hv, Dv]
 	}
 	if out == nil {
 		if z == nil {
 			z = b.Reshape(d.cut(b, whole, 1), 1, S, d.VHeads, d.VDim)
 		}
-		out = b.Mul(b.SiLU(b.Cast(z, engine.F32)), yn) // [1, S, Hv, Dv]
+		if d.SigmoidGate {
+			out = b.Mul(b.Sigmoid(b.Cast(z, engine.F32)), yn)
+		} else {
+			out = b.Mul(b.SiLU(b.Cast(z, engine.F32)), yn) // [1, S, Hv, Dv]
+		}
 	}
 	// Back to the activation dtype, as the reference does (precise_swiglu's
 	// astype): left in f32 it made out_proj's output f32, and the residual
@@ -833,7 +1043,7 @@ func (d *GatedDeltaNet) output(b engine.Backend, x, ys, z engine.Tensor, S int, 
 	if rr, ok := b.(engine.RawReader); ok {
 		out = b.Cast(out, rr.DTypeOf(x))
 	}
-	return d.OutProj.Forward(b, b.Reshape(out, 1, S, d.VHeads*d.VDim))
+	return b.Reshape(out, 1, S, d.VHeads*d.VDim)
 }
 
 // Conv applies the depthwise causal conv with the checkpoint's [C, K, 1]
@@ -892,4 +1102,23 @@ func (d *GatedDeltaNet) refold(b engine.Backend) {
 	if sw, ok := b.(engine.Sweeper); ok {
 		sw.Pin(d.dtBias32, d.normW32)
 	}
+}
+
+// RowReplayed counts the token a recorded step read (qwen.RowCache).
+func (c *LinearCache) RowReplayed(int) { c.steps++ }
+
+// RowHeld keeps the state at the n tokens it read: the step kept it
+// (rowsOn).
+func (c *LinearCache) RowHeld(_ engine.Backend, n int) { c.steps = n }
+
+// RowSettled: the state is the stack's row, nothing to view.
+func (c *LinearCache) RowSettled(engine.BatchStepReplayer, int) {}
+
+// RowStack is the convolution tail and state stacks the row is lent to,
+// and its row there.
+func (c *LinearCache) RowStack() ([]engine.Tensor, int) {
+	if c.lent == nil {
+		return nil, 0
+	}
+	return []engine.Tensor{c.lent.conv, c.lent.state}, c.lent.row
 }

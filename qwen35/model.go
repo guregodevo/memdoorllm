@@ -1,8 +1,11 @@
 package qwen35
 
 import (
+	"encoding/binary"
 	"fmt"
+	"math"
 
+	"github.com/guregodevo/memdoorllm/blocks"
 	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/qwen"
 	"github.com/guregodevo/memdoorllm/safetensors"
@@ -18,36 +21,218 @@ type Block struct {
 	InputNorm *qwen.RMSNorm
 	Linear    *GatedDeltaNet // set on linear-attention layers
 	Attn      *Attention     // set on full-attention layers
+	Conv      *ShortConv     // set on short-convolution layers
+	Mamba     *Mamba2        // set on Mamba-2 layers
 	PostNorm  *qwen.RMSNorm
 	FFN       *qwen.MLP
+	Experts   *Experts // in FFN's place on a routed-experts layer
+	// MixerOut and FFNOut norm the mixer's and the MLP's outputs before
+	// they are added (blocks.Layer's MixerOutNorm, FFNOutNorm); nil when
+	// the layer has none.
+	MixerOut, FFNOut *qwen.RMSNorm
+	// ResidualScale multiplies both outputs before they are added
+	// (blocks.Model.ResidualScale), 0 for none.
+	ResidualScale float32
+	// Parallel: the MLP reads the input norm's output too, PostNorm nil
+	// (blocks.Layer.Parallel).
+	Parallel bool
+	// Scalar multiplies the layer's output, residual and all
+	// (blocks.LayerScalar), 0 for none.
+	Scalar float32
+	// Side is experts beside the MLP (blocks.Layer.Side), its router
+	// reading the stream: SideNorm norms its input, FFNMid and SideOut the
+	// two outputs before they are added; nil for none.
+	Side                      *Experts
+	SideNorm, FFNMid, SideOut *qwen.RMSNorm
 }
 
-// LoadBlock loads decoder layer i. Layer kind follows the reference rule:
-// every full_attention_interval-th layer is softmax attention, the rest are
-// Gated DeltaNet.
+// LoadBlock loads decoder layer i as the description says (Describe).
 func LoadBlock(b engine.Backend, st *safetensors.File, i int, cfg qwen.Config) (*Block, error) {
-	lp := fmt.Sprintf("%smodel.layers.%d", prefix, i)
-	inNorm, err := qwen.LoadRMSNorm(b, st, lp+".input_layernorm", cfg.RMSEps)
-	if err != nil {
-		return nil, err
-	}
-	postNorm, err := qwen.LoadRMSNorm(b, st, lp+".post_attention_layernorm", cfg.RMSEps)
-	if err != nil {
-		return nil, err
-	}
-	ffn, err := qwen.LoadMLP(b, st, lp+".mlp", cfg.GroupSize, cfg.Bits)
-	if err != nil {
-		return nil, err
-	}
-	bl := &Block{InputNorm: inNorm, PostNorm: postNorm, FFN: ffn}
-	if isLinear(i, cfg) {
-		if bl.Linear, err = LoadGatedDeltaNet(b, st, lp+".linear_attn", cfg); err != nil {
+	d := Describe(cfg)
+	return loadLayer(b, st, prefix, d, d.Layers[i], cfg)
+}
+
+// loadLayer loads a described layer of d: its norms, its mixer (a gated
+// delta net, gated or plain attention) and its MLP, each from its block's
+// path.
+func loadLayer(b engine.Backend, st *safetensors.File, prefix string, d blocks.Model, l blocks.Layer, cfg qwen.Config) (*Block, error) {
+	var inNorm *qwen.RMSNorm
+	var err error
+	if l.InputNorm.Kind != "" { // a post-norm layer has none
+		if inNorm, err = loadNorm(b, st, prefix, l.InputNorm, cfg.RMSEps); err != nil {
 			return nil, err
 		}
-	} else if bl.Attn, err = LoadAttention(b, st, lp+".self_attn", cfg); err != nil {
+	}
+	var postNorm *qwen.RMSNorm
+	if !l.Parallel && l.FFN.Kind != "" && l.PostNorm.Kind != "" { // a mixer alone has neither
+		if postNorm, err = loadNorm(b, st, prefix, l.PostNorm, cfg.RMSEps); err != nil {
+			return nil, err
+		}
+	}
+	var ffn *qwen.MLP
+	var experts *Experts
+	switch l.FFN.Kind {
+	case "": // a mixer alone (Nemotron-H's)
+	case blocks.RoutedExperts:
+		experts, err = LoadExperts(b, st, prefix+l.FFN.Path, cfg, d.ExpertsPerToken, d.NormTopk, d.ExpertSigmoid, float32(d.ExpertScale), float32(d.SwiGLULimit))
+		if err == nil {
+			experts.Groups, experts.TopGroups = d.ExpertGroups, d.ExpertTopGroups
+			err = experts.setAct(b, d.Act)
+		}
+	case blocks.MLP:
+		ffn, err = qwen.LoadMLPFor(b, st, prefix+l.FFN.Path, cfg)
+	case blocks.FusedMLP:
+		ffn, err = qwen.LoadFusedMLPFor(b, st, prefix+l.FFN.Path, cfg)
+	case blocks.PlainMLP:
+		ffn, err = qwen.LoadPlainMLP(b, st, prefix+l.FFN.Path, cfg)
+	default:
+		err = fmt.Errorf("qwen35: %s is a %s, not an MLP", l.FFN.Path, l.FFN.Kind)
+	}
+	if err != nil {
 		return nil, err
 	}
+	if ffn != nil {
+		ffn.Gelu, ffn.Relu2 = d.Act == "gelu_tanh", d.Act == "relu2"
+		n := prefix + l.FFN.Path + ".act_fn."
+		if _, _, err := st.Info(n + "alpha_p"); (err == nil) != (d.Act == "xielu") {
+			return nil, fmt.Errorf("%s: the activation %s, and xIELU's parameters there: %v", prefix+l.FFN.Path, d.Act, err == nil)
+		}
+		if d.Act == "xielu" {
+			var p [4]float32
+			for i, k := range []string{"alpha_n", "alpha_p", "beta", "eps"} {
+				if p[i], err = scalarOf(st, n+k); err != nil {
+					return nil, err
+				}
+			}
+			ffn.XIELU = &p
+		}
+	}
+	bl := &Block{InputNorm: inNorm, PostNorm: postNorm, FFN: ffn, Experts: experts, ResidualScale: float32(d.ResidualScale), Parallel: l.Parallel}
+	if l.Scalar.Kind != "" {
+		if bl.Scalar, err = scalarOf(st, prefix+l.Scalar.Path+".layer_scalar"); err != nil {
+			return nil, err
+		}
+	}
+	for _, o := range []struct {
+		n   blocks.Block
+		dst **qwen.RMSNorm
+	}{{l.MixerOutNorm, &bl.MixerOut}, {l.FFNOutNorm, &bl.FFNOut}, {l.SideNorm, &bl.SideNorm}, {l.FFNMidNorm, &bl.FFNMid}, {l.SideOutNorm, &bl.SideOut}} {
+		if o.n.Kind != "" {
+			if *o.dst, err = loadNorm(b, st, prefix, o.n, cfg.RMSEps); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if l.Side.Kind != "" {
+		if bl.Side, err = LoadSideExperts(b, st, prefix+l.Router.Path, prefix+l.Side.Path, cfg, d.ExpertsPerToken, d.NormTopk, float32(d.SwiGLULimit)); err == nil {
+			err = bl.Side.setAct(b, d.Act)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if l.HeadDim > 0 { // the layer's own heads (Gemma 4's global layers)
+		cfg.HeadDim, cfg.NKVHeads = l.HeadDim, l.KVHeads
+	}
+	switch l.Mixer.Kind {
+	case blocks.GatedDeltaNet:
+		bl.Linear, err = LoadGatedDeltaNet(b, st, prefix+l.Mixer.Path, cfg)
+	case blocks.GatedAttention:
+		bl.Attn, err = LoadAttention(b, st, prefix+l.Mixer.Path, cfg)
+	case blocks.Attention:
+		bl.Attn, err = loadAttention(b, st, prefix+l.Mixer.Path, cfg, false, false)
+	case blocks.FusedAttention:
+		bl.Attn, err = loadAttention(b, st, prefix+l.Mixer.Path, cfg, false, true)
+	case blocks.MLAttention:
+		bl.Attn, err = loadMLA(b, st, prefix+l.Mixer.Path, cfg, *d.MLA)
+	case blocks.ShortConv:
+		bl.Conv, err = LoadShortConv(b, st, prefix+l.Mixer.Path, cfg)
+	case blocks.Mamba2:
+		bl.Mamba, err = LoadMamba2(b, st, prefix+l.Mixer.Path, cfg, d.Dims.MambaGroups)
+	default:
+		err = fmt.Errorf("qwen35: %s is a %s, not a mixer of this family", l.Mixer.Path, l.Mixer.Kind)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if a := bl.Attn; a != nil {
+		if d.AttnScale > 0 {
+			a.Scale = float32(d.AttnScale)
+		}
+		if l.RopeBase > 0 { // a windowed layer's own base, unscaled
+			a.RopeBase, a.RopeFreqs = float32(l.RopeBase), nil
+		} else if f := l.RopeProportional; f > 0 {
+			// The whole head's halves; the first f of it at base^(2i/head),
+			// the rest at no frequency: the longest period a float32 holds,
+			// an angle of 1e-31 at any position (an infinite one read NaN on
+			// ggml-cuda).
+			a.RopeDims, a.RopeFreqs = a.HeadDim, proportionalFreqs(b, a.RopeBase, a.HeadDim, f)
+		} else if len(d.RopeFactors) > 0 {
+			// longrope: each pair's frequency divided by its factor, the
+			// rotated q and k multiplied by RopeMScale (q·k by its square).
+			fs := make([]float32, len(d.RopeFactors))
+			for i, f := range d.RopeFactors {
+				fs[i] = float32(f * math.Pow(float64(a.RopeBase), float64(2*i)/float64(a.RopeDims)))
+			}
+			a.RopeFreqs = b.FromFloats(fs, len(fs))
+			if a.RopeDims < a.HeadDim && d.RopeMScale != 1 {
+				// Only the rotated dimensions (Phi-4-mini's three quarters).
+				v := make([]float32, a.HeadDim)
+				for i := range v {
+					v[i] = 1
+					if i < a.RopeDims {
+						v[i] = float32(d.RopeMScale)
+					}
+				}
+				a.RotScale = b.FromFloats(v, a.HeadDim)
+			} else {
+				a.Scale *= float32(d.RopeMScale * d.RopeMScale)
+			}
+		}
+		if f := l.RopePartial; f > 0 { // the layer type's own share (SetZeroTail)
+			a.RopeDims, a.RopeFreqs = int(math.Round(f*float64(a.HeadDim))), nil
+		}
+		a.Window, a.NoRope = l.Window, l.NoRope
+	}
 	return bl, nil
+}
+
+// proportionalFreqs is the head's halves' RoPE periods when the first f of
+// it rotates at base^(2i/head) and the rest at no frequency: the longest
+// period a float32 holds, an angle of 1e-31 at any position (an infinite
+// one read NaN on ggml-cuda).
+func proportionalFreqs(b engine.Backend, base float32, headDim int, f float64) engine.Tensor {
+	fs := make([]float32, headDim/2)
+	for i := range fs {
+		fs[i] = math.MaxFloat32
+		if i < int(f*float64(headDim))/2 {
+			fs[i] = float32(math.Pow(float64(base), float64(2*i)/float64(headDim)))
+		}
+	}
+	return b.FromFloats(fs, len(fs))
+}
+
+// scalarOf is a one-number tensor's value (BF16 or F32).
+func scalarOf(st *safetensors.File, name string) (float32, error) {
+	dt, _, raw, err := st.Get(name)
+	if err != nil {
+		return 0, err
+	}
+	switch {
+	case dt == "F32" && len(raw) == 4:
+		return math.Float32frombits(binary.LittleEndian.Uint32(raw)), nil
+	case dt == "BF16" && len(raw) == 2:
+		return math.Float32frombits(uint32(binary.LittleEndian.Uint16(raw)) << 16), nil
+	}
+	return 0, fmt.Errorf("%s: %s of %d bytes, not one number", name, dt, len(raw))
+}
+
+// loadNorm loads a described norm: an RMS norm, or a LayerNorm.
+func loadNorm(b engine.Backend, st *safetensors.File, prefix string, n blocks.Block, eps float32) (*qwen.RMSNorm, error) {
+	if n.Kind == blocks.LayerNorm {
+		return qwen.LoadLayerNorm(b, st, prefix+n.Path, eps)
+	}
+	return qwen.LoadRMSNorm(b, st, prefix+n.Path, eps)
 }
 
 func isLinear(layer int, cfg qwen.Config) bool {
@@ -64,6 +249,18 @@ func (bl *Block) ForwardCached(b engine.Backend, x engine.Tensor, cache qwen.Lay
 			lc = cache.(*LinearCache)
 		}
 		r = bl.Linear.Forward(b, h, lc)
+	} else if bl.Conv != nil {
+		var lc *LinearCache
+		if cache != nil {
+			lc = cache.(*LinearCache)
+		}
+		r = bl.Conv.Forward(b, h, lc)
+	} else if bl.Mamba != nil {
+		var lc *LinearCache
+		if cache != nil {
+			lc = cache.(*LinearCache)
+		}
+		r = bl.Mamba.Forward(b, h, lc)
 	} else {
 		var kv *qwen.KVCache
 		if cache != nil {
@@ -71,8 +268,67 @@ func (bl *Block) ForwardCached(b engine.Backend, x engine.Tensor, cache qwen.Lay
 		}
 		r = bl.Attn.Forward(b, h, kv, offset)
 	}
+	return bl.residuals(b, x, h, r)
+}
+
+// residuals adds the mixer's output r to the stream x, then the MLP's,
+// each normed first when the layer has the norm, and scaled by
+// ResidualScale when it is set. A parallel block's MLP reads h, the
+// input norm's output the mixer read, and both are added to x at once.
+func (bl *Block) residuals(b engine.Backend, x, h, r engine.Tensor) engine.Tensor {
+	out := bl.added(b, x, h, r)
+	if bl.Scalar != 0 {
+		out = b.ScalarMul(out, bl.Scalar)
+	}
+	return out
+}
+
+func (bl *Block) added(b engine.Backend, x, h, r engine.Tensor) engine.Tensor {
+	if bl.Parallel {
+		var f engine.Tensor
+		if bl.Experts != nil {
+			f = bl.Experts.Forward(b, h)
+		} else {
+			f = bl.FFN.Forward(b, h)
+		}
+		if bl.ResidualScale != 0 {
+			r, f = b.ScalarMul(r, bl.ResidualScale), b.ScalarMul(f, bl.ResidualScale)
+		}
+		return b.Add(b.Add(x, r), f)
+	}
+	if bl.MixerOut != nil {
+		r = bl.MixerOut.Forward(b, r)
+	}
+	if bl.ResidualScale != 0 {
+		r = b.ScalarMul(r, bl.ResidualScale)
+	}
 	h = b.Add(x, r)
-	return b.Add(h, bl.FFN.Forward(b, bl.PostNorm.Forward(b, h)))
+	if bl.FFN == nil && bl.Experts == nil { // a mixer alone
+		return h
+	}
+	var f engine.Tensor
+	if bl.Experts != nil {
+		f = bl.Experts.Forward(b, bl.PostNorm.Forward(b, h))
+	} else {
+		f = bl.FFN.Forward(b, bl.PostNorm.Forward(b, h))
+	}
+	if bl.Side != nil {
+		if bl.FFNMid != nil {
+			f = bl.FFNMid.Forward(b, f)
+		}
+		s := bl.Side.ForwardFrom(b, bl.SideNorm.Forward(b, h), h)
+		if bl.SideOut != nil {
+			s = bl.SideOut.Forward(b, s)
+		}
+		f = b.Add(f, s)
+	}
+	if bl.FFNOut != nil {
+		f = bl.FFNOut.Forward(b, f)
+	}
+	if bl.ResidualScale != 0 {
+		f = b.ScalarMul(f, bl.ResidualScale)
+	}
+	return b.Add(h, f)
 }
 
 // ForwardBatch runs B conversations' next tokens, x [1, B, hidden], one row
@@ -88,6 +344,18 @@ func (bl *Block) ForwardBatch(b engine.Backend, x engine.Tensor, caches []qwen.L
 			lc[j] = c.(*LinearCache)
 		}
 		r = bl.Linear.ForwardBatch(b, h, lc, held)
+	} else if bl.Conv != nil {
+		lc := make([]*LinearCache, len(caches))
+		for j, c := range caches {
+			lc[j] = c.(*LinearCache)
+		}
+		r = bl.Conv.ForwardBatch(b, h, lc, held)
+	} else if bl.Mamba != nil {
+		lc := make([]*LinearCache, len(caches))
+		for j, c := range caches {
+			lc[j] = c.(*LinearCache)
+		}
+		r = bl.Mamba.ForwardBatch(b, h, lc, held)
 	} else {
 		kv := make([]*qwen.KVCache, len(caches))
 		for j, c := range caches {
@@ -95,8 +363,7 @@ func (bl *Block) ForwardBatch(b engine.Backend, x engine.Tensor, caches []qwen.L
 		}
 		r = bl.Attn.ForwardBatch(b, h, kv, offsets)
 	}
-	h = b.Add(x, r)
-	return b.Add(h, bl.FFN.Forward(b, bl.PostNorm.Forward(b, h)))
+	return bl.residuals(b, x, h, r)
 }
 
 // Model is the Qwen3.5 text stack: embedding, hybrid decoder blocks, final
@@ -107,29 +374,70 @@ type Model struct {
 	Norm   *qwen.RMSNorm
 	LMHead *qwen.QuantLinear
 	Cfg    qwen.Config
+	// Desc is what the model is made of: a layer's cache follows its mixer.
+	Desc blocks.Model
+	// EmbedScale multiplies the embedding's rows (Gemma's sqrt(hidden)), 0
+	// or 1 for none: what the checkpoint does not say, set by the engine's
+	// self-check (SetEmbedScale).
+	EmbedScale float32
+	// normRaw and normPlus are each norm's weight as loaded and plus one
+	// (SetNormOffset), in norms() order.
+	normRaw, normPlus []engine.Tensor
 }
 
-// LoadModel loads the full text stack from a multimodal Qwen3.5 checkpoint.
+// LoadModel loads the full text stack from a multimodal Qwen3.5 checkpoint,
+// as its description says (Describe).
 func LoadModel(b engine.Backend, st *safetensors.File, cfg qwen.Config) (*Model, error) {
-	embGS, embBits := cfg.QuantFor(prefix + "model.embed_tokens")
-	emb, err := qwen.LoadQuantEmbedding(b, st, prefix+"model.embed_tokens", embGS, embBits)
+	return LoadDescribed(b, st, cfg, Describe(cfg))
+}
+
+// LoadDescribed loads the stack a description gives: Qwen3.5's own
+// (Describe), or a model with no family's (blocks.InferDir), its layers
+// attention or gated delta nets with MLPs, under the description's root.
+func LoadDescribed(b engine.Backend, st *safetensors.File, cfg qwen.Config, d blocks.Model) (*Model, error) {
+	prefix := d.Prefix
+	st.Rename(d.Renames) // the names the description reads
+	st.Stack(d.Stacks)   // numbered experts read stacked
+	cfg = cfg.RenameQuant(d.Renames, d.Stacks)
+	// The stack's layers as the description pairs them (Nemotron-H's mixer
+	// and MLP, two layers in the checkpoint, are one).
+	cfg.Layers = len(d.Layers)
+	// What the description read from the config for the stack's blocks.
+	if d.RotaryFraction > 0 {
+		cfg.PartialRotary = float32(d.RotaryFraction)
+	}
+	if d.NormEps > 0 {
+		cfg.RMSEps = float32(d.NormEps)
+	}
+	// The attention's scores capped (Gemma 2's): a backend that caps them,
+	// set for every attention after this.
+	if sc, ok := b.(interface{ SetAttnSoftcap(float32) }); ok {
+		sc.SetAttnSoftcap(float32(d.AttnSoftcap))
+	} else if d.AttnSoftcap > 0 {
+		return nil, fmt.Errorf("qwen35: attention scores capped at %v: this backend has no softcap", d.AttnSoftcap)
+	}
+	if d.RopeTheta > 0 { // NTK-alpha's base
+		cfg.RopeBase = float32(d.RopeTheta)
+	}
+	embGS, embBits := cfg.QuantFor(prefix + d.Embed.Path)
+	emb, err := qwen.LoadQuantEmbedding(b, st, prefix+d.Embed.Path, embGS, embBits)
 	if err != nil {
 		return nil, err
 	}
-	blocks := make([]*Block, cfg.Layers)
-	for i := range blocks {
-		if blocks[i], err = LoadBlock(b, st, i, cfg); err != nil {
+	layers := make([]*Block, len(d.Layers))
+	for i, l := range d.Layers {
+		if layers[i], err = loadLayer(b, st, prefix, d, l, cfg); err != nil {
 			return nil, err
 		}
 	}
-	norm, err := qwen.LoadRMSNorm(b, st, prefix+"model.norm", cfg.RMSEps)
+	norm, err := loadNorm(b, st, prefix, d.Norm, cfg.RMSEps)
 	if err != nil {
 		return nil, err
 	}
-	m := &Model{Embed: emb, Blocks: blocks, Norm: norm, Cfg: cfg}
-	if !cfg.TieWordEmbeddings {
-		gs, bits := cfg.QuantFor(prefix + "lm_head")
-		if m.LMHead, err = qwen.LoadQuantLinear(b, st, prefix+"lm_head", gs, bits, false); err != nil {
+	m := &Model{Embed: emb, Blocks: layers, Norm: norm, Cfg: cfg, Desc: d, EmbedScale: float32(d.EmbedScale)}
+	if d.Head != nil {
+		gs, bits := cfg.QuantFor(prefix + d.Head.Path)
+		if m.LMHead, err = qwen.LoadQuantLinear(b, st, prefix+d.Head.Path, gs, bits, false); err != nil {
 			return nil, err
 		}
 	}
@@ -137,16 +445,25 @@ func LoadModel(b engine.Backend, st *safetensors.File, cfg qwen.Config) (*Model,
 }
 
 func (m *Model) head(b engine.Backend, h engine.Tensor) engine.Tensor {
+	var out engine.Tensor
 	if m.LMHead != nil {
-		return m.LMHead.Forward(b, h)
+		out = m.LMHead.Forward(b, h)
+	} else {
+		out = m.Embed.AsLinear(b, h)
 	}
-	return m.Embed.AsLinear(b, h)
+	if s := m.Desc.LogitScale; s != 0 && s != 1 {
+		out = b.ScalarMul(out, float32(s))
+	}
+	if c := float32(m.Desc.FinalSoftcap); c > 0 {
+		out = b.ScalarMul(b.Tanh(b.ScalarMul(out, 1/c)), c)
+	}
+	return out
 }
 
 // forwardCachedT is the ForwardFunc for the shared session loop: logits
 // [1, 1, vocab] for the last position of a device index tensor.
 func (m *Model) forwardCachedT(b engine.Backend, idsT engine.Tensor, seqLen, offset int, caches []qwen.LayerCache) engine.Tensor {
-	h := b.Reshape(m.Embed.Forward(b, idsT), 1, seqLen, m.Cfg.Hidden)
+	h := b.Reshape(m.embed(b, idsT), 1, seqLen, m.Cfg.Hidden)
 	for i, blk := range m.Blocks {
 		var c qwen.LayerCache
 		if caches != nil {
@@ -161,7 +478,7 @@ func (m *Model) forwardCachedT(b engine.Backend, idsT engine.Tensor, seqLen, off
 
 // forwardAllT is forwardCachedT for every position: [1, seqLen, vocab].
 func (m *Model) forwardAllT(b engine.Backend, idsT engine.Tensor, seqLen, offset int, caches []qwen.LayerCache) engine.Tensor {
-	h := b.Reshape(m.Embed.Forward(b, idsT), 1, seqLen, m.Cfg.Hidden)
+	h := b.Reshape(m.embed(b, idsT), 1, seqLen, m.Cfg.Hidden)
 	for i, blk := range m.Blocks {
 		var c qwen.LayerCache
 		if caches != nil {
@@ -181,7 +498,7 @@ func (m *Model) ForwardBatch(b engine.Backend, ids []int32, offsets []int, cache
 
 func (m *Model) forwardBatchT(b engine.Backend, idsT engine.Tensor, offsets []int, caches [][]qwen.LayerCache, held *rowsOn) engine.Tensor {
 	B := len(offsets)
-	h := b.Reshape(m.Embed.Forward(b, idsT), 1, B, m.Cfg.Hidden)
+	h := b.Reshape(m.embed(b, idsT), 1, B, m.Cfg.Hidden)
 	layer := make([]qwen.LayerCache, B)
 	for i, blk := range m.Blocks {
 		for j := range caches {
@@ -208,7 +525,7 @@ func (m *Model) Hidden(b engine.Backend, ids []int32, layers []int) []engine.Ten
 	}
 	out := make([]engine.Tensor, len(layers))
 	caches := m.newCaches()
-	h := b.Reshape(m.Embed.Forward(b, b.FromInt32(ids, len(ids))), 1, len(ids), m.Cfg.Hidden)
+	h := b.Reshape(m.embed(b, b.FromInt32(ids, len(ids))), 1, len(ids), m.Cfg.Hidden)
 	for i, blk := range m.Blocks {
 		h = blk.ForwardCached(b, h, caches[i], 0)
 		for _, j := range at[i] {
@@ -227,7 +544,7 @@ func (m *Model) newCaches() []qwen.LayerCache {
 }
 
 func (m *Model) newCache(layer int) qwen.LayerCache {
-	if isLinear(layer, m.Cfg) {
+	if k := m.Desc.Layers[layer].Mixer.Kind; k == blocks.GatedDeltaNet || k == blocks.ShortConv || k == blocks.Mamba2 {
 		return &LinearCache{}
 	}
 	return &qwen.KVCache{}
@@ -249,3 +566,219 @@ func (m *Model) NewSession() *qwen.Session {
 	}
 	return s
 }
+
+// Rotates reports whether some attention applies RoPE.
+func (m *Model) Rotates() bool {
+	for _, blk := range m.Blocks {
+		if blk.Attn != nil && !blk.Attn.NoRope {
+			return true
+		}
+	}
+	return false
+}
+
+// NormsHeads reports whether some attention norms each head's q and k
+// (whose place, before or after RoPE, the checkpoint does not say).
+func (m *Model) NormsHeads() bool {
+	for _, blk := range m.Blocks {
+		if a := blk.Attn; a != nil && a.QNorm != nil && !a.QKWhole && !a.NoRope {
+			return true
+		}
+	}
+	return false
+}
+
+// SetQKNormAfterRope runs every attention's per-head q and k norms on the
+// rotated q and k (on), or before RoPE.
+// SetNormedValues norms every attention's value heads (no weight) and reads
+// q·k at scale 1, or as loaded: a head's width's inverse root, or the
+// config's (blocks.Model.AttnScale).
+func (m *Model) SetNormedValues(b engine.Backend, values, unscaled bool) {
+	for _, blk := range m.Blocks {
+		a := blk.Attn
+		if a == nil || a.MLA != nil {
+			continue
+		}
+		a.SetValueNorm(b, values, m.Cfg.RMSEps)
+		if a.loadedScale == 0 {
+			a.loadedScale = a.Scale
+		}
+		a.Scale = a.loadedScale
+		if unscaled {
+			a.Scale = 1
+		}
+	}
+}
+
+func (m *Model) SetQKNormAfterRope(on bool) {
+	for _, blk := range m.Blocks {
+		if blk.Attn != nil {
+			blk.Attn.QKNormAfterRope = on
+		}
+	}
+}
+
+// MixesWindows reports whether some attention reads a sliding window and
+// some every key: whether the latter rotate (Gemma's) or not (Cohere 2's)
+// the checkpoint does not say.
+func (m *Model) MixesWindows() bool {
+	windowed, global := false, false
+	for i, blk := range m.Blocks {
+		if a := blk.Attn; a != nil && !m.Desc.Layers[i].NoRope {
+			windowed = windowed || a.Window > 0
+			global = global || a.Window == 0
+		}
+	}
+	return windowed && global
+}
+
+// SetGlobalNoRope makes the attentions that read every key rotate nothing
+// (on), or as described.
+func (m *Model) SetGlobalNoRope(on bool) { m.SetNoRope(on, false) }
+
+// SetNoRope makes the attentions that read every key rotate nothing
+// (global), or every attention (all), or as described.
+func (m *Model) SetNoRope(global, all bool) {
+	for i, blk := range m.Blocks {
+		if a := blk.Attn; a != nil {
+			a.NoRope = m.Desc.Layers[i].NoRope || all || global && a.Window == 0
+		}
+	}
+}
+
+// TypePartial reports whether some layer's type rotates its own share of
+// the head (blocks.Layer.RopePartial), whose layout SetZeroTail switches.
+func (m *Model) TypePartial() bool {
+	for i, blk := range m.Blocks {
+		if blk.Attn != nil && m.Desc.Layers[i].RopePartial > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// SetZeroTail rotates those layers' shares as the whole head's halves, the
+// first share at base^(-2i/head) and the rest at none (LFM3's port: no key
+// says it), or (off) as transformers' default RoPE: the first share's
+// halves at base^(-2i/share).
+func (m *Model) SetZeroTail(b engine.Backend, on bool) {
+	for i, blk := range m.Blocks {
+		a, f := blk.Attn, m.Desc.Layers[i].RopePartial
+		if a == nil || f <= 0 {
+			continue
+		}
+		if on {
+			a.RopeDims, a.RopeFreqs = a.HeadDim, proportionalFreqs(b, a.RopeBase, a.HeadDim, f)
+		} else {
+			a.RopeDims, a.RopeFreqs = int(math.Round(f*float64(a.HeadDim))), nil
+		}
+	}
+}
+
+// StateBesideRope reports whether some attention rotates beside Mamba-2
+// mixers: a hybrid whose attention may read no positions, the Mamba-2
+// layers giving them (Nemotron-H's), which neither its config nor its
+// tensors say (SetNoRope).
+func (m *Model) StateBesideRope() bool {
+	mamba := false
+	for _, blk := range m.Blocks {
+		mamba = mamba || blk.Mamba != nil
+	}
+	return mamba && m.Rotates()
+}
+
+// MambaGroups reports whether some Mamba-2 mixer has groups: its gated
+// norm over each group's channels or over all of them, which the
+// checkpoint does not say (SetMambaNormWhole).
+func (m *Model) MambaGroups() bool {
+	for _, blk := range m.Blocks {
+		if blk.Mamba != nil && blk.Mamba.G > 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// SetMambaNormWhole norms every Mamba-2 mixer's gated output over all its
+// channels (on), or over each group's.
+func (m *Model) SetMambaNormWhole(b engine.Backend, on bool) {
+	for _, blk := range m.Blocks {
+		if mb := blk.Mamba; mb != nil {
+			mb.setNormGroups(b, map[bool]int{true: 1, false: mb.G}[on])
+		}
+	}
+}
+
+// SetRopeTraditional sets every attention's RoPE layout: adjacent pairs
+// when pairs, the two halves of a head otherwise.
+func (m *Model) SetRopeTraditional(pairs bool) {
+	for _, blk := range m.Blocks {
+		if blk.Attn != nil {
+			blk.Attn.RopeTraditional = pairs
+		}
+	}
+}
+
+// NLL is the mean negative log-likelihood of each of ids after the ones
+// before it: the log of the perplexity.
+func (m *Model) NLL(b engine.Backend, ids []int32, from int) float64 {
+	logits := b.Floats(m.forwardAllT(b, b.FromInt32(ids, len(ids)), len(ids), 0, m.newCaches()))
+	return qwen.MeanNLLFrom(logits, ids, from)
+}
+
+// embed is the embedding's rows of ids, scaled by EmbedScale.
+func (m *Model) embed(b engine.Backend, ids engine.Tensor) engine.Tensor {
+	e := m.Embed.Forward(b, ids)
+	if m.EmbedScale != 0 && m.EmbedScale != 1 {
+		e = b.ScalarMul(e, m.EmbedScale)
+	}
+	return e
+}
+
+// SetEmbedScale sets the embedding's scale (EmbedScale).
+func (m *Model) SetEmbedScale(s float32) { m.EmbedScale = s }
+
+// norms is every RMS norm of the model: the layers', their attention's q
+// and k norms, the final one.
+func (m *Model) norms() []*qwen.RMSNorm {
+	var out []*qwen.RMSNorm
+	for _, bl := range m.Blocks {
+		for _, n := range []*qwen.RMSNorm{bl.InputNorm, bl.PostNorm, bl.MixerOut, bl.FFNOut, bl.SideNorm, bl.FFNMid, bl.SideOut} {
+			if n != nil {
+				out = append(out, n)
+			}
+		}
+		if bl.Attn != nil && bl.Attn.QNorm != nil {
+			out = append(out, bl.Attn.QNorm, bl.Attn.KNorm)
+		}
+	}
+	return append(out, m.Norm)
+}
+
+// SetNormOffset makes every norm scale by its weight plus one (on), as
+// Gemma's checkpoints store it, or by its weight as loaded: what the
+// checkpoint does not say, set by the engine's self-check. The delta
+// net's own gated norm is not one of them.
+func (m *Model) SetNormOffset(b engine.Backend, on bool) {
+	ns := m.norms()
+	if m.normRaw == nil {
+		for _, n := range ns {
+			m.normRaw = append(m.normRaw, n.Weight)
+		}
+	}
+	if on && m.normPlus == nil {
+		for _, w := range m.normRaw {
+			m.normPlus = append(m.normPlus, b.ScalarAdd(w, 1))
+		}
+	}
+	for i, n := range ns {
+		if on {
+			n.Weight = m.normPlus[i]
+		} else {
+			n.Weight = m.normRaw[i]
+		}
+	}
+}
+
+// KeepNormOffset drops the weights SetNormOffset does not use now.
+func (m *Model) KeepNormOffset() { m.normRaw, m.normPlus = nil, nil }

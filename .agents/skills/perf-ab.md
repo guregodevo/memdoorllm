@@ -13,6 +13,8 @@ A change is tried, measured against the path it replaces, given a verdict with n
 
 | Item | How |
 |---|---|
+| One box, reused | Before renting, list the account's instances (`GET /api/v0/instances/?owner=me`) and start a stopped one that fits rather than rent another; between checks stop it, do not destroy it, and keep its checkout, built libraries and checkpoints. A stopped box still bills its disk ($0.06–0.11/h on 80–150 GB) and every download is billed ($12.29/TB): one RTX 5090 box for a day of model checks on 2026-12-16 cost $16.75 running, $3 for two older stopped boxes' disks, about $4–5 of downloads. A second box is for a check that needs another card, and is destroyed when it ends |
+| Spending less | The smallest card that fits the step: correctness and debugging on a 24–32 GB card, a large card only for the short same-box comparison. Stop the box when no job runs on it (it bills $0.59/h of its $0.70/h for the GPU alone). Delete the account's other stopped boxes once nobody needs their disk (ask first: another session may). Keep the checkpoints a sweep will run again; delete only the ones done with (a 32B checkpoint is ~$0.21 to download again). Size the disk to the checkpoints at once, not the whole list: 150 GB billed $0.11/h. |
 | Access | `ssh -p PORT root@HOST`; filter the vast banner from output |
 | Checkout | `/root/fr`: `git fetch -q https://github.com/guregodevo/memdoorllm.git main && git checkout -q -f -B main FETCH_HEAD && git clean -qf scripts ggml inkling2 cmd engine`, then `git apply` the change's diff |
 | CUDA library | `bash scripts/fetch-ggml.sh --cuda > build.log`; the flavor is `grep -o "cuda-[0-9]*" build.log \| tail -1`; the library is `ggml/third_party/build-cuda-FLAVOR-b13070/build/bin/libggml-cuda.so.1.2.0` |

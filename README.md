@@ -97,6 +97,7 @@ fits.
 |---|---|
 | Qwen2.5, Qwen3 and Llama, dense; Qwen3 MoE (Qwen3-Coder-30B-A3B) | `qwen` |
 | Qwen3.5 hybrid, Gated DeltaNet and attention (0.8B, 9B, Qwen3.8-27B) | `qwen35` |
+| Qwen4-35B-A3B (`mlx-community/Qwen4-35B-A3B-4bit-text`): Gated DeltaNet and indexed attention through hyper-connections, an n-gram embedding read from disk on the host, 256 routed experts; on MLX and on CUDA (19.8 GB of GPU memory for the weights, a 32 GB card) | `qwen4` |
 | Gemma 2 | `gemma` |
 | Inkling 2 Mini, text and images (`Inkling-2-Mini-4bit`, `netprojects/Inkling-2-Mini-MLX-2.5bit`): looped decoder, on MLX and on CUDA (`Inkling-2-Mini-4bit`, text, 24 GB of GPU memory; images were not tried there); on a host with less memory than the model the experts are read from disk | `inkling2` |
 | Whisper (speech to text), BGE (embeddings), a reranker | `whisper`, `bge`, `reranker`, from Go only |

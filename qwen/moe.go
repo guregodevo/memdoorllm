@@ -396,7 +396,11 @@ func (s *ExpertStore) load(layer int, proj string, e int) (*QuantLinear, int64, 
 // ExpertStore) and the outputs are score-weighted and summed. Mirrors mlx-lm's
 // Qwen3MoeSparseMoeBlock: softmax over all experts, top-k, optional renorm.
 type MoEBlock struct {
-	Router     *QuantLinear // model.layers.N.mlp.gate (quantized)
+	Router *QuantLinear // model.layers.N.mlp.gate (quantized)
+	// RouterW is the router as floats [experts, hidden], Router nil: a
+	// conversion that leaves it out of the quantization (Qwen4's). Its
+	// logits are computed in f32, as the reference's.
+	RouterW    engine.Tensor
 	Store      *ExpertStore
 	Layer      int
 	TopK       int
@@ -414,6 +418,32 @@ func LoadMoEBlock(b engine.Backend, st *safetensors.File, layer int, cfg Config,
 	}
 	return &MoEBlock{Router: router, Store: store, Layer: layer,
 		TopK: cfg.TopK, NumExperts: cfg.NumExperts, NormTopk: cfg.NormTopk}, nil
+}
+
+// Tune has a backend that tunes its expert kernels (engine.MoETuner)
+// measure them on this block's own stacks, when the model opens, before a
+// step is recorded: the backend keeps one plan for each shape, so one block
+// tunes a model. Nothing unless every expert is on the device.
+func (m *MoEBlock) Tune(b engine.Backend, logf func(string, ...any)) {
+	t, ok := b.(engine.MoETuner)
+	if !ok || !m.Store.resident {
+		return
+	}
+	ps, err := m.Store.FullStacks(m.Layer, m.NumExperts)
+	if err != nil {
+		return
+	}
+	t.TuneMoE(ps[0].W, ps[0].S, ps[0].B, ps[2].W, ps[2].S, ps[2].B, m.TopK, m.Store.groupSize, m.Store.bits, logf)
+}
+
+// TuneExperts tunes the first MoE block of m's (Model.Blocks), if any.
+func (m *Model) TuneExperts(b engine.Backend, logf func(string, ...any)) {
+	for _, blk := range m.Blocks {
+		if moe, ok := blk.FFN.(*MoEBlock); ok {
+			moe.Tune(b, logf)
+			return
+		}
+	}
 }
 
 // topK returns the indices and values of the k largest entries of row.
@@ -443,6 +473,15 @@ func topK(row []float32, k int) (idx []int, val []float32) {
 	return idx, val
 }
 
+// routerLogits are the experts' scores for x, [..lead.., numExperts].
+func (m *MoEBlock) routerLogits(b engine.Backend, x engine.Tensor) engine.Tensor {
+	if m.RouterW == nil {
+		return m.Router.Forward(b, x)
+	}
+	w := b.Transpose(b.Cast(m.RouterW, engine.F32), 1, 0)
+	return b.MatMul(b.Cast(x, engine.F32), w)
+}
+
 // Forward computes the sparse MoE FFN for x ([seq, hidden] or higher-rank with
 // hidden last). Top-k routing is done host-side (the router logits are small),
 // then only the selected experts' weights are materialized per token.
@@ -455,7 +494,7 @@ func (m *MoEBlock) Forward(b engine.Backend, x engine.Tensor) engine.Tensor {
 		nTok *= d
 	}
 
-	probs := b.Softmax(m.Router.Forward(b, x), -1) // [..lead.., numExperts]
+	probs := b.Softmax(m.routerLogits(b, x), -1) // [..lead.., numExperts]
 	pf := b.Floats(probs)
 
 	// Host-side top-k for every token at once. Collect the UNIQUE experts this
@@ -668,4 +707,57 @@ func (s *ExpertStore) tensor(name string, e int) (engine.Tensor, int64, error) {
 		return nil, 0, fmt.Errorf("expert %s: %w", name, err)
 	}
 	return s.b.FromRaw(edt, raw, shape...), int64(len(raw)), nil
+}
+
+// IsResident reports whether the experts are kept whole on the device
+// (MEMDOORLLM_MOE_RESIDENT=1), not streamed.
+func (s *ExpertStore) IsResident() bool { return s.resident }
+
+// hostRoute (MEMDOORLLM_MOE_HOST_ROUTE=1) keeps the router's choice on the
+// host where ForwardOnDevice would make it on the device.
+func hostRoute() bool { return envvar.Getenv("MEMDOORLLM_MOE_HOST_ROUTE") == "1" }
+
+// ForwardOnDevice is Forward with the router's choice made on the device:
+// the top k logits, their softmax (the chosen experts' probabilities over
+// their sum) and the experts' products are operations of the graph, so the
+// layer reads nothing back and a step of the model is one graph where
+// Forward made it one a layer. Qwen4-35B-A3B on an RTX 5090 (2026-12-16),
+// one stream: 7.2 s of a 300-token reply's 11.2 s were in Forward, 6.0 s of
+// them the read of the logits, the GPU 26% busy.
+//
+// It needs every expert on the device (a resident store), a float router
+// (RouterW), the chosen experts' weights normalized (NormTopk) and a
+// backend with TopK and TakeAlong; nil otherwise, and with
+// MEMDOORLLM_MOE_HOST_ROUTE=1. x is [1, L, hidden].
+func (m *MoEBlock) ForwardOnDevice(b engine.Backend, x engine.Tensor) engine.Tensor {
+	lo, ok := b.(engine.LoopOps)
+	shp := x.Shape()
+	if !ok || !m.Store.resident || m.RouterW == nil || !m.NormTopk || len(shp) != 3 || hostRoute() {
+		return nil
+	}
+	ps, err := m.Store.FullStacks(m.Layer, m.NumExperts)
+	if err != nil {
+		panic(err)
+	}
+	L, hidden, K := shp[1], shp[2], m.TopK
+	gs, bits := m.Store.groupSize, m.Store.bits
+	logits := m.routerLogits(b, x) // [1, L, experts], f32
+	idx := lo.TopK(logits, K)      // [1, L, K]
+	weights := b.Softmax(lo.TakeAlong(logits, idx, 2), -1)
+	xe := b.Reshape(x, 1, L, 1, 1, hidden)
+	var h engine.Tensor
+	if gg, ok := b.(engine.GatedGatherer); ok {
+		h = gg.GatherQuantGated(xe, ps[0].W, ps[0].S, ps[0].B, ps[1].W, ps[1].S, ps[1].B, idx, gs, bits)
+	}
+	if h == nil {
+		g := b.GatherQuantMatmul(xe, ps[0].W, ps[0].S, ps[0].B, idx, true, gs, bits)
+		u := b.GatherQuantMatmul(xe, ps[1].W, ps[1].S, ps[1].B, idx, true, gs, bits)
+		h = b.Mul(b.SiLU(g), u)
+	}
+	d := b.GatherQuantMatmul(h, ps[2].W, ps[2].S, ps[2].B, idx, true, gs, bits)
+	d2 := b.Reshape(d, 1, L, K, hidden)
+	if rr, ok := b.(engine.RawReader); ok {
+		weights = b.Cast(weights, rr.DTypeOf(d2))
+	}
+	return b.ScalarMul(b.Mean(b.Mul(d2, b.Reshape(weights, 1, L, K, 1)), 2), float32(K))
 }

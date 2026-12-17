@@ -3,8 +3,10 @@
 package chat
 
 import (
-	"github.com/guregodevo/memdoorllm/envvar"
 	"strings"
+	"sync"
+
+	"github.com/guregodevo/memdoorllm/envvar"
 )
 
 // thinkingEnabled reports whether Qwen3-style reasoning blocks are allowed.
@@ -17,6 +19,28 @@ func thinkingEnabled() bool { return envvar.Getenv("MLX_ENABLE_THINKING") == "1"
 // qwenThinks reports whether a Qwen3 turn thinks: as the request's
 // reasoning_effort says ("none" off, any level on), else as
 // MLX_ENABLE_THINKING says.
+var (
+	noThinkSwitchMu sync.RWMutex
+	noThinkSwitch   = map[string]bool{}
+)
+
+// NoThinkSwitch says modelType's checkpoint has a chat template with no
+// enable_thinking (ModelTemplate.ThinkSwitch): a model that never thinks,
+// whose reply its family does not prime with an empty think block.
+// Qwen3-30B-A3B-Instruct-2507 primed so began "New chat" before its
+// answer (RTX 5090, 2026-12-17).
+func NoThinkSwitch(modelType string) {
+	noThinkSwitchMu.Lock()
+	defer noThinkSwitchMu.Unlock()
+	noThinkSwitch[modelType] = true
+}
+
+func hasThinkSwitch(modelType string) bool {
+	noThinkSwitchMu.RLock()
+	defer noThinkSwitchMu.RUnlock()
+	return !noThinkSwitch[modelType]
+}
+
 func qwenThinks(effort string) bool {
 	switch effort {
 	case "":
@@ -36,6 +60,9 @@ const ThinkOpen = "<think>\n"
 // Left to the model, the 4B skipped the block in about half its replies.
 // MEMDOORLLM_OPEN_THINK=0 leaves it to the model.
 func OpensThinking(modelType, effort string) bool {
+	if modelType == Qwen4 {
+		return qwenThinks(effort) // its template always opens the block
+	}
 	return modelType == "qwen3_5" && qwenThinks(effort) && envvar.Getenv("MEMDOORLLM_OPEN_THINK") != "0"
 }
 
@@ -59,13 +86,15 @@ func SplitOpenedThinking(modelType, reply string) (text, reasoning string) {
 }
 
 // thinksInline reports whether a family writes its thinking in the reply,
-// as <think>…</think> before the answer (Qwen3, Qwen3.5).
+// as <think>…</think> before the answer (Qwen3, Qwen3.5), or a model run
+// on its own template that writes the block (ModelTemplate.Thinks).
 func thinksInline(modelType string) bool {
 	switch modelType {
-	case "qwen3", "qwen3_moe", "qwen3_5":
+	case "qwen3", "qwen3_moe", "qwen3_5", Qwen4:
 		return true
 	}
-	return false
+	mt := modelTemplate(modelType)
+	return mt != nil && mt.Thinks
 }
 
 // SplitThinking parts a reply of a family that thinks inline into the answer
@@ -104,6 +133,9 @@ type Message struct {
 // ApplyTemplate renders messages into the prompt for the given model_type, with
 // the assistant turn opened.
 func ApplyTemplate(modelType string, msgs []Message) string {
+	if out, ok := renderModel(modelType, msgs, ""); ok {
+		return out
+	}
 	switch modelType {
 	case "gemma2":
 		return gemma(msgs)
@@ -111,6 +143,8 @@ func ApplyTemplate(modelType string, msgs []Message) string {
 		return llama3(msgs)
 	case "inkling2_loop":
 		return inkling(msgs, "")
+	case Qwen4:
+		return qwen4(msgs, "")
 	case "qwen3", "qwen3_moe", "qwen3_5":
 		// Qwen3/3.5 (dense, MoE, hybrid) are reasoning families: prime the
 		// assistant turn with an empty think block to skip the <think>…</think>
@@ -119,7 +153,7 @@ func ApplyTemplate(modelType string, msgs []Message) string {
 		// unless thinking is explicitly enabled. Without this, a 30B-A3B agent
 		// turn spent its entire decode budget inside <think>, the provider
 		// stripped it, and the agent went silent ("empty final text").
-		return chatml(msgs, !qwenThinks(""), PastTurnsThink(modelType, ""))
+		return chatml(msgs, !qwenThinks("") && hasThinkSwitch(modelType), PastTurnsThink(modelType, ""))
 	default: // qwen2 -> ChatML (no reasoning)
 		return chatml(msgs, false, false)
 	}

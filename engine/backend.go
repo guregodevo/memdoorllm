@@ -145,11 +145,48 @@ type RowAttention interface {
 	RoPEPositions(x Tensor, dims int, traditional bool, base, scale float32, pos []int) Tensor
 }
 
+// WindowAttention is a backend whose attention ops read a sliding window:
+// each query only the w most recent keys up to its own (Gemma's, Mistral's
+// windowed layers). SDPAWindow is SDPA's; SDPARowsWindow is
+// RowAttention's.
+type WindowAttention interface {
+	SDPAWindow(q, k, v Tensor, scale float32, causal bool, w int) Tensor
+	SDPARowsWindow(q Tensor, ks, vs []Tensor, scale float32, w int) Tensor
+}
+
+// WindowPool is a Pool whose attention reads a sliding window: row j only
+// the last w of its first lens[j] keys.
+type WindowPool interface {
+	AttendWindow(q Tensor, lens []int, w int, scale float32) Tensor
+}
+
+// SSMScanner is a backend with Mamba-2's selective scan as one op. For each
+// row b, head h and token t, with d = softplus(dt[b, t, h]) and g the head's
+// group (h / (H/G)):
+//
+//	S = exp(d * A[h]) S + d * x[b, t, h] ⊗ B[b, t, g]
+//	y[b, t, h] = S · C[b, t, g]
+//
+// x [B, T, H, P], dt [B, T, H] (the bias added, not softplus'd), A [H],
+// B and C [B, T, G, N], state [B, H, P, N] f32 -> y [B, T, H, P] and the
+// new state. ok is false when the backend cannot run these sizes.
+type SSMScanner interface {
+	SSMScan(x, dt, A, B, C, state Tensor) (y, newState Tensor, ok bool)
+}
+
 // RowRoPE is a backend whose RoPE reads a decode step's rows where the
 // projection left them: x [1, B, H, D], row j at position pos[j], with no
 // permuted copy on the way in or out.
 type RowRoPE interface {
 	RoPERows(x Tensor, dims int, traditional bool, base, scale float32, pos []int) Tensor
+}
+
+// RowRoPEFreqs is RowAttention's and RowRoPE's RoPE with explicit per-dim
+// frequencies, as RoPEFreqs (theta_i = pos*scale/freqs[i]): a scaled RoPE
+// (Llama 3's, linear) in a batched step.
+type RowRoPEFreqs interface {
+	RoPEPositionsFreqs(x Tensor, dims int, traditional bool, scale float32, pos []int, freqs Tensor) Tensor
+	RoPERowsFreqs(x Tensor, dims int, traditional bool, scale float32, pos []int, freqs Tensor) Tensor
 }
 
 type ValueCache interface {
@@ -385,6 +422,56 @@ type Step interface {
 	Close()
 }
 
+// GatedGatherer is a backend that runs an MoE layer's gate and up
+// projections as one: silu(x @ gateᵀ) * (x @ upᵀ) over the experts idx
+// chooses, the arguments of GatherQuantMatmul for each (transposed). nil
+// when it does not take the shapes or is off; the caller runs the two.
+type GatedGatherer interface {
+	GatherQuantGated(x, gw, gs, gb, uw, us, ub, idx Tensor, groupSize, bits int) Tensor
+}
+
+// MoETuner is a backend that measures its expert kernels on a layer's own
+// stacks when the model opens (the JIT kernels against its baseline, at each
+// bucket of tokens a step) and picks the fastest for each step after: gate
+// [E, out, in] for an input a token, down for an input a slot, packed with
+// groupSize and bits, K experts a token.
+type MoETuner interface {
+	TuneMoE(gw, gs, gb, dw, ds, db Tensor, K, groupSize, bits int, logf func(string, ...any))
+}
+
+// StreamMixer is a backend with ops for a model's hyper-connection streams
+// (Qwen4's GatedResidual), as llama.cpp's graph of it uses them.
+type StreamMixer interface {
+	// StreamMix is the mean over hc streams of xn times sigmoid(gate),
+	// both [.., rows, hc*d]: [.., rows, d]. nil when the op is off.
+	StreamMix(xn, gate Tensor, hc int) Tensor
+	// StreamCombine adds a sublayer's output x [.., rows, d] to each
+	// stream of h [.., rows, hc*d] by twice the sigmoid of its weight:
+	// stream k's is scaled[.., rows, at+k], scaled [.., rows, n] with
+	// at+hc <= n. nil when the op is off.
+	StreamCombine(h, x, scaled Tensor, at, hc int) Tensor
+	// NormWeightBroadcasts reports that RMSNorm's weight may be of any
+	// shape that broadcasts to x, not the last axis only.
+	NormWeightBroadcasts() bool
+}
+
+// TokenInputs is a backend whose recorded step takes inputs the model
+// makes of the step's tokens on the host.
+type TokenInputs interface {
+	// StepTokenFloats is a tensor of shape holding f(toks, offs), which a
+	// recorded step fills again with f of each run's tokens and their
+	// positions: one conversation's tokens from offs[0] on, or, in a
+	// batched step, row j's token at offs[j]. f is called once a run; a
+	// row held by a step is given its token again at the same position.
+	StepTokenFloats(toks []int32, offs []int, f func(toks []int32, offs []int) []float32, shape ...int) Tensor
+}
+
+// StepLimiter is a backend whose step being recorded can be told the
+// offset it holds below: past it the model's forward is another graph.
+type StepLimiter interface {
+	StepLimit(limit int)
+}
+
 type Sweeper interface {
 	// PinAll pins everything created so far (used once after weight load).
 	PinAll()
@@ -597,6 +684,38 @@ type LoopOps interface {
 	// stacked [E, out, in] over experts, x is [..., 1, 1, in] and the result
 	// is rhsIndices.shape + [1, out].
 	GatherModeMatmul(x, w, scales, rhsIndices Tensor, groupSize, bits int, mode string) Tensor
+}
+
+// Sinks is a backend whose attention adds a learned sink logit a query
+// head (gpt-oss): each head's softmax runs over its keys and that logit,
+// whose share is dropped. SetSinks(s), s f32 [H], applies to the attention
+// ops built after it; nil for none.
+type Sinks interface {
+	SetSinks(s Tensor)
+}
+
+// DenseLinear is x @ wᵀ for a dense weight w [out, in] as a checkpoint
+// keeps it (f32, f16 or bf16): read in place, no transposed copy.
+type DenseLinear interface {
+	LinearW(x, w Tensor) Tensor
+}
+
+// ReluSquarer is relu(x)², Nemotron-H's MLP activation (relu2).
+type ReluSquarer interface {
+	ReluSquared(x Tensor) Tensor
+}
+
+// XIELUer is xIELU, Apertus's MLP activation, from its checkpoint's raw
+// parameters: with ap = softplus(alphaP) and an = beta + softplus(alphaN),
+// ap·x² + beta·x where x > 0, else (expm1(min(x, eps)) − x)·an + beta·x.
+type XIELUer interface {
+	XIELU(x Tensor, alphaN, alphaP, beta, eps float32) Tensor
+}
+
+// ClampedSwiGLU is gpt-oss's SwiGLU as one op: g = min(gate, limit),
+// u = clamp(up, -limit, limit), (u + 1) · g · σ(alpha · g).
+type ClampedSwiGLU interface {
+	SwiGLUClamped(gate, up Tensor, alpha, limit float32) Tensor
 }
 
 // ScaledExperts is GatherModeMatmul with each expert's own scale applied in

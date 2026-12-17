@@ -36,6 +36,57 @@ func LoadTensor(b engine.Backend, st *safetensors.File, name string) (engine.Ten
 	return loadTensor(b, st, name)
 }
 
+// LoadTensorRows is the rows of a named tensor (its first axis) in the
+// order given, as one tensor [len(rows), …]: a projection's rows taken
+// apart (a latent attention's kv_b_proj, keys' rows and values').
+func LoadTensorRows(b engine.Backend, st *safetensors.File, name string, rows []int) (engine.Tensor, error) {
+	dt, shape, raw, err := st.Get(name)
+	if err != nil {
+		return nil, err
+	}
+	edt, err := stDType(dt)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	if len(shape) == 0 || shape[0] == 0 {
+		return nil, fmt.Errorf("%s: shape %v has no rows", name, shape)
+	}
+	row := len(raw) / shape[0]
+	out := make([]byte, 0, row*len(rows))
+	for _, r := range rows {
+		if r < 0 || r >= shape[0] {
+			return nil, fmt.Errorf("%s: row %d of %d", name, r, shape[0])
+		}
+		out = append(out, raw[r*row:(r+1)*row]...)
+	}
+	sh := append([]int{len(rows)}, shape[1:]...)
+	return b.FromRaw(edt, out, sh...), nil
+}
+
+// LoadTensorAs is a named tensor read in another shape of as many
+// elements: a stack of heads' projections as one projection.
+func LoadTensorAs(b engine.Backend, st *safetensors.File, name string, shape ...int) (engine.Tensor, error) {
+	dt, sh, raw, err := st.Get(name)
+	if err != nil {
+		return nil, err
+	}
+	n, m := 1, 1
+	for _, d := range sh {
+		n *= d
+	}
+	for _, d := range shape {
+		m *= d
+	}
+	if n != m {
+		return nil, fmt.Errorf("%s: shape %v read as %v", name, sh, shape)
+	}
+	edt, err := stDType(dt)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	return b.FromRaw(edt, raw, shape...), nil
+}
+
 // loadTensor reads a named tensor from the safetensors file into the backend.
 func loadTensor(b engine.Backend, st *safetensors.File, name string) (engine.Tensor, error) {
 	dt, shape, raw, err := st.Get(name)
@@ -49,7 +100,9 @@ func loadTensor(b engine.Backend, st *safetensors.File, name string) (engine.Ten
 	return b.FromRaw(edt, raw, shape...), nil
 }
 
-// QuantEmbedding is an affine-quantized embedding table (weight/scales/biases).
+// QuantEmbedding is an affine-quantized embedding table (weight/scales/biases),
+// or a plain one (Scales nil: a checkpoint that left it unquantized, as
+// StableLM 2's MLX conversion does).
 type QuantEmbedding struct {
 	Weight, Scales, Biases engine.Tensor
 	GroupSize, Bits        int
@@ -61,6 +114,9 @@ func LoadQuantEmbedding(b engine.Backend, st *safetensors.File, prefix string, g
 	w, err := loadTensor(b, st, prefix+".weight")
 	if err != nil {
 		return nil, err
+	}
+	if _, _, err := st.Info(prefix + ".scales"); err != nil {
+		return &QuantEmbedding{Weight: w}, nil // not quantized
 	}
 	s, err := loadTensor(b, st, prefix+".scales")
 	if err != nil {
@@ -76,6 +132,9 @@ func LoadQuantEmbedding(b engine.Backend, st *safetensors.File, prefix string, g
 // Forward gathers the quantized rows for ids and dequantizes them, yielding
 // [len(ids), hidden] — matching mlx-lm's QuantizedEmbedding.
 func (e *QuantEmbedding) Forward(b engine.Backend, ids engine.Tensor) engine.Tensor {
+	if e.Scales == nil {
+		return b.Cast(b.TakeAxis(e.Weight, ids, 0), engine.F32)
+	}
 	if er, ok := b.(engine.EmbedRower); ok {
 		if out := er.EmbedRows(e.Weight, e.Scales, e.Biases, ids, e.GroupSize, e.Bits); out != nil {
 			return out
@@ -90,6 +149,10 @@ func (e *QuantEmbedding) Forward(b engine.Backend, ids engine.Tensor) engine.Ten
 // AsLinear uses the embedding table as the (tied) output projection:
 // x @ Wᵀ -> logits over the vocabulary.
 func (e *QuantEmbedding) AsLinear(b engine.Backend, x engine.Tensor) engine.Tensor {
+	if e.Scales == nil {
+		w := b.Cast(e.Weight, engine.F32)
+		return b.MatMul(x, b.Transpose(w, 1, 0))
+	}
 	return b.QuantMatmul(x, e.Weight, e.Scales, e.Biases, true, e.GroupSize, e.Bits)
 }
 

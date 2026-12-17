@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	_ "net/http/pprof" // MEMDOORLLM_PPROF: on http.DefaultServeMux, which the API does not serve
 	"os"
 	"os/exec"
 	"os/signal"
@@ -162,6 +163,12 @@ func serveForeground(f serveFlags) {
 	if srv.Grants != nil && *f.edit {
 		l.Close()
 		fail(fmt.Errorf("memdoorllm serve --edit: not with %s; the weight endpoints are not for granted clients", grantKeyEnv))
+	}
+	// MEMDOORLLM_PPROF=ADDR serves Go's profiles there (127.0.0.1:6060),
+	// apart from the API: where the host's time goes while the server is
+	// under load (AGENTS.md rule 13).
+	if addr := envvar.Getenv("MEMDOORLLM_PPROF"); addr != "" {
+		go func() { log.Printf("pprof: %v", http.ListenAndServe(addr, nil)) }()
 	}
 	st := runState{PID: os.Getpid(), Host: *f.host, Port: *f.port, Model: f.modelName(), Log: envvar.Getenv(logEnv), Edit: *f.edit, Started: time.Now().UTC()}
 	if err := st.write(); err != nil {

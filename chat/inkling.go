@@ -46,11 +46,16 @@ const hermesFiller = "You are a helpful assistant."
 // xhigh, max). "" is the family's default, and so is a name it does not
 // know. Qwen3 and Qwen3.5 think or not: "none" is off, any other name on.
 func ApplyTemplateEffort(modelType string, msgs []Message, effort string) string {
+	if out, ok := renderModel(modelType, msgs, effort); ok {
+		return out
+	}
 	switch {
 	case modelType == "inkling2_loop":
 		return inkling(msgs, effort)
+	case modelType == Qwen4:
+		return qwen4(msgs, effort)
 	case thinksInline(modelType):
-		return chatml(msgs, !qwenThinks(effort), PastTurnsThink(modelType, effort))
+		return chatml(msgs, !qwenThinks(effort) && hasThinkSwitch(modelType), PastTurnsThink(modelType, effort))
 	}
 	return ApplyTemplate(modelType, msgs)
 }

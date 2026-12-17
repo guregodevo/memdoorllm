@@ -17,6 +17,11 @@ import (
 	"github.com/guregodevo/memdoorllm/qwen35"
 )
 
+// topKDefault is the fewest candidates a recorded step keeps a row
+// (MEMDOORLLM_GGML_TOPK): a released top-k of 20 and the penalty's window of
+// 64. The model's own draw raises it when it needs more (DrawCandidates).
+const topKDefault = "84"
+
 // ggmlFastPath sets a switch the ggml package reads (ggml.SetFastPath); nil
 // in a build without ggml.
 var ggmlFastPath func(name string, on bool, n int)
@@ -32,6 +37,20 @@ type arch struct {
 	// relAttn: Inkling 2's relative attention over sliding windows and its
 	// depth visits, with routed experts.
 	relAttn bool
+	// hyper: Qwen4's delta net and indexed attention layers read through
+	// hyper-connection streams, with an n-gram embedding read on the host
+	// and routed experts (qwen4). Its fast paths are its own list: those
+	// measured on it, one stream; it has no batched decoder yet.
+	hyper bool
+	// plain: attention and MLP layers only, on the delta net
+	// architecture's batched stack (qwen35.LoadDescribed): a model with no
+	// family, described from its checkpoint. Its cache a token is its
+	// config's (blocks.Model.TokenBytes).
+	plain bool
+	// tokenBytes is a plain model's cache bytes a token; stateBytes what
+	// a conversation of it holds whatever its length (a Mamba-2 or
+	// convolution layer's state and tail: blocks.Model.StateBytes).
+	tokenBytes, stateBytes int64
 }
 
 // archOf is the architecture of a model whose shared config is cfg;
@@ -72,7 +91,76 @@ var fastPaths = func() []fastPath {
 	}
 	relAttn := func(a arch, cuda bool, _ int) bool { return cuda && a.relAttn }
 	relAttnFrom2 := func(a arch, cuda bool, parallel int) bool { return cuda && a.relAttn && parallel >= 2 }
+	// Qwen4-35B-A3B 4-bit on an RTX 5090, one stream of 512 tokens through
+	// the server, arms alternated twice (2026-12-16): the router's warp
+	// top 8 of 256, 150.0 -> 156.8 tok/s; with the delta net layers' paths
+	// below as a set, 169.2 (a 1,100-token prompt: 150.7 -> 157.2 -> 170.3,
+	// first token 0.34 -> 0.31 s). Next tokens against the reference with
+	// the set: KL 0.037 nats, 0.031 without. Staggered arrivals and bursts
+	// are one stream after another until it decodes in a batch.
+	hyper := func(a arch, cuda bool, _ int) bool { return cuda && a.hyper }
 	var out []fastPath
+	for _, k := range []string{"MEMDOORLLM_GGML_GQA_ROWS", "MEMDOORLLM_FUSE_PROJ", "MEMDOORLLM_GGML_GDN_INPLACE", "MEMDOORLLM_GGML_FEWER_COPIES",
+		"MEMDOORLLM_GGML_CONV_UPDATE", "MEMDOORLLM_GGML_GDN_FUSE", "MEMDOORLLM_GGML_GDN_PROMPT", "MEMDOORLLM_GGML_FLASH_PROMPT", "MEMDOORLLM_GGML_GDN_MMA",
+		"MEMDOORLLM_PASS_MARK", "MEMDOORLLM_ONE_END_MARK", "MEMDOORLLM_GGML_EMBED_ROWS", "MEMDOORLLM_MMQ_FEW", "MEMDOORLLM_GGML_GPU_SAMPLE", "MEMDOORLLM_GPU_PIPE",
+		"MEMDOORLLM_PARALLEL_SAMPLE", "MEMDOORLLM_GGML_TOPK_WARP"} {
+		out = append(out, fastPath{k, "1", hyper})
+	}
+	out = append(out, fastPath{"MEMDOORLLM_GGML_TOPK", topKDefault, hyper})
+	// Its mixers' mean over 4 streams and its experts' sum over 8 as an
+	// average pooling (ggml.meanPool): alternated twice on the RTX 5090
+	// with 100-token prompts, one stream 165.8 -> 171.9 tok/s, 4 streams
+	// 405.0 -> 443.5, 8 streams 595.7 -> 691.5; a burst of 8 prompts of
+	// 1,100 tokens 457.2 -> 560.5. KL from the reference 0.032 nats.
+	out = append(out, fastPath{"MEMDOORLLM_GGML_MEAN_POOL", "1", hyper})
+	// Several replies: a reply that ends moves the last row into its
+	// place, so the step stays recorded (one request on a server of 8
+	// slots 48.5 -> 182.7 tok/s, 8 streams 691.5 -> 747.0), and the
+	// requests waiting begin in one round (40 slots: 40 short prompts
+	// 1,183 -> 1,574 tok/s, first token 4.52 -> 2.02 s; a burst of 40
+	// prompts of 1,100 tokens 855 -> 1,091, 9.7 -> 6.9 s). The Qwen3.5
+	// family's fixed rows are not on: with them one request ran 64 tok/s
+	// and a server of 40 slots found no device memory at 8 requests.
+	hyperFrom := func(n int) func(arch, bool, int) bool {
+		return func(a arch, cuda bool, parallel int) bool { return cuda && a.hyper && parallel >= n }
+	}
+	out = append(out, fastPath{"MEMDOORLLM_MOVE_ROWS", "1", hyperFrom(2)}, fastPath{"MEMDOORLLM_PREFILL_ALL", "20", hyperFrom(6)})
+	// A model with no family on the delta net architecture's stack: the
+	// paths of its rows, prompts and draws that read no delta net.
+	// Mistral-7B-Instruct v0.3 4-bit on an RTX 5090, 40 slots, arms one
+	// after the other (2026-12-16): one stream 198.1 -> 237.6 tok/s, a
+	// burst of 40 short prompts 424.5 -> 2,488.2, first token 5.82 ->
+	// 1.69 s; the same reply at temperature 0.
+	plain := func(a arch, cuda bool, _ int) bool { return cuda && a.plain }
+	plainFrom := func(n int) func(arch, bool, int) bool {
+		return func(a arch, cuda bool, parallel int) bool { return cuda && a.plain && parallel >= n }
+	}
+	for _, k := range []string{"MEMDOORLLM_FUSE_PROJ", "MEMDOORLLM_GGML_EMBED_ROWS", "MEMDOORLLM_GGML_FEWER_COPIES", "MEMDOORLLM_GGML_FLASH_PROMPT",
+		"MEMDOORLLM_GGML_GPU_SAMPLE", "MEMDOORLLM_GGML_GQA_ROWS", "MEMDOORLLM_GPU_PIPE", "MEMDOORLLM_MMQ_FEW", "MEMDOORLLM_ONE_END_MARK",
+		"MEMDOORLLM_PARALLEL_SAMPLE", "MEMDOORLLM_PASS_MARK"} {
+		out = append(out, fastPath{k, "1", plain})
+	}
+	out = append(out, fastPath{"MEMDOORLLM_GGML_TOPK", topKDefault, plain})
+	for _, k := range []string{"MEMDOORLLM_FIXED_ROWS", "MEMDOORLLM_HOLD_BY_GATE", "MEMDOORLLM_HOST_MARKS", "MEMDOORLLM_MOVE_ROWS",
+		"MEMDOORLLM_ROOMY_ROWS", "MEMDOORLLM_ROW_PREFIX", "MEMDOORLLM_SLICE_ALWAYS"} {
+		out = append(out, fastPath{k, "1", plainFrom(2)})
+	}
+	out = append(out, fastPath{"MEMDOORLLM_GGML_REPLAY_AHEAD", "32", plainFrom(2)}, fastPath{"MEMDOORLLM_PREFILL_SLICE", "512", plainFrom(2)},
+		fastPath{"MEMDOORLLM_PREFILL_ALL", "20", plainFrom(6)})
+	// A step of 25 to 40 replies on the few-row MMQ, which upstream leaves
+	// to MMQ past 24 (49% of a 40-row step's kernel time): alternated
+	// twice, 40 short prompts 1,540 -> 1,620 tok/s, a burst of 40 prompts
+	// of 1,100 tokens 1,057 -> 1,104; one stream and 12 short the same.
+	out = append(out, fastPath{"MEMDOORLLM_MMQ_FEW_ROWS", "40", hyper})
+	// Its mixers on ggml's hyper-connection ops, as llama.cpp's graph of
+	// the model (ggml.hcOps): alternated twice, one stream 172.2 -> 181.8
+	// tok/s, a burst of 8 prompts of 1,100 tokens 651 -> 720, 40 short
+	// prompts 1,649 -> 1,715, 12 short 907 -> 943, a burst of 40 1,177 ->
+	// 1,211, first token 5.84 -> 5.42 s. Next tokens against the reference:
+	// KL 0.071 nats in one pass and 0.031 to 0.048 in chunks, where the
+	// graph without them gives 0.032 and 0.049 to 0.069: within what the
+	// rows of a pass change.
+	out = append(out, fastPath{"MEMDOORLLM_GGML_HC_OPS", "1", hyper})
 	for _, k := range []string{"MEMDOORLLM_GGML_GQA_ROWS", "MEMDOORLLM_FUSE_PROJ", "MEMDOORLLM_GGML_GDN_INPLACE", "MEMDOORLLM_GGML_FEWER_COPIES",
 		"MEMDOORLLM_GGML_CONV_UPDATE", "MEMDOORLLM_GGML_GDN_FUSE", "MEMDOORLLM_GGML_GDN_PROMPT", "MEMDOORLLM_GGML_FLASH_PROMPT", "MEMDOORLLM_GGML_GDN_MMA",
 		"MEMDOORLLM_PASS_MARK", "MEMDOORLLM_ONE_END_MARK", "MEMDOORLLM_GGML_EMBED_ROWS", "MEMDOORLLM_MMQ_FEW", "MEMDOORLLM_GGML_GPU_SAMPLE", "MEMDOORLLM_GPU_PIPE"} {
@@ -86,7 +174,7 @@ var fastPaths = func() []fastPath {
 	// burst of 40 1,117 to 1,129 (finding 284). Not measured on the 27B.
 	out = append(out, fastPath{"MEMDOORLLM_MMQ_FEW_ROWS", "40", relAttn})
 	out = append(out,
-		fastPath{"MEMDOORLLM_GGML_TOPK", "84", deltaNet},
+		fastPath{"MEMDOORLLM_GGML_TOPK", topKDefault, deltaNet},
 		fastPath{"MEMDOORLLM_PREFILL_ALL", "20", deltaNetFrom(6)},
 		fastPath{"MEMDOORLLM_MOVE_ROWS", "1", deltaNetFrom(2)},
 		fastPath{"MEMDOORLLM_ROOMY_ROWS", "1", deltaNetFrom(2)},
@@ -333,6 +421,10 @@ var fastPaths = func() []fastPath {
 var streamBytes = map[arch]int64{
 	{deltaNet: true}: perStream(33.7e9, 16.05e9, 20.5),
 	{relAttn: true}:  perStream(33.7e9, 17.31e9, 40.5),
+	// Qwen4-35B-A3B: 19.76 GB of its 31.26 GB go to the device (its n-gram
+	// tables stay on the host). 40 requests of 1,100 tokens and 512 out
+	// took 28.7 GB of the card at their peak (2026-12-16).
+	{hyper: true}: perStream(33.7e9, 19.76e9, 40.5),
 }
 
 // perStream is a stream's share of the memory left beside the weights.
@@ -346,12 +438,51 @@ const maxStreams = 64
 // beside the weights over a stream's share of it; 1 elsewhere. A prompt
 // that finds no room for its cache waits for a reply to end (#141).
 func defaultStreams(a arch, device, weights int64) int {
+	if a.plain {
+		return plainStreams(a.tokenBytes, a.stateBytes, device, weights)
+	}
 	per, ok := streamBytes[a]
 	if !ok || device <= 0 || device <= weights {
 		return 1
 	}
 	return int(max(1, min(maxStreams, (device-weights)/per)))
 }
+
+// plainStreamTokens is the tokens a stream of a plain model has room for
+// when its streams are counted: a short conversation's (40 short prompts
+// and 256 out measured), its cache a token from the config (rule 7).
+const plainStreamTokens = 2048
+
+// plainMaxStreams bounds a plain model's default streams at the most
+// measured: 40 (Mistral-7B on an RTX 5090).
+const plainMaxStreams = 40
+
+// plainStreams is the streams a plain model decodes together on a device:
+// the memory left beside its weights and workingBytes over a stream's
+// cache of plainStreamTokens and its state, at most plainMaxStreams; a
+// prompt past the token budget waits for a reply to end. Granite 4.0 H
+// Small by its attention's cache alone took 40, its 36 Mamba-2 layers'
+// states 151 MB a stream beside, and its first prompt found no room.
+func plainStreams(tokenBytes, stateBytes, device, weights int64) int {
+	left := device - weights - int64(workingBytes)
+	per := tokenBytes*plainStreamTokens + heldState(stateBytes)
+	if per <= 0 || left <= 0 {
+		return 1
+	}
+	return int(max(1, min(plainMaxStreams, left/per)))
+}
+
+// heldState is the device memory a stream's recurrent state takes at
+// most: its own; its rows' first batched step stacks them inside its graph
+// with the new states beside, a graph kept while the stacks are its
+// results (qwen35.BatchDecoder.StepOn with rows held, as fixed rows hold
+// the empty ones); and the next step's recording. Granite 4.0-H Small, 151
+// MB a stream (RTX 5090, 2026-12-17): the first step's graph 5.2 GB for 27
+// rows (1.3 states a row), the recording 2.7 GB for 19 (0.9), and at 2.5
+// states counted 19 streams ran out of memory recording. Stacked ahead of
+// the step (joinAhead, as rows held by none are), the 9B's one
+// conversation alone gave other tokens: rule 1.
+func heldState(stateBytes int64) int64 { return stateBytes * 7 / 2 }
 
 // weightBytes is the size of a model's safetensors files.
 func weightBytes(modelDir string) int64 {
@@ -393,6 +524,8 @@ func DefaultPrefillAll() int { return defaultPrefillAll }
 // printed on and stays off: MEMDOORLLM_GGML_REL_FA did, from #234 on.
 func applyFastPath(k, v string, n int) {
 	switch k {
+	case "MEMDOORLLM_GGML_TOPK":
+		candidatesNow = n
 	case "MEMDOORLLM_PARALLEL_SAMPLE":
 		qwen.ParallelSample = true
 	case "MEMDOORLLM_FUSE_PROJ":
@@ -413,7 +546,7 @@ func applyFastPath(k, v string, n int) {
 		inkling2.SetHostMarks(true)
 	case "MEMDOORLLM_GGML_FLATCONV", "MEMDOORLLM_GGML_SHORTDOTS", "MEMDOORLLM_GGML_MXFP8", "MEMDOORLLM_INKLING_ROWS", "MEMDOORLLM_GGML_REL_FA", "MEMDOORLLM_GGML_REL_FA_POOL",
 		"MEMDOORLLM_GGML_EXPERT_SCALE", "MEMDOORLLM_INKLING_PROMPT_ROWS", "MEMDOORLLM_GGML_CACHE_POOL",
-		"MEMDOORLLM_GGML_MOE_REDUCE", "MEMDOORLLM_GGML_ROUTE", "MEMDOORLLM_GGML_ROUTE_ONE", "MEMDOORLLM_GGML_MOE_REDUCE_TEMP", "MEMDOORLLM_GGML_GATE_TAIL", "MEMDOORLLM_GGML_GATE_DOWN", "MEMDOORLLM_GGML_CONV_TAPS", "MEMDOORLLM_GGML_CELL_UNIT", "MEMDOORLLM_GGML_DEPTH_MIX_TEMP", "MEMDOORLLM_GGML_DEPTH_MIX_SPLIT", "MEMDOORLLM_GGML_MMID_VEC_MAX", "MEMDOORLLM_GGML_CONV_PLUS", "MEMDOORLLM_GGML_CONV_ADD", "MEMDOORLLM_INKLING_FRESH_TAILS", "MEMDOORLLM_INKLING_LAZY_MARKS", "MEMDOORLLM_INKLING_KEEP_EMPTY", "MEMDOORLLM_GGML_GATES_IN_PLACE", "MEMDOORLLM_GGML_REL_TOKENS", "MEMDOORLLM_INKLING_MESSAGE_MIX", "MEMDOORLLM_GGML_SLICE_VIEWS", "MEMDOORLLM_GGML_GRAPH_ZEROS", "MEMDOORLLM_GGML_HOST_ROWS", "MEMDOORLLM_GGML_FAST_FREE", "MEMDOORLLM_IDLE_ROWS_BACK", "MEMDOORLLM_INKLING_FIRST_POW2", "MEMDOORLLM_GGML_CONV_SSM", "MEMDOORLLM_GGML_GATES_SWAP", "MEMDOORLLM_GGML_LOOP_CTRL", "MEMDOORLLM_GGML_THIN_ROWS", "MEMDOORLLM_GGML_GATES_STACK", "MEMDOORLLM_GGML_REL_JOIN", "MEMDOORLLM_GGML_REL_ONE", "MEMDOORLLM_GGML_CAST_VIEWS", "MEMDOORLLM_GGML_KV_WRITE", "MEMDOORLLM_GGML_CELL_ATTN", "MEMDOORLLM_GGML_FLAT_SHIFT_ROWS", "MEMDOORLLM_GGML_TOPK_WARP", "MEMDOORLLM_GGML_CONV_WINDOW", "MEMDOORLLM_GGML_FA_LIVE", "MEMDOORLLM_GGML_STAGE_INPUTS", "MEMDOORLLM_GGML_GRAPH_UID", "MEMDOORLLM_MARK_GAP_TOKENS", "MEMDOORLLM_INKLING_CELLS", "MEMDOORLLM_INKLING_PARK":
+		"MEMDOORLLM_GGML_MEAN_POOL", "MEMDOORLLM_GGML_HC_OPS", "MEMDOORLLM_GGML_MOE_REDUCE", "MEMDOORLLM_GGML_ROUTE", "MEMDOORLLM_GGML_ROUTE_ONE", "MEMDOORLLM_GGML_MOE_REDUCE_TEMP", "MEMDOORLLM_GGML_GATE_TAIL", "MEMDOORLLM_GGML_GATE_DOWN", "MEMDOORLLM_GGML_CONV_TAPS", "MEMDOORLLM_GGML_CELL_UNIT", "MEMDOORLLM_GGML_DEPTH_MIX_TEMP", "MEMDOORLLM_GGML_DEPTH_MIX_SPLIT", "MEMDOORLLM_GGML_MMID_VEC_MAX", "MEMDOORLLM_GGML_CONV_PLUS", "MEMDOORLLM_GGML_CONV_ADD", "MEMDOORLLM_INKLING_FRESH_TAILS", "MEMDOORLLM_INKLING_LAZY_MARKS", "MEMDOORLLM_INKLING_KEEP_EMPTY", "MEMDOORLLM_GGML_GATES_IN_PLACE", "MEMDOORLLM_GGML_REL_TOKENS", "MEMDOORLLM_INKLING_MESSAGE_MIX", "MEMDOORLLM_GGML_SLICE_VIEWS", "MEMDOORLLM_GGML_GRAPH_ZEROS", "MEMDOORLLM_GGML_HOST_ROWS", "MEMDOORLLM_GGML_FAST_FREE", "MEMDOORLLM_IDLE_ROWS_BACK", "MEMDOORLLM_INKLING_FIRST_POW2", "MEMDOORLLM_GGML_CONV_SSM", "MEMDOORLLM_GGML_GATES_SWAP", "MEMDOORLLM_GGML_LOOP_CTRL", "MEMDOORLLM_GGML_THIN_ROWS", "MEMDOORLLM_GGML_GATES_STACK", "MEMDOORLLM_GGML_REL_JOIN", "MEMDOORLLM_GGML_REL_ONE", "MEMDOORLLM_GGML_CAST_VIEWS", "MEMDOORLLM_GGML_KV_WRITE", "MEMDOORLLM_GGML_CELL_ATTN", "MEMDOORLLM_GGML_FLAT_SHIFT_ROWS", "MEMDOORLLM_GGML_TOPK_WARP", "MEMDOORLLM_GGML_CONV_WINDOW", "MEMDOORLLM_GGML_FA_LIVE", "MEMDOORLLM_GGML_STAGE_INPUTS", "MEMDOORLLM_GGML_GRAPH_UID", "MEMDOORLLM_MARK_GAP_TOKENS", "MEMDOORLLM_INKLING_CELLS", "MEMDOORLLM_INKLING_PARK":
 		// Read where they act, at each call.
 		os.Setenv(k, v)
 	case "MEMDOORLLM_PASS_MARK":
@@ -472,7 +605,7 @@ func resolveFastPaths(b engine.Backend, a arch, modelType string) {
 
 // resolveStreams sets the replies decoded together, before the model loads,
 // when MEMDOORLLM_PARALLEL is not set (defaultStreams), and prints it.
-func resolveStreams(b engine.Backend, a arch, modelDir string) {
+func resolveStreams(b engine.Backend, a arch, modelDir string, hostBytes int64) {
 	if _, set := envvar.Lookup("MEMDOORLLM_PARALLEL"); set {
 		return
 	}
@@ -480,11 +613,47 @@ func resolveStreams(b engine.Backend, a arch, modelDir string) {
 	if !ok {
 		return
 	}
-	device, weights := d.DeviceTotal(), weightBytes(modelDir)
+	device, weights := d.DeviceTotal(), weightBytes(modelDir)-hostBytes
 	if n := defaultStreams(a, device, weights); n > 1 {
 		parallel = n
 		fmt.Fprintf(os.Stderr, "memdoorllm: %d streams by default (%.1f GB of device memory, %.1f GB of weights; MEMDOORLLM_PARALLEL=N sets them)\n",
 			n, float64(device)/1e9, float64(weights)/1e9)
+	}
+}
+
+// recountStreams counts a described model's default streams and token
+// budget again after its self-check, the device's bytes in use then in
+// place of the checkpoint's (resolveStreams), and lowers them when they
+// come out fewer. GLM-4.7-Flash held 20.2 GB after it, for 16.9 GB of
+// weights: its 6 streams by the checkpoint ran out of memory at the
+// second prompt. Fast paths keep what the first count turned on.
+func recountStreams(b engine.Backend, a arch, cfg qwen.Config) {
+	d, ok := b.(interface {
+		DeviceTotal() int64
+		DeviceFree() int64
+	})
+	if !ok {
+		return
+	}
+	total, free := d.DeviceTotal(), d.DeviceFree()
+	if total <= 0 || free < 0 {
+		return
+	}
+	used := total - free
+	if _, set := envvar.Lookup("MEMDOORLLM_PARALLEL"); !set && parallel > 1 {
+		if n := max(1, defaultStreams(a, total, used)); n < parallel {
+			parallel = n
+			fmt.Fprintf(os.Stderr, "memdoorllm: %d streams by default after the self-check (%.1f GB in use; MEMDOORLLM_PARALLEL=N sets them)\n", n, float64(used)/1e9)
+		}
+	}
+	if _, set := envvar.Lookup("MEMDOORLLM_TOKEN_BUDGET"); !set && tokenBudget > 0 {
+		if n := defaultTokenBudget(a, cfg, total, used); n > 0 && n < tokenBudget {
+			tokenBudget = n
+			if _, set := envvar.Lookup("MEMDOORLLM_ROWS_IN_PLACE_TOKENS"); !set && rowsInPlaceTokens > 0 {
+				rowsInPlaceTokens = n * 3 / 2
+			}
+			fmt.Fprintf(os.Stderr, "memdoorllm: the replies decoding together hold up to %d tokens after the self-check\n", n)
+		}
 	}
 }
 
@@ -520,22 +689,90 @@ const workingBytes = 4e9
 // (the factor of three is the 27B's, not measured there). 0 for Inkling 2,
 // whose budget is in bytes (resolvePoolBudget), and on the CPU.
 func defaultTokenBudget(a arch, cfg qwen.Config, device, weights int64) int {
+	if a.plain {
+		// The streams' states first: the tokens share what is left.
+		return tokenBudgetFor(a.tokenBytes, device, weights+int64(max(parallel, 1))*heldState(a.stateBytes))
+	}
 	if a.relAttn || device <= 0 || cfg.Layers <= 0 || cfg.NKVHeads <= 0 || cfg.HeadDim <= 0 {
 		return 0
 	}
-	full := int64(cfg.Layers)
+	perToken := int64(cfg.Layers) * 2 * int64(cfg.NKVHeads) * int64(cfg.HeadDim) * 2 // f16 keys and values
 	if a.deltaNet {
 		if cfg.FullAttnInterval <= 0 {
 			return 0
 		}
-		full = int64(cfg.Layers / cfg.FullAttnInterval)
+		perToken = qwen35.Describe(cfg).TokenBytes() // the blocks' own (rule 7)
 	}
-	perToken := full * 2 * int64(cfg.NKVHeads) * int64(cfg.HeadDim) * 2 // f16 keys and values
+	return tokenBudgetFor(perToken, device, weights)
+}
+
+// tokenBudgetFor is the tokens a device holds beside weights bytes and
+// workingBytes, at perToken bytes of caches a token, three times over
+// (defaultTokenBudget).
+func tokenBudgetFor(perToken, device, weights int64) int {
 	left := device - weights - int64(workingBytes)
 	if perToken <= 0 || left <= 0 {
 		return 0
 	}
 	return int(left / (3 * perToken))
+}
+
+// resolveHyperBudget sets tokenBudget for Qwen4 when it opens, as
+// resolveTokenBudget does for the others: its cache bytes a token are its
+// config's (qwen4.Config.CacheBytesPerToken), and the weights the device
+// holds are the checkpoint less hostBytes, the n-gram tables read from
+// disk.
+func resolveHyperBudget(b engine.Backend, modelDir string, perToken, hostBytes int64) {
+	if v, set := envvar.Lookup("MEMDOORLLM_TOKEN_BUDGET"); set {
+		tokenBudget, _ = strconv.Atoi(v)
+		return
+	}
+	d, ok := b.(interface{ DeviceTotal() int64 })
+	if !ok {
+		return
+	}
+	if n := tokenBudgetFor(perToken, d.DeviceTotal(), weightBytes(modelDir)-hostBytes); n > 0 {
+		tokenBudget = n
+		fmt.Fprintf(os.Stderr, "memdoorllm: the replies decoding together hold up to %d tokens, a prompt and its reply's room each (%d bytes of caches a token; MEMDOORLLM_TOKEN_BUDGET=N sets it, 0 turns it off)\n", n, perToken)
+	}
+}
+
+// resolveResidentExperts keeps a routed model's experts on the device when
+// the device has room for them: its weights there (the checkpoint less
+// hostBytes, what the model reads from disk on the host), workingBytes, and
+// as much again for the caches. On the device the router's choice is an
+// operation of the step, which is then recorded and replayed: Qwen4-35B-A3B
+// on an RTX 5090, one stream, 26.4 tok/s with the choice read on the host,
+// 40.5 with it on the device, 122 recorded (2026-12-16). 19.6 GB of weights
+// there: 21.8 GB used after a reply. MEMDOORLLM_MOE_RESIDENT=1 or
+// MEMDOORLLM_MOE_STREAM=1 decides it whatever the device.
+func resolveResidentExperts(b engine.Backend, modelDir string, hostBytes int64) {
+	if _, set := envvar.Lookup("MEMDOORLLM_MOE_RESIDENT"); set {
+		return
+	}
+	if envvar.Getenv("MEMDOORLLM_MOE_STREAM") == "1" {
+		return
+	}
+	c, ok := b.(interface{ IsCUDA() bool })
+	d, ok2 := b.(interface{ DeviceTotal() int64 })
+	if !ok || !ok2 || !c.IsCUDA() {
+		return
+	}
+	device, weights := d.DeviceTotal(), weightBytes(modelDir)-hostBytes
+	if !residentFits(device, weights) {
+		fmt.Fprintf(os.Stderr, "memdoorllm: the experts stay on disk: %.1f GB of weights and %.1f GB of working memory and caches against %.1f GB of device memory (MEMDOORLLM_MOE_RESIDENT=1 keeps them on the device)\n",
+			float64(weights)/1e9, 2*workingBytes/1e9, float64(device)/1e9)
+		return
+	}
+	os.Setenv("MEMDOORLLM_MOE_RESIDENT", "1")
+	fmt.Fprintf(os.Stderr, "memdoorllm: the experts are kept on the device: %.1f GB of weights, %.1f GB of device memory (MEMDOORLLM_MOE_STREAM=1 keeps them on disk)\n",
+		float64(weights)/1e9, float64(device)/1e9)
+}
+
+// residentFits is whether a device of device bytes holds weights bytes of
+// a model with its experts, workingBytes, and as much again for caches.
+func residentFits(device, weights int64) bool {
+	return device > 0 && weights > 0 && weights+2*int64(workingBytes) <= device
 }
 
 // deviceRoom reports whether the device has need bytes free beside
@@ -614,9 +851,51 @@ func resolveTokenBudget(b engine.Backend, a arch, cfg qwen.Config, modelDir stri
 		tokenBudget = n
 		if v, set := envvar.Lookup("MEMDOORLLM_ROWS_IN_PLACE_TOKENS"); set {
 			rowsInPlaceTokens, _ = strconv.Atoi(v)
-		} else if a.deltaNet {
-			rowsInPlaceTokens = n * 3 / 2 // measured on the 27B only
+		} else if a.deltaNet || a.plain {
+			// Measured on the 27B. A described model's fixed rows pool every
+			// slot at the longest conversation's room plus 2,048: unbounded,
+			// Devstral's 37 rows of 3,360 tokens (its template's ~1,300-token
+			// system prompt) asked 19 GB with 15 GB left, and the server died
+			// at the first request (RTX 5090, 2026-12-17).
+			rowsInPlaceTokens = n * 3 / 2
 		}
 		fmt.Fprintf(os.Stderr, "memdoorllm: the replies decoding together hold up to %d tokens, a prompt and its reply's room each (MEMDOORLLM_TOKEN_BUDGET=N sets it, 0 turns it off)\n", n)
 	}
+}
+
+// candidatesNow is the candidates a recorded step keeps a row when the
+// default turned them on (MEMDOORLLM_GGML_TOPK), 0 when it did not.
+var candidatesNow int
+
+// DrawCandidates makes recorded steps keep the candidates a draw of top-k
+// topK and repetition penalty penalty needs (0: the engine's own, as
+// sampleParams resolves it): the top-k and, with a penalty, its window
+// (qwen.candidatesFor). Called with a model's default sampling before its
+// first step, so a request that says nothing is drawn on the device and
+// launched ahead. With fewer, every step read the whole vocabulary back and
+// drew on the host: Qwen3.5-9B from MLX, which ships no generation config,
+// takes top-k 40 and the penalty over 64 tokens, 104, where the default
+// kept 84; one stream on an RTX 5090 ran 187-190 tok/s, 251-260 with 104.
+// A count set in the environment, or no candidates at all, is left alone.
+func DrawCandidates(topK int, penalty float32) {
+	if topK <= 0 || candidatesNow == 0 || ggmlFastPath == nil {
+		return
+	}
+	if _, set := os.LookupEnv("MEMDOORLLM_GGML_TOPK"); set {
+		return
+	}
+	p := repeatPenalty
+	if penalty > 0 && !repeatPenaltySet {
+		p = penalty
+	}
+	need := topK
+	if p > 1 {
+		need += repeatLastN
+	}
+	if need <= candidatesNow || need > 1024 {
+		return
+	}
+	candidatesNow = need
+	ggmlFastPath("MEMDOORLLM_GGML_TOPK", true, need)
+	fmt.Fprintf(os.Stderr, "memdoorllm: a step keeps %d candidates a row: the model's draw, top-k %d and a penalty %.2f over %d tokens\n", need, topK, p, repeatLastN)
 }

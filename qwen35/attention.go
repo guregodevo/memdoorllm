@@ -1,6 +1,7 @@
 package qwen35
 
 import (
+	"fmt"
 	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
 	"strconv"
@@ -18,28 +19,110 @@ type Attention struct {
 	QProj, KProj, VProj, OProj *qwen.QuantLinear
 	// QKV is q_proj, k_proj and v_proj as one layer (qwen.FuseProjections),
 	// the three nil; qkvRows their output widths in order.
-	QKV                       *qwen.QuantLinear
-	qkvRows                   []int
-	QNorm, KNorm              *qwen.RMSNorm
+	QKV          *qwen.QuantLinear
+	qkvRows      []int
+	QNorm, KNorm *qwen.RMSNorm // nil: no q and k norms
+	// QKWhole: the q and k norms run over the whole projections, not a
+	// head at a time (their weights are as wide as the projections).
+	QKWhole                   bool
 	NHeads, NKVHeads, HeadDim int
 	RopeDims                  int
 	RopeBase, Scale           float32
+	// Gated: q_proj also gives a sigmoid gate on the output (Qwen3.5's
+	// gated attention); plain attention otherwise (blocks.Attention).
+	Gated bool
+	// GateProj gives that gate from the layer's input instead (AFMoE's
+	// gate_proj), nil for none; GateHeads: one gate a head, not a channel
+	// (LFM3's), as its rows say.
+	GateProj  *qwen.QuantLinear
+	GateHeads bool
+	// RotScale multiplies q and k by dimension before RoPE ([head_dim]):
+	// longrope's attention factor on a partial rotation, which scales only
+	// the rotated dimensions. nil for none.
+	RotScale engine.Tensor
+	// RopeFreqs is a scaled RoPE's per-dim frequencies (qwen.ScaledRopeFreqs),
+	// nil for plain RoPE at RopeBase.
+	RopeFreqs engine.Tensor
+	// RopeTraditional: RoPE rotates adjacent pairs, not halves.
+	RopeTraditional bool
+	// NoRope: q and k are not rotated (blocks.Layer.NoRope).
+	NoRope bool
+	// QKNormAfterRope: the per-head q and k norms run on the rotated q and
+	// k (Hunyuan's), not before RoPE; set by the engine's self-check.
+	QKNormAfterRope bool
+	// Window is the most recent keys a query reads (blocks.Layer.Window),
+	// 0 for all.
+	Window int
+	// Sinks is a learned logit a head, f32 [H], that each head's softmax
+	// adds to its keys' (gpt-oss; engine.Sinks), nil for none.
+	Sinks engine.Tensor
+	// MLA: a latent attention's projections give q, k and v (loadMLA).
+	MLA *MLA
+	// KeysAsValues: no v_proj; the values are k_proj's output before the
+	// key norm (blocks.Layer.KeysAsValues).
+	KeysAsValues bool
+	// vOnes, when set, norms each value head by its RMS, no weight (Gemma
+	// 4's v_norm), at vEps: set by the engine's self-check.
+	vOnes engine.Tensor
+	vEps  float32
+	// loadedScale is Scale as loaded, kept while the self-check tries
+	// others (Model.SetNormedValues).
+	loadedScale float32
 }
 
-// LoadAttention loads the projections under prefix (".../self_attn").
+// SetValueNorm norms each value head by its RMS (no weight) or not.
+func (a *Attention) SetValueNorm(b engine.Backend, on bool, eps float32) {
+	a.vOnes, a.vEps = nil, eps
+	if on {
+		ones := make([]float32, a.HeadDim)
+		for i := range ones {
+			ones[i] = 1
+		}
+		a.vOnes = b.FromFloats(ones, a.HeadDim)
+	}
+}
+
+// LoadAttention loads Qwen3.5's gated attention under prefix
+// (".../self_attn").
 func LoadAttention(b engine.Backend, st *safetensors.File, prefix string, cfg qwen.Config) (*Attention, error) {
-	load := func(name string) (*qwen.QuantLinear, error) {
+	return loadAttention(b, st, prefix, cfg, true, false)
+}
+
+// loadAttention loads gated attention or, gated false, plain attention:
+// q and k norms when cfg.QKNorm, q, k and v biases when cfg.AttentionBias;
+// fused, q, k and v as the checkpoint's one qkv_proj (blocks.FusedAttention).
+func loadAttention(b engine.Backend, st *safetensors.File, prefix string, cfg qwen.Config, gated, fused bool) (*Attention, error) {
+	load := func(name string, bias bool) (*qwen.QuantLinear, error) {
 		gs, bits := cfg.QuantFor(prefix + "." + name)
-		return qwen.LoadQuantLinear(b, st, prefix+"."+name, gs, bits, false)
+		return qwen.LoadQuantLinear(b, st, prefix+"."+name, gs, bits, bias)
+	}
+	rotary := cfg.PartialRotary
+	if rotary == 0 {
+		rotary = 1
 	}
 	a := &Attention{
 		NHeads: cfg.NHeads, NKVHeads: cfg.NKVHeads, HeadDim: cfg.HeadDim,
-		RopeDims: int(float32(cfg.HeadDim) * cfg.PartialRotary),
+		RopeDims: int(float32(cfg.HeadDim) * rotary),
 		RopeBase: cfg.RopeBase,
 		Scale:    float32(1.0 / math.Sqrt(float64(cfg.HeadDim))),
+		Gated:    gated, RopeTraditional: cfg.RopeTraditional,
+	}
+	if freqs := qwen.ScaledRopeFreqs(cfg, a.RopeDims); freqs != nil {
+		a.RopeFreqs = b.FromFloats(freqs, len(freqs))
 	}
 	var err error
-	if qwen.FuseProjections {
+	if fused {
+		gs, bits := cfg.QuantFor(prefix + ".qkv_proj")
+		if a.QKV, err = qwen.LoadQuantLinear(b, st, prefix+".qkv_proj", gs, bits, cfg.AttentionBias); err != nil {
+			return nil, err
+		}
+		a.qkvRows = []int{cfg.NHeads * cfg.HeadDim, cfg.NKVHeads * cfg.HeadDim, cfg.NKVHeads * cfg.HeadDim}
+		if rows := a.QKV.Weight.Shape()[0]; rows != a.qkvRows[0]+a.qkvRows[1]+a.qkvRows[2] {
+			return nil, fmt.Errorf("%s.qkv_proj: %d rows, q, k and v make %v", prefix, rows, a.qkvRows)
+		}
+	} else if has := func(n string) bool { _, _, err := st.Info(n); return err == nil }; !has(prefix + ".v_proj.weight") {
+		a.KeysAsValues = true
+	} else if qwen.FuseProjections && !cfg.AttentionBias {
 		ps := []string{prefix + ".q_proj", prefix + ".k_proj", prefix + ".v_proj"}
 		gs, bits := cfg.QuantFor(ps[0])
 		g1, b1 := cfg.QuantFor(ps[1])
@@ -51,24 +134,55 @@ func LoadAttention(b engine.Backend, st *safetensors.File, prefix string, cfg qw
 		}
 	}
 	if a.QKV == nil {
-		if a.QProj, err = load("q_proj"); err != nil {
+		if a.QProj, err = load("q_proj", cfg.AttentionBias); err != nil {
 			return nil, err
 		}
-		if a.KProj, err = load("k_proj"); err != nil {
+		if a.KProj, err = load("k_proj", cfg.AttentionBias); err != nil {
 			return nil, err
 		}
-		if a.VProj, err = load("v_proj"); err != nil {
-			return nil, err
+		if !a.KeysAsValues {
+			if a.VProj, err = load("v_proj", cfg.AttentionBias); err != nil {
+				return nil, err
+			}
 		}
 	}
-	if a.OProj, err = load("o_proj"); err != nil {
+	has := func(n string) bool { _, _, err := st.Info(n); return err == nil }
+	if a.OProj, err = load("o_proj", has(prefix+".o_proj.bias")); err != nil {
 		return nil, err
 	}
-	if a.QNorm, err = qwen.LoadRMSNorm(b, st, prefix+".q_norm", cfg.RMSEps); err != nil {
-		return nil, err
+	if has(prefix+".gate_proj.weight") && !gated {
+		if a.GateProj, err = load("gate_proj", has(prefix+".gate_proj.bias")); err != nil {
+			return nil, err
+		}
+		switch rows := a.GateProj.Weight.Shape()[0]; rows {
+		case a.NHeads * a.HeadDim:
+		case a.NHeads:
+			a.GateHeads = true
+		default:
+			return nil, fmt.Errorf("%s.gate_proj: %d rows, neither a gate a channel (%d) nor a head (%d)", prefix, rows, a.NHeads*a.HeadDim, a.NHeads)
+		}
 	}
-	if a.KNorm, err = qwen.LoadRMSNorm(b, st, prefix+".k_norm", cfg.RMSEps); err != nil {
-		return nil, err
+	if n := prefix + ".sinks"; has(n) {
+		if _, ok := b.(engine.Sinks); !ok {
+			return nil, fmt.Errorf("%s: attention sinks on a backend with none", prefix)
+		}
+		t, err := qwen.LoadTensor(b, st, n)
+		if err != nil {
+			return nil, err
+		}
+		if t.Shape()[0] != a.NHeads {
+			return nil, fmt.Errorf("%s: %v sinks for %d heads", n, t.Shape(), a.NHeads)
+		}
+		a.Sinks = constF32(b, t)
+	}
+	if gated || cfg.QKNorm {
+		if a.QNorm, err = qwen.LoadRMSNorm(b, st, prefix+".q_norm", cfg.RMSEps); err != nil {
+			return nil, err
+		}
+		if a.KNorm, err = qwen.LoadRMSNorm(b, st, prefix+".k_norm", cfg.RMSEps); err != nil {
+			return nil, err
+		}
+		a.QKWhole = a.QNorm.Weight.Shape()[0] != a.HeadDim
 	}
 	return a, nil
 }
@@ -76,9 +190,50 @@ func LoadAttention(b engine.Backend, st *safetensors.File, prefix string, cfg qw
 // Forward runs gated attention on x [1, L, hidden] with the layer's KV cache
 // at the given RoPE offset -> [1, L, hidden].
 func (a *Attention) Forward(b engine.Backend, x engine.Tensor, cache *qwen.KVCache, offset int) engine.Tensor {
+	defer a.sinks(b)()
 	L := x.Shape()[1]
 	q, gate, k, v := a.project(b, x, L)
 	out := a.attend(b, q, k, v, cache, offset, L)
+	return a.output(b, out, gate, L)
+}
+
+// ForwardMasked is Forward with each row's keys chosen by mask [L, T], T the
+// cache's tokens after this pass: 0 where row l reads key t, -Inf where it
+// does not (Qwen4's indexer; the mask is causal already). The scores are
+// computed in f32 with plain matmuls: the backends' attention ops take a
+// causal mask or none.
+func (a *Attention) ForwardMasked(b engine.Backend, x engine.Tensor, cache *qwen.KVCache, offset int, mask engine.Tensor) engine.Tensor {
+	if a.Sinks != nil {
+		panic("qwen35: attention sinks under a mask of keys")
+	}
+	L := x.Shape()[1]
+	q, gate, k, v := a.project(b, x, L)
+	q = b.Transpose(q, 0, 2, 1, 3)
+	k = b.Transpose(k, 0, 2, 1, 3)
+	v = b.Transpose(v, 0, 2, 1, 3)
+	q, k = a.afterRope(b, a.rope(b, q, offset), a.rope(b, k, offset))
+	dt := engine.F32
+	rr, hasDT := b.(engine.RawReader)
+	if hasDT {
+		dt = rr.DTypeOf(q)
+	}
+	if cache != nil {
+		k, v = cache.Update(b, k, v)
+	}
+	T := k.Shape()[2]
+	G, per := a.NKVHeads, a.NHeads/a.NKVHeads
+	// Query head g*per+j reads key head g: the heads of a group as rows.
+	qg := b.Reshape(b.Cast(q, engine.F32), G, per*L, a.HeadDim)
+	kt := b.Transpose(b.Reshape(b.Cast(k, engine.F32), G, T, a.HeadDim), 0, 2, 1)
+	scores := b.ScalarMul(b.MatMul(qg, kt), a.Scale) // [G, per*L, T]
+	scores = b.Add(b.Reshape(scores, G, per, L, T), mask)
+	w := b.Reshape(b.Softmax(scores, 3), G, per*L, T)
+	out := b.MatMul(w, b.Reshape(b.Cast(v, engine.F32), G, T, a.HeadDim)) // [G, per*L, hd]
+	out = b.Reshape(out, 1, a.NHeads, L, a.HeadDim)
+	if hasDT {
+		out = b.Cast(out, dt)
+	}
+	out = b.Reshape(b.Transpose(out, 0, 2, 1, 3), 1, L, a.NHeads*a.HeadDim)
 	return a.output(b, out, gate, L)
 }
 
@@ -86,6 +241,7 @@ func (a *Attention) Forward(b engine.Backend, x engine.Tensor, cache *qwen.KVCac
 // each: the projections once over the B rows, RoPE, the cache and attention
 // per conversation at its own offset -> [1, B, hidden].
 func (a *Attention) ForwardBatch(b engine.Backend, x engine.Tensor, caches []*qwen.KVCache, offsets []int) engine.Tensor {
+	defer a.sinks(b)()
 	B := x.Shape()[1]
 	q, gate, k, v := a.project(b, x, B)
 	if ra, ok := b.(engine.RowAttention); ok {
@@ -106,21 +262,58 @@ func (a *Attention) ForwardBatch(b engine.Backend, x engine.Tensor, caches []*qw
 	return a.output(b, out, gate, B)
 }
 
+// sinks gives the backend the layer's sinks for the attention ops built
+// until the returned func runs, which takes them back.
+func (a *Attention) sinks(b engine.Backend) func() {
+	if a.Sinks == nil {
+		return func() {}
+	}
+	s := b.(engine.Sinks)
+	s.SetSinks(a.Sinks)
+	return func() { s.SetSinks(nil) }
+}
+
 // project is q, its gate, k and v for L rows, each [1, L, heads, hd].
 func (a *Attention) project(b engine.Backend, x engine.Tensor, L int) (q, gate, k, v engine.Tensor) {
+	if a.MLA != nil {
+		q, k, v = a.MLA.project(b, x, L, a.NHeads)
+		return q, nil, k, v
+	}
 	var qo, ko, vo engine.Tensor
 	if a.QKV != nil {
 		parts := qwen.SplitLast(b, a.QKV.Forward(b, x), a.qkvRows)
 		qo, ko, vo = parts[0], parts[1], parts[2]
+	} else if a.KeysAsValues {
+		qo, ko = a.QProj.Forward(b, x), a.KProj.Forward(b, x)
+		vo = ko
 	} else {
 		qo, ko, vo = a.QProj.Forward(b, x), a.KProj.Forward(b, x), a.VProj.Forward(b, x)
 	}
-	// q_proj packs [query, gate] per head: [1, L, H, 2*hd] -> two [1, L, H, hd].
-	qg := b.Reshape(qo, 1, L, a.NHeads, 2*a.HeadDim)
-	q = a.QNorm.Forward(b, b.Slice(qg, 3, 0, a.HeadDim))
-	gate = b.Slice(qg, 3, a.HeadDim, 2*a.HeadDim)
-	k = a.KNorm.Forward(b, b.Reshape(ko, 1, L, a.NKVHeads, a.HeadDim))
+	if a.QKWhole {
+		qo, ko = a.QNorm.Forward(b, qo), a.KNorm.Forward(b, ko)
+	}
+	if a.Gated {
+		// q_proj packs [query, gate] per head: [1, L, H, 2*hd] -> two [1, L, H, hd].
+		qg := b.Reshape(qo, 1, L, a.NHeads, 2*a.HeadDim)
+		q = b.Slice(qg, 3, 0, a.HeadDim)
+		gate = b.Slice(qg, 3, a.HeadDim, 2*a.HeadDim)
+	} else {
+		q = b.Reshape(qo, 1, L, a.NHeads, a.HeadDim)
+	}
+	if a.GateProj != nil {
+		gate = a.GateProj.Forward(b, x)
+	}
+	k = b.Reshape(ko, 1, L, a.NKVHeads, a.HeadDim)
+	if a.QNorm != nil && !a.QKWhole && !a.QKNormAfterRope {
+		q, k = a.QNorm.Forward(b, q), a.KNorm.Forward(b, k)
+	}
+	if a.RotScale != nil {
+		q, k = b.Mul(q, a.RotScale), b.Mul(k, a.RotScale)
+	}
 	v = b.Reshape(vo, 1, L, a.NKVHeads, a.HeadDim)
+	if a.vOnes != nil {
+		v = b.RMSNorm(v, a.vOnes, a.vEps)
+	}
 	return q, gate, k, v
 }
 
@@ -134,15 +327,61 @@ func (a *Attention) attend(b engine.Backend, q, k, v engine.Tensor, cache *qwen.
 	// Partial RoPE: only the first RopeDims of head_dim rotate. (The text-only
 	// path of Qwen3.5's mrope: all three position streams are the token index,
 	// which reduces to plain RoPE over the partial dims — mlx-lm does the same.)
-	q = b.RoPE(q, a.RopeDims, false, a.RopeBase, 1.0, offset)
-	k = b.RoPE(k, a.RopeDims, false, a.RopeBase, 1.0, offset)
+	q, k = a.afterRope(b, a.rope(b, q, offset), a.rope(b, k, offset))
 
 	if cache != nil {
 		k, v = cache.Update(b, k, v)
 	}
 
-	out := b.SDPA(q, k, v, a.Scale, L > 1) // [1, H, L, hd]
+	var out engine.Tensor
+	if T := k.Shape()[2]; a.Window > 0 && T > a.Window {
+		out = a.sdpaWindow(b, q, k, v, L)
+	} else {
+		out = b.SDPA(q, k, v, a.Scale, L > 1) // [1, H, L, hd]
+	}
 	return b.Reshape(b.Transpose(out, 0, 2, 1, 3), 1, L, a.NHeads*a.HeadDim)
+}
+
+// sdpaWindow is attention over a sliding window, the keys past the
+// window: the backend's own (engine.WindowAttention), else one query row
+// over its last Window keys, else the scores in f32 under a mask. q
+// [1, H, L, hd], k and v [1, Hk, T, hd], the queries the last L of the T
+// positions -> [1, H, L, hd].
+func (a *Attention) sdpaWindow(b engine.Backend, q, k, v engine.Tensor, L int) engine.Tensor {
+	if wa, ok := b.(engine.WindowAttention); ok {
+		return wa.SDPAWindow(q, k, v, a.Scale, L > 1, a.Window)
+	}
+	T := k.Shape()[2]
+	if L == 1 {
+		return b.SDPA(q, b.Slice(k, 2, T-a.Window, T), b.Slice(v, 2, T-a.Window, T), a.Scale, false)
+	}
+	m := make([]float32, L*T)
+	inf := float32(math.Inf(-1))
+	for i := 0; i < L; i++ {
+		p := T - L + i // query i's position among the keys
+		for t := 0; t < T; t++ {
+			if t > p || t <= p-a.Window {
+				m[i*T+t] = inf
+			}
+		}
+	}
+	mask := b.FromFloats(m, L, T)
+	G, per := a.NKVHeads, a.NHeads/a.NKVHeads
+	dt := engine.F32
+	rr, hasDT := b.(engine.RawReader)
+	if hasDT {
+		dt = rr.DTypeOf(q)
+	}
+	qg := b.Reshape(b.Cast(q, engine.F32), G, per*L, a.HeadDim)
+	kt := b.Transpose(b.Reshape(b.Cast(k, engine.F32), G, T, a.HeadDim), 0, 2, 1)
+	scores := b.ScalarMul(b.MatMul(qg, kt), a.Scale) // [G, per*L, T]
+	scores = b.Add(b.Reshape(scores, G, per, L, T), mask)
+	w := b.Reshape(b.Softmax(scores, 3), G, per*L, T)
+	out := b.Reshape(b.MatMul(w, b.Reshape(b.Cast(v, engine.F32), G, T, a.HeadDim)), 1, a.NHeads, L, a.HeadDim)
+	if hasDT {
+		out = b.Cast(out, dt)
+	}
+	return out
 }
 
 // attendRows is attention for B conversations' next rows on a backend
@@ -154,8 +393,7 @@ func (a *Attention) attendRows(b engine.Backend, ra engine.RowAttention, q, k, v
 	B := q.Shape()[1]
 	// [1, B, heads, hd] -> [1, heads, B, hd]: the rows as the tokens RoPE
 	// rotates, each at its own position.
-	q = ra.RoPEPositions(b.Transpose(q, 0, 2, 1, 3), a.RopeDims, false, a.RopeBase, 1.0, offsets)
-	k = ra.RoPEPositions(b.Transpose(k, 0, 2, 1, 3), a.RopeDims, false, a.RopeBase, 1.0, offsets)
+	q, k = a.afterRope(b, a.ropePositions(ra, b.Transpose(q, 0, 2, 1, 3), offsets), a.ropePositions(ra, b.Transpose(k, 0, 2, 1, 3), offsets))
 	v = b.Transpose(v, 0, 2, 1, 3)
 	ks := make([]engine.Tensor, B)
 	vs := make([]engine.Tensor, B)
@@ -166,7 +404,19 @@ func (a *Attention) attendRows(b engine.Backend, ra engine.RowAttention, q, k, v
 		}
 		ks[j], vs[j] = caches[j].Update(b, b.Slice(k, 2, j, j+1), b.Slice(v, 2, j, j+1))
 	}
-	out := ra.SDPARows(b.Transpose(q, 2, 1, 0, 3), ks, vs, a.Scale) // [B, H, 1, hd]
+	var out engine.Tensor
+	if wa, ok := b.(engine.WindowAttention); ok && a.Window > 0 {
+		out = wa.SDPARowsWindow(b.Transpose(q, 2, 1, 0, 3), ks, vs, a.Scale, a.Window)
+	} else {
+		if a.Window > 0 {
+			for j := range ks {
+				if T := ks[j].Shape()[2]; T > a.Window {
+					ks[j], vs[j] = b.Slice(ks[j], 2, T-a.Window, T), b.Slice(vs[j], 2, T-a.Window, T)
+				}
+			}
+		}
+		out = ra.SDPARows(b.Transpose(q, 2, 1, 0, 3), ks, vs, a.Scale) // [B, H, 1, hd]
+	}
 	return b.Reshape(b.Transpose(out, 0, 2, 1, 3), 1, B, a.NHeads*a.HeadDim)
 }
 
@@ -217,20 +467,30 @@ func (a *Attention) attendPooled(b engine.Backend, ra engine.RowAttention, kp en
 	if rr, ok := b.(engine.RowRoPE); ok && rowRoPE {
 		// q, k and v [1, B, H, hd] are [B, H, 1, hd] in the same memory:
 		// RoPE where they lie, then reshapes.
-		q = rr.RoPERows(q, a.RopeDims, false, a.RopeBase, 1.0, offsets)
-		k = rr.RoPERows(k, a.RopeDims, false, a.RopeBase, 1.0, offsets)
+		q, k = a.afterRope(b, a.ropeRows(rr, q, offsets), a.ropeRows(rr, k, offsets))
 		pool.Append(b.Reshape(k, B, a.NKVHeads, 1, a.HeadDim), b.Reshape(v, B, a.NKVHeads, 1, a.HeadDim), offsets)
-		out = pool.Attend(b.Reshape(q, B, a.NHeads, 1, a.HeadDim), lens, a.Scale) // [B, H, 1, hd]
+		out = a.poolAttend(pool, b.Reshape(q, B, a.NHeads, 1, a.HeadDim), lens) // [B, H, 1, hd]
 	} else {
-		q = ra.RoPEPositions(b.Transpose(q, 0, 2, 1, 3), a.RopeDims, false, a.RopeBase, 1.0, offsets)
-		k = ra.RoPEPositions(b.Transpose(k, 0, 2, 1, 3), a.RopeDims, false, a.RopeBase, 1.0, offsets)
+		q, k = a.afterRope(b, a.ropePositions(ra, b.Transpose(q, 0, 2, 1, 3), offsets), a.ropePositions(ra, b.Transpose(k, 0, 2, 1, 3), offsets))
 		pool.Append(b.Transpose(k, 2, 1, 0, 3), b.Transpose(b.Transpose(v, 0, 2, 1, 3), 2, 1, 0, 3), offsets)
-		out = pool.Attend(b.Transpose(q, 2, 1, 0, 3), lens, a.Scale) // [B, H, 1, hd]
+		out = a.poolAttend(pool, b.Transpose(q, 2, 1, 0, 3), lens) // [B, H, 1, hd]
 	}
 	for j, c := range caches {
 		c.Grow(lens[j])
 	}
 	return b.Reshape(b.Transpose(out, 0, 2, 1, 3), 1, B, a.NHeads*a.HeadDim)
+}
+
+// poolAttend is the pool's attention for q, over each row's window when
+// the layer has one (engine.WindowPool).
+func (a *Attention) poolAttend(pool engine.Pool, q engine.Tensor, lens []int) engine.Tensor {
+	if a.Window > 0 {
+		if wp, ok := pool.(engine.WindowPool); ok {
+			return wp.AttendWindow(q, lens, a.Window, a.Scale)
+		}
+		panic("qwen35: a sliding window on a pool with no windowed attention")
+	}
+	return pool.Attend(q, lens, a.Scale)
 }
 
 // pooled is the pool the conversations decode this step in: the one their
@@ -291,7 +551,14 @@ func sharedPool(caches []*qwen.KVCache, offsets []int) engine.Pool {
 
 // output gates the attention rows and projects them back: [1, L, H*hd] -> [1, L, hidden].
 func (a *Attention) output(b engine.Backend, out, gate engine.Tensor, L int) engine.Tensor {
-	out = b.Mul(out, b.Sigmoid(b.Reshape(gate, 1, L, a.NHeads*a.HeadDim)))
+	if gate != nil && a.GateHeads {
+		out = b.Reshape(b.Mul(b.Reshape(out, 1, L, a.NHeads, a.HeadDim), b.Sigmoid(b.Reshape(gate, 1, L, a.NHeads, 1))), 1, L, a.NHeads*a.HeadDim)
+	} else if gate != nil {
+		out = b.Mul(out, b.Sigmoid(b.Reshape(gate, 1, L, a.NHeads*a.HeadDim)))
+	}
+	if a.MLA != nil {
+		out = a.MLA.out(b, out, L, a.NHeads)
+	}
 	return a.OProj.Forward(b, out)
 }
 
@@ -300,3 +567,47 @@ func (a *Attention) output(b engine.Backend, out, gate engine.Tensor, L int) eng
 // spare rows at 1,280 tokens and none from 6,400: a spare row of a pool
 // costs its whole context, a state's 150 MiB whatever the context.
 const roomyPoolBytes = 32 << 20
+
+// rope is RoPE over x at positions offset onwards: at RopeBase, or the
+// scaled frequencies.
+// afterRope norms the rotated q and k by head when the norms come after
+// RoPE (QKNormAfterRope); else returns them as they are.
+func (a *Attention) afterRope(b engine.Backend, q, k engine.Tensor) (engine.Tensor, engine.Tensor) {
+	if !a.QKNormAfterRope || a.QNorm == nil || a.QKWhole {
+		return q, k
+	}
+	return a.QNorm.Forward(b, q), a.KNorm.Forward(b, k)
+}
+
+func (a *Attention) rope(b engine.Backend, x engine.Tensor, offset int) engine.Tensor {
+	if a.NoRope {
+		return x
+	}
+	if a.RopeFreqs != nil {
+		return b.RoPEFreqs(x, a.RopeDims, a.RopeTraditional, 1.0, offset, a.RopeFreqs)
+	}
+	return b.RoPE(x, a.RopeDims, a.RopeTraditional, a.RopeBase, 1.0, offset)
+}
+
+// ropePositions is rope with token i of x at pos[i] (engine.RowAttention).
+func (a *Attention) ropePositions(ra engine.RowAttention, x engine.Tensor, pos []int) engine.Tensor {
+	if a.NoRope {
+		return x
+	}
+	if a.RopeFreqs != nil {
+		return ra.(engine.RowRoPEFreqs).RoPEPositionsFreqs(x, a.RopeDims, a.RopeTraditional, 1.0, pos, a.RopeFreqs)
+	}
+	return ra.RoPEPositions(x, a.RopeDims, a.RopeTraditional, a.RopeBase, 1.0, pos)
+}
+
+// ropeRows is rope over a decode step's rows, row j at pos[j]
+// (engine.RowRoPE).
+func (a *Attention) ropeRows(rr engine.RowRoPE, x engine.Tensor, pos []int) engine.Tensor {
+	if a.NoRope {
+		return x
+	}
+	if a.RopeFreqs != nil {
+		return rr.(engine.RowRoPEFreqs).RoPERowsFreqs(x, a.RopeDims, a.RopeTraditional, 1.0, pos, a.RopeFreqs)
+	}
+	return rr.RoPERows(x, a.RopeDims, a.RopeTraditional, a.RopeBase, 1.0, pos)
+}

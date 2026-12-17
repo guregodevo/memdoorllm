@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -285,5 +286,48 @@ func TestThreeShards(t *testing.T) {
 		if got := mustGet(t, f, name); !bytes.Equal(got, want) {
 			t.Errorf("%s = %v, want %v", name, got, want)
 		}
+	}
+}
+
+// A TENSOR'S MAPPING IS ITS BYTES.
+//
+// Map gives a tensor as a read-only mapping of its file, for a caller that
+// reads rows out of a large one (Qwen4's n-gram tables). The data section
+// begins where the header ends, on no page boundary, and a tensor anywhere
+// in it: the mapping of each of three, the second past the first page,
+// must be the bytes Get reads, and the same slice when asked again.
+func TestATensorsMappingIsItsBytes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "model.safetensors")
+	tensors := map[string]tensorData{}
+	for i, n := range []int{7, 3 * os.Getpagesize(), 1001} {
+		data := make([]byte, n)
+		for j := range data {
+			data[j] = byte(j*31 + i*7 + 1)
+		}
+		tensors[fmt.Sprintf("t%d", i)] = tensorData{dtype: "U8", shape: []int{n}, data: data}
+	}
+	writeST(t, path, tensors)
+	f, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range tensors {
+		got, err := f.Map(name)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !bytes.Equal(got, want.data) {
+			t.Errorf("%s: the mapping's %d bytes are not the tensor's %d", name, len(got), len(want.data))
+		}
+		again, _ := f.Map(name)
+		if len(again) == 0 || &again[0] != &got[0] {
+			t.Errorf("%s: mapped a second time", name)
+		}
+	}
+	if _, err := f.Map("none"); err == nil {
+		t.Error("a tensor the file does not hold was mapped")
+	}
+	if err := f.Close(); err != nil {
+		t.Errorf("close: %v", err)
 	}
 }
