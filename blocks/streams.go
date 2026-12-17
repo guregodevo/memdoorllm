@@ -19,6 +19,10 @@ func (m *Model) streams(cfg Config, shapes map[string][]int, base string) error 
 		return 0
 	}
 	hidden, L := cfg.Int("hidden_size"), len(m.Layers)
+	heads, headDim := cfg.Int("num_attention_heads"), cfg.Int("head_dim")
+	if headDim == 0 && heads > 0 {
+		headDim = hidden / heads
+	}
 
 	gates := 0
 	for _, l := range m.Layers {
@@ -137,11 +141,24 @@ func (m *Model) streams(cfg Config, shapes map[string][]int, base string) error 
 				return fmt.Errorf("layer %d shares the keys and values of no layer before it of its type %v", i, kind(i))
 			}
 			s := m.Layers[src]
+			if l.Mixer.Kind == SharedAttention {
+				// No keys of its own: its heads' width from its queries,
+				// its cached heads and values as its source's.
+				if q := shapes[m.Prefix+l.Mixer.Path+".q_proj.weight"]; len(q) == 2 && heads > 0 && q[0] != heads*headDim {
+					l.HeadDim = q[0] / heads
+				}
+				l.KVHeads, l.KeysAsValues = s.KVHeads, s.KeysAsValues
+				l.Mixer.Kind = Attention // checked as one below
+			}
 			if !l.Mixer.Kind.Attends() || l.Mixer.Kind != s.Mixer.Kind || l.Window != s.Window || l.HeadDim != s.HeadDim || l.KVHeads != s.KVHeads ||
 				l.RopeBase != s.RopeBase || l.NoRope != s.NoRope || l.RopeProportional != s.RopeProportional || l.RopePartial != s.RopePartial || l.KeysAsValues != s.KeysAsValues {
 				return fmt.Errorf("layer %d reads layer %d's keys and values, and their attentions differ", i, src)
 			}
+			if l.Mixer.Kind != Attention {
+				return fmt.Errorf("layer %d reads layer %d's keys and values: a %s, not plain attention", i, src, l.Mixer.Kind)
+			}
 			l.KVShared, l.KVFrom = true, src
+			l.Mixer.Kind = SharedAttention
 		}
 	}
 

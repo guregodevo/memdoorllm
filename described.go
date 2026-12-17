@@ -77,7 +77,7 @@ func describe(dir string, cfg *qwen.Config) (blocks.Model, error) {
 		return blocks.Model{}, fmt.Errorf("%s: %w", cfg.ModelType, err)
 	}
 	for i, l := range d.Layers {
-		if l.Mixer.Kind != blocks.Attention && l.Mixer.Kind != blocks.FusedAttention && l.Mixer.Kind != blocks.MLAttention && l.Mixer.Kind != blocks.ShortConv && l.Mixer.Kind != blocks.Mamba2 ||
+		if l.Mixer.Kind != blocks.Attention && l.Mixer.Kind != blocks.SharedAttention && l.Mixer.Kind != blocks.FusedAttention && l.Mixer.Kind != blocks.MLAttention && l.Mixer.Kind != blocks.ShortConv && l.Mixer.Kind != blocks.Mamba2 ||
 			l.FFN.Kind != "" && l.FFN.Kind != blocks.MLP && l.FFN.Kind != blocks.FusedMLP && l.FFN.Kind != blocks.PlainMLP && l.FFN.Kind != blocks.RoutedExperts {
 			return blocks.Model{}, fmt.Errorf("%s: layer %d is %s and %s; outside their families only attention, latent attention, a short convolution, Mamba-2, an MLP and routed experts run so far", cfg.ModelType, i, l.Mixer.Kind, l.FFN.Kind)
 		}
@@ -427,14 +427,20 @@ func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer
 				}
 				r := best
 				f.on(&r)
-				wins, worse, read := false, false, math.Inf(1)
+				// Nor worse by longMargin after any opening: LFM2-2.6B's q
+				// and k normed after RoPE read 1.1805 against 1.1870 in a
+				// user's turn, 1.3013 against 1.2578 as its reply; MLX's
+				// logits are those normed before (KL 0.003 against 0.18).
+				wins, worse, read, lost := false, false, math.Inf(1), false
 				for _, t := range texts {
 					lr, lb := long(r, t), long(best, t)
 					wins = wins || lr < maxLongPerplexity && lr < lb*(1-longMargin)
+					lost = lost || lr > lb*(1+longMargin)
 					if lb < read {
 						read, worse = lb, lr > lb
 					}
 				}
+				worse = worse || lost
 				if wins && !worse {
 					best, layout = r, layout+f.says
 					if r.noRope {

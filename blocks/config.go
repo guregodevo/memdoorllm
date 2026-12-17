@@ -47,7 +47,10 @@ var configKeys = map[string]func(any) bool{
 	"block_mlp_init_scale": nil, "block_out_init_scale": nil, "block_use_xavier_init": nil, "conv_use_xavier_init": nil,
 	"block_use_swiglu": func(v any) bool { return v == true },
 	"num_heads":        nil, // num_attention_heads again (Infer checks it)
-	"use_pos_enc":      func(v any) bool { return v == true },
+	// LFM2's spellings of rope_theta and tie_word_embeddings (Infer checks
+	// each against its twin or the tensors).
+	"theta": nil, "tie_embedding": nil,
+	"use_pos_enc": func(v any) bool { return v == true },
 	// Mamba-2's (Granite 4.0-H's names): sizes the tensors give and the
 	// block checks, the groups it reads; how a prompt is chunked, nothing
 	// in the values. Experts: their sizes and routing (Model.experts).

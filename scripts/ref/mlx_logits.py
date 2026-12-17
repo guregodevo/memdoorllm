@@ -2,13 +2,18 @@
 """mlx_logits.py REPO OUT.safetensors [PROMPT_FILE...]: MLX's logits of every position of each prompt, for
 TestADescribedModelsReadingsAgainstAReference (MEMDOORLLM_REF_LOGITS). A prompt file's text is tokenized as it is,
 special tokens included ("<bos>…"); with none given, the chat template's opening of a user's message around three
-texts. A reference tool for a GPU host, not part of memdoorllm: it needs mlx and mlx-lm."""
+texts. MLX_F32=1 runs the unquantized weights and the activations in f32 (MLX runs them in the checkpoint's bf16): a
+reference whose own rounding is below a 4-bit forward's. A reference tool for a GPU host, not part of memdoorllm: it
+needs mlx and mlx-lm."""
+import os
 import sys
 import mlx.core as mx
 from mlx_lm import load
 from mlx_lm.models.cache import make_prompt_cache
 
 model, tok = load(sys.argv[1])
+if os.environ.get("MLX_F32") == "1":
+    model.set_dtype(mx.float32)
 if len(sys.argv) > 3:
     texts = [open(p).read() for p in sys.argv[3:]]
 else:

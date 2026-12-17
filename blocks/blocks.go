@@ -41,6 +41,11 @@ const (
 	// FusedAttention: Attention whose q, k and v are one projection,
 	// qkv_proj, its rows q's then k's then v's (Phi-3).
 	FusedAttention Kind = "fused_attention"
+	// SharedAttention: Attention whose keys and values are an earlier
+	// layer's (Layer.KVShared): its queries and output projection only,
+	// and any keys' and values' projections the checkpoint keeps unread
+	// (Gemma 3n's keeps them, MLX's Gemma 4 E2B and E4B drop them).
+	SharedAttention Kind = "shared_attention"
 	// FusedMLP: MLP whose gate and up are one projection, gate_up_proj,
 	// its rows the gate's then up's (Phi-3).
 	FusedMLP Kind = "fused_mlp"
@@ -137,19 +142,20 @@ type Dims struct {
 var tensors = map[Kind][]string{
 	// v_proj may be absent: the values are the keys' projection
 	// (attention_k_eq_v, Gemma 4's global layers).
-	Attention:      {"q_proj.weight", "k_proj.weight", "o_proj.weight"},
-	LayerScalar:    {"layer_scalar"},
-	Router:         {"proj.weight"},
-	StackedExperts: {"switch_glu.up_proj.weight", "switch_glu.down_proj.weight"},
-	RMSNorm:        {"weight"},
-	LayerNorm:      {"weight"},
-	Embedding:      {"weight"},
-	Linear:         {"weight"},
-	MLP:            {"gate_proj.weight", "up_proj.weight", "down_proj.weight"},
-	FusedAttention: {"qkv_proj.weight", "o_proj.weight"},
-	FusedMLP:       {"gate_up_proj.weight", "down_proj.weight"},
-	PlainMLP:       {"up_proj.weight", "down_proj.weight"},
-	GatedAttention: {"q_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight", "q_norm.weight", "k_norm.weight"},
+	Attention:       {"q_proj.weight", "k_proj.weight", "o_proj.weight"},
+	SharedAttention: {"q_proj.weight", "o_proj.weight"},
+	LayerScalar:     {"layer_scalar"},
+	Router:          {"proj.weight"},
+	StackedExperts:  {"switch_glu.up_proj.weight", "switch_glu.down_proj.weight"},
+	RMSNorm:         {"weight"},
+	LayerNorm:       {"weight"},
+	Embedding:       {"weight"},
+	Linear:          {"weight"},
+	MLP:             {"gate_proj.weight", "up_proj.weight", "down_proj.weight"},
+	FusedAttention:  {"qkv_proj.weight", "o_proj.weight"},
+	FusedMLP:        {"gate_up_proj.weight", "down_proj.weight"},
+	PlainMLP:        {"up_proj.weight", "down_proj.weight"},
+	GatedAttention:  {"q_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight", "q_norm.weight", "k_norm.weight"},
 	GatedDeltaNet: {"in_proj_qkv.weight", "in_proj_z.weight", "in_proj_a.weight", "in_proj_b.weight", "out_proj.weight",
 		"conv1d.weight", "dt_bias", "A_log", "norm.weight"},
 	ShortConv:     {"in_proj.weight", "conv.weight", "out_proj.weight"},
@@ -166,12 +172,13 @@ var optional = map[Kind][]string{
 	// sinks: a learned logit a head that its softmax adds to the keys'
 	// (gpt-oss), its share dropped; gate_proj: a sigmoid gate on each
 	// head's output from the layer's input (AFMoE's).
-	Attention:      {"gate_proj.weight", "v_proj.weight", "q_norm.weight", "k_norm.weight", "q_proj.bias", "k_proj.bias", "v_proj.bias", "o_proj.bias", "sinks"},
-	FusedAttention: {"q_norm.weight", "k_norm.weight", "qkv_proj.bias"},
-	LayerNorm:      {"bias"},
-	Router:         {"scale", "per_expert_scale"},
-	StackedExperts: {"switch_glu.gate_proj.weight"},
-	ShortConv:      {"conv.bias", "in_proj.bias", "out_proj.bias"},
+	Attention:       {"gate_proj.weight", "v_proj.weight", "q_norm.weight", "k_norm.weight", "q_proj.bias", "k_proj.bias", "v_proj.bias", "o_proj.bias", "sinks"},
+	FusedAttention:  {"q_norm.weight", "k_norm.weight", "qkv_proj.bias"},
+	SharedAttention: {"q_norm.weight", "q_proj.bias", "o_proj.bias", "k_proj.weight", "v_proj.weight", "k_norm.weight", "k_proj.bias", "v_proj.bias"},
+	LayerNorm:       {"bias"},
+	Router:          {"scale", "per_expert_scale"},
+	StackedExperts:  {"switch_glu.gate_proj.weight"},
+	ShortConv:       {"conv.bias", "in_proj.bias", "out_proj.bias"},
 	// xIELU's parameters, one number each (Apertus's act_fn).
 	PlainMLP: {"act_fn.alpha_n", "act_fn.alpha_p", "act_fn.beta", "act_fn.eps"},
 	Mamba2:   {"conv1d.bias"},
@@ -196,7 +203,7 @@ func (k Kind) TokenBytes(d Dims) int64 {
 
 // Attends: the kind is softmax attention over cached keys and values.
 func (k Kind) Attends() bool {
-	return k == Attention || k == FusedAttention || k == GatedAttention || k == MLAttention
+	return k == Attention || k == FusedAttention || k == GatedAttention || k == MLAttention || k == SharedAttention
 }
 
 // StateBytes is the bytes the kind holds for a conversation whatever its
@@ -281,8 +288,9 @@ type Layer struct {
 	// KVShared: the layer's attention reads the keys and values layer
 	// KVFrom computed for the same tokens, not its own projections'
 	// (num_kv_shared_layers: the last layers read those of the last layer
-	// of their type before them). Each layer still caches them, so a
-	// layer's cache is its own as in any other model.
+	// of their type before them), its mixer a SharedAttention. Each layer
+	// still caches them, so a layer's cache is its own as in any other
+	// model.
 	KVShared bool
 	KVFrom   int
 	// ActSparsity: the MLP's gate keeps, of each row, the part above the

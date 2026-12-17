@@ -132,6 +132,11 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 	if n := cfg.Int("num_heads"); n != 0 && n != heads {
 		return Model{}, fmt.Errorf("num_heads %d, num_attention_heads %d", n, heads)
 	}
+	if t, ok := cfg["theta"].(float64); ok {
+		if r, ok := cfg["rope_theta"].(float64); !ok || r != t {
+			return Model{}, fmt.Errorf("theta %v, rope_theta %v", t, cfg["rope_theta"])
+		}
+	}
 	if g := cfg.Int("num_query_groups"); g != 0 { // Megatron's spelling (Nemotron-H 9B v2)
 		if kvHeads != 0 && kvHeads != g {
 			return Model{}, fmt.Errorf("num_query_groups %d, num_key_value_heads %d", g, kvHeads)
@@ -251,8 +256,12 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 	m.Norm = norm(base + "norm")
 	if has("lm_head.weight") {
 		m.Head = &Block{Kind: Linear, Path: "lm_head"}
-	} else if t, ok := cfg["tie_word_embeddings"].(bool); ok && !t {
-		return Model{}, fmt.Errorf("config.json says the head is not tied, and there is no %slm_head.weight", prefix)
+	} else {
+		for _, k := range []string{"tie_word_embeddings", "tie_embedding"} {
+			if t, ok := cfg[k].(bool); ok && !t {
+				return Model{}, fmt.Errorf("config.json's %s says the head is not tied, and there is no %slm_head.weight", k, prefix)
+			}
+		}
 	}
 
 	// A kind is at path p when every tensor it owns is under p.
@@ -272,6 +281,10 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 		wide := cfg.Int("global_head_dim")
 		return len(q) > 0 && len(k) > 0 && heads > 0 && q[0] == 2*heads*headDim && k[0] == kvHeads*headDim &&
 			has(p+".v_proj.weight") && (wide == 0 || q[0] != heads*wide)
+	}
+	sharedFrom := 0 // the first layer reading another's keys and values
+	if n := cfg.Int("num_kv_shared_layers"); n > 0 {
+		sharedFrom = layers - n
 	}
 	for i := 0; i < layers; i++ {
 		lp := fmt.Sprintf("%slayers.%d", base, i)
@@ -345,6 +358,14 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 			case s == "per_layer_input_gate" && at(PerLayerGate, lp):
 				l.PerLayer = Block{Kind: PerLayerGate, Path: lp}
 			case (s == "per_layer_projection" || s == "post_per_layer_input_norm") && at(PerLayerGate, lp):
+			// A layer reading an earlier one's keys and values whose own
+			// projections of them the checkpoint dropped (Model.streams
+			// checks it against its source).
+			case sharedFrom > 0 && i >= sharedFrom && at(SharedAttention, p) && !has(p+".k_proj.weight") && !has(p+".qkv_proj.weight"):
+				if l.Mixer.Kind != "" {
+					return Model{}, fmt.Errorf("%s: two mixers, %s and %s", prefix+lp, l.Mixer.Path, p)
+				}
+				l.Mixer = Block{Kind: SharedAttention, Path: p}
 			default:
 				for _, k := range mixers {
 					if at(k, p) && (k != GatedAttention || gated(p)) && (k != Attention || !gated(p)) && (k != FusedAttention || !at(Attention, p)) {
@@ -425,7 +446,7 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 			// A type that names attention, or a mixer that is not, against
 			// the tensors; another name is not checked.
 			k := l.Mixer.Kind
-			isAttn := k == Attention || k == GatedAttention || k == FusedAttention || k == MLAttention
+			isAttn := k.Attends()
 			switch types[i] {
 			case "full_attention", "sliding_attention", "attention", "chunked_attention":
 				if !isAttn {

@@ -684,4 +684,45 @@ func TestGemma3nsStreamsAndSharedLayersAreRead(t *testing.T) {
 	if _, err := Infer(cfg, shapes); err == nil {
 		t.Error("every layer shared")
 	}
+	cfg["num_kv_shared_layers"] = 3.0
+
+	// The shared layers' keys' and values' projections dropped (MLX's Gemma
+	// 4 E2B and E4B), on one stream: the same layers, each the source's heads.
+	for i := 3; i < L; i++ {
+		for _, name := range []string{"k_proj", "v_proj", "k_norm"} {
+			delete(shapes, r+"layers."+strconv.Itoa(i)+".self_attn."+name+".weight")
+		}
+	}
+	for k := range shapes {
+		if strings.Contains(k, "altup") || strings.Contains(k, "laurel") {
+			delete(shapes, k)
+		}
+	}
+	for _, k := range []string{"altup_num_inputs", "altup_active_idx", "altup_coef_clip", "altup_correct_scale", "altup_lr_multiplier", "laurel_rank"} {
+		delete(cfg, k)
+	}
+	if m, err = Infer(cfg, shapes); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []int{-1, -1, -1, 1, 1, 2} {
+		l := m.Layers[i]
+		if l.KVShared != (want >= 0) || want >= 0 && (l.KVFrom != want || l.Mixer.Kind != SharedAttention) {
+			t.Errorf("layer %d: %s, shared %v from %d, want from %d", i, l.Mixer.Kind, l.KVShared, l.KVFrom, want)
+		}
+	}
+	if m.AltUpStreams > 1 || m.PerLayer == nil {
+		t.Errorf("streams %d, per-layer inputs %v", m.AltUpStreams, m.PerLayer)
+	}
+	names = names[:0]
+	for n := range shapes {
+		names = append(names, n)
+	}
+	if missing, unclaimed := m.Check(names); len(missing)+len(unclaimed) > 0 {
+		t.Errorf("one stream: missing %v, unclaimed %v", missing, unclaimed)
+	}
+	// Without num_kv_shared_layers, a layer with no keys is no mixer.
+	delete(cfg, "num_kv_shared_layers")
+	if _, err := Infer(cfg, shapes); err == nil {
+		t.Error("layers with queries only, and no num_kv_shared_layers")
+	}
 }

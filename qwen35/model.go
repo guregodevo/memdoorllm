@@ -170,9 +170,11 @@ func loadLayer(b engine.Backend, st *safetensors.File, prefix string, d blocks.M
 	case blocks.GatedAttention:
 		bl.Attn, err = LoadAttention(b, st, prefix+l.Mixer.Path, cfg)
 	case blocks.Attention:
-		bl.Attn, err = loadAttention(b, st, prefix+l.Mixer.Path, cfg, false, false, !l.KVShared)
+		bl.Attn, err = loadAttention(b, st, prefix+l.Mixer.Path, cfg, false, false, false)
+	case blocks.SharedAttention:
+		bl.Attn, err = loadAttention(b, st, prefix+l.Mixer.Path, cfg, false, false, true)
 	case blocks.FusedAttention:
-		bl.Attn, err = loadAttention(b, st, prefix+l.Mixer.Path, cfg, false, true, true)
+		bl.Attn, err = loadAttention(b, st, prefix+l.Mixer.Path, cfg, false, true, false)
 	case blocks.MLAttention:
 		bl.Attn, err = loadMLA(b, st, prefix+l.Mixer.Path, cfg, *d.MLA)
 	case blocks.ShortConv:

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"sort"
 	"testing"
 
 	"github.com/guregodevo/memdoorllm/blocks"
@@ -103,8 +104,10 @@ func TestADescribedModelsReadingsAgainstAReference(t *testing.T) {
 		m.SetNormedValues(b, r.vNorm, r.unscaled)
 	}
 	// klNow is the model as it is set against the reference.
+	var kls []float64 // the last klNow's, a position each
 	klNow := func() (float64, float64) {
 		var sum, agree, n float64
+		kls = kls[:0]
 		for _, p := range prompts {
 			got := b.Floats(m.LogitsAll(b, p.ids))
 			V := len(got) / len(p.ids)
@@ -116,6 +119,7 @@ func TestADescribedModelsReadingsAgainstAReference(t *testing.T) {
 					k += math.Exp(lp[j]) * (lp[j] - lq[j])
 				}
 				sum += k
+				kls = append(kls, k)
 				if argmaxOf(lp) == argmaxOf(lq) {
 					agree++
 				}
@@ -178,7 +182,10 @@ func TestADescribedModelsReadingsAgainstAReference(t *testing.T) {
 		t.Fatal(err)
 	}
 	k, a := klNow()
-	t.Logf("the self-check's reading: KL %.4g, top token agrees %.1f%%", k, 100*a)
+	sorted := append([]float64(nil), kls...)
+	sort.Float64s(sorted)
+	q := func(f float64) float64 { return sorted[int(f*float64(len(sorted)-1))] }
+	t.Logf("the self-check's reading: KL %.4g (a position's median %.3g, p90 %.3g, largest %.3g), top token agrees %.1f%%", k, q(0.5), q(0.9), q(1), 100*a)
 	if k > 2*bestKL+1e-3 {
 		t.Errorf("the self-check's reading reads the reference at KL %.4g, the nearest at %.4g", k, bestKL)
 	}

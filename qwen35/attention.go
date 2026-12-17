@@ -112,7 +112,7 @@ func (a *Attention) SetValueNorm(b engine.Backend, on bool, eps float32) {
 // LoadAttention loads Qwen3.5's gated attention under prefix
 // (".../self_attn").
 func LoadAttention(b engine.Backend, st *safetensors.File, prefix string, cfg qwen.Config) (*Attention, error) {
-	return loadAttention(b, st, prefix, cfg, true, false, true)
+	return loadAttention(b, st, prefix, cfg, true, false, false)
 }
 
 // loadAttention loads gated attention or, gated false, plain attention:
@@ -120,7 +120,9 @@ func LoadAttention(b engine.Backend, st *safetensors.File, prefix string, cfg qw
 // fused, q, k and v as the checkpoint's one qkv_proj (blocks.FusedAttention);
 // fuse, q, k and v loaded as one layer under MEMDOORLLM_FUSE_PROJ=1 (not for a
 // layer that reads another's keys and values: it projects its queries alone).
-func loadAttention(b engine.Backend, st *safetensors.File, prefix string, cfg qwen.Config, gated, fused, fuse bool) (*Attention, error) {
+// reads: the keys and values are another layer's (shareKV), only the
+// queries' projection and norm and the output's are loaded.
+func loadAttention(b engine.Backend, st *safetensors.File, prefix string, cfg qwen.Config, gated, fused, reads bool) (*Attention, error) {
 	load := func(name string, bias bool) (*qwen.QuantLinear, error) {
 		gs, bits := cfg.QuantFor(prefix + "." + name)
 		return qwen.LoadQuantLinear(b, st, prefix+"."+name, gs, bits, bias)
@@ -140,7 +142,14 @@ func loadAttention(b engine.Backend, st *safetensors.File, prefix string, cfg qw
 		a.RopeFreqs = b.FromFloats(freqs, len(freqs))
 	}
 	var err error
-	if fused {
+	if reads {
+		if fused || gated {
+			return nil, fmt.Errorf("%s: another layer's keys and values, and q, k and v as one projection or gated", prefix)
+		}
+		if a.QProj, err = load("q_proj", cfg.AttentionBias); err != nil {
+			return nil, err
+		}
+	} else if fused {
 		gs, bits := cfg.QuantFor(prefix + ".qkv_proj")
 		if a.QKV, err = qwen.LoadQuantLinear(b, st, prefix+".qkv_proj", gs, bits, cfg.AttentionBias); err != nil {
 			return nil, err
@@ -151,7 +160,7 @@ func loadAttention(b engine.Backend, st *safetensors.File, prefix string, cfg qw
 		}
 	} else if has := func(n string) bool { _, _, err := st.Info(n); return err == nil }; !has(prefix + ".v_proj.weight") {
 		a.KeysAsValues = true
-	} else if fuse && qwen.FuseProjections && !cfg.AttentionBias {
+	} else if qwen.FuseProjections && !cfg.AttentionBias {
 		ps := []string{prefix + ".q_proj", prefix + ".k_proj", prefix + ".v_proj"}
 		gs, bits := cfg.QuantFor(ps[0])
 		g1, b1 := cfg.QuantFor(ps[1])
@@ -162,7 +171,7 @@ func loadAttention(b engine.Backend, st *safetensors.File, prefix string, cfg qw
 			}
 		}
 	}
-	if a.QKV == nil {
+	if a.QKV == nil && !reads {
 		if a.QProj, err = load("q_proj", cfg.AttentionBias); err != nil {
 			return nil, err
 		}
@@ -208,8 +217,10 @@ func loadAttention(b engine.Backend, st *safetensors.File, prefix string, cfg qw
 		if a.QNorm, err = qwen.LoadRMSNorm(b, st, prefix+".q_norm", cfg.RMSEps); err != nil {
 			return nil, err
 		}
-		if a.KNorm, err = qwen.LoadRMSNorm(b, st, prefix+".k_norm", cfg.RMSEps); err != nil {
-			return nil, err
+		if !reads {
+			if a.KNorm, err = qwen.LoadRMSNorm(b, st, prefix+".k_norm", cfg.RMSEps); err != nil {
+				return nil, err
+			}
 		}
 		a.QKWhole = a.QNorm.Weight.Shape()[0] != a.HeadDim
 	}
