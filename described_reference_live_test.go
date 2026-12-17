@@ -192,6 +192,55 @@ func TestADescribedModelsReadingsAgainstAReference(t *testing.T) {
 	sort.Float64s(sorted)
 	q := func(f float64) float64 { return sorted[int(f*float64(len(sorted)-1))] }
 	t.Logf("the self-check's reading: KL %.4g (a position's median %.3g, p90 %.3g, largest %.3g), top token agrees %.1f%%", k, q(0.5), q(0.9), q(1), 100*a)
+	// Where the positions above 0.5 are: prompt and position, the token
+	// there, and each side's three likeliest next tokens.
+	at := 0
+	for pi, p := range prompts {
+		var got []float32
+		for i := range p.ids {
+			if kls[at] > 0.5 {
+				if got == nil {
+					got = b.Floats(m.LogitsAll(b, p.ids))
+				}
+				V := len(got) / len(p.ids)
+				top := func(l []float32) string {
+					lp := logSoftmax(l)
+					idx := make([]int, len(lp))
+					for j := range idx {
+						idx[j] = j
+					}
+					sort.Slice(idx, func(a, c int) bool { return lp[idx[a]] > lp[idx[c]] })
+					var out []string
+					for _, j := range idx[:3] {
+						out = append(out, fmt.Sprintf("%q %.2f", tok.Decode([]int32{int32(j)}), math.Exp(lp[j])))
+					}
+					return strings.Join(out, ", ")
+				}
+				t.Logf("  prompt %d position %d (%q): KL %.3g; the reference %s; ours %s", pi, i, tok.Decode(p.ids[i:i+1]), kls[at], top(p.logits[i*V:(i+1)*V]), top(got[i*V:(i+1)*V]))
+			}
+			at++
+		}
+	}
+	if m.MixesWindows() {
+		// The layers reading every key, rotating or not, the self-check's
+		// other choices kept: the self-check settles it on long texts.
+		short := func() string {
+			var out []string
+			for _, o := range []string{mt.Opening(), mt.ReplyOpening(), ""} {
+				ids := tok.Encode(o + selfCheckText)
+				out = append(out, fmt.Sprintf("%.3f", math.Exp(m.NLL(b, ids, len(tok.Encode(o))))))
+			}
+			return strings.Join(out, " ")
+		}
+		m.SetGlobalNoRope(true)
+		gk, ga := klNow()
+		gs := short()
+		m.SetGlobalNoRope(false)
+		rk, ra := klNow()
+		rs := short()
+		t.Logf("the layers reading every key not rotating: KL %.4g, top token %.1f%%, the short text after a user's opening, a reply's, none %s; rotating: KL %.4g, top token %.1f%%, %s", gk, 100*ga, gs, rk, 100*ra, rs)
+		fitDescribed(b, m, cfg.ModelType, tok, mt.Opening(), mt.ReplyOpening(), embedScales(bc, d), ContextLength(dir))
+	}
 	if k > 2*bestKL+1e-3 {
 		t.Errorf("the self-check's reading reads the reference at KL %.4g, the nearest at %.4g", k, bestKL)
 	}
