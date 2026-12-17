@@ -39,6 +39,8 @@ const jitFewBody = `
 #define KB (IN / 32)
 #define NG ((M + 7) / 8)
 #define MP (NG * 8)
+#define XB_OFF ((size_t) MP * IN + (size_t) MP * KB * 8)
+#define XD_OFF (XB_OFF + (size_t) MP * IN)
 #define ROWB (RT * 16)
 #define KPW ((KB + WARPS - 1) / WARPS)
 typedef unsigned int u32;
@@ -84,6 +86,21 @@ extern "C" __global__ void __launch_bounds__(256) mdj_fewq(const mdj_args a) {
 		ds.x = d;
 		ds.y = s;
 		XS[(size_t) m * KB + kb] = ds;
+	}
+	// The same in the order of mdj_few2's fragments: for k-block kb and
+	// group n, lane (g, t) reads its B fragment (row n*8+g, bytes 4t.. and
+	// 16+4t..) as one uint2 of XB and the scale and sum of columns 2t and
+	// 2t+1 as one float4 of XD.
+	const int n = m / 8, gg = m % 8;
+	unsigned char * XB = (unsigned char *) a.dst + XB_OFF;
+	const int tt = (lane & 15) >> 2;
+	XB[((size_t) (kb * NG + n) * 32 + gg * 4 + tt) * 8 + (lane >> 4) * 4 + (lane & 3)] = (unsigned char) (signed char) q;
+	if (lane < 8) {
+		float2 * XD = (float2 *) (a.dst + XD_OFF);
+		float2 ds;
+		ds.x = d;
+		ds.y = s;
+		XD[((size_t) (kb * NG + n) * 32 + lane * 4 + gg / 2) * 2 + (gg & 1)] = ds;
 	}
 }
 
@@ -203,16 +220,18 @@ extern "C" __global__ void __launch_bounds__(WARPS * 32) mdj_few(const mdj_args 
 			}
 }
 // mdj_few2 is mdj_few with the weights staged in shared memory: a warp
-// copies its tiles' rows 4 k-blocks (80 bytes, 5 aligned 16-byte pieces) at
-// a time with cp.async into a ring of S stages, every byte of a 32-byte
-// sector used, and reads its fragments from there. At a row stride of 20
-// words the 8 rows a load touches lie on 8 different groups of 4 banks.
-#define KS 4
-#define SROW (KS * 20)
+// copies its tiles' rows KS k-blocks (KS*20 bytes, aligned 16-byte pieces)
+// at a time with cp.async into a ring of S stages, every byte of a 32-byte
+// sector used, and reads its fragments from there.
+// KS k-blocks a stage (4, 8 or 16: 80 to 320 bytes of a row); past 4 a row
+// is padded by 16 bytes, which keeps the 8 rows of a load on 8 groups of
+// banks (a stride of 44 or 84 words).
+#define SROW (KS * 20 + (KS > 4 ? 16 : 0))
+#define RPIECES (KS * 5 / 4)
 #define STAGE (RT * 16 * SROW)
 #define NGRP (KB / KS)
 #define GPW ((NGRP + WARPS - 1) / WARPS)
-#define PIECES (RT * 16 * 5)
+#define PIECES (RT * 16 * RPIECES)
 extern "C" __global__ void __launch_bounds__(WARPS * 32) mdj_few2(const mdj_args a) {
 	extern __shared__ __align__(16) unsigned char mdj_sm[];
 	const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -229,8 +248,8 @@ extern "C" __global__ void __launch_bounds__(WARPS * 32) mdj_few2(const mdj_args
 	// rows (clamped to the last row).
 #define MDJ_FEW2_ISSUE(gr, slot) { \
 		_Pragma("unroll") for (int p_ = lane; p_ < PIECES; p_ += 32) { \
-			const int r_ = p_ / 5, c_ = p_ % 5; \
-			const char * src_ = W + (size_t) min(row0 + r_, OUT - 1) * rs + (size_t) (gr) * SROW + c_ * 16; \
+			const int r_ = p_ / RPIECES, c_ = p_ % RPIECES; \
+			const char * src_ = W + (size_t) min(row0 + r_, OUT - 1) * rs + (size_t) (gr) * (KS * 20) + c_ * 16; \
 			unsigned dst_; \
 			asm("{ .reg .u64 s_; cvta.to.shared.u64 s_, %1; cvt.u32.u64 %0, s_; }" : "=r"(dst_) : "l"(ring + (slot) * STAGE + r_ * SROW + c_ * 16)); \
 			asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst_), "l"(src_)); \
@@ -249,6 +268,17 @@ extern "C" __global__ void __launch_bounds__(WARPS * 32) mdj_few2(const mdj_args
 			for (int i = 0; i < 4; i++) acc[r][n][i] = 0.f;
 	MDJ_WAIT();
 	MDJ_LAUNCH_NEXT();
+	// x for the next k-block, loaded one k-block ahead of its products.
+	const uint2 * XB2 = (const uint2 *) (a.src[1] + XB_OFF);
+	const float4 * XD4 = (const float4 *) (a.src[1] + XD_OFF);
+	uint2 nb[NG];
+	float4 nd[NG];
+#pragma unroll
+	for (int n = 0; n < NG; n++)
+		if (gr0 < gr1) {
+			nb[n] = XB2[((size_t) gr0 * KS * NG + n) * 32 + lane];
+			nd[n] = XD4[((size_t) gr0 * KS * NG + n) * 32 + lane];
+		}
 	for (int gr = gr0; gr < gr1; gr++) {
 		const int i = gr - gr0;
 		if (gr + S - 1 < gr1) MDJ_FEW2_ISSUE(gr + S - 1, (i + S - 1) % S)
@@ -263,11 +293,21 @@ extern "C" __global__ void __launch_bounds__(WARPS * 32) mdj_few2(const mdj_args
 			float2 s0[NG], s1[NG];
 #pragma unroll
 			for (int n = 0; n < NG; n++) {
-				const u32 * xb = (const u32 *) (X8 + (size_t) (n * 8 + g) * IN + kb * 32);
-				b0[n] = xb[t];
-				b1[n] = xb[4 + t];
-				s0[n] = XS[(size_t) (n * 8 + 2 * t) * KB + kb];
-				s1[n] = XS[(size_t) (n * 8 + 2 * t + 1) * KB + kb];
+#if ABL == 1
+				b0[n] = 0x01010101u * (kb + n);
+				b1[n] = 0x01010101u * (kb + n + 1);
+				s0[n] = make_float2(1.f, 0.5f);
+				s1[n] = make_float2(0.5f, 1.f);
+#else
+				b0[n] = nb[n].x;
+				b1[n] = nb[n].y;
+				s0[n] = make_float2(nd[n].x, nd[n].y);
+				s1[n] = make_float2(nd[n].z, nd[n].w);
+				if (kb + 1 < gr1 * KS) {
+					nb[n] = XB2[((size_t) (kb + 1) * NG + n) * 32 + lane];
+					nd[n] = XD4[((size_t) (kb + 1) * NG + n) * 32 + lane];
+				}
+#endif
 			}
 #pragma unroll
 			for (int r = 0; r < RT; r++) {
@@ -279,6 +319,10 @@ extern "C" __global__ void __launch_bounds__(WARPS * 32) mdj_few2(const mdj_args
 				const u32 a2 = (q0 >> 4) & 0x0F0F0F0Fu, a3 = (q1 >> 4) & 0x0F0F0F0Fu;
 				const float dg = mdj_lo(dm0), mg = mdj_hi(dm0);
 				const float d8 = mdj_lo(dm1), m8 = mdj_hi(dm1);
+#if ABL == 2
+				acc[r][0][0] += __int_as_float((a0 ^ a1 ^ a2 ^ a3 ^ dm0 ^ dm1) & 0x3FFFFFu);
+				continue;
+#endif
 #pragma unroll
 				for (int n = 0; n < NG; n++) {
 					int c0, c1, c2, c3;
@@ -334,14 +378,15 @@ extern "C" __global__ void __launch_bounds__(WARPS * 32) mdj_few2(const mdj_args
 }
 `
 
-// jitFewVariant is a launch shape: warps a block (splitting the k-blocks),
+// jitFewVariant is a launch shape (Abl, for timing only, takes a part out
+// of mdj_few2: 1 the reads of x, 2 the products): warps a block (splitting the k-blocks),
 // tiles of 16 rows a warp, and either k-blocks loaded ahead into registers
 // (mdj_few, S 0) or S stages of 4 k-blocks in shared memory (mdj_few2).
-type jitFewVariant struct{ Warps, RT, U, S int }
+type jitFewVariant struct{ Warps, RT, U, S, KS, Abl int }
 
 func (v jitFewVariant) String() string {
 	if v.S > 0 {
-		return fmt.Sprintf("few2 w%d t%d s%d", v.Warps, v.RT, v.S)
+		return fmt.Sprintf("few2 w%d t%d s%d k%d", v.Warps, v.RT, v.S, v.ks())
 	}
 	return fmt.Sprintf("few w%d t%d u%d", v.Warps, v.RT, v.U)
 }
@@ -352,22 +397,36 @@ func (v jitFewVariant) shared(M int) int {
 	if v.S == 0 {
 		return 0
 	}
-	ring := v.Warps * v.S * v.RT * 16 * 80
+	ring := v.Warps * v.S * v.RT * 16 * v.srow()
 	red := v.Warps * v.RT * (M + 7) / 8 * 4 * 32 * 4
 	return max(ring, red)
+}
+
+func (v jitFewVariant) ks() int { return max(v.KS, 4) }
+
+// srow is a staged row's bytes: KS k-blocks, padded past 4.
+func (v jitFewVariant) srow() int {
+	if v.ks() > 4 {
+		return v.ks()*20 + 16
+	}
+	return 80
 }
 
 // jitFewVariants are the shapes a tuner tries.
 var jitFewVariants = func() []jitFewVariant {
 	var vs []jitFewVariant
 	for _, w := range []int{1, 2, 4, 8} {
-		for _, rt := range []int{1, 2} {
+		for _, rt := range []int{1, 2, 4} {
 			for _, u := range []int{2, 4, 8} {
-				vs = append(vs, jitFewVariant{w, rt, u, 0})
+				if rt <= 2 { // mdj_few's sums meet in static shared memory: 48 KiB
+					vs = append(vs, jitFewVariant{w, rt, u, 0, 0, 0})
+				}
 			}
-			for _, st := range []int{2, 3, 4, 6} {
-				if v := (jitFewVariant{w, rt, 0, st}); v.shared(jitFewMaxRows) <= 96<<10 {
-					vs = append(vs, v)
+			for _, ks := range []int{4, 8, 16} {
+				for _, st := range []int{2, 3, 4, 6} {
+					if v := (jitFewVariant{w, rt, 0, st, ks, 0}); v.shared(jitFewMaxRows) <= 96<<10 {
+						vs = append(vs, v)
+					}
 				}
 			}
 		}
@@ -400,10 +459,10 @@ func (b *Backend) JITFew(x, w, sc, bi engine.Tensor, groupSize, bits int, v jitF
 		return nil, fmt.Errorf("ggml: no few-row kernel for this weight's device form")
 	}
 	out := int(q.t.ne[1])
-	if v.S > 0 && in%128 != 0 {
-		return nil, fmt.Errorf("ggml: the staged few-row kernel wants in a multiple of 128, not %d", in)
+	if v.S > 0 && in%(32*v.ks()) != 0 {
+		return nil, fmt.Errorf("ggml: the staged few-row kernel wants in a multiple of %d, not %d", 32*v.ks(), in)
 	}
-	defs := map[string]int{"IN": in, "OUT": out, "M": M, "WARPS": v.Warps, "RT": v.RT, "U": max(v.U, 1), "S": max(v.S, 1)}
+	defs := map[string]int{"IN": in, "OUT": out, "M": M, "WARPS": v.Warps, "RT": v.RT, "U": max(v.U, 1), "S": max(v.S, 1), "KS": v.ks(), "ABL": v.Abl}
 	kq, err := b.JIT(JITSource{Name: "mdj_fewq", Body: jitFewBody, Defines: defs})
 	if err != nil {
 		return nil, err
@@ -424,7 +483,7 @@ func (b *Backend) JITFew(x, w, sc, bi engine.Tensor, groupSize, bits int, v jitF
 // product (mdj_few).
 func (b *Backend) jitFewNode(tx, q *tensor, kq, km *JITKernel, in, out, M int, v jitFewVariant, shape []int) engine.Tensor {
 	KB, MP := in/32, (M+7)/8*8
-	bytes := int64(MP*in + MP*KB*8)
+	bytes := int64(4*MP*in + MP*KB*8) // X8, XS, XB (as X8), XD (2× X8)
 	return b.op(engine.F32, shape, []*tensor{tx, q}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		xb := contig(ctx, C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tx)), C.int64_t(in), C.int64_t(M)))
 		xq := jitNode(ctx, kq, JITLaunch{Grid: [3]int{(MP*KB + 7) / 8, 1, 1}, Block: [2]int{256, 1}},

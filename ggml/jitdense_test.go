@@ -322,3 +322,90 @@ func TestGGMLFewRowsBench(t *testing.T) {
 	}
 	t.Logf("device clock, cold L2:\n%s", sum.String())
 }
+
+// TestGGMLFewOne runs ggml's product and one few-row variant on one shape a
+// few times, for a profiler: FEW_ONE="w,rt,u,s" FEW_ONE_SHAPE="out,in,rows".
+func TestGGMLFewOne(t *testing.T) {
+	spec := os.Getenv("FEW_ONE")
+	if spec == "" {
+		t.Skip("FEW_ONE=w,rt,u,s runs it")
+	}
+	g := New()
+	defer g.Close()
+	if !g.JITAvailable() {
+		t.Skip("needs ggml-cuda with jit.py")
+	}
+	defer SetMMQFew(SetMMQFew(true))
+	defer SetMMQFewRows(SetMMQFewRows(40))
+	var v jitFewVariant
+	fmt.Sscanf(spec, "%d,%d,%d,%d", &v.Warps, &v.RT, &v.U, &v.S)
+	out, in, M := 34816, 5120, 20
+	if s := os.Getenv("FEW_ONE_SHAPE"); s != "" {
+		fmt.Sscanf(s, "%d,%d,%d", &out, &in, &M)
+	}
+	const gs, bits = 64, 4
+	P, G := in*bits/32, in/gs
+	w := g.FromRaw(engine.U32, rndPackedU32(out*P, 1), out, P)
+	s := g.Cast(g.FromFloats(rnd(out*G, 2), out, G), engine.F16)
+	b := g.Cast(g.FromFloats(rnd(out*G, 3), out, G), engine.F16)
+	x := g.FromFloats(rnd(M*in, 4), 1, M, in)
+	for i := 0; i < 3; i++ {
+		g.Eval(g.QuantMatmul(x, w, s, b, true, gs, bits))
+		y, err := g.JITFew(x, w, s, b, gs, bits, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g.Eval(y)
+	}
+}
+
+// TestGGMLFewAblation times mdj_few2's variants whole, without the reads of
+// x (Abl 1) and without the products (Abl 2), against ggml: FEW_ABL=1.
+func TestGGMLFewAblation(t *testing.T) {
+	if os.Getenv("FEW_ABL") != "1" {
+		t.Skip("FEW_ABL=1 runs it")
+	}
+	g := New()
+	defer g.Close()
+	if !g.JITAvailable() {
+		t.Skip("needs ggml-cuda with jit.py")
+	}
+	defer SetMMQFew(SetMMQFew(true))
+	defer SetMMQFewRows(SetMMQFewRows(40))
+	const gs, bits = 64, 4
+	var sum strings.Builder
+	for _, sh := range [][2]int{{34816, 5120}, {5120, 17408}} {
+		out, in := sh[0], sh[1]
+		P, G := in*bits/32, in/gs
+		w := g.FromRaw(engine.U32, rndPackedU32(out*P, 1), out, P)
+		s := g.Cast(g.FromFloats(rnd(out*G, 2), out, G), engine.F16)
+		b := g.Cast(g.FromFloats(rnd(out*G, 3), out, G), engine.F16)
+		st := g.newSiteTimer(jitSite{In: in, Out: out, E: 1, K: 1, A1: true, Dense: true}, w, s, b, gs, bits)
+		bytes := float64(out) * float64(in) * 20 / 32
+		for _, T := range []int{1, 20} {
+			st.few = nil
+			base := st.time(nil, T, 0)
+			fmt.Fprintf(&sum, "%6dx%-6d %2d rows: ggml %6.1f us %5.0f GB/s\n", out, in, T, base, bytes/base/1e3)
+			abls := []int{0, 1, 2}
+			if os.Getenv("FEW_ABL_ONLY0") == "1" {
+				abls = []int{0}
+			}
+			for _, abl := range abls {
+				best, bv := math.Inf(1), jitFewVariant{}
+				for _, v := range jitFewVariants {
+					if v.S == 0 {
+						continue
+					}
+					v.Abl = abl
+					st.few = &v
+					if us := st.time(nil, T, 0); us < best {
+						best, bv = us, v
+					}
+				}
+				fmt.Fprintf(&sum, "    abl %d: %6.1f us %5.0f GB/s (%v)\n", abl, best, bytes/best/1e3, bv)
+			}
+		}
+		g.Eval()
+	}
+	t.Logf("device clock, cold L2:\n%s", sum.String())
+}
