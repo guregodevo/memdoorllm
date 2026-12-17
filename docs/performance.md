@@ -669,7 +669,7 @@ A model with no family is read from its config and tensors (`blocks.Infer`, `qwe
 | gemma-2-9b, gemma-3-27b | 0.0005, 0.002 | |
 | gemma-4-26b-a4b | 0.145 (f32) | MLX bf16 0.058 from its f32; 8-bit activations alone 0.175 (finding 374) |
 | gpt-oss-20b (MXFP4-Q8) | 0.016 (f32), 0.029 | MLX bf16 0.020 from its f32 (finding 374) |
-| LFM2-2.6B, LFM2-8B-A1B | 0.003, 0.084 | 8B: median 0.006, a tail to 3.07, MLX f32; open |
+| LFM2-2.6B, LFM2-8B-A1B | 0.003, 0.046 | 8B (MLX runs it in f32): 0.084 before its 8-bit gates were f16 (finding 374); f32 MLX with 8-bit activations is 0.049 from itself |
 | Qwen3-VL-8B, Qwen3-VL-30B-A3B | 0.0023, 0.009 | |
 | Mistral-7B, Mistral-Nemo, Mistral-Small-3.2, Ministral-3-8B | 0.00075, 0.001, 0.001, 0.006 | |
 | Devstral-Small-2-24B, Magistral-Small | 0.001, 0.0006 | |
