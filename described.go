@@ -285,7 +285,16 @@ func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer
 			attns = append(attns, reading{vNorm: true, unscaled: true}, reading{vNorm: true}, reading{unscaled: true})
 		}
 		plain := math.Inf(1)
+		// alts are the other attentions' best readings that beat the model's
+		// own by attnMargin: the long texts choose among those the short
+		// one reads near the best (below).
+		type alt struct {
+			r reading
+			p float64
+		}
+		var alts []alt
 		for i, at := range attns {
+			a := alt{p: math.Inf(1)}
 			for _, off := range []bool{false, true} {
 				for _, sc := range embedScales {
 					r := reading{offset: off, scale: sc, vNorm: at.vNorm, unscaled: at.unscaled}
@@ -295,6 +304,9 @@ func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer
 					}
 					p := ppl(r)
 					tried = append(tried, fmt.Sprintf("%.2f", p))
+					if p < plain/attnMargin && p < a.p {
+						a = alt{r, p}
+					}
 					if p < plain/attnMargin && p < bestPPL {
 						best, bestPPL = r, p
 					}
@@ -302,6 +314,8 @@ func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer
 			}
 			if i == 0 {
 				plain = bestPPL
+			} else if !math.IsInf(a.p, 1) {
+				alts = append(alts, a)
 			}
 		}
 		layout := "no layer rotates by RoPE"
@@ -368,6 +382,29 @@ func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer
 				p := math.Exp(m.NLL(b, t.ids, t.from))
 				tried = append(tried, fmt.Sprintf("long %.4f", p))
 				return p
+			}
+			// The attention itself, first: another reading that beat the
+			// model's own and reads the short text within attnMargin of the
+			// best takes its place when it reads every long text better by
+			// longMargin. Gemma 3n's values unnormed read the short text in a
+			// user's turn at 26.4 against 34.9 normed (as a reply 67.2 against
+			// 27.4), the long ones at 1.268 and 1.322 against 1.162 and 1.192;
+			// MLX's logits are the normed ones' (KL 0.006 against 0.49, the
+			// top token 99% of the time against 69%).
+			for _, a := range alts {
+				if a.r.vNorm == best.vNorm && a.r.unscaled == best.unscaled || a.p >= bestPPL*attnMargin {
+					continue
+				}
+				r := best
+				r.offset, r.scale, r.vNorm, r.unscaled = a.r.offset, a.r.scale, a.r.vNorm, a.r.unscaled
+				wins := len(texts) > 0
+				for _, t := range texts {
+					lr, lb := long(r, t), long(best, t)
+					wins = wins && lr < maxLongPerplexity && lr < lb*(1-longMargin)
+				}
+				if wins {
+					best = r
+				}
 			}
 			for _, f := range []struct {
 				asked bool

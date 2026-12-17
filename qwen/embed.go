@@ -129,6 +129,52 @@ func LoadQuantEmbedding(b engine.Backend, st *safetensors.File, prefix string, g
 	return &QuantEmbedding{Weight: w, Scales: s, Biases: bi, GroupSize: groupSize, Bits: bits}, nil
 }
 
+// LoadQuantEmbeddingRows is LoadQuantEmbedding with each of its tensors
+// given rows rows, those past the checkpoint's copies of its row 0: a
+// token past the table reads row 0 (Gemma 3n's per-layer inputs for the
+// tokens past vocab_size_per_layer_input), and no lookup reads past it.
+func LoadQuantEmbeddingRows(b engine.Backend, st *safetensors.File, prefix string, groupSize, bits, rows int) (*QuantEmbedding, error) {
+	load := func(name string) (engine.Tensor, error) {
+		dt, shape, raw, err := st.Get(name)
+		if err != nil {
+			return nil, err
+		}
+		edt, err := stDType(dt)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		if len(shape) != 2 || shape[0] == 0 || shape[0] > rows {
+			return nil, fmt.Errorf("%s: shape %v, a table of at most %d rows", name, shape, rows)
+		}
+		if shape[0] < rows {
+			row := raw[:len(raw)/shape[0]]
+			padded := make([]byte, 0, len(row)*rows)
+			padded = append(padded, raw...)
+			for i := shape[0]; i < rows; i++ {
+				padded = append(padded, row...)
+			}
+			raw, shape = padded, []int{rows, shape[1]}
+		}
+		return b.FromRaw(edt, raw, shape...), nil
+	}
+	w, err := load(prefix + ".weight")
+	if err != nil {
+		return nil, err
+	}
+	if _, _, err := st.Info(prefix + ".scales"); err != nil {
+		return &QuantEmbedding{Weight: w}, nil // not quantized
+	}
+	s, err := load(prefix + ".scales")
+	if err != nil {
+		return nil, err
+	}
+	bi, err := load(prefix + ".biases")
+	if err != nil {
+		return nil, err
+	}
+	return &QuantEmbedding{Weight: w, Scales: s, Biases: bi, GroupSize: groupSize, Bits: bits}, nil
+}
+
 // Forward gathers the quantized rows for ids and dequantizes them, yielding
 // [len(ids), hidden] — matching mlx-lm's QuantizedEmbedding.
 func (e *QuantEmbedding) Forward(b engine.Backend, ids engine.Tensor) engine.Tensor {

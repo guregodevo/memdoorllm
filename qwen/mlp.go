@@ -22,6 +22,28 @@ type MLP struct {
 	// XIELU: xIELU's raw parameters (alpha_n, alpha_p, beta, eps), nil for
 	// another activation (engine.XIELUer).
 	XIELU *[4]float32
+	// SparseStd: the gate keeps, of each row, its part above the row's mean
+	// plus SparseStd of its deviations, before the activation (Gemma 3n's
+	// gaussian top-k: SparseStd the normal's quantile of the share
+	// dropped); 0 for all of it.
+	SparseStd float32
+}
+
+// Sparse is max(0, g − mean − SparseStd·std) of each row of the gate g, the
+// deviation the population's, from the backend's own operations
+// (engine.LoopOps' Sqrt and Minimum).
+func (m *MLP) Sparse(b engine.Backend, g engine.Tensor) engine.Tensor {
+	if m.SparseStd == 0 {
+		return g
+	}
+	lo, ok := b.(engine.LoopOps)
+	if !ok {
+		panic("qwen: a sparse MLP gate on a backend without engine.LoopOps")
+	}
+	d := b.Add(g, b.ScalarMul(b.ExpandDims(b.Mean(g, -1), -1), -1))
+	std := lo.Sqrt(b.ExpandDims(b.Mean(b.Mul(d, d), -1), -1))
+	c := b.Add(d, b.ScalarMul(std, -m.SparseStd))
+	return b.Add(c, b.ScalarMul(lo.Minimum(c, b.FromFloats([]float32{0}, 1)), -1))
 }
 
 // LoadPlainMLP loads an MLP with no gate, up and down projections under
@@ -166,13 +188,13 @@ func (m *MLP) Forward(b engine.Backend, x engine.Tensor) engine.Tensor {
 		return m.Down.Forward(b, act(m.Up.Forward(b, x)))
 	}
 	if m.GateUp != nil {
-		if sg, ok := b.(engine.GatedSwiGLU); ok && !m.Gelu && !m.Relu2 {
+		if sg, ok := b.(engine.GatedSwiGLU); ok && !m.Gelu && !m.Relu2 && m.SparseStd == 0 {
 			return m.Down.Forward(b, sg.SwiGLU(m.GateUp.Forward(b, x)))
 		}
 		gu := SplitLast(b, m.GateUp.Forward(b, x), []int{m.ff, m.ff})
-		return m.Down.Forward(b, b.Mul(act(gu[0]), gu[1]))
+		return m.Down.Forward(b, b.Mul(act(m.Sparse(b, gu[0])), gu[1]))
 	}
-	gate := act(m.Gate.Forward(b, x))
+	gate := act(m.Sparse(b, m.Gate.Forward(b, x)))
 	up := m.Up.Forward(b, x)
 	return m.Down.Forward(b, b.Mul(gate, up))
 }

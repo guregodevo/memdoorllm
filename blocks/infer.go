@@ -336,6 +336,15 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 					return Model{}, fmt.Errorf("%s: shape %v, a layer's scalar is [1]", prefix+p, sh)
 				}
 				l.Scalar = Block{Kind: LayerScalar, Path: lp}
+			// Gemma 3n's: a low-rank branch, the streams' mixing, and the
+			// per-layer input's three tensors at the layer's own path.
+			case at(Laurel, p):
+				l.Laurel = Block{Kind: Laurel, Path: p}
+			case at(AltUp, p):
+				l.AltUp = Block{Kind: AltUp, Path: p}
+			case s == "per_layer_input_gate" && at(PerLayerGate, lp):
+				l.PerLayer = Block{Kind: PerLayerGate, Path: lp}
+			case (s == "per_layer_projection" || s == "post_per_layer_input_norm") && at(PerLayerGate, lp):
 			default:
 				for _, k := range mixers {
 					if at(k, p) && (k != GatedAttention || gated(p)) && (k != Attention || !gated(p)) && (k != FusedAttention || !at(Attention, p)) {
@@ -536,6 +545,9 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 		}
 	}
 	if err := m.experts(cfg, shapes); err != nil {
+		return Model{}, err
+	}
+	if err := m.streams(cfg, shapes, base); err != nil {
 		return Model{}, err
 	}
 	// Every tensor in the stack must belong to a block; the head is beside it.

@@ -44,6 +44,14 @@ type Block struct {
 	// two outputs before they are added; nil for none.
 	Side                      *Experts
 	SideNorm, FFNMid, SideOut *qwen.RMSNorm
+	// laurel, altUp and perLayer are Gemma 3n's blocks beside the mixer and
+	// the MLP (streams.go), nil for none.
+	laurel   *laurel
+	altUp    *altUp
+	perLayer *perLayerGate
+	// plIn is the layer's per-layer input while the stack runs on one
+	// stream (streamsOf.run), nil otherwise.
+	plIn engine.Tensor
 }
 
 // LoadBlock loads decoder layer i as the description says (Describe).
@@ -107,7 +115,29 @@ func loadLayer(b engine.Backend, st *safetensors.File, prefix string, d blocks.M
 			ffn.XIELU = &p
 		}
 	}
+	if l.ActSparsity > 0 {
+		if ffn == nil {
+			return nil, fmt.Errorf("%s: a sparse gate on a %s", prefix+l.FFN.Path, l.FFN.Kind)
+		}
+		// The normal's quantile of the share dropped: √2·erfinv(2p − 1).
+		ffn.SparseStd = float32(math.Sqrt2 * math.Erfinv(2*l.ActSparsity-1))
+	}
 	bl := &Block{InputNorm: inNorm, PostNorm: postNorm, FFN: ffn, Experts: experts, ResidualScale: float32(d.ResidualScale), Parallel: l.Parallel}
+	if l.Laurel.Kind != "" {
+		if bl.laurel, err = loadLaurel(b, st, prefix+l.Laurel.Path, cfg); err != nil {
+			return nil, err
+		}
+	}
+	if l.AltUp.Kind != "" {
+		if bl.altUp, err = loadAltUp(b, st, prefix+l.AltUp.Path, cfg, d); err != nil {
+			return nil, err
+		}
+	}
+	if l.PerLayer.Kind != "" {
+		if bl.perLayer, err = loadPerLayerGate(b, st, prefix+l.PerLayer.Path, cfg); err != nil {
+			return nil, err
+		}
+	}
 	if l.Scalar.Kind != "" {
 		if bl.Scalar, err = scalarOf(st, prefix+l.Scalar.Path+".layer_scalar"); err != nil {
 			return nil, err
@@ -140,9 +170,9 @@ func loadLayer(b engine.Backend, st *safetensors.File, prefix string, d blocks.M
 	case blocks.GatedAttention:
 		bl.Attn, err = LoadAttention(b, st, prefix+l.Mixer.Path, cfg)
 	case blocks.Attention:
-		bl.Attn, err = loadAttention(b, st, prefix+l.Mixer.Path, cfg, false, false)
+		bl.Attn, err = loadAttention(b, st, prefix+l.Mixer.Path, cfg, false, false, !l.KVShared)
 	case blocks.FusedAttention:
-		bl.Attn, err = loadAttention(b, st, prefix+l.Mixer.Path, cfg, false, true)
+		bl.Attn, err = loadAttention(b, st, prefix+l.Mixer.Path, cfg, false, true, true)
 	case blocks.MLAttention:
 		bl.Attn, err = loadMLA(b, st, prefix+l.Mixer.Path, cfg, *d.MLA)
 	case blocks.ShortConv:
@@ -277,6 +307,9 @@ func (bl *Block) ForwardCached(b engine.Backend, x engine.Tensor, cache qwen.Lay
 // input norm's output the mixer read, and both are added to x at once.
 func (bl *Block) residuals(b engine.Backend, x, h, r engine.Tensor) engine.Tensor {
 	out := bl.added(b, x, h, r)
+	if bl.plIn != nil {
+		out = bl.perLayer.addOne(b, out, bl.plIn)
+	}
 	if bl.Scalar != 0 {
 		out = b.ScalarMul(out, bl.Scalar)
 	}
@@ -302,7 +335,11 @@ func (bl *Block) added(b engine.Backend, x, h, r engine.Tensor) engine.Tensor {
 	if bl.ResidualScale != 0 {
 		r = b.ScalarMul(r, bl.ResidualScale)
 	}
+	hn := h
 	h = b.Add(x, r)
+	if bl.laurel != nil { // the low-rank branch of the normed input, and the sum times 1/√2
+		h = b.ScalarMul(b.Add(h, bl.laurel.forward(b, hn)), float32(1/math.Sqrt2))
+	}
 	if bl.FFN == nil && bl.Experts == nil { // a mixer alone
 		return h
 	}
@@ -383,6 +420,9 @@ type Model struct {
 	// normRaw and normPlus are each norm's weight as loaded and plus one
 	// (SetNormOffset), in norms() order.
 	normRaw, normPlus []engine.Tensor
+	// streams are the parallel streams and per-layer inputs around the
+	// layers (streams.go), nil for one stream.
+	streams *streamsOf
 }
 
 // LoadModel loads the full text stack from a multimodal Qwen3.5 checkpoint,
@@ -434,7 +474,18 @@ func LoadDescribed(b engine.Backend, st *safetensors.File, cfg qwen.Config, d bl
 	if err != nil {
 		return nil, err
 	}
+	// Layers reading an earlier layer's keys and values (blocks.Layer.KVShared).
+	for i, l := range d.Layers {
+		if l.KVShared {
+			if err := layers[i].Attn.shareKV(layers[l.KVFrom].Attn); err != nil {
+				return nil, fmt.Errorf("qwen35: layer %d's keys and values from layer %d: %w", i, l.KVFrom, err)
+			}
+		}
+	}
 	m := &Model{Embed: emb, Blocks: layers, Norm: norm, Cfg: cfg, Desc: d, EmbedScale: float32(d.EmbedScale)}
+	if m.streams, err = loadStreams(b, st, prefix, cfg, d); err != nil {
+		return nil, err
+	}
 	if d.Head != nil {
 		gs, bits := cfg.QuantFor(prefix + d.Head.Path)
 		if m.LMHead, err = qwen.LoadQuantLinear(b, st, prefix+d.Head.Path, gs, bits, false); err != nil {
@@ -463,14 +514,7 @@ func (m *Model) head(b engine.Backend, h engine.Tensor) engine.Tensor {
 // forwardCachedT is the ForwardFunc for the shared session loop: logits
 // [1, 1, vocab] for the last position of a device index tensor.
 func (m *Model) forwardCachedT(b engine.Backend, idsT engine.Tensor, seqLen, offset int, caches []qwen.LayerCache) engine.Tensor {
-	h := b.Reshape(m.embed(b, idsT), 1, seqLen, m.Cfg.Hidden)
-	for i, blk := range m.Blocks {
-		var c qwen.LayerCache
-		if caches != nil {
-			c = caches[i]
-		}
-		h = blk.ForwardCached(b, h, c, offset)
-	}
+	h := m.runCached(b, idsT, seqLen, offset, caches)
 	h = m.Norm.Forward(b, h)
 	h = b.Slice(h, 1, seqLen-1, seqLen)
 	return m.head(b, h)
@@ -478,15 +522,20 @@ func (m *Model) forwardCachedT(b engine.Backend, idsT engine.Tensor, seqLen, off
 
 // forwardAllT is forwardCachedT for every position: [1, seqLen, vocab].
 func (m *Model) forwardAllT(b engine.Backend, idsT engine.Tensor, seqLen, offset int, caches []qwen.LayerCache) engine.Tensor {
+	return m.head(b, m.Norm.Forward(b, m.runCached(b, idsT, seqLen, offset, caches)))
+}
+
+// runCached runs the stack over seqLen tokens at offset on one
+// conversation's caches -> the stream the final norm reads.
+func (m *Model) runCached(b engine.Backend, idsT engine.Tensor, seqLen, offset int, caches []qwen.LayerCache) engine.Tensor {
 	h := b.Reshape(m.embed(b, idsT), 1, seqLen, m.Cfg.Hidden)
-	for i, blk := range m.Blocks {
+	return m.run(b, idsT, h, seqLen, func(i int, blk *Block, x engine.Tensor) engine.Tensor {
 		var c qwen.LayerCache
 		if caches != nil {
 			c = caches[i]
 		}
-		h = blk.ForwardCached(b, h, c, offset)
-	}
-	return m.head(b, m.Norm.Forward(b, h))
+		return blk.ForwardCached(b, x, c, offset)
+	}, nil)
 }
 
 // ForwardBatch is one decode step for B conversations: ids[j] is the next
@@ -500,12 +549,12 @@ func (m *Model) forwardBatchT(b engine.Backend, idsT engine.Tensor, offsets []in
 	B := len(offsets)
 	h := b.Reshape(m.embed(b, idsT), 1, B, m.Cfg.Hidden)
 	layer := make([]qwen.LayerCache, B)
-	for i, blk := range m.Blocks {
+	h = m.run(b, idsT, h, B, func(i int, blk *Block, x engine.Tensor) engine.Tensor {
 		for j := range caches {
 			layer[j] = caches[j][i]
 		}
-		h = blk.ForwardBatch(b, h, layer, offsets, held)
-	}
+		return blk.ForwardBatch(b, x, layer, offsets, held)
+	}, nil)
 	return m.head(b, m.Norm.Forward(b, h))
 }
 
@@ -514,6 +563,12 @@ func (m *Model) forwardBatchT(b engine.Backend, idsT engine.Tensor, offsets []in
 func (m *Model) Logits(b engine.Backend, ids []int32) engine.Tensor {
 	caches := m.newCaches()
 	return m.forwardCachedT(b, b.FromInt32(ids, len(ids)), len(ids), 0, caches)
+}
+
+// LogitsAll runs a full stateless forward pass -> the logits of every
+// position, [1, len(ids), vocab].
+func (m *Model) LogitsAll(b engine.Backend, ids []int32) engine.Tensor {
+	return m.forwardAllT(b, b.FromInt32(ids, len(ids)), len(ids), 0, m.newCaches())
 }
 
 // Hidden runs a full stateless forward pass and returns the residual stream
@@ -525,13 +580,15 @@ func (m *Model) Hidden(b engine.Backend, ids []int32, layers []int) []engine.Ten
 	}
 	out := make([]engine.Tensor, len(layers))
 	caches := m.newCaches()
-	h := b.Reshape(m.embed(b, b.FromInt32(ids, len(ids))), 1, len(ids), m.Cfg.Hidden)
-	for i, blk := range m.Blocks {
-		h = blk.ForwardCached(b, h, caches[i], 0)
+	idsT := b.FromInt32(ids, len(ids))
+	h := b.Reshape(m.embed(b, idsT), 1, len(ids), m.Cfg.Hidden)
+	m.run(b, idsT, h, len(ids), func(i int, blk *Block, x engine.Tensor) engine.Tensor {
+		return blk.ForwardCached(b, x, caches[i], 0)
+	}, func(i int, h engine.Tensor) {
 		for _, j := range at[i] {
 			out[j] = h
 		}
-	}
+	})
 	return out
 }
 
@@ -749,8 +806,23 @@ func (m *Model) norms() []*qwen.RMSNorm {
 			}
 		}
 		if bl.Attn != nil && bl.Attn.QNorm != nil {
-			out = append(out, bl.Attn.QNorm, bl.Attn.KNorm)
+			out = append(out, bl.Attn.QNorm)
+			if bl.Attn.kvFrom == nil { // a shared layer's is its source's
+				out = append(out, bl.Attn.KNorm)
+			}
 		}
+		if bl.laurel != nil {
+			out = append(out, bl.laurel.norm)
+		}
+		if bl.altUp != nil {
+			out = append(out, bl.altUp.routerNorm)
+		}
+		if bl.perLayer != nil {
+			out = append(out, bl.perLayer.norm)
+		}
+	}
+	if s := m.streams; s != nil && s.perNorm != nil {
+		out = append(out, s.perNorm)
 	}
 	return append(out, m.Norm)
 }

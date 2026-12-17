@@ -97,6 +97,26 @@ const (
 	// [experts, …] a projection under switch_glu: a Router beside them
 	// picks and weighs them.
 	StackedExperts Kind = "stacked_experts"
+	// Laurel is a low-rank branch beside the mixer (Gemma 3n's laurel): of
+	// the input norm's output h, h + post_laurel_norm(linear_right(
+	// linear_left(h))), added to the stream after the mixer's output, the
+	// sum times 1/√2.
+	Laurel Kind = "laurel"
+	// AltUp is a layer's share of the model's parallel streams
+	// (Model.AltUpStreams, Gemma 3n's altup): before the layer, a router
+	// (router_norm, times 1/hidden, modality_router, tanh) reads the first
+	// stream and weighs prediction_coefs's mixing of every stream into
+	// each; the layer runs on the first; after it, the router reads the
+	// layer's output, and each stream gets the output's change from the
+	// first's prediction times correction_coefs's weight plus one. The
+	// first stream, times correct_output_scale, feeds the layer's
+	// PerLayerGate.
+	AltUp Kind = "altup"
+	// PerLayerGate is a layer's per-layer input (Model.PerLayer, Gemma
+	// 3n's), at the layer's path: gelu(per_layer_input_gate(first
+	// stream)) times the layer's input, through per_layer_projection and
+	// post_per_layer_input_norm, added to every stream but the first.
+	PerLayerGate Kind = "per_layer_gate"
 )
 
 // Dims are the sizes a block's bytes depend on, from the config.
@@ -136,6 +156,9 @@ var tensors = map[Kind][]string{
 	Mamba2:        {"in_proj.weight", "conv1d.weight", "dt_bias", "A_log", "D", "norm.weight", "out_proj.weight"},
 	RoutedExperts: {"gate.weight", "switch_mlp.up_proj.weight", "switch_mlp.down_proj.weight"},
 	MLAttention:   {"kv_a_proj_with_mqa.weight", "kv_a_layernorm.weight", "o_proj.weight"},
+	Laurel:        {"linear_left.weight", "linear_right.weight", "post_laurel_norm.weight"},
+	AltUp:         {"correct_output_scale", "correction_coefs.weight", "prediction_coefs.weight", "modality_router.weight", "router_norm.weight"},
+	PerLayerGate:  {"per_layer_input_gate.weight", "per_layer_projection.weight", "post_per_layer_input_norm.weight"},
 }
 
 // optional are the tensors a kind owns when the checkpoint has them.
@@ -252,6 +275,31 @@ type Layer struct {
 	// Kind "" for none.
 	Side, Router                      Block
 	SideNorm, FFNMidNorm, SideOutNorm Block
+	// Laurel, AltUp and PerLayer are the layer's Laurel, AltUp and
+	// PerLayerGate blocks (Gemma 3n's), Kind "" for none.
+	Laurel, AltUp, PerLayer Block
+	// KVShared: the layer's attention reads the keys and values layer
+	// KVFrom computed for the same tokens, not its own projections'
+	// (num_kv_shared_layers: the last layers read those of the last layer
+	// of their type before them). Each layer still caches them, so a
+	// layer's cache is its own as in any other model.
+	KVShared bool
+	KVFrom   int
+	// ActSparsity: the MLP's gate keeps, of each row, the part above the
+	// ActSparsity quantile of a normal distribution of the row's mean and
+	// deviation, before its activation (Gemma 3n's
+	// activation_sparsity_pattern); 0 for all of it.
+	ActSparsity float64
+}
+
+// PerLayerInputs are a model's per-layer inputs (Gemma 3n's): a token's
+// Width-wide input to each layer, its row of Embed (of Vocab rows; a token
+// past them reads row 0) times √Width, plus the embedded stream through
+// Proj times hidden^-½, each layer's part normed by Norm, the sum times
+// 1/√2. Each layer's PerLayerGate reads its part.
+type PerLayerInputs struct {
+	Embed, Proj, Norm Block
+	Width, Vocab      int
 }
 
 // Model is a description: the checkpoint's text root (Prefix, prepended to
@@ -334,6 +382,21 @@ type Model struct {
 	// Stacks are tensors the description reads stacked from the
 	// checkpoint's numbered experts' (stackExperts), by name.
 	Stacks map[string][]string
+	// PerLayer are the per-layer inputs, nil for none.
+	PerLayer *PerLayerInputs
+	// AltUpStreams is the stream's parallel copies (altup_num_inputs, Gemma
+	// 3n's), 0 for one: the first is the embedding, each other its
+	// AltUpProj projection rescaled to the first's RMS; the layers' AltUp
+	// blocks mix them; after the last layer each other goes through its
+	// AltUpUnembed projection, rescaled to the first's RMS again, and the
+	// mean of all is the stream the final norm reads. AltUpClip bounds the
+	// AltUp blocks' coefficients' weights (altup_coef_clip, 0 for none);
+	// AltUpScale: the first stream is multiplied by correct_output_scale
+	// before a PerLayerGate reads it (altup_correct_scale).
+	AltUpStreams            int
+	AltUpProj, AltUpUnembed []Block
+	AltUpClip               float64
+	AltUpScale              bool
 }
 
 // TokenBytes is the bytes a conversation caches a token: every layer's
@@ -373,12 +436,16 @@ func (m Model) Blocks() []Block {
 		if l.PostNorm.Kind != "" {
 			out = append(out, l.PostNorm)
 		}
-		for _, n := range []Block{l.MixerOutNorm, l.FFNOutNorm, l.Side, l.Router, l.SideNorm, l.FFNMidNorm, l.SideOutNorm} {
+		for _, n := range []Block{l.MixerOutNorm, l.FFNOutNorm, l.Side, l.Router, l.SideNorm, l.FFNMidNorm, l.SideOutNorm, l.Laurel, l.AltUp, l.PerLayer} {
 			if n.Kind != "" {
 				out = append(out, n)
 			}
 		}
 	}
+	if p := m.PerLayer; p != nil {
+		out = append(out, p.Embed, p.Proj, p.Norm)
+	}
+	out = append(append(out, m.AltUpProj...), m.AltUpUnembed...)
 	out = append(out, m.Norm)
 	if m.Head != nil {
 		out = append(out, *m.Head)

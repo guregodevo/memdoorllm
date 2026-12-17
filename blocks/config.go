@@ -138,11 +138,18 @@ var configKeys = map[string]func(any) bool{
 	// the tensors and checks these), values from the keys there.
 	"global_head_dim": nil, "num_global_key_value_heads": nil, "attention_k_eq_v": nil,
 	// Layers reading another's keys and values, and the per-layer inputs
-	// of the small models: none here.
-	"num_kv_shared_layers":        func(v any) bool { return v == nil || v == 0.0 },
-	"hidden_size_per_layer_input": func(v any) bool { return v == nil || v == 0.0 },
+	// of the small models (Gemma 3n's, read by Model.streams).
+	"num_kv_shared_layers":        nil,
+	"hidden_size_per_layer_input": nil,
 	"vocab_size_per_layer_input":  nil,
-	"use_double_wide_mlp":         nil, // only for layers sharing keys: none
+	"use_double_wide_mlp":         nil, // the shared layers' MLPs twice as wide: their tensors say it
+	// Gemma 3n's parallel streams (read by Model.streams; the learning
+	// rate's multiplier trains), its low-rank branch's width (checked
+	// against the tensors), its sparse MLP gates, and its audio tower's
+	// tokens.
+	"altup_num_inputs": nil, "altup_active_idx": nil, "altup_coef_clip": nil, "altup_correct_scale": nil,
+	"altup_lr_multiplier": nil, "laurel_rank": nil, "activation_sparsity_pattern": nil,
+	"audio_soft_tokens_per_image": nil,
 	"enable_moe_block":            nil, // checked against the tensors (Infer)
 	"top_k_experts":               nil,
 	"expert_intermediate_size":    nil,

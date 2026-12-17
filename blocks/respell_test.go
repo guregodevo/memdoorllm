@@ -605,3 +605,83 @@ func TestLingsNamesAndGroupsAreRead(t *testing.T) {
 		t.Error("groups over a softmax's scores")
 	}
 }
+
+// Gemma 3n's stack: four parallel streams mixed by each layer, a low-rank
+// branch beside the attention, per-layer inputs, the last layers reading the
+// keys and values of the last of their type before them, and sparse MLP
+// gates.
+func TestGemma3nsStreamsAndSharedLayersAreRead(t *testing.T) {
+	const L, H, W, n = 6, 16, 4, 4
+	r := "model.language_model."
+	shapes := map[string][]int{
+		r + "embed_tokens.weight": {64, H}, r + "norm.weight": {H},
+		r + "embed_tokens_per_layer.weight": {60, L * W}, r + "per_layer_model_projection.weight": {L * W, H},
+		r + "per_layer_projection_norm.weight": {W},
+	}
+	for i := 0; i < n-1; i++ {
+		shapes[r+"altup_projections."+strconv.Itoa(i)+".weight"] = []int{H, H}
+		shapes[r+"altup_unembed_projections."+strconv.Itoa(i)+".weight"] = []int{H, H}
+	}
+	types := []any{"sliding_attention", "sliding_attention", "full_attention", "sliding_attention", "sliding_attention", "full_attention"}
+	for i := 0; i < L; i++ {
+		p := r + "layers." + strconv.Itoa(i) + "."
+		for name, sh := range map[string][]int{"input_layernorm.weight": {H}, "post_attention_layernorm.weight": {H}, "pre_feedforward_layernorm.weight": {H},
+			"post_feedforward_layernorm.weight": {H}, "mlp.gate_proj.weight": {32, H}, "mlp.up_proj.weight": {32, H}, "mlp.down_proj.weight": {H, 32},
+			"self_attn.q_proj.weight": {16, H}, "self_attn.k_proj.weight": {8, H}, "self_attn.v_proj.weight": {8, H}, "self_attn.o_proj.weight": {H, 16},
+			"self_attn.q_norm.weight": {4}, "self_attn.k_norm.weight": {4},
+			"laurel.linear_left.weight": {2, H}, "laurel.linear_right.weight": {H, 2}, "laurel.post_laurel_norm.weight": {H},
+			"altup.correct_output_scale": {H}, "altup.correction_coefs.weight": {n, n}, "altup.prediction_coefs.weight": {n * n, n},
+			"altup.modality_router.weight": {n, H}, "altup.router_norm.weight": {H},
+			"per_layer_input_gate.weight": {W, H}, "per_layer_projection.weight": {H, W}, "post_per_layer_input_norm.weight": {H}} {
+			shapes[p+name] = sh
+		}
+	}
+	cfg := Config{"hidden_size": float64(H), "num_attention_heads": 4.0, "num_key_value_heads": 2.0, "head_dim": 4.0, "num_hidden_layers": float64(L),
+		"rms_norm_eps": 1e-6, "hidden_activation": "gelu_pytorch_tanh", "sliding_window": 8.0, "layer_types": types,
+		"rope_theta": 1e6, "rope_local_base_freq": 1e4, "query_pre_attn_scalar": 4.0, "final_logit_softcapping": 30.0, "vocab_size": 64.0,
+		"num_kv_shared_layers": 3.0, "hidden_size_per_layer_input": float64(W), "vocab_size_per_layer_input": 60.0,
+		"altup_num_inputs": float64(n), "altup_active_idx": 0.0, "altup_coef_clip": 120.0, "altup_correct_scale": true, "altup_lr_multiplier": 1.0,
+		"laurel_rank": 2.0, "activation_sparsity_pattern": []any{0.95, 0.95, 0.0, 0.0, 0.0, 0.0}}
+	if u := cfg.Unread(); len(u) > 0 {
+		t.Errorf("keys no block reads: %v", u)
+	}
+	m, err := Infer(cfg, shapes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := m.PerLayer; p == nil || p.Width != W || p.Vocab != 60 || p.Proj.Path != "model.per_layer_model_projection" {
+		t.Errorf("per-layer inputs %+v", p)
+	}
+	if m.AltUpStreams != n || len(m.AltUpProj) != n-1 || len(m.AltUpUnembed) != n-1 || m.AltUpClip != 120 || !m.AltUpScale {
+		t.Errorf("streams %d, projections %d and %d, clip %v, scale %v", m.AltUpStreams, len(m.AltUpProj), len(m.AltUpUnembed), m.AltUpClip, m.AltUpScale)
+	}
+	// Layers 3 to 5 share: the sliding ones layer 1's, the full one layer 2's.
+	for i, want := range []int{-1, -1, -1, 1, 1, 2} {
+		l := m.Layers[i]
+		if l.KVShared != (want >= 0) || want >= 0 && l.KVFrom != want {
+			t.Errorf("layer %d: shared %v from %d, want from %d", i, l.KVShared, l.KVFrom, want)
+		}
+		if l.Laurel.Kind != Laurel || l.AltUp.Kind != AltUp || l.PerLayer.Kind != PerLayerGate || l.PerLayer.Path != "model.layers."+strconv.Itoa(i) {
+			t.Errorf("layer %d: laurel %v, altup %v, per-layer %v", i, l.Laurel, l.AltUp, l.PerLayer)
+		}
+		if sp := []float64{0.95, 0.95, 0, 0, 0, 0}[i]; l.ActSparsity != sp {
+			t.Errorf("layer %d: sparsity %v, want %v", i, l.ActSparsity, sp)
+		}
+	}
+	names := make([]string, 0, len(shapes))
+	for n := range shapes {
+		names = append(names, n)
+	}
+	if missing, unclaimed := m.Check(names); len(missing)+len(unclaimed) > 0 {
+		t.Errorf("missing %v, unclaimed %v", missing, unclaimed)
+	}
+	// Streams without the layers' mixing, or the layers' without the streams.
+	cfg["altup_num_inputs"] = 1.0
+	if _, err := Infer(cfg, shapes); err == nil {
+		t.Error("layers mixing streams, altup_num_inputs 1")
+	}
+	cfg["altup_num_inputs"], cfg["num_kv_shared_layers"] = float64(n), 6.0
+	if _, err := Infer(cfg, shapes); err == nil {
+		t.Error("every layer shared")
+	}
+}

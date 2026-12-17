@@ -68,6 +68,33 @@ type Attention struct {
 	// loadedScale is Scale as loaded, kept while the self-check tries
 	// others (Model.SetNormedValues).
 	loadedScale float32
+	// kvFrom is the earlier layer whose keys and values this one reads, as
+	// its project gave them, nil for its own (blocks.Layer.KVShared; set by
+	// shareKV). feeds: a later layer reads this one's, left in lastK and
+	// lastV by each project. Each layer caches them and rotates the keys
+	// itself, at the same positions and base, so its cache is its own.
+	kvFrom       *Attention
+	feeds        bool
+	lastK, lastV engine.Tensor
+}
+
+// shareKV makes a read the keys and values src computes for the same rows:
+// a plain attention of src's heads, whose key norm, when it runs after RoPE,
+// is src's.
+func (a *Attention) shareKV(src *Attention) error {
+	switch {
+	case a == nil || src == nil:
+		return fmt.Errorf("not two attentions")
+	case a.QKV != nil, a.Gated, a.GateProj != nil, a.QKWhole, a.MLA != nil, src.MLA != nil:
+		return fmt.Errorf("a reader whose q, k and v are one projection, gated or latent")
+	case a.NKVHeads != src.NKVHeads || a.HeadDim != src.HeadDim:
+		return fmt.Errorf("%d heads of %d against %d of %d", a.NKVHeads, a.HeadDim, src.NKVHeads, src.HeadDim)
+	case src.kvFrom != nil:
+		return fmt.Errorf("the source reads another layer's")
+	}
+	a.kvFrom, src.feeds = src, true
+	a.KNorm = src.KNorm
+	return nil
 }
 
 // SetValueNorm norms each value head by its RMS (no weight) or not.
@@ -85,13 +112,15 @@ func (a *Attention) SetValueNorm(b engine.Backend, on bool, eps float32) {
 // LoadAttention loads Qwen3.5's gated attention under prefix
 // (".../self_attn").
 func LoadAttention(b engine.Backend, st *safetensors.File, prefix string, cfg qwen.Config) (*Attention, error) {
-	return loadAttention(b, st, prefix, cfg, true, false)
+	return loadAttention(b, st, prefix, cfg, true, false, true)
 }
 
 // loadAttention loads gated attention or, gated false, plain attention:
 // q and k norms when cfg.QKNorm, q, k and v biases when cfg.AttentionBias;
-// fused, q, k and v as the checkpoint's one qkv_proj (blocks.FusedAttention).
-func loadAttention(b engine.Backend, st *safetensors.File, prefix string, cfg qwen.Config, gated, fused bool) (*Attention, error) {
+// fused, q, k and v as the checkpoint's one qkv_proj (blocks.FusedAttention);
+// fuse, q, k and v loaded as one layer under MEMDOORLLM_FUSE_PROJ=1 (not for a
+// layer that reads another's keys and values: it projects its queries alone).
+func loadAttention(b engine.Backend, st *safetensors.File, prefix string, cfg qwen.Config, gated, fused, fuse bool) (*Attention, error) {
 	load := func(name string, bias bool) (*qwen.QuantLinear, error) {
 		gs, bits := cfg.QuantFor(prefix + "." + name)
 		return qwen.LoadQuantLinear(b, st, prefix+"."+name, gs, bits, bias)
@@ -122,7 +151,7 @@ func loadAttention(b engine.Backend, st *safetensors.File, prefix string, cfg qw
 		}
 	} else if has := func(n string) bool { _, _, err := st.Info(n); return err == nil }; !has(prefix + ".v_proj.weight") {
 		a.KeysAsValues = true
-	} else if qwen.FuseProjections && !cfg.AttentionBias {
+	} else if fuse && qwen.FuseProjections && !cfg.AttentionBias {
 		ps := []string{prefix + ".q_proj", prefix + ".k_proj", prefix + ".v_proj"}
 		gs, bits := cfg.QuantFor(ps[0])
 		g1, b1 := cfg.QuantFor(ps[1])
@@ -279,6 +308,16 @@ func (a *Attention) project(b engine.Backend, x engine.Tensor, L int) (q, gate, 
 		q, k, v = a.MLA.project(b, x, L, a.NHeads)
 		return q, nil, k, v
 	}
+	if src := a.kvFrom; src != nil { // another layer's keys and values (shareKV)
+		q = b.Reshape(a.QProj.Forward(b, x), 1, L, a.NHeads, a.HeadDim)
+		if a.QNorm != nil && !a.QKNormAfterRope {
+			q = a.QNorm.Forward(b, q)
+		}
+		if a.RotScale != nil {
+			q = b.Mul(q, a.RotScale)
+		}
+		return q, nil, src.lastK, src.lastV
+	}
 	var qo, ko, vo engine.Tensor
 	if a.QKV != nil {
 		parts := qwen.SplitLast(b, a.QKV.Forward(b, x), a.qkvRows)
@@ -313,6 +352,9 @@ func (a *Attention) project(b engine.Backend, x engine.Tensor, L int) (q, gate, 
 	v = b.Reshape(vo, 1, L, a.NKVHeads, a.HeadDim)
 	if a.vOnes != nil {
 		v = b.RMSNorm(v, a.vOnes, a.vEps)
+	}
+	if a.feeds {
+		a.lastK, a.lastV = k, v
 	}
 	return q, gate, k, v
 }
