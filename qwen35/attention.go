@@ -234,8 +234,16 @@ func (a *Attention) Forward(b engine.Backend, x engine.Tensor, cache *qwen.KVCac
 	L := x.Shape()[1]
 	q, gate, k, v := a.project(b, x, L)
 	out := a.attend(b, q, k, v, cache, offset, L)
+	if AttnSeen != nil {
+		AttnSeen(q, k, v, out)
+	}
 	return a.output(b, out, gate, L)
 }
+
+// AttnSeen, when set (by a test), gets each attention's q, k and v before
+// RoPE ([1, L, heads, hd]) and its heads' output before the output
+// projection, in the order the layers run.
+var AttnSeen func(q, k, v, out engine.Tensor)
 
 // ForwardMasked is Forward with each row's keys chosen by mask [L, T], T the
 // cache's tokens after this pass: 0 where row l reads key t, -Inf where it

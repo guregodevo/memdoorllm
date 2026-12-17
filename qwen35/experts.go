@@ -286,6 +286,9 @@ func (e *Experts) ForwardFrom(b engine.Backend, x, stream engine.Tensor) engine.
 		idx = lo.TopK(logits, K)
 		weights = lo.TakeAlong(b.Softmax(logits, -1), idx, 2)
 	}
+	if RouteSeen != nil {
+		RouteSeen(idx, weights, x)
+	}
 	if e.Scale != 0 && e.Scale != 1 {
 		weights = b.ScalarMul(weights, e.Scale)
 	}
@@ -326,6 +329,10 @@ func (e *Experts) ForwardFrom(b engine.Backend, x, stream engine.Tensor) engine.
 	}
 	return out
 }
+
+// RouteSeen, when set (by a test), gets each routed block's experts and
+// their weights, [1, L, K] each, and its input, in the order the blocks run.
+var RouteSeen func(idx, weights, x engine.Tensor)
 
 // swigluAlpha is the clamped SwiGLU's sigmoid slope (gpt-oss's, fixed in
 // its block: no config says it).

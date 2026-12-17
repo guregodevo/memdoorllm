@@ -305,6 +305,15 @@ func Open(modelDir string) (*Engine, error) {
 	if s, ok := b.(interface{ SetScoresF32(bool) }); ok {
 		s.SetScoresF32(described)
 	}
+	// And its FP4 experts' input at 8 bits, its 8-bit weights as f16: each
+	// read gpt-oss-20b several percent off MLX's (ggml SetFP4InputQ8,
+	// SetAffine8).
+	if s, ok := b.(interface{ SetFP4InputQ8(bool) }); ok {
+		s.SetFP4InputQ8(described)
+	}
+	if s, ok := b.(interface{ SetAffine8(bool) }); ok {
+		s.SetAffine8(!described)
+	}
 	// No cap on the scores but a described model's own (LoadDescribed).
 	if s, ok := b.(interface{ SetAttnSoftcap(float32) }); ok {
 		s.SetAttnSoftcap(0)

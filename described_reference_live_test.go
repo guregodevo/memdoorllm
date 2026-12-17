@@ -4,12 +4,15 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"os"
 	"runtime"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/guregodevo/memdoorllm/blocks"
 	"github.com/guregodevo/memdoorllm/chat"
+	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/envvar"
 	"github.com/guregodevo/memdoorllm/qwen"
 	"github.com/guregodevo/memdoorllm/qwen35"
@@ -76,7 +79,7 @@ func TestADescribedModelsReadingsAgainstAReference(t *testing.T) {
 	if len(prompts) == 0 {
 		t.Fatal("no ids0 in the reference")
 	}
-	b := newBackend()
+	b := describedBackend()
 	st, err := safetensors.OpenModel(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -218,4 +221,194 @@ func argmaxOf(x []float64) int {
 		}
 	}
 	return k
+}
+
+// A DESCRIBED MODEL'S LAYERS AGAINST A REFERENCE'S.
+//
+// MEMDOORLLM_REF_HIDDEN is a safetensors file of a reference's residual
+// stream after each decoder layer over one prompt (ids, h0, h1, …, as
+// scripts/ref/mlx_hidden.py writes them with MLX), for the checkpoint at
+// MEMDOORLLM_REF_MODEL. The model is loaded and its self-check run, as the
+// engine does; each layer's stream is compared with the reference's: the
+// largest row's error over the row's norm. Where the error jumps is the
+// block to read. It logs, and fails on no figure.
+func TestADescribedModelsLayersAgainstAReference(t *testing.T) {
+	dir, ref := envvar.Getenv("MEMDOORLLM_REF_MODEL"), envvar.Getenv("MEMDOORLLM_REF_HIDDEN")
+	if dir == "" || ref == "" {
+		t.Skip("MEMDOORLLM_REF_MODEL and MEMDOORLLM_REF_HIDDEN not set")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	cfg, err := qwen.LoadConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := describe(dir, &cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rf, err := safetensors.Open(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	floats := func(name string) []float32 {
+		_, _, raw, err := rf.Get(name)
+		if err != nil {
+			return nil
+		}
+		out := make([]float32, len(raw)/4)
+		for j := range out {
+			out[j] = math.Float32frombits(binary.LittleEndian.Uint32(raw[4*j:]))
+		}
+		return out
+	}
+	var ids []int32
+	for _, v := range floats("ids") { // int32 bits read as floats
+		ids = append(ids, int32(math.Float32bits(v)))
+	}
+	b := describedBackend()
+	st, err := safetensors.OpenModel(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := qwen35.LoadDescribed(b, st, cfg, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinAll(b)
+	tok, err := tokenizer.New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tok.Close()
+	mt, err := chat.LoadModelTemplate(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bc, err := blocks.ReadConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fitDescribed(b, m, cfg.ModelType, tok, mt.Opening(), mt.ReplyOpening(), embedScales(bc, d), ContextLength(dir)); err != nil {
+		t.Fatal(err)
+	}
+	layers := make([]int, len(d.Layers))
+	for i := range layers {
+		layers[i] = i
+	}
+	var routes [][3]engine.Tensor
+	qwen35.RouteSeen = func(idx, w, x engine.Tensor) { routes = append(routes, [3]engine.Tensor{idx, w, x}) }
+	var parts [][3]engine.Tensor
+	qwen35.BlockSeen = func(x, h, r engine.Tensor) { parts = append(parts, [3]engine.Tensor{x, h, r}) }
+	var attns [][4]engine.Tensor
+	qwen35.AttnSeen = func(q, k, v, o engine.Tensor) { attns = append(attns, [4]engine.Tensor{q, k, v, o}) }
+	hs := m.Hidden(b, ids, layers)
+	qwen35.RouteSeen, qwen35.BlockSeen, qwen35.AttnSeen = nil, nil, nil
+	if dump := envvar.Getenv("MEMDOORLLM_DUMP_PARTS"); dump != "" && len(attns) > 0 {
+		for k, name := range []string{"q", "k", "v", "o"} {
+			v := b.Floats(b.Cast(attns[0][k], engine.F32))
+			raw := make([]byte, 4*len(v))
+			for j, f := range v {
+				binary.LittleEndian.PutUint32(raw[4*j:], math.Float32bits(f))
+			}
+			if err := os.WriteFile(dump+"."+name+".f32", raw, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if dump := envvar.Getenv("MEMDOORLLM_DUMP_PARTS"); dump != "" && len(parts) > 0 {
+		// The first layer's input, input norm's output and mixer's output,
+		// raw f32 [T, hidden] each.
+		for k, name := range []string{"x", "h", "r"} {
+			v := b.Floats(b.Cast(parts[0][k], engine.F32))
+			raw := make([]byte, 4*len(v))
+			for j, f := range v {
+				binary.LittleEndian.PutUint32(raw[4*j:], math.Float32bits(f))
+			}
+			if err := os.WriteFile(dump+"."+name+".f32", raw, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if dump := envvar.Getenv("MEMDOORLLM_DUMP_ROUTES"); dump != "" && len(routes) > 0 {
+		// The first routed block's experts and weights, a token a line.
+		idx, w := b.Floats(b.Cast(routes[0][0], engine.F32)), b.Floats(routes[0][1])
+		K := len(idx) / len(ids)
+		var sb strings.Builder
+		for r := range ids {
+			for k := 0; k < K; k++ {
+				fmt.Fprintf(&sb, "%d:%.4f ", int(idx[r*K+k]), w[r*K+k])
+			}
+			sb.WriteString("\n")
+		}
+		if err := os.WriteFile(dump, []byte(sb.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// And the block's input, raw f32 [T, hidden].
+		in := b.Floats(b.Cast(routes[0][2], engine.F32))
+		raw := make([]byte, 4*len(in))
+		for j, v := range in {
+			binary.LittleEndian.PutUint32(raw[4*j:], math.Float32bits(v))
+		}
+		if err := os.WriteFile(dump+".in.f32", raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	T := len(ids)
+	for i, h := range hs {
+		want := floats(fmt.Sprintf("h%d", i))
+		if want == nil {
+			continue
+		}
+		got := b.Floats(h)
+		H := len(want) / T
+		if dump := envvar.Getenv("MEMDOORLLM_DUMP_LAYER0"); dump != "" && i == 0 {
+			// Layer 0's stream, raw f32 [T, hidden], to hold against a
+			// reference's variants.
+			raw := make([]byte, 4*len(got))
+			for j, v := range got {
+				binary.LittleEndian.PutUint32(raw[4*j:], math.Float32bits(v))
+			}
+			if err := os.WriteFile(dump, raw, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		worst, at, mean := 0.0, 0, 0.0
+		var first []string // the first tokens' errors, in the first layers
+		for r := 0; r < T; r++ {
+			var e, n float64
+			for j := 0; j < H; j++ {
+				dv := float64(got[r*H+j] - want[r*H+j])
+				e += dv * dv
+				n += float64(want[r*H+j]) * float64(want[r*H+j])
+			}
+			rel := math.Sqrt(e / max(n, 1e-30))
+			mean += rel / float64(T)
+			if i < 2 && r < 8 {
+				first = append(first, fmt.Sprintf("%.3g", rel))
+			}
+			if rel > worst {
+				worst, at = rel, r
+			}
+		}
+		t.Logf("layer %2d: error over the row's norm, mean %.3g, largest %.3g at token %d %v", i, mean, worst, at, first)
+	}
+}
+
+// describedBackend is the backend as the engine sets it for a model with no
+// family (engine.go): q·k accumulated in f32, affine dots in f32, FP4
+// experts' input at 8 bits, 8-bit weights as f16.
+func describedBackend() engine.Backend {
+	setVecdotF32(true)
+	b := newBackend()
+	if s, ok := b.(interface{ SetScoresF32(bool) }); ok {
+		s.SetScoresF32(true)
+	}
+	if s, ok := b.(interface{ SetFP4InputQ8(bool) }); ok {
+		s.SetFP4InputQ8(true)
+	}
+	if s, ok := b.(interface{ SetAffine8(bool) }); ok {
+		s.SetAffine8(false)
+	}
+	return b
 }

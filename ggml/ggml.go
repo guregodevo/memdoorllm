@@ -172,6 +172,10 @@ type Backend struct {
 	repack C.ggml_backend_buffer_type_t
 	// scoresF32: attention's q·k in f32 (SetScoresF32).
 	scoresF32 bool
+	// fp4Q8: the FP4 experts' input quantized to 8 bits, not 4
+	// (SetFP4InputQ8); keepAffine8: an 8-bit affine weight kept as 8 bits
+	// (SetAffine8).
+	fp4Q8, keepAffine8 bool
 	// softcap caps the attention's scores, c·tanh(s/c) (SetAttnSoftcap).
 	softcap float32
 	// sinks is a sink logit a query head, f32 [H], for the attention ops
@@ -337,7 +341,7 @@ func (b *Backend) newRec() {
 // on one gets it (it was the CPU, 2026-12-03). MEMDOORLLM_GGML_DEVICE=gpu also
 // tries Metal (libggml-metal, unmeasured); =cpu keeps the CPU.
 func New() *Backend {
-	b := &Backend{kvQ8: kvSetting()}
+	b := &Backend{kvQ8: kvSetting(), keepAffine8: affine8On}
 	if libs := deviceLibs(envvar.Getenv("MEMDOORLLM_GGML_DEVICE")); len(libs) > 0 {
 		for _, lib := range libs {
 			if path := deviceLib(lib); path != "" {
@@ -4172,9 +4176,45 @@ func unpackQ4K(raw []byte, n int) []float32 {
 	return out
 }
 
-// affine8On keeps an 8-bit weight as 8 bits on the device (affine8).
-// MEMDOORLLM_GGML_AFFINE8=0 keeps it as f16, as before.
+// affine8On keeps an 8-bit weight as 8 bits on the device (affine8), the
+// default until SetAffine8. MEMDOORLLM_GGML_AFFINE8=0 keeps it as f16, as
+// before; =1 or 0 holds for every model.
 var affine8On = envvar.Getenv("MEMDOORLLM_GGML_AFFINE8") != "0"
+
+// SetAffine8 sets whether an 8-bit affine weight loaded after it is kept as
+// 8 bits (affine8), else as f16: off for a model with no family, as the
+// engine opens one. ggml quantizes the input of the offsets' columns to 8
+// bits, so a group's offset multiplies its input's sum to within 1/254 of
+// the largest sum: gpt-oss-20b's attention, whose groups are far from
+// centred, read q 2.9% off MLX's on the same input, v 3.7% (f16: 0.14%,
+// 0.07%). MEMDOORLLM_GGML_AFFINE8 set holds for every model instead.
+func (b *Backend) SetAffine8(on bool) {
+	switch envvar.Getenv("MEMDOORLLM_GGML_AFFINE8") {
+	case "1":
+		on = true
+	case "0":
+		on = false
+	}
+	b.keepAffine8 = on
+}
+
+// SetFP4InputQ8 sets whether the FP4 experts' matmuls (MXFP4, NVFP4) take
+// their input at 8 bits: on for a model with no family, as the engine opens
+// one. On Blackwell ggml-cuda defaults to 4-bit inputs (its W4A4 MMQ):
+// gpt-oss-20b's experts read 10.8% off MLX's on the same input, at 8 bits
+// 0.9% (ggml's CPU 0.6%), and its next-token KL against MLX 0.26 -> 0.029
+// with SetAffine8 off. The families keep ggml's default (Inkling 2's NVFP4
+// speeds were measured with it). MEMDOORLLM_GGML_FP4_Q8=1 or 0 sets it for
+// every model instead.
+func (b *Backend) SetFP4InputQ8(on bool) {
+	switch envvar.Getenv("MEMDOORLLM_GGML_FP4_Q8") {
+	case "1":
+		on = true
+	case "0":
+		on = false
+	}
+	b.fp4Q8 = on
+}
 
 // affine8 is the device form of an 8-bit affine weight [out, in]: one ggml
 // Q8_0 matrix (blocks of 32: f16 scale d, 32 int8) of its codes and, after
@@ -4372,7 +4412,7 @@ func (b *Backend) QuantMatmul(x, w, scales, biases engine.Tensor, transpose bool
 	}
 	tx := as(x)
 	var q *tensor
-	if tw := as(w); affine8On && bits == 8 && groupSize%32 == 0 && len(tw.shape) == 2 {
+	if tw := as(w); b.keepAffine8 && bits == 8 && groupSize%32 == 0 && len(tw.shape) == 2 {
 		q = b.affine8(tw, as(scales), as(biases), groupSize)
 	} else {
 		q = b.packed(tx, tw, as(scales), as(biases), groupSize, bits)

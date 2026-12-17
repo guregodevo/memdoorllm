@@ -163,6 +163,16 @@ const selfCheckText = `The river rises in the hills to the north of the town and
 // norms after RoPE, not its forward, by 0.4%.
 const longMargin = 0.005
 
+// normLateMargin is how much better q and k normed after RoPE must read
+// every long text to replace them normed before it, transformers' usual
+// order: the text tells the two apart by less than the noise of the
+// forward. Ling-mini-2.0's own code norms before (MLX's logits: KL 0.019
+// against 0.27), and after read its long texts 0.63% and 0.37% better and
+// its short text at 18.25 against 19.14; LFM2-2.6B's (KL 0.003 against
+// 0.18) 0.55% better in a user's turn. Hy-MT2, whose code norms after,
+// read 0.9% and 0.02% better: it is read before now.
+const normLateMargin = 0.02
+
 // attnMargin is the factor by which another attention than the model's
 // (values normed, q·k unscaled), which no key or tensor says, must read
 // the text below the model's own: Gemma 4 read 77 and 15,000 times lower,
@@ -410,17 +420,20 @@ func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer
 				asked bool
 				on    func(*reading)
 				says  string
+				// every: the reading must read every long text better by
+				// normLateMargin, not one by longMargin.
+				every bool
 			}{
 				// A layer type's share, which a text read badly does not
 				// tell apart (LFM3 as a reply: 13.48 against 13.47; as
 				// plain text 13.7 against 41), before whether those layers
 				// rotate at all.
-				{partial, func(r *reading) { r.zeroTail = !r.zeroTail }, ""},
-				{m.NormsHeads(), func(r *reading) { r.normLate = true }, ", q and k normed after it"},
-				{m.MixesWindows(), func(r *reading) { r.globalNoRope = true }, ", the layers reading every key not rotating"},
+				{partial, func(r *reading) { r.zeroTail = !r.zeroTail }, "", false},
+				{m.NormsHeads(), func(r *reading) { r.normLate = true }, ", q and k normed after it", true},
+				{m.MixesWindows(), func(r *reading) { r.globalNoRope = true }, ", the layers reading every key not rotating", false},
 				// Beside Mamba-2 layers, attention may read no positions
 				// (Nemotron-H's, whose config gives a rope_theta all the same).
-				{stateRope, func(r *reading) { r.noRope = true }, ""},
+				{stateRope, func(r *reading) { r.noRope = true }, "", false},
 			} {
 				if !f.asked {
 					continue
@@ -432,15 +445,20 @@ func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer
 				// user's turn, 1.3013 against 1.2578 as its reply; MLX's
 				// logits are those normed before (KL 0.003 against 0.18).
 				wins, worse, read, lost := false, false, math.Inf(1), false
+				all := len(texts) > 0
 				for _, t := range texts {
 					lr, lb := long(r, t), long(best, t)
 					wins = wins || lr < maxLongPerplexity && lr < lb*(1-longMargin)
+					all = all && lr < maxLongPerplexity && lr < lb*(1-normLateMargin)
 					lost = lost || lr > lb*(1+longMargin)
 					if lb < read {
 						read, worse = lb, lr > lb
 					}
 				}
 				worse = worse || lost
+				if f.every {
+					wins = all
+				}
 				if wins && !worse {
 					best, layout = r, layout+f.says
 					if r.noRope {

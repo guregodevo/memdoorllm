@@ -303,11 +303,18 @@ func (bl *Block) ForwardCached(b engine.Backend, x engine.Tensor, cache qwen.Lay
 	return bl.residuals(b, x, h, r)
 }
 
+// BlockSeen, when set (by a test), gets each layer's input x, its input
+// norm's output h and its mixer's output r, in the order the layers run.
+var BlockSeen func(x, h, r engine.Tensor)
+
 // residuals adds the mixer's output r to the stream x, then the MLP's,
 // each normed first when the layer has the norm, and scaled by
 // ResidualScale when it is set. A parallel block's MLP reads h, the
 // input norm's output the mixer read, and both are added to x at once.
 func (bl *Block) residuals(b engine.Backend, x, h, r engine.Tensor) engine.Tensor {
+	if BlockSeen != nil {
+		BlockSeen(x, h, r)
+	}
 	out := bl.added(b, x, h, r)
 	if bl.plIn != nil {
 		out = bl.perLayer.addOne(b, out, bl.plIn)
