@@ -177,7 +177,10 @@ func TestADescribedModelsReadingsAgainstAReference(t *testing.T) {
 		}
 		t.Logf("values normed %v, unscaled %v: short, long after the user's opening %v; after the reply's %v", r.vNorm, r.unscaled, says[:2], says[2:])
 	}
-	m.SetNormOffset(b, false)
+	// The model as it loads: the readings above leave their last set, which
+	// the self-check sets only where the model has them (values normed
+	// where q and k are).
+	set(reading{scale: 1})
 	if err := fitDescribed(b, m, cfg.ModelType, tok, mt.Opening(), mt.ReplyOpening(), embedScales(bc, d), ContextLength(dir)); err != nil {
 		t.Fatal(err)
 	}
