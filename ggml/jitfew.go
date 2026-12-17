@@ -202,13 +202,160 @@ extern "C" __global__ void __launch_bounds__(WARPS * 32) mdj_few(const mdj_args 
 				if (col < M && row < OUT) Y[(size_t) col * OUT + row] = acc[r][n][i];
 			}
 }
+// mdj_few2 is mdj_few with the weights staged in shared memory: a warp
+// copies its tiles' rows 4 k-blocks (80 bytes, 5 aligned 16-byte pieces) at
+// a time with cp.async into a ring of S stages, every byte of a 32-byte
+// sector used, and reads its fragments from there. At a row stride of 20
+// words the 8 rows a load touches lie on 8 different groups of 4 banks.
+#define KS 4
+#define SROW (KS * 20)
+#define STAGE (RT * 16 * SROW)
+#define NGRP (KB / KS)
+#define GPW ((NGRP + WARPS - 1) / WARPS)
+#define PIECES (RT * 16 * 5)
+extern "C" __global__ void __launch_bounds__(WARPS * 32) mdj_few2(const mdj_args a) {
+	extern __shared__ __align__(16) unsigned char mdj_sm[];
+	const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+	const int g = lane >> 2, t = lane & 3;
+	const int row0 = blockIdx.x * ROWB;
+	const char * W = a.src[0];
+	const mdj_i64 rs = a.nb[0][1];
+	const signed char * X8 = (const signed char *) a.src[1];
+	const float2 * XS = (const float2 *) (a.src[1] + (size_t) MP * IN);
+	unsigned char * ring = mdj_sm + (size_t) warp * S * STAGE;
+	const int gr0 = warp * GPW;
+	const int gr1 = min(NGRP, gr0 + GPW);
+	// Group gr of k-blocks into stage slot: the lane's pieces of the tiles'
+	// rows (clamped to the last row).
+#define MDJ_FEW2_ISSUE(gr, slot) { \
+		_Pragma("unroll") for (int p_ = lane; p_ < PIECES; p_ += 32) { \
+			const int r_ = p_ / 5, c_ = p_ % 5; \
+			const char * src_ = W + (size_t) min(row0 + r_, OUT - 1) * rs + (size_t) (gr) * SROW + c_ * 16; \
+			unsigned dst_; \
+			asm("{ .reg .u64 s_; cvta.to.shared.u64 s_, %1; cvt.u32.u64 %0, s_; }" : "=r"(dst_) : "l"(ring + (slot) * STAGE + r_ * SROW + c_ * 16)); \
+			asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst_), "l"(src_)); \
+		} }
+#pragma unroll
+	for (int i = 0; i < S - 1; i++) {
+		if (gr0 + i < gr1) MDJ_FEW2_ISSUE(gr0 + i, i)
+		asm volatile("cp.async.commit_group;");
+	}
+	float acc[RT][NG][4];
+#pragma unroll
+	for (int r = 0; r < RT; r++)
+#pragma unroll
+		for (int n = 0; n < NG; n++)
+#pragma unroll
+			for (int i = 0; i < 4; i++) acc[r][n][i] = 0.f;
+	MDJ_WAIT();
+	MDJ_LAUNCH_NEXT();
+	for (int gr = gr0; gr < gr1; gr++) {
+		const int i = gr - gr0;
+		if (gr + S - 1 < gr1) MDJ_FEW2_ISSUE(gr + S - 1, (i + S - 1) % S)
+		asm volatile("cp.async.commit_group;");
+		asm volatile("cp.async.wait_group %0;" :: "n"(S - 1));
+		__syncwarp();
+		const unsigned char * st = ring + (i % S) * STAGE;
+#pragma unroll
+		for (int kk = 0; kk < KS; kk++) {
+			const int kb = gr * KS + kk;
+			u32 b0[NG], b1[NG];
+			float2 s0[NG], s1[NG];
+#pragma unroll
+			for (int n = 0; n < NG; n++) {
+				const u32 * xb = (const u32 *) (X8 + (size_t) (n * 8 + g) * IN + kb * 32);
+				b0[n] = xb[t];
+				b1[n] = xb[4 + t];
+				s0[n] = XS[(size_t) (n * 8 + 2 * t) * KB + kb];
+				s1[n] = XS[(size_t) (n * 8 + 2 * t + 1) * KB + kb];
+			}
+#pragma unroll
+			for (int r = 0; r < RT; r++) {
+				const unsigned char * p0 = st + (r * 16 + g) * SROW + kk * 20;
+				const unsigned char * p1 = p0 + 8 * SROW;
+				const u32 q0 = *(const u32 *) (p0 + 4 + 4 * t), q1 = *(const u32 *) (p1 + 4 + 4 * t);
+				const u32 dm0 = *(const u32 *) p0, dm1 = *(const u32 *) p1;
+				const u32 a0 = q0 & 0x0F0F0F0Fu, a1 = q1 & 0x0F0F0F0Fu;
+				const u32 a2 = (q0 >> 4) & 0x0F0F0F0Fu, a3 = (q1 >> 4) & 0x0F0F0F0Fu;
+				const float dg = mdj_lo(dm0), mg = mdj_hi(dm0);
+				const float d8 = mdj_lo(dm1), m8 = mdj_hi(dm1);
+#pragma unroll
+				for (int n = 0; n < NG; n++) {
+					int c0, c1, c2, c3;
+					asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+						: "=r"(c0), "=r"(c1), "=r"(c2), "=r"(c3)
+						: "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0[n]), "r"(b1[n]), "r"(0));
+					acc[r][n][0] = fmaf((float) c0, dg * s0[n].x, fmaf(mg, s0[n].y, acc[r][n][0]));
+					acc[r][n][1] = fmaf((float) c1, dg * s1[n].x, fmaf(mg, s1[n].y, acc[r][n][1]));
+					acc[r][n][2] = fmaf((float) c2, d8 * s0[n].x, fmaf(m8, s0[n].y, acc[r][n][2]));
+					acc[r][n][3] = fmaf((float) c3, d8 * s1[n].x, fmaf(m8, s1[n].y, acc[r][n][3]));
+				}
+			}
+		}
+		__syncwarp();
+	}
+	asm volatile("cp.async.wait_group 0;");
+	__syncthreads();
+	float * Y = (float *) a.dst;
+#if WARPS > 1
+	// The ring is free now: the warps' sums meet there.
+	float * red = (float *) mdj_sm;
+#define MDJ_RED(w, r, n, i) red[((((w) * RT + (r)) * NG + (n)) * 4 + (i)) * 32 + lane]
+#pragma unroll
+	for (int r = 0; r < RT; r++)
+#pragma unroll
+		for (int n = 0; n < NG; n++)
+#pragma unroll
+			for (int i = 0; i < 4; i++) MDJ_RED(warp, r, n, i) = acc[r][n][i];
+	__syncthreads();
+	if (warp != 0) return;
+#pragma unroll
+	for (int r = 0; r < RT; r++)
+#pragma unroll
+		for (int n = 0; n < NG; n++)
+#pragma unroll
+			for (int i = 0; i < 4; i++) {
+				float v = MDJ_RED(0, r, n, i);
+#pragma unroll
+				for (int w = 1; w < WARPS; w++) v += MDJ_RED(w, r, n, i);
+				acc[r][n][i] = v;
+			}
+#endif
+#pragma unroll
+	for (int r = 0; r < RT; r++)
+#pragma unroll
+		for (int n = 0; n < NG; n++)
+#pragma unroll
+			for (int i = 0; i < 4; i++) {
+				const int col = n * 8 + 2 * t + (i & 1);
+				const int row = row0 + r * 16 + g + 8 * (i >> 1);
+				if (col < M && row < OUT) Y[(size_t) col * OUT + row] = acc[r][n][i];
+			}
+}
 `
 
-// jitFewVariant is a launch shape of mdj_few: warps a block (splitting the
-// k-blocks), tiles of 16 rows a warp, k-blocks loaded ahead.
-type jitFewVariant struct{ Warps, RT, U int }
+// jitFewVariant is a launch shape: warps a block (splitting the k-blocks),
+// tiles of 16 rows a warp, and either k-blocks loaded ahead into registers
+// (mdj_few, S 0) or S stages of 4 k-blocks in shared memory (mdj_few2).
+type jitFewVariant struct{ Warps, RT, U, S int }
 
-func (v jitFewVariant) String() string { return fmt.Sprintf("few w%d t%d u%d", v.Warps, v.RT, v.U) }
+func (v jitFewVariant) String() string {
+	if v.S > 0 {
+		return fmt.Sprintf("few2 w%d t%d s%d", v.Warps, v.RT, v.S)
+	}
+	return fmt.Sprintf("few w%d t%d u%d", v.Warps, v.RT, v.U)
+}
+
+// shared is the dynamic shared memory of mdj_few2: each warp's ring, which
+// the warps' sums reuse.
+func (v jitFewVariant) shared(M int) int {
+	if v.S == 0 {
+		return 0
+	}
+	ring := v.Warps * v.S * v.RT * 16 * 80
+	red := v.Warps * v.RT * (M + 7) / 8 * 4 * 32 * 4
+	return max(ring, red)
+}
 
 // jitFewVariants are the shapes a tuner tries.
 var jitFewVariants = func() []jitFewVariant {
@@ -216,7 +363,12 @@ var jitFewVariants = func() []jitFewVariant {
 	for _, w := range []int{1, 2, 4, 8} {
 		for _, rt := range []int{1, 2} {
 			for _, u := range []int{2, 4, 8} {
-				vs = append(vs, jitFewVariant{w, rt, u})
+				vs = append(vs, jitFewVariant{w, rt, u, 0})
+			}
+			for _, st := range []int{2, 3, 4, 6} {
+				if v := (jitFewVariant{w, rt, 0, st}); v.shared(jitFewMaxRows) <= 96<<10 {
+					vs = append(vs, v)
+				}
 			}
 		}
 	}
@@ -248,12 +400,19 @@ func (b *Backend) JITFew(x, w, sc, bi engine.Tensor, groupSize, bits int, v jitF
 		return nil, fmt.Errorf("ggml: no few-row kernel for this weight's device form")
 	}
 	out := int(q.t.ne[1])
-	defs := map[string]int{"IN": in, "OUT": out, "M": M, "WARPS": v.Warps, "RT": v.RT, "U": v.U}
+	if v.S > 0 && in%128 != 0 {
+		return nil, fmt.Errorf("ggml: the staged few-row kernel wants in a multiple of 128, not %d", in)
+	}
+	defs := map[string]int{"IN": in, "OUT": out, "M": M, "WARPS": v.Warps, "RT": v.RT, "U": max(v.U, 1), "S": max(v.S, 1)}
 	kq, err := b.JIT(JITSource{Name: "mdj_fewq", Body: jitFewBody, Defines: defs})
 	if err != nil {
 		return nil, err
 	}
-	km, err := b.JIT(JITSource{Name: "mdj_few", Body: jitFewBody, Defines: defs})
+	name := "mdj_few"
+	if v.S > 0 {
+		name = "mdj_few2"
+	}
+	km, err := b.JIT(JITSource{Name: name, Body: jitFewBody, Defines: defs})
 	if err != nil {
 		return nil, err
 	}
@@ -271,7 +430,7 @@ func (b *Backend) jitFewNode(tx, q *tensor, kq, km *JITKernel, in, out, M int, v
 		xq := jitNode(ctx, kq, JITLaunch{Grid: [3]int{(MP*KB + 7) / 8, 1, 1}, Block: [2]int{256, 1}},
 			C.GGML_TYPE_I8, [4]int64{bytes, 1, 1, 1}, []*C.struct_ggml_tensor{xb})
 		rows := v.RT * 16
-		r := jitNode(ctx, km, JITLaunch{Grid: [3]int{(out + rows - 1) / rows, 1, 1}, Block: [2]int{v.Warps * 32, 1}},
+		r := jitNode(ctx, km, JITLaunch{Grid: [3]int{(out + rows - 1) / rows, 1, 1}, Block: [2]int{v.Warps * 32, 1}, Shared: v.shared(M)},
 			C.GGML_TYPE_F32, [4]int64{int64(out), int64(M), 1, 1}, []*C.struct_ggml_tensor{q.t, xq})
 		m := ne(shape)
 		return C.ggml_reshape_4d(ctx, r, m[0], m[1], m[2], m[3])
