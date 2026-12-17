@@ -176,8 +176,10 @@ var configKeys = map[string]func(any) bool{
 	"bias":               nil, "qkv_bias": nil,
 	// Apertus's: no norm after the blocks; q and k norms as its tensors say.
 	"post_norm": func(v any) bool { return v == false }, "qk_norm": nil,
-	"use_sliding_window": func(v any) bool { return v == false },
-	"max_window_layers":  nil, // read only with use_sliding_window
+	// Qwen3-Coder-30B-A3B's: no shared expert.
+	"shared_expert_intermediate_size": func(v any) bool { return v == 0.0 },
+	"use_sliding_window":              func(v any) bool { return v == false },
+	"max_window_layers":               nil, // read only with use_sliding_window
 	// Gemma 2's caps on the attention's scores and the logits.
 	"attn_logit_softcapping": nil, "final_logit_softcapping": nil,
 	"sliding_window_size": nil, // sliding_window again (Infer checks it)

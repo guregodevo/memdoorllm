@@ -260,6 +260,7 @@ func Open(modelDir string) (*Engine, error) {
 	}
 	bk := newBackend()
 	described := !hasFamily(cfg.ModelType)
+	setVecdotF32(described)
 	onDescription := described || describedFamily(cfg.ModelType, bk)
 	var desc blocks.Model
 	if onDescription {
