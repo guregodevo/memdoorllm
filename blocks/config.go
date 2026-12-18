@@ -229,6 +229,19 @@ var configKeys = map[string]func(any) bool{
 	// Llama's tensor-parallel emulation in training: the same products
 	// summed in slices, the same forward.
 	"pretraining_tp": nil,
+	// A gated delta net's widths and window (Qwen3.5's, Qwen3.8's), read by
+	// Infer; its states in f32, whatever mamba_ssm_dtype says; its output
+	// normed under a SiLU gate.
+	"linear_num_key_heads": nil, "linear_num_value_heads": nil, "linear_key_head_dim": nil,
+	"linear_value_head_dim": nil, "linear_conv_kernel_dim": nil, "mamba_ssm_dtype": nil,
+	"output_gate_type": func(v any) bool { return v == "swish" || v == "silu" },
+	// Which layers attend: layer_types says it a layer, which Infer checks
+	// against the tensors; the attention's sigmoid gate is a GatedAttention
+	// when q_proj gives twice the heads.
+	"full_attention_interval": nil, "attn_output_gate": nil,
+	// Layers that predict further tokens, not in the stack, and a vision
+	// tower the text stack does not read.
+	"mtp_num_hidden_layers": nil, "mtp_use_dedicated_embeddings": nil, "language_model_only": nil,
 }
 
 // knownAct: an activation an MLP block runs (blocks.activation).

@@ -77,9 +77,10 @@ func describe(dir string, cfg *qwen.Config) (blocks.Model, error) {
 		return blocks.Model{}, fmt.Errorf("%s: %w", cfg.ModelType, err)
 	}
 	for i, l := range d.Layers {
-		if l.Mixer.Kind != blocks.Attention && l.Mixer.Kind != blocks.SharedAttention && l.Mixer.Kind != blocks.FusedAttention && l.Mixer.Kind != blocks.MLAttention && l.Mixer.Kind != blocks.ShortConv && l.Mixer.Kind != blocks.Mamba2 ||
+		if l.Mixer.Kind != blocks.Attention && l.Mixer.Kind != blocks.SharedAttention && l.Mixer.Kind != blocks.FusedAttention && l.Mixer.Kind != blocks.MLAttention && l.Mixer.Kind != blocks.ShortConv && l.Mixer.Kind != blocks.Mamba2 &&
+			l.Mixer.Kind != blocks.GatedDeltaNet && l.Mixer.Kind != blocks.GatedAttention ||
 			l.FFN.Kind != "" && l.FFN.Kind != blocks.MLP && l.FFN.Kind != blocks.FusedMLP && l.FFN.Kind != blocks.PlainMLP && l.FFN.Kind != blocks.RoutedExperts {
-			return blocks.Model{}, fmt.Errorf("%s: layer %d is %s and %s; outside their families only attention, latent attention, a short convolution, Mamba-2, an MLP and routed experts run so far", cfg.ModelType, i, l.Mixer.Kind, l.FFN.Kind)
+			return blocks.Model{}, fmt.Errorf("%s: layer %d is %s and %s; outside their families only attention (plain, latent or gated), a gated delta net, a short convolution, Mamba-2, an MLP and routed experts run so far", cfg.ModelType, i, l.Mixer.Kind, l.FFN.Kind)
 		}
 	}
 	cfg.QKNorm, cfg.AttentionBias = d.QKNorm, d.QKVBias

@@ -337,7 +337,15 @@ func Open(modelDir string) (*Engine, error) {
 		sm = m
 		e.experts = m.Experts
 	case "qwen3_5":
-		m, err := qwen35.LoadModel(b, st, cfg)
+		// Its stack from the description its config and tensors give, as a
+		// model with no family's: layer by layer the one written for it
+		// (TestQwen35sDescriptionIsTheOneItsCheckpointGives).
+		c := cfg
+		d, err := describe(modelDir, &c)
+		if err != nil {
+			return nil, err
+		}
+		m, err := qwen35.LoadDescribed(b, st, cfg, d)
 		if err != nil {
 			return nil, err
 		}
