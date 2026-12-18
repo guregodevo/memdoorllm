@@ -3796,8 +3796,7 @@ func (b *Backend) positionsFor(offset, L int) *tensor {
 	for i := range pos {
 		pos[i] = int32(offset + i)
 	}
-	t = as(b.FromInt32(pos, L))
-	t.pin = true
+	t = b.kept(as(b.FromInt32(pos, L))) // the backend's, not a recorded step's (finding 399)
 	b.mu.Lock()
 	if len(b.positions) > 64 { // a decode step moves on: let the old ones go
 		b.flushHeld()
@@ -3831,8 +3830,7 @@ func (b *Backend) maskFor(Lq, Lk, Lkp, w int) *tensor {
 			}
 		}
 	}
-	t = as(b.FromFloats(m, Lq, Lkp))
-	t.pin = true
+	t = b.kept(as(b.FromFloats(m, Lq, Lkp))) // the backend's, not a recorded step's (finding 399)
 	b.mu.Lock()
 	if len(b.masks) > 64 {
 		b.flushHeld()
@@ -4507,7 +4505,7 @@ func (b *Backend) affine8Input(x *tensor, gs int) *tensor {
 			}
 		}
 		spread = b.newFrom(engine.F32, []int{extra, G}, unsafe.Pointer(&m[0]), len(m)*4)
-		spread.pin = true
+		b.kept(spread) // the backend's, not a recorded step's (finding 399)
 		b.mu.Lock()
 		if b.spreads == nil {
 			b.spreads = map[int]*tensor{}
@@ -4649,13 +4647,22 @@ func (b *Backend) SSMScan(x, dt, A, Bm, Cm, state engine.Tensor) (engine.Tensor,
 	b.mu.Lock()
 	ids, ok := b.seqIDs[Bs]
 	b.mu.Unlock()
+	if ok {
+		memMu.Lock()
+		ok = !ids.freed && ids.t != nil
+		memMu.Unlock()
+	}
 	if !ok {
 		is := make([]int32, Bs)
 		for i := range is {
 			is[i] = int32(i)
 		}
-		ids = as(b.FromInt32(is, Bs))
-		ids.pin = true
+		// The backend's (kept): a leaf made while a step is recorded is
+		// the step's, unpinned when the step closes, and a pin flag alone
+		// left it to the next Sweep; the next scan of Bs rows read
+		// whatever took its place (GGML_ASSERT(ids->type ==
+		// GGML_TYPE_I32), Nemotron 3.5 Lightning at 20 rows, finding 399).
+		ids = b.kept(as(b.FromInt32(is, Bs)))
 		b.mu.Lock()
 		b.seqIDs[Bs] = ids
 		b.mu.Unlock()
