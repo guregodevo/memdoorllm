@@ -50,6 +50,43 @@ tok/s in a burst of 20 on a Ryzen 9 9950X3D host (r81).
 
 ## Next to vLLM
 
+Muse Glimmer 30B next to vLLM 0.34.0, on this branch (f102dd6, PR #450, no flag
+set), each server timed once done warming up (`scripts/bench/lib.sh` `warm`:
+memdoorllm 4 passes the first time, 304 s, its JIT kernels compiled and tuned on
+a fresh cache; vLLM 1 pass), one RTX 5090 at 500 W (Ryzen 7 7800X3D),
+`scripts/bench/vs-vllm.sh`, two rounds alternated with the same clients and
+seeds, 2026-12-18 ([docs/performance.md](performance.md), finding 397).
+memdoorllm `RadixArk/Muse-Glimmer-q4-MLX` (MLX 4-bit, groups of 64), read from
+its config and tensors with no code of its own (finding 396); vLLM
+`cyankiwi/Muse-Glimmer-30B-AWQ-INT4` (AWQ 4-bit, groups of 32, Marlin kernels)
+`--max-model-len 4096 --gpu-memory-utilization 0.92 --max-num-seqs 64`:
+
+| Muse Glimmer 30B, RTX 5090 | memdoorllm (f102dd6) | vLLM 0.34.0 |
+|---|---:|---:|
+| One stream, 1,100 words in, 512 out | **78.0, 77.7 tok/s** | 63.4, 63.3 tok/s |
+| The same: first token | **0.28 s** | 0.31 s |
+| 4 streams | **261.1, 261.3 tok/s** | 227.2, 227.1 tok/s |
+| A burst of 8 | **445.9, 447.1 tok/s** | 367.7, 367.4 tok/s |
+| A burst of 40 | **903.7, 903.9 tok/s** | 706.8, 706.8 tok/s |
+| The same: first token, median | **6.10, 6.08 s** | 6.74, 6.74 s |
+| 40 short prompts | **1,670.1, 1,672.1 tok/s** | 1,484.8, 1,484.8 tok/s |
+| 12 short prompts | **818.4, 816.9 tok/s** | 713.0, 713.2 tok/s |
+| The same: first token, median | **0.38, 0.40 s** | 0.58, 0.58 s |
+| 20 requests, one a second, 512 out | **389.6, 389.7 tok/s** | 363.2, 363.1 tok/s |
+| The same: a stream's longest gap, median | **0.146 s** | 0.282 s |
+| 8 agents, 6 turns of 96 tokens | **424.1, 418.6 tok/s** | 413.1, 412.8 tok/s |
+| The same: a turn, median | 1.76, 1.82 s | 1.78, 1.78 s |
+| GPU memory after the cells | **20.6 GB** | 29.0 GB (it takes 92% of the card at start) |
+
+memdoorllm leads every cell in tokens a second (101–128%), in both rounds, and
+its first token is as early or earlier. The two checkpoints are other 4-bit
+quantizations of one model: on four texts (prose, code, facts, 1,163 tokens of a
+long text) memdoorllm's perplexities are 7.1444, 2.0115, 4.6339 and 1.1381,
+vLLM's 7.2516, 2.0220, 4.5288 and 1.1332 (`TestADescribedModelReadsTextsAsVLLM`,
+`scripts/ref/vllm_nll.py`). vLLM 0.35.0 did not start on this host (a kernel's
+PTX newer than its driver). memdoorllm draws from the model's
+`generation_config.json`; both clients ask for temperature 1.0.
+
 Next to vLLM 0.34.0 again, on this branch (d1adcb0, no flag set), each server
 timed once done warming up (`scripts/bench/lib.sh` `warm`: warm-up passes until
 one adds no kernel compiled or tuned to the server's log; memdoorllm 1 pass, its

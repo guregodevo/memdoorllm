@@ -96,6 +96,9 @@ func TestAModelOfAnotherOrganizationGoesByOrgAndName(t *testing.T) {
 	if got := nameFromPath("/c/models--netprojects--Inkling-2-Mini-MLX-2.5bit/snapshots/abc"); got != "netprojects/Inkling-2-Mini-MLX-2.5bit" {
 		t.Errorf("name from a path of another organization = %q", got)
 	}
+	if got := nameFromPath("/c/models--RadixArk--Muse-Glimmer-q4-MLX/snapshots/abc"); got != "RadixArk/Muse-Glimmer-q4-MLX" {
+		t.Errorf("nameFromPath = %q", got)
+	}
 	if got := nameFromPath("/c/models--mlx-community--Qwen3-4B-4bit/snapshots/abc"); got != "Qwen3-4B-4bit" {
 		t.Errorf("name from a path of the default organization = %q", got)
 	}

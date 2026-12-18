@@ -210,8 +210,9 @@ func IsEmbeddingModel(name string) bool {
 const DefaultOrg = "mlx-community"
 
 // OtherOrgs: netprojects publishes Inkling 2 Mini at 2.5 and 3 bits, in
-// the MLX-VLM layout.
-var OtherOrgs = []string{"netprojects"}
+// the MLX-VLM layout; RadixArk Muse Glimmer's MLX conversion
+// (RadixArk/Muse-Glimmer-q4-MLX).
+var OtherOrgs = []string{"netprojects", "RadixArk"}
 
 // Repo is the HuggingFace repository of a model name: org/name as given,
 // a bare name under DefaultOrg.
