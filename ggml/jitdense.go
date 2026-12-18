@@ -48,8 +48,10 @@ func (b *Backend) jitDense(tx, q *tensor, w, sc, bi engine.Tensor, groupSize, bi
 		return nil
 	}
 	if !planned {
+		// Noted once its guess is built: the site's variants then compile
+		// on workers (jitCompileSite), the guess not queued behind them.
 		if !jitTuningNow() {
-			jitNoteSite(site, jitSiteWeight{w, sc, bi, groupSize, bits})
+			defer jitNoteSite(site, jitSiteWeight{w, sc, bi, groupSize, bits})
 		}
 		var ok bool
 		if v, ok = jitMoEPick(M, 1, 1, in, out, false); !ok {
@@ -58,9 +60,7 @@ func (b *Backend) jitDense(tx, q *tensor, w, sc, bi engine.Tensor, groupSize, bi
 	} else if !v.fits(in, out) {
 		return nil
 	}
-	k, err := b.JIT(JITSource{Name: "mdj_moe_q41", Body: jitMoEBody, Defines: map[string]int{
-		"IN": in, "PT": v.PT, "WARPS": v.Warps, "UNROLL": v.Unroll, "PIPE": v.Pipe, "KSPLIT": max(1, v.KSplit), "CPASYNC": v.Async, "STAGES": max(2, v.Stages), "LATE_NEXT": jitLateNext, "A_ONE": 1, "GATED": 0, "DENSE": 1,
-	}})
+	k, err := b.JIT(jitMoESource(in, true, false, true, v))
 	if err != nil {
 		jitMoEWarn(err)
 		return nil

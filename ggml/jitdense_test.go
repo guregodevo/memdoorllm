@@ -22,6 +22,9 @@ func TestTheJITDenseKernelIsTheMatmulsValues(t *testing.T) {
 	// card) keeps ggml where it is faster, and the variants forced here
 	// would not run.
 	t.Setenv("MEMDOORLLM_JIT_CACHE", t.TempDir())
+	// The variants are forced, none tuned: no site's variants compiled on
+	// workers, which would write in the cache after the test.
+	t.Setenv("MEMDOORLLM_GGML_JIT_TUNE", "0")
 	g := New()
 	defer g.Close()
 	if !g.JITAvailable() {

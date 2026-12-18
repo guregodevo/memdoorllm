@@ -104,9 +104,88 @@ func jitPlanned(s jitSite, T int) (v jitMoEVariant, base, ok bool) {
 	return c.V, c.V.PT == 0, true
 }
 
-// jitVariants are the variants tuned for a site: the tokens staged a pass,
-// the warps a block, and, gated, fewer weights loaded ahead.
+// jitVariants are the variants tuned for a site: those that won a bucket
+// before (jitWinners), each with both spreads, where any fits; else, or with
+// MEMDOORLLM_GGML_JIT_SEARCH=all, every one (jitAllVariants). Every variant
+// is compiled (~0.6 s of NVRTC, one at a time) and timed at the probes: a
+// fresh Qwen4-35B tuned ~48 a site, 574 images, its first request held past
+// 7 minutes (finding 395).
 func jitVariants(s jitSite) []jitMoEVariant {
+	if envvar.Getenv("MEMDOORLLM_GGML_JIT_SEARCH") == "all" {
+		return jitAllVariants(s)
+	}
+	var vs []jitMoEVariant
+	for _, v := range jitWinners() {
+		for _, sp := range []int{0, 1} {
+			v.Spread = sp
+			if v.fits(s.In, s.Out) {
+				vs = append(vs, v)
+			}
+		}
+	}
+	if len(vs) == 0 {
+		return jitAllVariants(s)
+	}
+	return vs
+}
+
+// jitSeeds won a bucket twice or more in the 40 sites tuned with the whole
+// search on an RTX 5090 (Qwen4-35B-A3B, Qwen3.8-27B, Inkling 2 Mini): 67 of
+// 440 buckets, ggml's kernel the other 373, 27 variants in all (finding 395).
+var jitSeeds = []jitMoEVariant{
+	{PT: 2, Warps: 4, Unroll: 4, Pipe: 1, KSplit: 2}, {PT: 1, Warps: 8, Unroll: 4, Pipe: 1, KSplit: 2},
+	{PT: 8, Warps: 8, Unroll: 4, KSplit: 2}, {PT: 2, Warps: 4, Unroll: 4, KSplit: 1, Async: 1, Stages: 3},
+	{PT: 8, Warps: 8, Unroll: 4, Pipe: 1, KSplit: 4}, {PT: 8, Warps: 8, Unroll: 8, Pipe: 1, KSplit: 2},
+	{PT: 8, Warps: 4, Unroll: 4, KSplit: 1, Async: 1, Stages: 3}, {PT: 4, Warps: 4, Unroll: 8, Pipe: 1, KSplit: 2},
+	{PT: 1, Warps: 8, Unroll: 4, KSplit: 2}, {PT: 4, Warps: 4, Unroll: 4, Pipe: 1, KSplit: 4},
+	{PT: 8, Warps: 8, Unroll: 4, Pipe: 1, KSplit: 1}, {PT: 8, Warps: 8, Unroll: 8, KSplit: 1},
+	{PT: 1, Warps: 4, Unroll: 4, KSplit: 1}, {PT: 1, Warps: 4, Unroll: 4, Pipe: 1, KSplit: 1},
+	{PT: 4, Warps: 8, Unroll: 4, KSplit: 2}, {PT: 2, Warps: 4, Unroll: 4, KSplit: 2, Async: 1, Stages: 3},
+	{PT: 4, Warps: 4, Unroll: 4, KSplit: 2},
+}
+
+// jitWinners are jitSeeds and every variant a plan saved in the cache
+// names (a JVM's profile of the runs before), spread aside, once each.
+var jitWinners = sync.OnceValue(func() []jitMoEVariant {
+	seen := map[jitMoEVariant]bool{}
+	var out []jitMoEVariant
+	add := func(v jitMoEVariant) {
+		v.Spread = 0
+		if v.PT == 0 || seen[v] {
+			return
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	for _, v := range jitSeeds {
+		add(v)
+	}
+	if dir := jitCacheDir(); dir != "" {
+		paths, _ := filepath.Glob(filepath.Join(dir, "plan-*.json"))
+		sort.Strings(paths)
+		for _, p := range paths {
+			raw, err := os.ReadFile(p)
+			var f jitPlanFile
+			if err != nil || json.Unmarshal(raw, &f) != nil {
+				continue
+			}
+			bs := make([]int, 0, len(f.Buckets))
+			for b := range f.Buckets {
+				bs = append(bs, b)
+			}
+			sort.Ints(bs)
+			for _, b := range bs {
+				add(f.Buckets[b].V)
+			}
+		}
+	}
+	return out
+})
+
+// jitAllVariants are every variant: the tokens staged a pass, the warps a
+// block, the unroll, the split of the inner dimension, and the ring of
+// copies or not.
+func jitAllVariants(s jitSite) []jitMoEVariant {
 	var vs []jitMoEVariant
 	add := func(v jitMoEVariant) {
 		for _, sp := range []int{0, 1} {
@@ -229,8 +308,15 @@ func (b *Backend) planSite(site jitSite, w, sc, bi engine.Tensor, groupSize, bit
 		logf("jit: plan for %+v read from %s", site, jitPlanPath(site))
 		return
 	}
-	start := time.Now()
-	plan := b.tuneSite(site, w, sc, bi, groupSize, bits)
+	t := &siteTune{site: site, dw: jitSiteWeight{w, sc, bi, groupSize, bits}}
+	for !t.step(b) {
+	}
+	t.finish(logf)
+}
+
+// finish puts t's plan in and saves it beside the images.
+func (t *siteTune) finish(logf func(string, ...any)) {
+	site, plan := t.site, t.plan
 	jitPlanMu.Lock()
 	jitPlans[site] = plan
 	jitPlanMu.Unlock()
@@ -239,7 +325,7 @@ func (b *Backend) planSite(site jitSite, w, sc, bi engine.Tensor, groupSize, bit
 		c := plan[bk]
 		line = append(line, fmt.Sprintf("%d:%s(%.0f/%.0f us)", bk, c.V, c.Times[c.V.String()], c.Times["ggml"]))
 	}
-	logf("jit: tuned %+v in %.1f s: %v", site, time.Since(start).Seconds(), line)
+	logf("jit: tuned %+v in %.1f s (%.1f s of it timing): %v", site, time.Since(t.start).Seconds(), t.timing.Seconds(), line)
 	if path := jitPlanPath(site); path != "" {
 		if raw, err := json.MarshalIndent(jitPlanFile{Site: site, Buckets: plan}, "", " "); err == nil {
 			_ = os.MkdirAll(filepath.Dir(path), 0o755)
@@ -248,6 +334,13 @@ func (b *Backend) planSite(site jitSite, w, sc, bi engine.Tensor, groupSize, bit
 				_ = os.Rename(tmp, path)
 			}
 		}
+	}
+	jitPendingMu.Lock()
+	delete(jitQueued, site)
+	jitPendingMu.Unlock()
+	if t.st != nil {
+		t.st.close() // its inputs and the L2 buffer go
+		t.st = nil
 	}
 }
 
@@ -264,26 +357,72 @@ type jitSiteWeight struct {
 var (
 	jitPendingMu sync.Mutex
 	jitPending   = map[jitSite]jitSiteWeight{}
+	// jitQueue: the sites being tuned, a slice of the work each tick
+	// (siteTune); jitQueued the same, by site.
+	jitQueue        []*siteTune
+	jitQueued       = map[jitSite]bool{}
+	jitSiteCompiles = map[jitSite]chan struct{}{}
 )
+
+// jitTuneTrace (MEMDOORLLM_GGML_JIT_TUNE_TRACE=1) names each timing before
+// it runs, and waits for it: a fault is the last one named.
+var jitTuneTrace = envvar.Getenv("MEMDOORLLM_GGML_JIT_TUNE_TRACE") == "1"
+
+// jitTickBudget is the device time a tick gives the tuner: a step waits at
+// most this (and one timing past it) for the sites tuned beside it, where a
+// whole site's tune (6 to 160 s, compiles included) held it before
+// (finding 395).
+const jitTickBudget = 20 * time.Millisecond
 
 // jitNoteSite is called by a call whose site has no plan: the plan on
 // disk if there is one, else the site waits for the next tick.
 func jitNoteSite(site jitSite, dw jitSiteWeight) {
 	jitPendingMu.Lock()
-	defer jitPendingMu.Unlock()
-	if _, ok := jitPending[site]; ok {
+	if _, ok := jitPending[site]; ok || jitQueued[site] {
+		jitPendingMu.Unlock()
 		return
 	}
 	if jitLoadPlan(site) {
+		jitPendingMu.Unlock()
 		return
 	}
 	jitPending[site] = dw
+	jitPendingMu.Unlock()
+	if envvar.Getenv("MEMDOORLLM_GGML_JIT_TUNE") != "0" {
+		jitCompileSite(site)
+	}
 }
 
-// jitTunePending plans the sites met since the last tick. A training run
-// (MEMDOORLLM_GGML_JIT_PROFILE=1) leaves an expert site whose routings are
-// not saved yet on the guessed variants, which record them; the next open
-// tunes on them.
+// jitCompileSite compiles site's variants on workers (jitCompileAhead);
+// the channel is closed once all are at hand.
+func jitCompileSite(site jitSite) <-chan struct{} {
+	jitPendingMu.Lock()
+	if ch, ok := jitSiteCompiles[site]; ok {
+		jitPendingMu.Unlock()
+		return ch
+	}
+	all := make(chan struct{})
+	jitSiteCompiles[site] = all
+	jitPendingMu.Unlock()
+	var chs []<-chan struct{}
+	for _, v := range jitVariants(site) {
+		chs = append(chs, jitCompileAhead(jitMoESource(site.In, site.A1, site.Gated, site.Dense, v)))
+	}
+	go func() {
+		for _, ch := range chs {
+			<-ch
+		}
+		close(all)
+	}()
+	return all
+}
+
+// jitTunePending tunes the sites met so far, a slice a tick: at most
+// jitTickBudget of timings (one at least), on the sites whose variants are
+// compiled (jitCompileSite), oldest first. A site runs its guess or ggml's
+// kernel until its plan is in. A training run (MEMDOORLLM_GGML_JIT_PROFILE=1)
+// leaves an expert site whose routings are not saved yet on the guessed
+// variants, which record them; the next open tunes on them.
 func (b *Backend) jitTunePending() {
 	if envvar.Getenv("MEMDOORLLM_GGML_JIT_TUNE") == "0" {
 		return
@@ -291,13 +430,43 @@ func (b *Backend) jitTunePending() {
 	jitPendingMu.Lock()
 	sites := jitPending
 	jitPending = map[jitSite]jitSiteWeight{}
-	jitPendingMu.Unlock()
 	for site, dw := range sites {
 		if !site.Dense && envvar.Getenv("MEMDOORLLM_GGML_JIT_PROFILE") == "1" && jitRoutes(site.E, site.K) == nil {
-			b.jitStartProfile()
+			defer b.jitStartProfile()
 			continue
 		}
-		b.planSite(site, dw.w, dw.sc, dw.bi, dw.groupSize, dw.bits, func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) })
+		jitQueue = append(jitQueue, &siteTune{site: site, dw: dw, ready: jitSiteCompiles[site]})
+		jitQueued[site] = true
+	}
+	queue := append([]*siteTune(nil), jitQueue...)
+	jitPendingMu.Unlock()
+	start, steps := time.Now(), 0
+	for _, t := range queue {
+		if t.ready != nil {
+			select {
+			case <-t.ready:
+			default:
+				continue // still compiling
+			}
+		}
+		for steps == 0 || time.Since(start) < jitTickBudget {
+			steps++
+			if t.step(b) {
+				t.finish(func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) })
+				jitPendingMu.Lock()
+				for i, q := range jitQueue {
+					if q == t {
+						jitQueue = append(jitQueue[:i], jitQueue[i+1:]...)
+						break
+					}
+				}
+				jitPendingMu.Unlock()
+				break
+			}
+		}
+		if time.Since(start) >= jitTickBudget {
+			return
+		}
 	}
 }
 
@@ -312,54 +481,109 @@ const jitKeep = 6
 // the largest L2 measured (an RTX 5090's 96 MB; a B200's 126 MB fits too).
 const jitEvictBytes = 256 << 20
 
-// tuneSite times ggml's kernel and the variants: tokens drawn at random to
-// K distinct experts each, the inputs new each round.
-func (b *Backend) tuneSite(s jitSite, w, sc, bi engine.Tensor, groupSize, bits int) map[int]jitChoice {
+// siteTune is a site's tune, one timing a step (step), so that a tick can
+// do a slice of it: ggml's kernel and the variants timed on tokens drawn at
+// random to K distinct experts each, the inputs new each round. The probes
+// first: every variant at jitProbes, scored by its time over ggml's (a
+// variant past twice ggml's time after one round is not timed further: on a
+// head of 248,320 rows the worst take milliseconds a call); then ggml's and
+// the jitKeep best at every bucket.
+type siteTune struct {
+	site  jitSite
+	dw    jitSiteWeight
+	ready <-chan struct{} // closed once its variants are compiled
+
+	st     *siteTimer
+	start  time.Time
+	timing time.Duration
+	all    []jitMoEVariant
+	score  []float64
+	probe  int     // jitProbes' index
+	vi     int     // the variant timed next at the probe (-1: ggml's first)
+	base   float64 // ggml's time at the probe
+	keep   []jitMoEVariant
+	plan   map[int]jitChoice
+	bucket int // jitBuckets' index
+	ki     int // keep's index timed next at the bucket (-1: ggml's first)
+	cur    jitChoice
+	bestT  float64
+}
+
+// step does one timing of t; done once the plan is whole.
+func (t *siteTune) step(b *Backend) (done bool) {
+	if t.st == nil {
+		t.st = b.newSiteTimer(t.site, t.dw.w, t.dw.sc, t.dw.bi, t.dw.groupSize, t.dw.bits)
+		t.all = jitVariants(t.site)
+		t.score = make([]float64, len(t.all))
+		t.plan = map[int]jitChoice{}
+		t.vi, t.ki = -1, -1
+		if t.start.IsZero() {
+			t.start = time.Now()
+		}
+	}
 	jitPlanMu.Lock()
 	jitTuning = true
 	jitPlanMu.Unlock()
+	t0 := time.Now()
 	defer func() {
+		t.timing += time.Since(t0)
 		jitPlanMu.Lock()
 		jitTuning, jitForce = false, nil
 		jitPlanMu.Unlock()
 	}()
-	st := b.newSiteTimer(s, w, sc, bi, groupSize, bits)
-	// The probes: every variant, scored by its time over ggml's; a variant
-	// past twice ggml's time after one round is not timed further (on a
-	// head of 248,320 rows the worst ones take milliseconds a call).
-	all := jitVariants(s)
-	score := make([]float64, len(all))
-	for _, T := range jitProbes {
-		base := st.time(nil, T, 0)
-		for i := range all {
-			score[i] += st.time(&all[i], T, 2*base) / base
+	st := t.st
+	if t.probe < len(jitProbes) {
+		T := jitProbes[t.probe]
+		if t.vi < 0 {
+			t.base, t.vi = st.time(nil, T, 0), 0
+		} else {
+			t.score[t.vi] += st.time(&t.all[t.vi], T, 2*t.base) / t.base
+			t.vi++
 		}
-	}
-	order := make([]int, len(all))
-	for i := range order {
-		order[i] = i
-	}
-	sort.Slice(order, func(i, j int) bool { return score[order[i]] < score[order[j]] })
-	var keep []jitMoEVariant
-	for _, i := range order[:min(jitKeep, len(order))] {
-		keep = append(keep, all[i])
-	}
-	plan := map[int]jitChoice{}
-	for _, T := range jitBuckets {
-		c := jitChoice{Times: map[string]float64{}}
-		c.Times["ggml"] = st.time(nil, T, 0)
-		bestT := c.Times["ggml"]
-		for _, v := range keep {
-			v := v
-			us := st.time(&v, T, 2*bestT)
-			c.Times[v.String()] = us
-			if us < bestT {
-				bestT, c.V = us, v
+		if t.vi == len(t.all) {
+			t.probe, t.vi = t.probe+1, -1
+		}
+		if t.probe == len(jitProbes) {
+			order := make([]int, len(t.all))
+			for i := range order {
+				order[i] = i
+			}
+			sort.SliceStable(order, func(i, j int) bool { return t.score[order[i]] < t.score[order[j]] })
+			for _, i := range order[:min(jitKeep, len(order))] {
+				t.keep = append(t.keep, t.all[i])
 			}
 		}
-		plan[T] = c
+		return false
 	}
-	return plan
+	T := jitBuckets[t.bucket]
+	if t.ki < 0 {
+		t.cur = jitChoice{Times: map[string]float64{}}
+		t.cur.Times["ggml"] = st.time(nil, T, 0)
+		t.bestT, t.ki = t.cur.Times["ggml"], 0
+	} else {
+		v := t.keep[t.ki]
+		us := st.time(&v, T, 2*t.bestT)
+		t.cur.Times[v.String()] = us
+		if us < t.bestT {
+			t.bestT, t.cur.V = us, v
+		}
+		t.ki++
+	}
+	if t.ki == len(t.keep) {
+		t.plan[T] = t.cur
+		st.drop(T) // its inputs: a bucket is timed once
+		t.bucket, t.ki = t.bucket+1, -1
+	}
+	return t.bucket == len(jitBuckets)
+}
+
+// tuneSite tunes s whole, at once (a test's tune, TuneMoE's).
+func (b *Backend) tuneSite(s jitSite, w, sc, bi engine.Tensor, groupSize, bits int) map[int]jitChoice {
+	t := &siteTune{site: s, dw: jitSiteWeight{w, sc, bi, groupSize, bits}}
+	for !t.step(b) {
+	}
+	t.st.close()
+	return t.plan
 }
 
 // siteTimer times a site's calls on the device: its inputs at each token
@@ -388,6 +612,9 @@ const jitTimedCalls = 40
 func (b *Backend) newSiteTimer(s jitSite, w, sc, bi engine.Tensor, groupSize, bits int) *siteTimer {
 	evict := b.FromFloats(make([]float32, jitEvictBytes/4), jitEvictBytes/4)
 	b.Eval(evict)
+	// Pinned, as the inputs (in): a site is tuned a slice a tick, and the
+	// engine's Sweep frees what a step left unpinned (finding 395).
+	b.Pin(evict)
 	return &siteTimer{b: b, s: s, w: w, sc: sc, bi: bi, groupSize: groupSize, bits: bits,
 		samples: jitRoutes(s.E, s.K), r: rand.New(rand.NewSource(1)), made: map[int]siteInputs{}, evict: evict}
 }
@@ -437,8 +664,27 @@ func (st *siteTimer) in(T int) siteInputs {
 		v.distinct = 1
 	}
 	b.Eval()
+	b.Pin(v.xs...)
+	b.Pin(v.ids...)
 	st.made[T] = v
 	return v
+}
+
+// drop unpins T's inputs, timed for the last time.
+func (st *siteTimer) drop(T int) {
+	if v, ok := st.made[T]; ok {
+		st.b.Unpin(v.xs...)
+		st.b.Unpin(v.ids...)
+		delete(st.made, T)
+	}
+}
+
+// close unpins what st holds.
+func (st *siteTimer) close() {
+	for T := range st.made {
+		st.drop(T)
+	}
+	st.b.Unpin(st.evict)
 }
 
 // time is a call's time in us at T tokens, ggml's kernel for v nil, else
@@ -477,6 +723,15 @@ func (st *siteTimer) time(v *jitMoEVariant, T int, bound float64) float64 {
 				ys[i] = b.gatherBase(data.xs[i], st.w, st.sc, st.bi, data.ids[i], st.groupSize, st.bits, v == nil)
 			}
 			c1[i] = b.JITClock(ys[i])
+		}
+		if jitTuneTrace {
+			name := "ggml"
+			if v != nil {
+				name = v.String()
+			}
+			fmt.Fprintf(os.Stderr, "jit: timing %+v %s at %d tokens, round %d\n", s, name, T, round)
+			b.Eval(ys...)
+			b.ClockNS(c1[len(c1)-1])
 		}
 		b.Eval(ys...)
 		var d uint64

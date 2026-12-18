@@ -479,6 +479,21 @@ func (v jitMoEVariant) fits(in, out int) bool {
 // expects. ok false for a shape the kernel does not take: in a multiple of
 // 32 whose PT staged inputs fit static shared memory, out a multiple of the
 // block's rows.
+// jitMoESource is the expert kernel's source for variant v: in values a
+// row, a token's input one (aOne) or one a slot, gated (two passes in one),
+// dense (one weight, jitdense.go).
+func jitMoESource(in int, aOne, gated, dense bool, v jitMoEVariant) JITSource {
+	b := func(on bool) int {
+		if on {
+			return 1
+		}
+		return 0
+	}
+	return JITSource{Name: "mdj_moe_q41", Body: jitMoEBody, Defines: map[string]int{
+		"IN": in, "PT": v.PT, "WARPS": v.Warps, "UNROLL": v.Unroll, "PIPE": v.Pipe, "KSPLIT": max(1, v.KSplit), "CPASYNC": v.Async, "STAGES": max(2, v.Stages), "LATE_NEXT": jitLateNext, "A_ONE": b(aOne), "GATED": b(gated), "DENSE": b(dense),
+	}}
+}
+
 func jitMoEPick(T, E, K, in, out int, gated bool) (v jitMoEVariant, ok bool) {
 	if in%32 != 0 || in == 0 {
 		return v, false
@@ -528,8 +543,17 @@ func pow1m(p float64, n int) float64 {
 // for each idx tensor: a layer's gathered matmuls share it. With prof, the
 // route kernel also records the step's routing (jittune.go's profile).
 func (b *Backend) jitMoERoute(ti *tensor, E, K, T int, prof *tensor) *tensor {
-	if ti.jitRoute != nil && ti.jitRoute.shape[0] == E {
-		return ti.jitRoute
+	if r := ti.jitRoute; r != nil && r.shape[0] == E {
+		// Not one a Sweep freed: ids kept across steps (the tuner's, pinned
+		// while a site is tuned a slice a tick) outlive a route made in one
+		// step's graph, and a freed one's buffer faulted the next kernel
+		// that read it (finding 395).
+		memMu.Lock()
+		freed := r.freed
+		memMu.Unlock()
+		if !freed {
+			return r
+		}
 	}
 	k, err := b.JIT(JITSource{Name: "mdj_moe_route", Body: jitRouteBody, Defines: map[string]int{"PROF_CAP": jitProfCap, "PROF_STRIDE": jitProfStride, "PROF_EVERY": jitProfEvery}})
 	if err != nil {
@@ -583,7 +607,7 @@ func (b *Backend) jitMoEGather(tx, ti, q, up *tensor, sw jitSiteWeight, keep ...
 		return nil
 	}
 	if !planned && up == nil && sw.w != nil && !jitTuningNow() {
-		jitNoteSite(site, sw)
+		defer jitNoteSite(site, sw) // once its guess is built (jitdense.go)
 	}
 	// The route kernel records the real routings the tuner will time on,
 	// while a training run profiles (jitProfile).
@@ -603,9 +627,7 @@ func (b *Backend) jitMoEGather(tx, ti, q, up *tensor, sw jitSiteWeight, keep ...
 	if up != nil {
 		gated = 1
 	}
-	k, err := b.JIT(JITSource{Name: "mdj_moe_q41", Body: jitMoEBody, Defines: map[string]int{
-		"IN": in, "PT": v.PT, "WARPS": v.Warps, "UNROLL": v.Unroll, "PIPE": v.Pipe, "KSPLIT": max(1, v.KSplit), "CPASYNC": v.Async, "STAGES": max(2, v.Stages), "LATE_NEXT": jitLateNext, "A_ONE": aOne, "GATED": gated, "DENSE": 0,
-	}})
+	k, err := b.JIT(jitMoESource(in, aOne == 1, gated == 1, false, v))
 	if err != nil {
 		jitMoEWarn(err)
 		return nil

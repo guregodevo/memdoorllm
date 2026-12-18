@@ -48,6 +48,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -185,15 +186,13 @@ func (b *Backend) JIT(s JITSource) (*JITKernel, error) {
 		return nil, fmt.Errorf("ggml: no JIT kernels here (a device, scripts/ggml-patches/jit.py and NVRTC are needed)")
 	}
 	api := jitSyms()
-	src := s.source()
-	opts := append([]string{"--std=c++17", "-default-device"}, s.Options...)
-	if inc := jitIncludeDir(); inc != "" {
-		opts = append(opts, "-I"+inc)
+	key, src, opts := jitKeyed(api, s)
+	jitAheadMu.Lock()
+	ahead := jitAheadBusy[key]
+	jitAheadMu.Unlock()
+	if ahead != nil {
+		<-ahead // compiling on a worker (jitCompileAhead): its image, not a second compile
 	}
-	h := sha256.New()
-	fmt.Fprintf(h, "jit v1\x00sm_%d\x00nvrtc %d\x00%s\x00%s\x00", api.arch, api.nvrtc, s.Name, strings.Join(opts, "\x00"))
-	h.Write([]byte(src))
-	key := hex.EncodeToString(h.Sum(nil))
 
 	jitMu.Lock()
 	defer jitMu.Unlock()
@@ -233,27 +232,106 @@ var jitIncludeDir = sync.OnceValue(func() string {
 	return ""
 })
 
-func jitBuild(api *jitAPI, key, name, src string, opts []string) (*JITKernel, error) {
-	var image []byte
+// jitKeyed is s's cache key (the card, NVRTC, the name, the options and
+// the source), its source and its NVRTC options.
+func jitKeyed(api *jitAPI, s JITSource) (key, src string, opts []string) {
+	src = s.source()
+	opts = append([]string{"--std=c++17", "-default-device"}, s.Options...)
+	if inc := jitIncludeDir(); inc != "" {
+		opts = append(opts, "-I"+inc)
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "jit v1\x00sm_%d\x00nvrtc %d\x00%s\x00%s\x00", api.arch, api.nvrtc, s.Name, strings.Join(opts, "\x00"))
+	h.Write([]byte(src))
+	return hex.EncodeToString(h.Sum(nil)), src, opts
+}
+
+// Compiles ahead, a JVM's background compiler threads: a site's variants
+// are compiled on two workers (NVRTC seemed to run one compile at a time
+// in a process: eight workers waited 270 s for a site's, and the tuner's
+// timings beside them took 5 times as long) the moment the site is met,
+// not one by one on the step's path. A fresh Qwen4-35B tuned 574 images,
+// ~0.6 s of NVRTC each, between its steps: its first request waited past
+// 7 minutes (finding 395). Loading stays on the step's path (JIT): a
+// module is loaded where its kernels launch.
+var (
+	jitAheadMu   sync.Mutex
+	jitAheadBusy = map[string]chan struct{}{} // closed once the image is at hand, or failed
+	jitAheadImgs = map[string][]byte{}        // compiled, not loaded yet
+	jitAheadSem  = make(chan struct{}, min(2, max(1, runtime.NumCPU()/2)))
+)
+
+// jitCompileAhead compiles s on a worker. The channel is closed once its
+// image is at hand (JIT loads it), at once when it is loaded or on disk.
+// A source that does not compile closes it too: JIT then gives the error.
+func jitCompileAhead(s JITSource) <-chan struct{} {
+	api := jitSyms()
+	key, src, opts := jitKeyed(api, s)
+	jitAheadMu.Lock()
+	if ch, ok := jitAheadBusy[key]; ok {
+		jitAheadMu.Unlock()
+		return ch
+	}
+	ch := make(chan struct{})
+	jitAheadBusy[key] = ch
+	jitAheadMu.Unlock()
+	jitMu.Lock()
+	_, loaded := jitLoaded[key]
+	jitMu.Unlock()
 	path := ""
 	if dir := jitCacheDir(); dir != "" {
 		path = filepath.Join(dir, key+".cubin")
-		image, _ = os.ReadFile(path)
+	}
+	if fi, err := os.Stat(path); loaded || path != "" && err == nil && fi.Size() > 0 {
+		close(ch)
+		return ch
+	}
+	go func() {
+		defer close(ch)
+		jitAheadSem <- struct{}{}
+		defer func() { <-jitAheadSem }()
+		image, err := jitCompile(api, s.Name, src, opts)
+		if err != nil {
+			return
+		}
+		jitAheadMu.Lock()
+		jitAheadImgs[key] = image
+		jitAheadMu.Unlock()
+		jitSaveImage(path, image)
+	}()
+	return ch
+}
+
+// jitSaveImage writes image at path, beside and renamed: another process
+// reads a whole image or none.
+func jitSaveImage(path string, image []byte) {
+	if path == "" || os.MkdirAll(filepath.Dir(path), 0o755) != nil {
+		return
+	}
+	tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
+	if os.WriteFile(tmp, image, 0o644) == nil {
+		_ = os.Rename(tmp, path)
+	}
+}
+
+func jitBuild(api *jitAPI, key, name, src string, opts []string) (*JITKernel, error) {
+	jitAheadMu.Lock()
+	image := jitAheadImgs[key]
+	delete(jitAheadImgs, key)
+	jitAheadMu.Unlock()
+	path := ""
+	if dir := jitCacheDir(); dir != "" {
+		path = filepath.Join(dir, key+".cubin")
+		if len(image) == 0 {
+			image, _ = os.ReadFile(path)
+		}
 	}
 	if len(image) == 0 {
 		var err error
 		if image, err = jitCompile(api, name, src, opts); err != nil {
 			return nil, err
 		}
-		if path != "" {
-			// Written beside and renamed: another process reads a whole image or none.
-			if os.MkdirAll(filepath.Dir(path), 0o755) == nil {
-				tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
-				if os.WriteFile(tmp, image, 0o644) == nil {
-					_ = os.Rename(tmp, path)
-				}
-			}
-		}
+		jitSaveImage(path, image)
 	}
 	cname := C.CString(name)
 	defer C.free(unsafe.Pointer(cname))
