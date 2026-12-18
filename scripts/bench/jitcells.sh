@@ -14,14 +14,14 @@ stopall() {
 }
 for rep in 1 2; do for arm in "$@"; do
   stopall
-  if [ "$arm" = vl ]; then name=vl port=8094 model=m u=usage
+  if [ "$arm" = vl ]; then name=vl port=8094 model=m u=usage log=$L/jc-vl.log
     setsid -f "$VLLM" serve "$VM" --served-model-name m --port 8094 --max-model-len 4096 --gpu-memory-utilization 0.92 --max-num-seqs 64 > "$L/jc-vl.log" 2>&1 < /dev/null
-  else name=${arm%%:*} port=8093 model=$M u=nousage
+  else name=${arm%%:*} port=8093 model=$M u=nousage log=$L/jc-${arm%%:*}.log
     setsid -f env ${arm#*:} "$BIN" serve --host 127.0.0.1 --port 8093 --model "$M" > "$L/jc-$name.log" 2>&1 < /dev/null
   fi
   up $port
   C="python3 $HERE/streams.py $port $model"
-  $C 1 1100 64 $u 1 > /dev/null 2>&1; $C 40 1100 64 $u 2 > /dev/null 2>&1; python3 "$HERE/agents.py" $port $model 4 2 32 99 > /dev/null 2>&1
+  warm $port $model $u "$log" 2>> "$out"
   sd=$((9000+rep*100))
   echo "$name one stream: $($C 1 1100 512 $u $((sd+1)) | python3 -c "$J")" >> "$out"
   echo "$name burst of 40: $($C 40 1100 512 $u $((sd+4)) | python3 -c "$J")" >> "$out"

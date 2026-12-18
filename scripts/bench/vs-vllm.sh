@@ -22,7 +22,7 @@ for rep in 1 2; do for srv in md vl; do
   fi
   up $port
   C="python3 $HERE/streams.py $port $model"
-  $C 1 1100 64 $u 1 > /dev/null 2>&1; $C 40 1100 64 $u 2 > /dev/null 2>&1; python3 "$HERE/agents.py" $port $model 4 2 32 99 > /dev/null 2>&1
+  warm $port $model $u "$L/vs-$srv.log" 2>> "$out"
   sd=$((9000+rep*100))
   echo "$srv one stream: $($C 1 1100 512 $u $((sd+1)) | python3 -c "$J")" >> "$out"
   echo "$srv 4 streams: $($C 4 1100 512 $u $((sd+2)) | python3 -c "$J")" >> "$out"
