@@ -732,9 +732,10 @@ func (b *Backend) WritePrefix(dst, src engine.Tensor) bool {
 }
 
 // ownsBuffer reports whether x is computed into a buffer of its own, the
-// whole of it: not a view, not a result a batch holds.
+// whole of it, or a piece of a slab (slab.go): not a view, not a result a
+// batch holds.
 func ownsBuffer(x *tensor) bool {
-	return x.buf != nil && x.grp == nil && x.t != nil && x.t.data != nil && x.t.view_src == nil && bool(C.ggml_is_contiguous(x.t))
+	return (x.buf != nil || x.piece != nil) && x.grp == nil && x.t != nil && x.t.data != nil && x.t.view_src == nil && bool(C.ggml_is_contiguous(x.t))
 }
 
 // AppendRow names the row the next cache appends are for

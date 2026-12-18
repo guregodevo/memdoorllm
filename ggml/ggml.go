@@ -511,7 +511,10 @@ type tensor struct {
 	hostRowsMu sync.Mutex
 	dropped    bool // the words are gone: only QuantMatmul may use it now
 	pooled     bool // buf came from ownPool and goes back to it
-	replay     bool // a cache view a recorded step reads, padded to its bucket
+	// piece: the tensor's memory is piece pieceAt of a slab (slab.go), buf nil.
+	piece   *slab
+	pieceAt int
+	replay  bool // a cache view a recorded step reads, padded to its bucket
 	// host holds a small I32 leaf's values (token ids, made from Go), and
 	// gather marks rows taken from a leaf at such ids: Dequantize reads
 	// those rows of the weight itself instead of reading the graph back.
@@ -736,7 +739,7 @@ func (t *tensor) free() {
 		t.freeLater = true
 		return
 	}
-	if t.freed || t.grp == nil && t.ctx == nil && t.buf == nil && t.q4 == nil && t.f32w == nil {
+	if t.freed || t.grp == nil && t.ctx == nil && t.buf == nil && t.piece == nil && t.q4 == nil && t.f32w == nil {
 		return
 	}
 	t.freed = true
@@ -754,6 +757,10 @@ func (t *tensor) free() {
 			freeBuf(t.buf)
 		}
 		t.buf, t.pooled = nil, false
+	}
+	if t.piece != nil {
+		giveSurvivor(nil, t.piece, t.pieceAt)
+		t.piece = nil
 	}
 	if t.ctx != nil {
 		C.ggml_free(t.ctx)
@@ -1762,16 +1769,16 @@ func (b *Backend) ownPending(x *tensor) bool {
 	t := C.memdoorllm_new(ctx, x.t._type, n[0], n[1], n[2], n[3])
 	size := C.ggml_backend_buft_get_alloc_size(b.buft, t)
 	memMu.Lock()
-	buf := b.takeOwned(b.buft, size)
+	buf, addr, sl, at := b.takeSurvivor(size)
 	memMu.Unlock()
 	logAlloc("survivor, copied at the flush", size, x.shape)
 	if buf == nil {
 		C.ggml_free(ctx)
 		return false
 	}
-	if C.ggml_backend_tensor_alloc(buf, t, C.ggml_backend_buffer_get_base(buf)) != C.GGML_STATUS_SUCCESS {
+	if C.ggml_backend_tensor_alloc(buf, t, addr) != C.GGML_STATUS_SUCCESS {
 		memMu.Lock()
-		giveOwned(buf)
+		giveSurvivor(buf, sl, at)
 		memMu.Unlock()
 		C.ggml_free(ctx)
 		return false
@@ -1779,7 +1786,8 @@ func (b *Backend) ownPending(x *tensor) bool {
 	b.extra = append(b.extra, C.ggml_cpy(b.rec, x.t, t))
 	b.extraDeps = append(b.extraDeps, &tensor{deps: x.deps, via: x.via}) // what the node reads, until the flush
 	b.pending[i].wp, b.pending[i].strong = weak.Pointer[tensor]{}, nil
-	x.t, x.ctx, x.buf, x.pooled, x.deps, x.via = t, ctx, buf, true, nil, nil
+	x.t, x.ctx, x.deps, x.via = t, ctx, nil, nil
+	x.setSurvivor(buf, sl, at)
 	return true
 }
 
@@ -1798,16 +1806,16 @@ func (b *Backend) ownLocked(x *tensor) {
 	t := C.memdoorllm_new(ctx, x.t._type, n[0], n[1], n[2], n[3])
 	size := C.ggml_backend_buft_get_alloc_size(b.buft, t)
 	memMu.Lock()
-	buf := b.takeOwned(b.buft, size)
+	buf, addr, sl, at := b.takeSurvivor(size)
 	memMu.Unlock()
 	logAlloc("survivor", size, x.shape)
 	if buf == nil {
 		C.ggml_free(ctx)
 		return // no room for the copy: it stays in its batch
 	}
-	if C.ggml_backend_tensor_alloc(buf, t, C.ggml_backend_buffer_get_base(buf)) != C.GGML_STATUS_SUCCESS {
+	if C.ggml_backend_tensor_alloc(buf, t, addr) != C.GGML_STATUS_SUCCESS {
 		memMu.Lock()
-		giveOwned(buf)
+		giveSurvivor(buf, sl, at)
 		memMu.Unlock()
 		C.ggml_free(ctx)
 		return
@@ -1822,7 +1830,18 @@ func (b *Backend) ownLocked(x *tensor) {
 	memMu.Lock()
 	x.grp.release()
 	memMu.Unlock()
-	x.grp, x.t, x.ctx, x.buf, x.pooled = nil, t, ctx, buf, true
+	x.grp, x.t, x.ctx = nil, t, ctx
+	x.setSurvivor(buf, sl, at)
+}
+
+// setSurvivor records the memory takeSurvivor gave x: its own buffer, or a
+// piece of a slab.
+func (x *tensor) setSurvivor(buf C.ggml_backend_buffer_t, s *slab, i int) {
+	if s != nil {
+		x.buf, x.pooled, x.piece, x.pieceAt = nil, false, s, i
+		return
+	}
+	x.buf, x.pooled = buf, true
 }
 
 func (b *Backend) Unpin(ts ...engine.Tensor) {
