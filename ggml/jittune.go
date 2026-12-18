@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -101,7 +102,31 @@ func jitPlanned(s jitSite, T int) (v jitMoEVariant, base, ok bool) {
 	if !ok {
 		return v, false, false
 	}
-	return c.V, c.V.PT == 0, true
+	return c.V, c.V.PT == 0 || !c.clears(), true
+}
+
+// jitMargin is how much faster than ggml's a variant must time for a plan
+// to run it (MEMDOORLLM_GGML_JIT_MARGIN, a fraction; 0.2 by default). A
+// call is timed alone; in a step, among the others, Qwen4-35B's expert
+// picks timed 1 to 16% faster lost 12 short prompts by 1 to 3% and gained
+// nothing steady, while every pick timed 22% faster or more held (finding
+// 398). Applied as a plan is read, from the times it holds.
+var jitMargin = func() float64 {
+	if f, err := strconv.ParseFloat(envvar.Getenv("MEMDOORLLM_GGML_JIT_MARGIN"), 64); err == nil && f >= 0 && f < 1 {
+		return f
+	}
+	return 0.2
+}()
+
+// clears says the choice's variant timed under ggml's by jitMargin: a
+// plan saved before the margin keeps its times, and is read under it.
+func (c jitChoice) clears() bool {
+	g, ok := c.Times["ggml"]
+	t, ok2 := c.Times[c.V.String()]
+	if !ok || !ok2 || g <= 0 {
+		return true // no times to judge by: as planned
+	}
+	return t <= g*(1-jitMargin)
 }
 
 // jitVariants are the variants tuned for a site: those that won a bucket
@@ -323,7 +348,11 @@ func (t *siteTune) finish(logf func(string, ...any)) {
 	var line []string
 	for _, bk := range jitBuckets {
 		c := plan[bk]
-		line = append(line, fmt.Sprintf("%d:%s(%.0f/%.0f us)", bk, c.V, c.Times[c.V.String()], c.Times["ggml"]))
+		name := c.V.String()
+		if c.V.PT != 0 && !c.clears() {
+			name = "ggml, " + name + " short of the margin"
+		}
+		line = append(line, fmt.Sprintf("%d:%s(%.0f/%.0f us)", bk, name, c.Times[c.V.String()], c.Times["ggml"]))
 	}
 	logf("jit: tuned %+v in %.1f s (%.1f s of it timing): %v", site, time.Since(t.start).Seconds(), t.timing.Seconds(), line)
 	if path := jitPlanPath(site); path != "" {
