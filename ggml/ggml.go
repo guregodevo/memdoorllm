@@ -237,6 +237,12 @@ type Backend struct {
 	// result depends on through the graph. extraDeps keeps what they read.
 	extra     []*C.struct_ggml_tensor
 	extraDeps []*tensor
+	// extraGrps are the caches the writes go into, a reference each
+	// (holdGrp) until the graph is laid out and run: a conversation's
+	// caches dropped between the write and the flush freed the buffer
+	// under it, and the copy wrote into freed memory (a SIGSEGV in the
+	// driver, Qwen4's tiny model reading prompts together, 2026-12-18).
+	extraGrps []*batch
 	// tracked is every tensor made since Open, weakly: Sweep frees the ones
 	// that are alive and not pinned; a collected one needs nothing.
 	tracked map[weak.Pointer[tensor]]struct{}
@@ -337,7 +343,7 @@ func (b *Backend) newRec() {
 	if rs := b.rec0; rs != nil && rs.offs != nil {
 		n = batchNodes
 	}
-	b.rec = C.memdoorllm_ctx(C.size_t(C.ggml_tensor_overhead())*C.size_t(n) + C.ggml_graph_overhead_custom(C.size_t(n), false))
+	b.rec = newCtx(C.size_t(C.ggml_tensor_overhead())*C.size_t(n) + C.ggml_graph_overhead_custom(C.size_t(n), false))
 	b.recCap = n
 }
 
@@ -692,7 +698,7 @@ func (g *batch) release() {
 		freeGalloc(g.galloc)
 	}
 	if g.ctx != nil {
-		C.ggml_free(g.ctx)
+		freeCtx(g.ctx, "a batch's context")
 	}
 	g.buf, g.galloc, g.ctx = nil, nil, nil
 }
@@ -763,7 +769,9 @@ func (t *tensor) free() {
 		if t.pooled {
 			giveOwned(t.buf)
 		} else {
+			freeingWhere = fmt.Sprintf("%v made at %s", t.shape, t.where)
 			freeBuf(t.buf)
+			freeingWhere = ""
 		}
 		t.buf, t.pooled = nil, false
 	}
@@ -772,7 +780,7 @@ func (t *tensor) free() {
 		t.piece = nil
 	}
 	if t.ctx != nil {
-		C.ggml_free(t.ctx)
+		freeCtx(t.ctx, fmt.Sprintf("a tensor's context %v %s", t.shape, t.where))
 		t.ctx = nil
 	}
 	if t.q4 != nil {
@@ -848,7 +856,7 @@ const ctxMem = 64 * 1024 // tensors and graph metadata, no data (no_alloc)
 
 // newFrom allocates a tensor of dt/shape in its own buffer and fills it.
 func (b *Backend) newFrom(dt engine.DType, shape []int, raw unsafe.Pointer, size int) *tensor {
-	ctx := C.memdoorllm_ctx(ctxMem)
+	ctx := newCtx(ctxMem)
 	n := ne(shape)
 	t := C.memdoorllm_new(ctx, ggmlType(dt), n[0], n[1], n[2], n[3])
 	buf := b.allocCtx(ctx)
@@ -884,7 +892,7 @@ func (b *Backend) Zeros(dt engine.DType, shape ...int) engine.Tensor {
 // newWeight is a pinned weight of a ggml type (a repacked quantized one),
 // filled from raw.
 func (b *Backend) newWeight(typ C.enum_ggml_type, shape []int, raw []byte, what string) *tensor {
-	ctx := C.memdoorllm_ctx(ctxMem)
+	ctx := newCtx(ctxMem)
 	n := ne(shape)
 	t := C.memdoorllm_new(ctx, typ, n[0], n[1], n[2], n[3])
 	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
@@ -914,7 +922,7 @@ func (b *Backend) dropPacked(tw *tensor, rest ...*tensor) {
 			continue
 		}
 		freeBuf(t.buf)
-		C.ggml_free(t.ctx)
+		freeCtx(t.ctx, fmt.Sprintf("a packed weight's source %v", t.shape))
 		t.buf, t.ctx, t.t, t.dropped = nil, nil, nil, true
 		if w := t.f32w; w != nil {
 			t.f32w = nil
@@ -925,9 +933,13 @@ func (b *Backend) dropPacked(tw *tensor, rest ...*tensor) {
 
 // track registers a tensor for Sweep (weakly) and for the collector.
 func (b *Backend) track(t *tensor) {
-	if freeLog && t.where == "" {
-		_, file, line, _ := runtime.Caller(2)
-		t.where = fmt.Sprintf("%s:%d", file[strings.LastIndex(file, "/")+1:], line)
+	if (freeLog || ctxCheck) && t.where == "" {
+		if ctxCheck {
+			t.where = stackNames(8)
+		} else {
+			_, file, line, _ := runtime.Caller(2)
+			t.where = fmt.Sprintf("%s:%d", file[strings.LastIndex(file, "/")+1:], line)
+		}
 	}
 	runtime.SetFinalizer(t, func(x *tensor) {
 		if freeLog && !x.freed {
@@ -1141,6 +1153,9 @@ func (b *Backend) op(dt engine.DType, shape []int, inputs []*tensor, fn func(ctx
 		b.newRec()
 	}
 	node := fn(b.rec)
+	if ctxCheck {
+		noteNodeSite(node, stackNames(4))
+	}
 	out := &tensor{t: node, shape: append([]int(nil), shape...), dt: dt}
 	if check {
 		_, file, line, _ := runtime.Caller(1)
@@ -1248,6 +1263,14 @@ func (b *Backend) flushLocked() {
 	g := C.ggml_new_graph_custom(ctx, C.size_t(b.recCap), false)
 	extra, extraDeps := b.extra, b.extraDeps
 	b.extra, b.extraDeps = nil, nil
+	defer releaseGrps(b.takeGrps())
+	if ctxCheck {
+		roots := append([]*C.struct_ggml_tensor(nil), extra...)
+		for _, t := range live {
+			roots = append(roots, t.t)
+		}
+		checkFreedSrcs(roots)
+	}
 	for _, e := range extra {
 		C.ggml_build_forward_expand(g, e) // first in the graph: the cache writes
 	}
@@ -1308,6 +1331,9 @@ func (b *Backend) flushLocked() {
 		// recovers the panic and answers the next request.
 		C.ggml_free(ctx)
 		panic(fmt.Sprintf("ggml: no room on the device for a batch of %d results, %d of them held (%.1f MiB without reuse)", len(pending), len(live), float64(total)/(1<<20)))
+	}
+	if ctxCheck {
+		checkFreedData(g)
 	}
 	b.lastBatch.bytes, b.lastBatch.results, b.lastBatch.held = C.ggml_gallocr_get_buffer_size(galloc, 0), len(pending), len(live)
 	if b.chunk.asked > 0 {
@@ -1836,7 +1862,7 @@ func (b *Backend) ownPending(x *tensor) bool {
 	if i < 0 {
 		return false
 	}
-	ctx := C.memdoorllm_ctx(ctxMem)
+	ctx := newCtx(ctxMem)
 	n := ne(x.shape)
 	t := C.memdoorllm_new(ctx, x.t._type, n[0], n[1], n[2], n[3])
 	size := C.ggml_backend_buft_get_alloc_size(b.buft, t)
@@ -1873,7 +1899,7 @@ func (b *Backend) ownLocked(x *tensor) {
 	if x.grp == nil || x.t == nil || x.grp.base != nil {
 		return // a leaf, or a cache view: both already own their memory
 	}
-	ctx := C.memdoorllm_ctx(ctxMem)
+	ctx := newCtx(ctxMem)
 	n := ne(x.shape)
 	t := C.memdoorllm_new(ctx, x.t._type, n[0], n[1], n[2], n[3])
 	size := C.ggml_backend_buft_get_alloc_size(b.buft, t)
@@ -2563,7 +2589,7 @@ func (b *Backend) newCacheBufferSpare(shape []int, axis int, vt bool, off, spare
 	// life (one a step, up to spare of them, two tensors each for a
 	// transposed value cache): it must outlive the recording contexts
 	// those steps flush.
-	ctx := C.memdoorllm_ctx(ctxMem + C.size_t(C.ggml_tensor_overhead())*C.size_t(2*(spare+64)))
+	ctx := newCtx(ctxMem + C.size_t(C.ggml_tensor_overhead())*C.size_t(2*(spare+64)))
 	cne := ne(capShape)
 	if vt {
 		cne[0], cne[1] = cne[1], cne[0]
@@ -2629,7 +2655,7 @@ func (b *Backend) takeCacheBuffer(base *C.struct_ggml_tensor) C.ggml_backend_buf
 // poolBuffer is a cleared cache buffer of shape [B, H, room, D], of type
 // typ, and a view of the whole of it, which holds it.
 func (b *Backend) poolBuffer(shape []int, vt bool, typ C.enum_ggml_type) *tensor {
-	ctx := C.memdoorllm_ctx(ctxMem + C.size_t(C.ggml_tensor_overhead())*64)
+	ctx := newCtx(ctxMem + C.size_t(C.ggml_tensor_overhead())*64)
 	cne := ne(shape)
 	if vt {
 		cne[0], cne[1] = cne[1], cne[0]
@@ -2846,12 +2872,45 @@ func padTokens(shape []int, n int) []int {
 	return s
 }
 
+// holdGrp takes a reference on the cache a pending write goes into, given
+// back after the flush that runs it (extraGrps). Called with b.mu held.
+func (b *Backend) holdGrp(g *batch) {
+	if g == nil {
+		return
+	}
+	memMu.Lock()
+	g.refs++
+	memMu.Unlock()
+	b.extraGrps = append(b.extraGrps, g)
+}
+
+// takeGrps is the caches the pending writes hold, which the caller gives
+// back (releaseGrps) once their graph has run. Called with b.mu held.
+func (b *Backend) takeGrps() []*batch {
+	gs := b.extraGrps
+	b.extraGrps = nil
+	return gs
+}
+
+// releaseGrps gives back the references holdGrp took.
+func releaseGrps(gs []*batch) {
+	if len(gs) == 0 {
+		return
+	}
+	memMu.Lock()
+	for _, g := range gs {
+		g.release()
+	}
+	memMu.Unlock()
+}
+
 // writeCache records the copy of x into the cache buffer at token offset
 // off along the token axis (nd-2, ggml's ne1), to run first in the next
 // flush.
 func (b *Backend) writeCache(grp *batch, x *tensor, off int) {
 	base := grp.base
 	if base._type == C.GGML_TYPE_Q8_0 {
+		b.holdGrp(grp)
 		b.writeQ8(base, -1, x, off)
 		return
 	}
@@ -2861,6 +2920,7 @@ func (b *Backend) writeCache(grp *batch, x *tensor, off int) {
 // writeCacheFrom copies src, of shape, into the f16 cache buffer grp at
 // token off; dep holds what src reads until the flush.
 func (b *Backend) writeCacheFrom(grp *batch, shape []int, src *C.struct_ggml_tensor, dep *tensor, off int) {
+	b.holdGrp(grp)
 	m := ne(shape)
 	base := grp.base
 	var dst *C.struct_ggml_tensor
@@ -3992,7 +4052,7 @@ func (b *Backend) q8_0(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	wg.Wait()
 	shape := append([]int(nil), tw.shape...)
 	shape[len(shape)-1] = in
-	ctx := C.memdoorllm_ctx(ctxMem)
+	ctx := newCtx(ctxMem)
 	n := ne(shape)
 	t := C.memdoorllm_new(ctx, C.GGML_TYPE_Q8_0, n[0], n[1], n[2], n[3])
 	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
@@ -4094,7 +4154,7 @@ func (b *Backend) q4_1(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	}
 	shape := append([]int(nil), tw.shape...)
 	shape[len(shape)-1] = in
-	ctx := C.memdoorllm_ctx(ctxMem)
+	ctx := newCtx(ctxMem)
 	n := ne(shape)
 	t := C.memdoorllm_new(ctx, C.GGML_TYPE_Q4_1, n[0], n[1], n[2], n[3])
 	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
@@ -4155,7 +4215,7 @@ func (b *Backend) q4K(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	}
 	wg.Wait()
 	shape := []int{rows, in}
-	ctx := C.memdoorllm_ctx(ctxMem)
+	ctx := newCtx(ctxMem)
 	n := ne(shape)
 	t := C.memdoorllm_new(ctx, C.GGML_TYPE_Q4_K, n[0], n[1], n[2], n[3])
 	buf := C.ggml_backend_alloc_ctx_tensors_from_buft(ctx, b.repack)
@@ -4387,7 +4447,7 @@ func (b *Backend) affine8(tw, ts, tb *tensor, groupSize int) *tensor {
 	wg.Wait()
 	shape := append([]int(nil), tw.shape...)
 	shape[len(shape)-1] = cols
-	ctx := C.memdoorllm_ctx(ctxMem)
+	ctx := newCtx(ctxMem)
 	n := ne(shape)
 	t := C.memdoorllm_new(ctx, C.GGML_TYPE_Q8_0, n[0], n[1], n[2], n[3])
 	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)

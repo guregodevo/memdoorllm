@@ -70,6 +70,7 @@ func (b *Backend) writeCacheRow(grp *batch, x *tensor, j int) { b.writeCacheRowA
 // writeCacheRowAt is writeCacheRow at token off of the row. Called with
 // b.mu held.
 func (b *Backend) writeCacheRowAt(grp *batch, x *tensor, j, off int) {
+	b.holdGrp(grp)
 	m := ne(x.shape)
 	base := grp.base
 	if base._type == C.GGML_TYPE_Q8_0 {

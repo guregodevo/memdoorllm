@@ -71,8 +71,12 @@ func freeBuf(buf C.ggml_backend_buffer_t) {
 		return
 	}
 	ledger.Lock()
+	what := ledger.bufs[buf].what
 	delete(ledger.bufs, buf)
 	ledger.Unlock()
+	if noteFreedBuf(buf, what) {
+		return // kept while checking (ctxcheck.go)
+	}
 	C.ggml_backend_buffer_free(buf)
 }
 

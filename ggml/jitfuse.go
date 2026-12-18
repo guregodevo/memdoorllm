@@ -233,9 +233,9 @@ func noteGraph(g *C.struct_ggml_cgraph) {
 
 // ---- the pass: pointwise and copy regions compiled into one kernel each ----
 
-// MEMDOORLLM_GGML_JIT_FUSE=1 (opt-in: with it on, Qwen4's tiny model reading
-// several prompts in one forward crashed in the graph, SIGSEGV, finding 389)
-// rewrites each region of pointwise ops and
+// MEMDOORLLM_GGML_JIT_FUSE=1 (opt-in: Inkling 2 Mini's one stream ran 181
+// against 196 tok/s with it, finding 389; its SIGSEGV was a cache write's
+// freed destination, finding 393) rewrites each region of pointwise ops and
 // copies joined by single-use edges into one JIT kernel: the region's last
 // node computes it, reading the region's inputs through their own strides
 // (broadcast as ggml broadcasts), the others drop out of the graph. The
@@ -385,7 +385,13 @@ func (b *Backend) jitFuse(g *C.struct_ggml_cgraph) int {
 	}
 	done := 0
 	dead := make([]bool, n)
-	for r, ms := range regions {
+	roots := make([]int, 0, len(regions))
+	for r := range regions {
+		roots = append(roots, r)
+	}
+	sort.Ints(roots)
+	for _, r := range roots {
+		ms := regions[r]
 		if len(ms) < 2 {
 			continue
 		}
@@ -409,6 +415,27 @@ func (b *Backend) jitFuse(g *C.struct_ggml_cgraph) int {
 		for i, t := range nodes {
 			if !dead[i] {
 				C.ggml_build_forward_expand(g, t)
+			}
+		}
+		if jitFuseDebug {
+			for i, t := range nodes {
+				if dead[i] {
+					continue
+				}
+				for j := 0; j < C.GGML_MAX_SRC; j++ {
+					s := t.src[j]
+					for s != nil {
+						if k, ok := index[s]; ok && dead[k] {
+							fmt.Fprintf(os.Stderr, "jitfuse: node %d %s %v reads dead member %d %s %v (src %d)\n", i, opName(t), t.ne, k, opName(nodes[k]), nodes[k].ne, j)
+						}
+						s = s.view_src
+					}
+				}
+				if v := t.view_src; v != nil {
+					if k, ok := index[base(v)]; ok && dead[k] {
+						fmt.Fprintf(os.Stderr, "jitfuse: node %d %s is a view of dead member %d %s\n", i, opName(t), k, opName(nodes[k]))
+					}
+				}
 			}
 		}
 	}
