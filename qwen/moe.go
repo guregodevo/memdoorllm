@@ -420,32 +420,6 @@ func LoadMoEBlock(b engine.Backend, st *safetensors.File, layer int, cfg Config,
 		TopK: cfg.TopK, NumExperts: cfg.NumExperts, NormTopk: cfg.NormTopk}, nil
 }
 
-// Tune has a backend that tunes its expert kernels (engine.MoETuner)
-// measure them on this block's own stacks, when the model opens, before a
-// step is recorded: the backend keeps one plan for each shape, so one block
-// tunes a model. Nothing unless every expert is on the device.
-func (m *MoEBlock) Tune(b engine.Backend, logf func(string, ...any)) {
-	t, ok := b.(engine.MoETuner)
-	if !ok || !m.Store.resident {
-		return
-	}
-	ps, err := m.Store.FullStacks(m.Layer, m.NumExperts)
-	if err != nil {
-		return
-	}
-	t.TuneMoE(ps[0].W, ps[0].S, ps[0].B, ps[2].W, ps[2].S, ps[2].B, m.TopK, m.Store.groupSize, m.Store.bits, logf)
-}
-
-// TuneExperts tunes the first MoE block of m's (Model.Blocks), if any.
-func (m *Model) TuneExperts(b engine.Backend, logf func(string, ...any)) {
-	for _, blk := range m.Blocks {
-		if moe, ok := blk.FFN.(*MoEBlock); ok {
-			moe.Tune(b, logf)
-			return
-		}
-	}
-}
-
 // topK returns the indices and values of the k largest entries of row.
 func topK(row []float32, k int) (idx []int, val []float32) {
 	order := make([]int, len(row))

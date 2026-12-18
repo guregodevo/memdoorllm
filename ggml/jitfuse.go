@@ -233,7 +233,9 @@ func noteGraph(g *C.struct_ggml_cgraph) {
 
 // ---- the pass: pointwise and copy regions compiled into one kernel each ----
 
-// MEMDOORLLM_GGML_JIT_FUSE=1 rewrites each region of pointwise ops and
+// MEMDOORLLM_GGML_JIT_FUSE=1 (opt-in: with it on, Qwen4's tiny model reading
+// several prompts in one forward crashed in the graph, SIGSEGV, finding 389)
+// rewrites each region of pointwise ops and
 // copies joined by single-use edges into one JIT kernel: the region's last
 // node computes it, reading the region's inputs through their own strides
 // (broadcast as ggml broadcasts), the others drop out of the graph. The

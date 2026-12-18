@@ -4525,7 +4525,7 @@ func (b *Backend) GatherQuantMatmul(x, w, scales, biases, rhsIndices engine.Tens
 	}
 	tx, ti := as(x), as(rhsIndices)
 	q := b.packed(tx, as(w), as(scales), as(biases), groupSize, bits)
-	if r := b.jitMoEGather(tx, ti, q, nil, as(w)); r != nil {
+	if r := b.jitMoEGather(tx, ti, q, nil, jitSiteWeight{w, scales, biases, groupSize, bits}, as(w)); r != nil {
 		return r
 	}
 	xs, rs := tx.shape, ti.shape

@@ -67,6 +67,8 @@ type jitPlanFile struct {
 var (
 	jitPlanMu sync.Mutex
 	jitPlans  = map[jitSite]map[int]jitChoice{}
+	// jitDiskTried: the sites whose plan on disk was looked for.
+	jitDiskTried = map[jitSite]bool{}
 	// jitForce is the variant a tuning run times (nil: the plan's choice).
 	jitForce *jitMoEVariant
 	// jitTuning is set while a site is tuned: its own choice is not read.
@@ -76,6 +78,17 @@ var (
 // jitPlanned is the plan's choice for a site at T tokens: ok false when
 // the bucket was not measured, base true when ggml's kernel won.
 func jitPlanned(s jitSite, T int) (v jitMoEVariant, base, ok bool) {
+	// A site's plan on disk is read the first time the site is looked up:
+	// a process that starts with plans never runs a guess before them, and
+	// its first replies are its later ones.
+	jitPlanMu.Lock()
+	_, have := jitPlans[s]
+	tried := jitDiskTried[s]
+	jitDiskTried[s] = true
+	jitPlanMu.Unlock()
+	if !have && !tried {
+		jitLoadPlan(s)
+	}
 	jitPlanMu.Lock()
 	defer jitPlanMu.Unlock()
 	if jitForce != nil {
@@ -238,22 +251,24 @@ func (b *Backend) planSite(site jitSite, w, sc, bi engine.Tensor, groupSize, bit
 	}
 }
 
-// The dense sites a model's steps meet, each with one of its weights: a
-// site is planned between two steps (JITProfileTick, a JVM's compile of a
-// method found hot), never while a step's graph is built.
-type jitDenseWeight struct {
+// The sites a model's steps meet, dense products and experts alike, each
+// with one of its weights: whatever the model, a site is planned the first
+// time a forward meets it, between two steps (JITProfileTick, a JVM's
+// compile of a method found hot), never while a step's graph is built. No
+// model or family names a site: its shapes do.
+type jitSiteWeight struct {
 	w, sc, bi       engine.Tensor
 	groupSize, bits int
 }
 
 var (
 	jitPendingMu sync.Mutex
-	jitPending   = map[jitSite]jitDenseWeight{}
+	jitPending   = map[jitSite]jitSiteWeight{}
 )
 
-// jitNoteDense is called by a dense call whose site has no plan: the plan
-// on disk if there is one, else the site waits for the next tick.
-func jitNoteDense(site jitSite, dw jitDenseWeight) {
+// jitNoteSite is called by a call whose site has no plan: the plan on
+// disk if there is one, else the site waits for the next tick.
+func jitNoteSite(site jitSite, dw jitSiteWeight) {
 	jitPendingMu.Lock()
 	defer jitPendingMu.Unlock()
 	if _, ok := jitPending[site]; ok {
@@ -265,16 +280,23 @@ func jitNoteDense(site jitSite, dw jitDenseWeight) {
 	jitPending[site] = dw
 }
 
-// jitTunePending plans the dense sites met since the last tick.
+// jitTunePending plans the sites met since the last tick. A training run
+// (MEMDOORLLM_GGML_JIT_PROFILE=1) leaves an expert site whose routings are
+// not saved yet on the guessed variants, which record them; the next open
+// tunes on them.
 func (b *Backend) jitTunePending() {
 	if envvar.Getenv("MEMDOORLLM_GGML_JIT_TUNE") == "0" {
 		return
 	}
 	jitPendingMu.Lock()
 	sites := jitPending
-	jitPending = map[jitSite]jitDenseWeight{}
+	jitPending = map[jitSite]jitSiteWeight{}
 	jitPendingMu.Unlock()
 	for site, dw := range sites {
+		if !site.Dense && envvar.Getenv("MEMDOORLLM_GGML_JIT_PROFILE") == "1" && jitRoutes(site.E, site.K) == nil {
+			b.jitStartProfile()
+			continue
+		}
 		b.planSite(site, dw.w, dw.sc, dw.bi, dw.groupSize, dw.bits, func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) })
 	}
 }

@@ -16,8 +16,8 @@ import (
 	"github.com/guregodevo/memdoorllm/envvar"
 )
 
-// The experts of an MoE layer on JIT kernels (jit.go): every Qwen MoE
-// (qwen, qwen35, qwen4) reaches its experts through GatherQuantMatmul.
+// The experts of an MoE layer on JIT kernels (jit.go): any model's experts
+// reach them through GatherQuantMatmul, whatever its family.
 //
 // What is compiled and what is not, as a JVM's JIT splits them: the model's
 // shapes (a row's width IN) and the variant (PT tokens staged a pass, WARPS
@@ -27,10 +27,12 @@ import (
 // step; which variant runs at a token count is chosen when the graph is
 // built (jitMoEPick), from measurement.
 
-// jitMoEOn is MEMDOORLLM_GGML_JIT_MOE=1: an MoE layer's expert matmuls over
-// at most jitMoEMaxTok tokens run the JIT kernels in place of
-// ggml_mul_mat_id; a prompt's chunk keeps ggml's tiles.
-func jitMoEOn() bool { return envvar.Getenv("MEMDOORLLM_GGML_JIT_MOE") == "1" }
+// jitMoEOn: an MoE layer's expert matmuls over at most jitMoEMaxTok tokens
+// run the JIT kernels in place of ggml_mul_mat_id where the site's plan,
+// measured on the card the first time a forward meets it, says they are
+// faster; a prompt's chunk keeps ggml's tiles. On unless
+// MEMDOORLLM_GGML_JIT_MOE=0 (finding 389).
+func jitMoEOn() bool { return envvar.Getenv("MEMDOORLLM_GGML_JIT_MOE") != "0" }
 
 // jitMoEMaxTok is the most tokens a step the kernels take: the route
 // table's lists are this long.
@@ -554,8 +556,9 @@ func (b *Backend) jitMoERoute(ti *tensor, E, K, T int, prof *tensor) *tensor {
 // jitMoEGather is GatherQuantMatmul (up nil) or GatherQuantGated on the JIT
 // kernels: q (and, gated, up) Q4_1 stacks ne (in, out, E), x [lead…, A, 1,
 // in], idx [lead…, K]; keep are inputs held with it. Nil when off,
-// unavailable or for a shape they do not take.
-func (b *Backend) jitMoEGather(tx, ti, q, up *tensor, keep ...*tensor) engine.Tensor {
+// unavailable or for a shape they do not take. A site with no plan is
+// noted with sw, q's weight, and tuned before the next step (jitNoteSite).
+func (b *Backend) jitMoEGather(tx, ti, q, up *tensor, sw jitSiteWeight, keep ...*tensor) engine.Tensor {
 	if !jitMoEOn() || !b.JITAvailable() || jitSyms().arch < 80 || q.t._type != C.GGML_TYPE_Q4_1 || ti.dt != engine.I32 {
 		return nil
 	}
@@ -574,9 +577,13 @@ func (b *Backend) jitMoEGather(tx, ti, q, up *tensor, keep ...*tensor) engine.Te
 	}
 	// The plan's choice for this many tokens when the site was tuned
 	// (jittune.go): ggml's kernel where it won; else jitMoEPick's guess.
-	v, base, planned := jitPlanned(jitSite{In: in, Out: out, E: E, K: K, A1: A == 1, Gated: up != nil}, T)
+	site := jitSite{In: in, Out: out, E: E, K: K, A1: A == 1, Gated: up != nil}
+	v, base, planned := jitPlanned(site, T)
 	if base {
 		return nil
+	}
+	if !planned && up == nil && sw.w != nil && !jitTuningNow() {
+		jitNoteSite(site, sw)
 	}
 	// The route kernel records the real routings the tuner will time on,
 	// while a training run profiles (jitProfile).
@@ -643,7 +650,7 @@ func (b *Backend) GatherQuantGated(x, gw, gsc, gbi, uw, usc, ubi, idx engine.Ten
 	}
 	qg := b.packed(tx, as(gw), as(gsc), as(gbi), groupSize, bits)
 	qu := b.packed(tx, as(uw), as(usc), as(ubi), groupSize, bits)
-	return b.jitMoEGather(tx, as(idx), qg, qu, as(gw), as(uw))
+	return b.jitMoEGather(tx, as(idx), qg, qu, jitSiteWeight{}, as(gw), as(uw))
 }
 
 var jitMoEWarned bool

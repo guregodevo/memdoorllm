@@ -53,6 +53,10 @@ func qwen4Engine(t *testing.T) *Engine {
 // others wait for the next step (startsBeforeStep).
 func TestQwen4ReadsThePromptsWaitingInOneForwardAndAsksForItsRoom(t *testing.T) {
 	t.Setenv("MEMDOORLLM_MOE_RESIDENT", "1")
+	// The runs compared keep one JIT plan: a site tuned between them (its
+	// first run's steps) changes the kernel and the tiny model's near ties
+	// with it (a box with no plans on disk, 2026-12-18).
+	t.Setenv("MEMDOORLLM_GGML_JIT_TUNE", "0")
 	e := qwen4Engine(t)
 	withParallel(t, 3)
 	oldLate := beginLate

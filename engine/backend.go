@@ -430,15 +430,6 @@ type GatedGatherer interface {
 	GatherQuantGated(x, gw, gs, gb, uw, us, ub, idx Tensor, groupSize, bits int) Tensor
 }
 
-// MoETuner is a backend that measures its expert kernels on a layer's own
-// stacks when the model opens (the JIT kernels against its baseline, at each
-// bucket of tokens a step) and picks the fastest for each step after: gate
-// [E, out, in] for an input a token, down for an input a slot, packed with
-// groupSize and bits, K experts a token.
-type MoETuner interface {
-	TuneMoE(gw, gs, gb, dw, ds, db Tensor, K, groupSize, bits int, logf func(string, ...any))
-}
-
 // StreamMixer is a backend with ops for a model's hyper-connection streams
 // (Qwen4's GatedResidual), as llama.cpp's graph of it uses them.
 type StreamMixer interface {

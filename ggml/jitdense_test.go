@@ -18,6 +18,10 @@ import (
 // as close to the CPU's f32 matmul as ggml's kernel is (which rounds the
 // inputs to 8 bits).
 func TestTheJITDenseKernelIsTheMatmulsValues(t *testing.T) {
+	// No plan: one tuned and saved for these shapes (a model's, on this
+	// card) keeps ggml where it is faster, and the variants forced here
+	// would not run.
+	t.Setenv("MEMDOORLLM_JIT_CACHE", t.TempDir())
 	g := New()
 	defer g.Close()
 	if !g.JITAvailable() {
@@ -251,6 +255,9 @@ func TestTheJITFewKernelIsTheMatmulsValues(t *testing.T) {
 					}
 					return worst / scale
 				}
+				// ggml's own product: the dense JIT kernel, on by default,
+				// reads x in f32 and is closer to the CPU than both.
+				t.Setenv("MEMDOORLLM_GGML_JIT_DENSE", "0")
 				base := off(g.Floats(g.QuantMatmul(g.FromFloats(x, 1, M, sh.in), gW, gS, gB, true, gs, bits)))
 				for _, v := range jitFewVariants {
 					y, err := g.JITFew(g.FromFloats(x, 1, M, sh.in), gW, gS, gB, gs, bits, v)

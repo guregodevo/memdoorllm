@@ -184,6 +184,16 @@ Not kept (finding 370): `cudaFree` deferred to the next wait (`GGML_LATE_FREE`),
 | `MEMDOORLLM_ROWS_BETWEEN_ANY=1` (rows in place, Qwen3.5 family) | on: any step runs between a prompt's slices. Off, only a recorded step run again | | | off | a step that stacked rows there read a freed pool: a nil pointer (finding 157) |
 | `MEMDOORLLM_GGML_MXFP8=q8_0` | 8-bit float experts as Q8_0 | −3.6 GB idle; off by 0.54–0.59% of the weights' norm (finding 12); without it at 40 streams with the six others, out of memory (finding 103, r78) | no: the next token within KL 0.0014 nats, the same top token (r78) | on, CUDA, Inkling 2 family | as today |
 
+## JIT kernels (any model)
+
+The JIT compiles its kernels for the shapes a model's graph has and tunes each site (a weight's shape, an expert stack's) on the card the first time a forward meets it, between two steps; the plan is saved beside the kernels and read the first time the site is looked up after. No model or family names a site. The first start of a model on a card is slower by its tuning (Qwen4-35B 15 sites in ~10 min, the 27B 6 in ~9 min, most of it the head's 248,320 rows); a benchmark times a server once it is done (`scripts/bench/lib.sh` `warm`).
+
+| Setting | Default | Set by hand |
+|---|---|---|
+| Dense 4-bit products of 64 tokens or fewer on the JIT kernel (`MEMDOORLLM_GGML_JIT_DENSE=0` off) | on, CUDA, Q4_1 weights (MLX's affine 4-bit), where the site's plan says it is faster; ggml's kernel elsewhere (finding 389). The input is read in f32, where ggml rounds it to 8 bits: 0.00015 off the CPU against ggml's 0.0035 at one row (2048 × 1000) | `=0` keeps ggml's |
+| Expert products of 64 tokens or fewer on the JIT kernel (`MEMDOORLLM_GGML_JIT_MOE=0` off) | on, as the dense products, for any model's experts (finding 389): Qwen4-35B on an RTX 5090, the mean of two rounds, 4 streams 448 → 505 tok/s, 40 short 1,724 → 1,804; its next token 0.0345 nats from one pass where ggml's steps are 0.0400 | `=0` keeps ggml's |
+| Pointwise regions fused into one kernel (`MEMDOORLLM_GGML_JIT_FUSE=1`) | off: Qwen4's tiny model reading several prompts in one forward crashed in the graph (SIGSEGV), and Inkling 2 Mini's one stream ran 181 against 196 tok/s with it (finding 389) | `=1` turns it on |
+
 ## Library patches with no switch
 
 A constant of ggml's kernel tables is compiled in: it has no switch at run time. Removing the patch and rebuilding the library (`scripts/fetch-ggml.sh --cuda`) undoes it.

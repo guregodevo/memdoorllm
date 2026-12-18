@@ -20,11 +20,11 @@ import (
 // block a row tile and leaves most SMs idle (a 40-stream Qwen4 step: 254
 // calls, 3.2 ms, 4x the bytes' time).
 //
-// MEMDOORLLM_GGML_JIT_DENSE=1 turns it on; the tuner's plan (jittune.go,
-// a site per weight shape) keeps ggml's kernel at the token counts where
-// it is faster.
+// On unless MEMDOORLLM_GGML_JIT_DENSE=0 (finding 389); the tuner's plan
+// (jittune.go, a site per weight shape, whatever the model) keeps ggml's
+// kernel at the token counts where it is faster.
 
-func jitDenseOn() bool { return envvar.Getenv("MEMDOORLLM_GGML_JIT_DENSE") == "1" }
+func jitDenseOn() bool { return envvar.Getenv("MEMDOORLLM_GGML_JIT_DENSE") != "0" }
 
 // jitDense is x [..., in] times the packed q [out, in] on the JIT kernel,
 // or nil: off, not Q4_1, more than jitMoEMaxTok tokens, a shape the
@@ -49,7 +49,7 @@ func (b *Backend) jitDense(tx, q *tensor, w, sc, bi engine.Tensor, groupSize, bi
 	}
 	if !planned {
 		if !jitTuningNow() {
-			jitNoteDense(site, jitDenseWeight{w, sc, bi, groupSize, bits})
+			jitNoteSite(site, jitSiteWeight{w, sc, bi, groupSize, bits})
 		}
 		var ok bool
 		if v, ok = jitMoEPick(M, 1, 1, in, out, false); !ok {

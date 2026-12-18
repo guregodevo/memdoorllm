@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -333,7 +332,6 @@ func Open(modelDir string) (*Engine, error) {
 		if err != nil {
 			return nil, err
 		}
-		m.TuneExperts(b, func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) })
 		sm = m
 		e.experts = m.Experts
 	case "qwen3_5":
@@ -357,9 +355,6 @@ func Open(modelDir string) (*Engine, error) {
 		m, err := qwen4.LoadModel(b, st, q4)
 		if err != nil {
 			return nil, err
-		}
-		if len(m.Layers) > 0 && m.Layers[0].MLP != nil {
-			m.Layers[0].MLP.Routed.Tune(b, func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) })
 		}
 		sm = m
 		e.q4 = m
