@@ -104,6 +104,10 @@ extern "C" __global__ void __launch_bounds__(256) mdj_fewq(const mdj_args a) {
 	}
 }
 
+// mdj_few is compiled only where its sums fit static shared memory (48
+// KiB): the source is one for every kernel, and a staged variant of RT 4 at
+// 40 rows made it 80 KiB, which failed the module (ptxas).
+#if WARPS * RT * NG * 4 * 32 * 4 <= 49152
 extern "C" __global__ void __launch_bounds__(WARPS * 32) mdj_few(const mdj_args a) {
 	const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
 	const int g = lane >> 2, t = lane & 3;
@@ -219,6 +223,7 @@ extern "C" __global__ void __launch_bounds__(WARPS * 32) mdj_few(const mdj_args 
 				if (col < M && row < OUT) Y[(size_t) col * OUT + row] = acc[r][n][i];
 			}
 }
+#endif
 // mdj_few2 is mdj_few with the weights staged in shared memory: a warp
 // copies its tiles' rows KS k-blocks (KS*20 bytes, aligned 16-byte pieces)
 // at a time with cp.async into a ring of S stages, every byte of a 32-byte
