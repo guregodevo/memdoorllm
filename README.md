@@ -55,6 +55,9 @@ Each row is one host, one server at a time, 4-bit weights. Every row, the versio
 | Qwen3.8-27B, RTX 5090: 8 coding agents, 300 s, calls (v0.1.30) | 144, 149, 149 | vLLM 0.34.0: 80, 80, 83 |
 | Qwen3.8-27B, RTX 5090: 20 streams, 1,024 tokens out (v0.1.30) | 707.0 tok/s | vLLM 0.34.0: 776.4 tok/s |
 | Qwen3.8-27B, RTX 5090: one stream (v0.1.30) | 78.0 tok/s | vLLM 0.34.0: 75.7 tok/s |
+| Qwen3.8-27B, RTX 5090: one stream, 1,100 in, 512 out, both warmed (d1adcb0) | **84.0 / 84.0 tok/s** | vLLM 0.34.0: 74.6 / 74.6 tok/s |
+| Qwen3.8-27B, RTX 5090: a burst of 40, both warmed (d1adcb0) | **677.9 / 676.7 tok/s**, first token median 21.1 s | vLLM 0.34.0: 638.9 / 638.9 tok/s, 6.7 s |
+| Qwen3.8-27B, RTX 5090: 8 agents, 6 turns of 96 tokens (d1adcb0) | **416.1 / 404.8 tok/s** | vLLM 0.34.0: 312.4 / 322.6 tok/s |
 | Inkling 2 Mini, RTX 5090: one stream, 1,100 in, 512 out (main 64b5fb3) | **199.0 / 198.9 tok/s** | vLLM 0.34.1rc0: 171.2 / 171.3 tok/s |
 | Inkling 2 Mini, RTX 5090: 4 streams (main 64b5fb3) | **474.1 / 467.8 tok/s** | vLLM 0.34.1rc0: 448.3 / 443.4 tok/s |
 | Inkling 2 Mini, RTX 5090: a burst of 40, 1,100 in, 512 out (main 64b5fb3) | **1,328.1 / 1,329.6 tok/s**, first token median 3.92 / 3.93 s, last 3.93 / 3.93 s | vLLM 0.34.1rc0: 1,150.6 / 1,158.0 tok/s, 1.49 / 1.49 s, last 12.23 / 12.23 s |

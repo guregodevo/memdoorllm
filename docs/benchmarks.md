@@ -50,6 +50,38 @@ tok/s in a burst of 20 on a Ryzen 9 9950X3D host (r81).
 
 ## Next to vLLM
 
+Next to vLLM 0.34.0 again, on this branch (d1adcb0, no flag set), each server
+timed once done warming up (`scripts/bench/lib.sh` `warm`: warm-up passes until
+one adds no kernel compiled or tuned to the server's log; memdoorllm 1 pass, its
+JIT plans on disk; vLLM 2, two Triton kernels compiled in the first), one
+RTX 5090 at 500 W (Ryzen 7 7800X3D), `scripts/bench/vs-vllm.sh`, two rounds
+alternated with the same clients and seeds, 2026-12-18
+([docs/performance.md](performance.md), finding 387). memdoorllm
+`mlx-community/Qwen3.8-27B-4bit`; vLLM `cyankiwi/Qwen3.8-27B-AWQ-INT4`
+`--max-model-len 4096 --gpu-memory-utilization 0.92 --max-num-seqs 64`:
+
+| Qwen3.8-27B, RTX 5090 | memdoorllm (d1adcb0) | vLLM 0.34.0 |
+|---|---:|---:|
+| One stream, 1,100 words in, 512 out | **84.0, 84.0 tok/s** | 74.6, 74.6 tok/s |
+| 4 streams | **272.2, 270.9 tok/s** | 242.5, 242.2 tok/s |
+| A burst of 8 | **446.1, 444.8 tok/s** | 425.4, 425.4 tok/s |
+| A burst of 40 | **677.9, 676.7 tok/s** | 638.9, 638.9 tok/s |
+| The same: first token, median | 21.14, 21.18 s | **6.70, 6.70 s** |
+| 40 short prompts | 996.0, 993.9 tok/s | 993.0, 992.5 tok/s |
+| The same: first token, median | 11.23, 11.25 s | **1.26, 1.26 s** |
+| 12 short prompts | **768.6, 773.1 tok/s** | 751.4, 751.7 tok/s |
+| 20 requests, one a second, 512 out | **392.4, 392.2 tok/s** | 385.1, 385.0 tok/s |
+| The same: first token, median | 0.385 s | **0.327 s** |
+| 8 agents, 6 turns of 96 tokens | **416.1, 404.8 tok/s** | 312.4, 322.6 tok/s |
+| The same: a turn, median | **1.62, 1.61 s** | 2.51, 2.33 s |
+| GPU memory after the cells | **24.5–25.0 GB** | 29.0 GB |
+
+memdoorllm leads every cell in tokens a second (100–130%). Its first token is
+later where 40 requests arrive together: it takes 20 streams by default on a
+32 GB card, so the second 20 wait for the first 20 replies (at 40 streams the
+burst of 40's first token median is 6.2 s, finding 384), and it reads each
+prompt alone where vLLM reads several in one forward.
+
 Next to vLLM 0.34.0 (AWQ INT4, Marlin kernels) on one GPU: memdoorllm v0.1.30 as
 released (`install.sh` with `MEMDOORLLM_CUDA=1`, no flag set) and vLLM on one
 RTX 5090 host (EPYC 9474F), one at a time, alternating, four runs each and
