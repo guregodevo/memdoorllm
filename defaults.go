@@ -606,20 +606,38 @@ func resolveFastPaths(b engine.Backend, a arch, modelType string) {
 // resolveStreams sets the replies decoded together, before the model loads,
 // when MEMDOORLLM_PARALLEL is not set (defaultStreams), and prints it.
 func resolveStreams(b engine.Backend, a arch, modelDir string, hostBytes int64) {
-	if _, set := envvar.Lookup("MEMDOORLLM_PARALLEL"); set {
-		return
-	}
 	d, ok := b.(interface{ DeviceTotal() int64 })
 	if !ok {
 		return
 	}
 	device, weights := d.DeviceTotal(), weightBytes(modelDir)-hostBytes
+	if _, set := envvar.Lookup("MEMDOORLLM_PARALLEL"); set {
+		if _, kept := envvar.Lookup("MEMDOORLLM_IDLE_KEEP"); !kept {
+			if n := defaultStreams(a, device, weights); n > 1 && n < parallel {
+				idleKeep = n
+			}
+		}
+		return
+	}
 	if n := defaultStreams(a, device, weights); n > 1 {
 		parallel = n
 		fmt.Fprintf(os.Stderr, "memdoorllm: %d streams by default (%.1f GB of device memory, %.1f GB of weights; MEMDOORLLM_PARALLEL=N sets them)\n",
 			n, float64(device)/1e9, float64(weights)/1e9)
 	}
 }
+
+// idleKeep is the most conversations no reply holds that stay on the device
+// when more streams are set than the formula gives (defaultStreams): the
+// least recently used past it are dropped before prompts begin, and read
+// again at their next call (dropIdle). 0: no bound. At 40 streams of the
+// 27B, idle conversations held what the formula gives 20 streams, and the
+// prompts that came after them moved them to host memory, 18 to 107 ms
+// each: 20 arrivals 0.5 s apart 2% slower than at 20 streams, 4 prompts of
+// ~16k tokens 12% (finding 385). MEMDOORLLM_IDLE_KEEP=N sets it, 0 none.
+var idleKeep = func() int {
+	n, _ := strconv.Atoi(envvar.Getenv("MEMDOORLLM_IDLE_KEEP"))
+	return n
+}()
 
 // recountStreams counts a described model's default streams and token
 // budget again after its self-check, the device's bytes in use then in

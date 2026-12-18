@@ -745,6 +745,59 @@ func (e *Engine) giveUpWaiting() []engine.Tensor {
 	}
 }
 
+// dropIdle drops the conversations no reply holds, the least recently used
+// first, while more than idleKeep of them hold caches on the device, before
+// prompts begin; never one that ids, the prompts' tokens, resume.
+func (e *Engine) dropIdle(prompts [][]int32) {
+	if idleKeep <= 0 || idleKeep >= len(e.slots) {
+		return
+	}
+	sw, ok := e.bk.(engine.Sweeper)
+	fr, ok2 := e.bk.(engine.Freer)
+	if !ok || !ok2 {
+		return
+	}
+	skip := map[int]bool{}
+	for _, ids := range prompts {
+		if slot := e.pickSlot(ids); slot >= 0 {
+			skip[slot] = true
+		}
+	}
+	idle := func(i int) bool {
+		s := e.slots[i]
+		return !e.slotBusy[i] && i != e.beginning && s != nil && s.Caches != nil && !s.Parked() && s != e.startsFrom
+	}
+	n := 0
+	for i := range e.slots {
+		if idle(i) {
+			n++
+		}
+	}
+	for n > idleKeep {
+		lru := -1
+		for i := range e.slots {
+			if idle(i) && !skip[i] && (lru < 0 || e.slotUsed[i] < e.slotUsed[lru]) {
+				lru = i
+			}
+		}
+		if lru < 0 {
+			return
+		}
+		skip[lru] = true
+		n--
+		ts := e.slots[lru].GiveUp()
+		if len(ts) == 0 {
+			continue // a row of a stack: left as it is
+		}
+		sw.Unpin(ts...)
+		fr.Free(ts...)
+		e.slotFirst[lru] = 0
+		if e.slotStats != nil {
+			e.slotStats.dropped++
+		}
+	}
+}
+
 // forgetParkedOver drops parked conversations, the least recently used
 // first and never the one on slot keep, while they take more host memory
 // than parkBudget; it returns the device tensors they still held. Called
@@ -857,6 +910,7 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 	defer mlxComputeMu.Unlock()
 	e.drainSteps()
 	e.slotSessions()
+	e.dropIdle([][]int32{q.ids})
 	return e.beginEncoded(q, nil)
 }
 
