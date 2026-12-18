@@ -202,6 +202,28 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 	}
 	m.AttnSoftcap, _ = cfg["attn_logit_softcapping"].(float64)
 	m.FinalSoftcap, _ = cfg["final_logit_softcapping"].(float64)
+	// Muse Glimmer's: q and k normed with no weight (the stack below checks
+	// it has no norms), q·k times qk_scale_factor/head_dim; the logits
+	// times output_multiplier, then capped.
+	if f, ok := cfg["qk_scale_factor"].(float64); ok && f > 0 {
+		if m.AttnScale != 0 {
+			return Model{}, fmt.Errorf("qk_scale_factor and %v both set the attention's scale", map[bool]string{true: "query_pre_attn_scalar", false: "attention_multiplier"}[cfg["query_pre_attn_scalar"] != nil])
+		}
+		m.AttnScale, m.QKNormPlain = f/float64(headDim), true
+	}
+	if s, ok := cfg["output_multiplier"].(float64); ok && s != 0 {
+		if m.LogitScale != 0 {
+			return Model{}, fmt.Errorf("output_multiplier and another key both scale the logits")
+		}
+		m.LogitScale = s
+	}
+	if c, ok := cfg["output_soft_cap_temp"].(float64); ok && c > 0 {
+		if m.FinalSoftcap != 0 && m.FinalSoftcap != c {
+			return Model{}, fmt.Errorf("output_soft_cap_temp %v, final_logit_softcapping %v", c, m.FinalSoftcap)
+		}
+		m.FinalSoftcap = c
+	}
+	m.OutNormEps, _ = cfg["post_norm_eps"].(float64)
 	if m.RopeTheta, err = ntkAlpha(cfg, headDim); err != nil {
 		return Model{}, err
 	}
@@ -312,14 +334,18 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 		preFFN := hasNorm("pre_feedforward_layernorm") || hasNorm("pre_mlp_layernorm")
 		ffnOut := hasNorm("post_feedforward_layernorm") || hasNorm("post_mlp_layernorm")
 		postOnly := !hasNorm("input_layernorm") && !preFFN && ffnOut && hasNorm("post_attention_layernorm")
-		sandwich := (preFFN || postOnly) && !hasNorm("post_self_attn_layernorm")
+		sandwich := (preFFN || postOnly) && !hasNorm("post_self_attn_layernorm") && !hasNorm("post_attn_norm")
 		for _, s := range names {
 			p := lp + "." + s
 			switch {
 			case s == "input_layernorm" && has(p+".weight"):
 				l.InputNorm = norm(p)
 			case s == "post_attention_layernorm" && has(p+".weight") && sandwich,
-				s == "post_self_attn_layernorm" && has(p+".weight"):
+				s == "post_self_attn_layernorm" && has(p+".weight"),
+				s == "post_attn_norm" && has(p+".weight"): // Muse Glimmer's
+				if l.MixerOutNorm.Kind != "" {
+					return Model{}, fmt.Errorf("%s: two norms after the mixer, %s and %s", prefix+lp, l.MixerOutNorm.Path, p)
+				}
 				l.MixerOutNorm = norm(p)
 			case s == "post_attention_layernorm" && has(p+".weight"),
 				s == "pre_feedforward_layernorm" && has(p+".weight"),
@@ -329,7 +355,8 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 				}
 				l.PostNorm = norm(p)
 			case s == "post_feedforward_layernorm" && has(p+".weight"),
-				s == "post_mlp_layernorm" && has(p+".weight"):
+				s == "post_mlp_layernorm" && has(p+".weight"),
+				s == "post_ffn_norm" && has(p+".weight"): // Muse Glimmer's
 				if l.FFNOutNorm.Kind != "" {
 					return Model{}, fmt.Errorf("%s: two norms after the feed-forward block, %s and %s", prefix+lp, l.FFNOutNorm.Path, p)
 				}
@@ -528,6 +555,12 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 			}
 		}
 		qk, bias := has(l.Mixer.Path+".q_norm.weight"), has(l.Mixer.Path+".q_proj.bias")
+		if qk && m.QKNormPlain {
+			return Model{}, fmt.Errorf("%s: q and k norms with weights, and qk_scale_factor, read as norms with none", prefix+l.Mixer.Path)
+		}
+		if l.Mixer.Kind == GatedAttention && !qk && !m.QKNormPlain {
+			return Model{}, fmt.Errorf("%s: gated attention with no q and k norms, and no key saying they have no weight", prefix+l.Mixer.Path)
+		}
 		if fused {
 			bias = has(l.Mixer.Path + ".qkv_proj.bias")
 		}

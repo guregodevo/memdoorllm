@@ -213,7 +213,17 @@ func loadAttention(b engine.Backend, st *safetensors.File, prefix string, cfg qw
 		}
 		a.Sinks = constF32(b, t)
 	}
-	if gated || cfg.QKNorm {
+	if cfg.QKNormPlain {
+		// No weight: a weight of ones (Muse Glimmer's).
+		ones := make([]float32, a.HeadDim)
+		for i := range ones {
+			ones[i] = 1
+		}
+		a.QNorm = &qwen.RMSNorm{Weight: b.FromFloats(ones, a.HeadDim), Eps: cfg.RMSEps}
+		if !reads {
+			a.KNorm = &qwen.RMSNorm{Weight: a.QNorm.Weight, Eps: cfg.RMSEps}
+		}
+	} else if gated || cfg.QKNorm {
 		if a.QNorm, err = qwen.LoadRMSNorm(b, st, prefix+".q_norm", cfg.RMSEps); err != nil {
 			return nil, err
 		}

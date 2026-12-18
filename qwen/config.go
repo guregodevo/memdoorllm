@@ -28,6 +28,9 @@ type Config struct {
 	TieWordEmbeddings bool
 	AttentionBias     bool // qwen2 q/k/v projections carry a bias
 	QKNorm            bool // qwen3 per-head Q/K RMSNorm
+	// QKNormPlain: each head's q and k normed by its RMS with no weight
+	// (a described model's, blocks.Model.QKNormPlain).
+	QKNormPlain bool
 	// RopeTraditional: RoPE rotates adjacent pairs, not halves (a described
 	// model's layout, chosen by measurement: engine's ropeLayout).
 	RopeTraditional bool

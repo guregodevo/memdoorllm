@@ -148,7 +148,11 @@ func loadLayer(b engine.Backend, st *safetensors.File, prefix string, d blocks.M
 		dst **qwen.RMSNorm
 	}{{l.MixerOutNorm, &bl.MixerOut}, {l.FFNOutNorm, &bl.FFNOut}, {l.SideNorm, &bl.SideNorm}, {l.FFNMidNorm, &bl.FFNMid}, {l.SideOutNorm, &bl.SideOut}} {
 		if o.n.Kind != "" {
-			if *o.dst, err = loadNorm(b, st, prefix, o.n, cfg.RMSEps); err != nil {
+			eps := cfg.RMSEps
+			if d.OutNormEps > 0 && (o.dst == &bl.MixerOut || o.dst == &bl.FFNOut) {
+				eps = float32(d.OutNormEps) // post_norm_eps (Muse Glimmer's)
+			}
+			if *o.dst, err = loadNorm(b, st, prefix, o.n, eps); err != nil {
 				return nil, err
 			}
 		}
@@ -601,6 +605,9 @@ func (m *Model) Hidden(b engine.Backend, ids []int32, layers []int) []engine.Ten
 	return out
 }
 
+// NewCaches is a conversation's empty caches, one a layer (ForwardBatch's).
+func (m *Model) NewCaches() []qwen.LayerCache { return m.newCaches() }
+
 func (m *Model) newCaches() []qwen.LayerCache {
 	caches := make([]qwen.LayerCache, m.Cfg.Layers)
 	for i := range caches {
@@ -803,6 +810,31 @@ func (m *Model) embed(b engine.Backend, ids engine.Tensor) engine.Tensor {
 
 // SetEmbedScale sets the embedding's scale (EmbedScale).
 func (m *Model) SetEmbedScale(s float32) { m.EmbedScale = s }
+
+// EmbedRowRMS is the mean RMS of 64 rows spread through the embedding
+// table, and their spread: the largest distance from the mean, over it.
+func (m *Model) EmbedRowRMS(b engine.Backend) (mean, spread float64) {
+	const n = 64
+	ids := make([]int32, n)
+	for i := range ids {
+		ids[i] = int32((i*m.Cfg.Vocab/n + 7) % m.Cfg.Vocab)
+	}
+	rows := b.Floats(m.Embed.Forward(b, b.FromInt32(ids, n)))
+	h := len(rows) / n
+	rms := make([]float64, n)
+	for i := range rms {
+		var s float64
+		for _, v := range rows[i*h : (i+1)*h] {
+			s += float64(v) * float64(v)
+		}
+		rms[i] = math.Sqrt(s / float64(h))
+		mean += rms[i] / n
+	}
+	for _, r := range rms {
+		spread = max(spread, math.Abs(r-mean)/mean)
+	}
+	return mean, spread
+}
 
 // norms is every RMS norm of the model: the layers', their attention's q
 // and k norms, the final one.

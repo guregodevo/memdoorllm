@@ -53,8 +53,9 @@ const (
 	// activation relu²).
 	PlainMLP Kind = "plain_mlp"
 	// GatedAttention: softmax attention whose q_proj also gives a sigmoid
-	// gate on the output, q and k normed, RoPE on part of the head
-	// (Qwen3.5). Keys and values cached a token.
+	// gate on the output, each head's query and gate side by side; q and k
+	// normed, RoPE on part of the head (Qwen3.5), or normed with no weight
+	// (Muse Glimmer, Model.QKNormPlain). Keys and values cached a token.
 	GatedAttention Kind = "gated_attention"
 	// GatedDeltaNet: a depthwise causal convolution then the gated delta
 	// rule's recurrence (Qwen3.5's linear attention). A conversation holds
@@ -155,7 +156,7 @@ var tensors = map[Kind][]string{
 	FusedAttention:  {"qkv_proj.weight", "o_proj.weight"},
 	FusedMLP:        {"gate_up_proj.weight", "down_proj.weight"},
 	PlainMLP:        {"up_proj.weight", "down_proj.weight"},
-	GatedAttention:  {"q_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight", "q_norm.weight", "k_norm.weight"},
+	GatedAttention:  {"q_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight"},
 	GatedDeltaNet: {"in_proj_qkv.weight", "in_proj_z.weight", "in_proj_a.weight", "in_proj_b.weight", "out_proj.weight",
 		"conv1d.weight", "dt_bias", "A_log", "norm.weight"},
 	ShortConv:     {"in_proj.weight", "conv.weight", "out_proj.weight"},
@@ -172,8 +173,11 @@ var optional = map[Kind][]string{
 	// sinks: a learned logit a head that its softmax adds to the keys'
 	// (gpt-oss), its share dropped; gate_proj: a sigmoid gate on each
 	// head's output from the layer's input (AFMoE's).
-	Attention:       {"gate_proj.weight", "v_proj.weight", "q_norm.weight", "k_norm.weight", "q_proj.bias", "k_proj.bias", "v_proj.bias", "o_proj.bias", "sinks"},
-	FusedAttention:  {"q_norm.weight", "k_norm.weight", "qkv_proj.bias"},
+	Attention:      {"gate_proj.weight", "v_proj.weight", "q_norm.weight", "k_norm.weight", "q_proj.bias", "k_proj.bias", "v_proj.bias", "o_proj.bias", "sinks"},
+	FusedAttention: {"q_norm.weight", "k_norm.weight", "qkv_proj.bias"},
+	// Qwen3.5's q and k norms; Muse Glimmer's have no weight
+	// (Model.QKNormPlain).
+	GatedAttention:  {"q_norm.weight", "k_norm.weight"},
 	SharedAttention: {"q_norm.weight", "q_proj.bias", "o_proj.bias", "k_proj.weight", "v_proj.weight", "k_norm.weight", "k_proj.bias", "v_proj.bias"},
 	LayerNorm:       {"bias"},
 	Router:          {"scale", "per_expert_scale"},
@@ -327,6 +331,13 @@ type Model struct {
 	// QKNormWhole: the q and k norms run over the whole projection, not
 	// over each head.
 	QKNormWhole bool
+	// QKNormPlain: each head's q and k normed by its RMS with no weight
+	// (Muse Glimmer's, qk_scale_factor), the checkpoint holding no norms.
+	QKNormPlain bool
+	// OutNormEps is the epsilon of the norms after the mixer and the
+	// feed-forward block (MixerOutNorm, FFNOutNorm: post_norm_eps), 0 for
+	// NormEps.
+	OutNormEps float64
 	// MLA is a latent attention's widths (MLAttention), nil for none.
 	MLA *MLADims
 	// Experts and ExpertsPerToken size a RoutedExperts block; NormTopk

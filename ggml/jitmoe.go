@@ -528,6 +528,12 @@ func jitMoEPick(T, E, K, in, out int, gated bool) (v jitMoEVariant, ok bool) {
 	for v.Unroll > 1 && (in/32/max(1, v.KSplit))%v.Unroll != 0 {
 		v.Unroll /= 2
 	}
+	// Fewer slots a block where a wide input does not fit its shared
+	// memory (PT rows of IN+8 halves): at 6,656 and 19,968 (Muse Glimmer's)
+	// eight did not, and no site ran its guess before its plan.
+	for !v.fits(in, out) && v.PT > 1 && envvar.Getenv("MEMDOORLLM_GGML_JIT_MOE_PT") == "" {
+		v.PT /= 2
+	}
 	return v, v.fits(in, out)
 }
 
@@ -658,6 +664,10 @@ func (b *Backend) jitMoEGather(tx, ti, q, up *tensor, sw jitSiteWeight, keep ...
 // jitMoENodes and jitDenseNodes count the kernel's nodes made: a test's
 // proof it ran.
 var jitMoENodes, jitDenseNodes atomic.Int64
+
+// JITNodes is the JIT's expert and dense product nodes made so far: a
+// test's proof its kernels ran.
+func JITNodes() int64 { return jitMoENodes.Load() + jitDenseNodes.Load() }
 
 // GatherQuantGated is engine.GatedGatherer: the JIT kernel with GATED
 // (MEMDOORLLM_GGML_JIT_MOE=1 and MEMDOORLLM_GGML_JIT_GATED=1), its gate and

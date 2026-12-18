@@ -192,6 +192,16 @@ var configKeys = map[string]func(any) bool{
 	"max_window_layers":               nil, // read only with use_sliding_window
 	// Gemma 2's caps on the attention's scores and the logits.
 	"attn_logit_softcapping": nil, "final_logit_softcapping": nil,
+	// Muse Glimmer's (its MLX conversion's names): q and k normed by their
+	// RMS with no weight and q·k scaled by qk_scale_factor/head_dim; the
+	// logits times output_multiplier, then capped at output_soft_cap_temp;
+	// the epsilon of the norms after the blocks (Infer reads them). RoPE on
+	// halves, the self-check's first reading (the other, adjacent pairs, is
+	// refused until read). The conversion's record of itself: the module
+	// MLX runs and its format, nothing in the forward.
+	"qk_scale_factor": nil, "output_multiplier": nil, "output_soft_cap_temp": nil, "post_norm_eps": nil,
+	"rope_is_neox_style": func(v any) bool { return v == true },
+	"model_file":         nil, "muse_glimmer_mlx_format": nil,
 	"sliding_window_size": nil, // sliding_window again (Infer checks it)
 	// Routed experts' keys Infer reads (scoring, selection bias, scale,
 	// groups) or whose widths the tensors give.

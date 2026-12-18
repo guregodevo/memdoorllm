@@ -83,7 +83,7 @@ func describe(dir string, cfg *qwen.Config) (blocks.Model, error) {
 			return blocks.Model{}, fmt.Errorf("%s: layer %d is %s and %s; outside their families only attention (plain, latent or gated), a gated delta net, a short convolution, Mamba-2, an MLP and routed experts run so far", cfg.ModelType, i, l.Mixer.Kind, l.FFN.Kind)
 		}
 	}
-	cfg.QKNorm, cfg.AttentionBias = d.QKNorm, d.QKVBias
+	cfg.QKNorm, cfg.QKNormPlain, cfg.AttentionBias = d.QKNorm, d.QKNormPlain, d.QKVBias
 	// The stack's layers as the description pairs them: Nemotron-H's
 	// mixers and MLPs, each a layer in the checkpoint, are one here.
 	cfg.Layers = len(d.Layers)
@@ -124,6 +124,10 @@ type fittable interface {
 	SetNormOffset(b engine.Backend, on bool)
 	KeepNormOffset()
 	SetEmbedScale(s float32)
+	// EmbedRowRMS is the embedding table's rows' mean RMS and their
+	// spread (the largest one's distance from the mean, over the mean),
+	// over rows spread through the table.
+	EmbedRowRMS(b engine.Backend) (mean, spread float64)
 	// NLL is the mean negative log-likelihood of ids[from:].
 	NLL(b engine.Backend, ids []int32, from int) float64
 }
@@ -328,6 +332,22 @@ func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer
 			} else if !math.IsInf(a.p, 1) {
 				alts = append(alts, a)
 			}
+		}
+		// The embedding's rows normed by their RMS with no weight (Muse
+		// Glimmer's embed_norm, which no key or tensor says): when every
+		// row's RMS is one, it is a scale, 1/RMS, read like the others but
+		// kept only past attnMargin. Its rows: 0.063 each.
+		if mean, spread := m.EmbedRowRMS(b); mean > 0 && spread < 0.05 && len(embedScales) > 1 {
+			for _, off := range []bool{false, true} {
+				r := best
+				r.offset, r.scale = off, float32(1/mean)
+				p := ppl(r)
+				tried = append(tried, fmt.Sprintf("rows normed %.2f", p))
+				if p < bestPPL/attnMargin {
+					best, bestPPL = r, p
+				}
+			}
+			set(best)
 		}
 		layout := "no layer rotates by RoPE"
 		if rotates {
