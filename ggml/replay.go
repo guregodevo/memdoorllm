@@ -128,27 +128,76 @@ func (b *Backend) replayOn() bool {
 }
 
 // PrefillChunk is how many tokens of a prompt of tokens are read in one
-// forward on CUDA (engine.PrefillChunker), from the device's free memory:
-// prefillChunkFor.
+// forward on CUDA (engine.PrefillChunker): prefillChunkFor, from the room
+// the device has and what a prompt token's forward took on this model.
 func (b *Backend) PrefillChunk(tokens int) int {
 	if !strings.HasPrefix(b.name, "CUDA") {
 		return 0
 	}
-	return prefillChunkFor(b.devFree(), tokens)
+	b.mu.Lock()
+	b.measureChunk()
+	per, at := b.chunk.perToken, b.chunk.seenAt
+	b.mu.Unlock()
+	memMu.Lock()
+	kept := int64(ownPool.bytes)
+	memMu.Unlock()
+	free := b.devFree()
+	c := prefillChunkFor(free, kept, per, at, tokens)
+	b.mu.Lock()
+	b.chunk.asked, b.chunk.peak = min(c, tokens), 0
+	b.mu.Unlock()
+	if memLog {
+		fmt.Fprintf(os.Stderr, "ggml alloc: prompt of %d tokens read in chunks of %d, %.1f MiB free, %.1f MiB kept, %.2f MiB a token measured at %d\n",
+			tokens, c, float64(free)/(1<<20), float64(kept)/(1<<20), float64(per)/(1<<20), at)
+	}
+	return c
+}
+
+// measureChunk takes what the last chunk asked for took a token: the
+// largest batch laid out since, over its tokens. The largest measure is
+// kept, of chunks of 512 tokens or more: a read's first batch can be a
+// part of its forward (0.19 MiB a token where the others gave 1.00, Qwen4),
+// and a small chunk counts the forward's fixed part high. Called with b.mu
+// held.
+func (b *Backend) measureChunk() {
+	n, peak := b.chunk.asked, int64(b.chunk.peak)
+	b.chunk.asked, b.chunk.peak = 0, 0
+	if n < 512 || peak == 0 {
+		return
+	}
+	if per := peak / int64(n); per > b.chunk.perToken {
+		b.chunk.seenAt, b.chunk.perToken = n, per
+	}
 }
 
 // prefillChunkFor is the largest of 256, 512, 1,024 and 2,048 tokens whose
-// forward fits in half of the free memory, counted as 1 MiB a chunk token
-// (its activations) and 256 bytes a chunk token for each token of the
-// context (the attention scores of 64 heads). The other half is left to the
-// caches the prompt fills. The count is generous: the 27B on a 12k-token
-// prompt held 0.4 GB more at 1,024 than at 256 and 0.9 GB more at 2,048
-// (A100, 2026-11-26), where this counts 4 and 8 GB; it read 890, 1,088 and
-// 1,115 tokens a second.
-func prefillChunkFor(free int64, tokens int) int {
+// forward fits. Measured (per > 0, at a chunk of at tokens), a chunk's
+// forward is per a token, plus 256 bytes a token for each context token
+// past at (the attention scores of 64 heads), and it fits in three
+// quarters of the room: the device's free memory and the buffers kept for
+// reuse, which a layout that finds no room gives back first. The last
+// quarter is for the prompt's caches and ggml's temporaries. Qwen4-35B at
+// 40 streams: 2.5 GB free and 0.9 GB kept in a burst, its 1,151-token
+// prompt's forward 1,146 MiB and its caches 37.5 MiB; chunks of 2,048, not
+// 512 to 1,024, read a burst of 40 at 1,392 and 1,421 tok/s against 1,285
+// and 1,308 (RTX 5090, finding 392).
+//
+// Not measured yet (the first prompt), a token counts 1 MiB (its
+// activations) and the 256 bytes a context token, and the chunk fits in
+// half of the free memory, the other half left to the caches the prompt
+// fills. The count is generous: the 27B on a 12k-token prompt held 0.4 GB
+// more at 1,024 than at 256 and 0.9 GB more at 2,048 (A100, 2026-11-26),
+// where this counts 4 and 8 GB; it read 890, 1,088 and 1,115 tokens a
+// second.
+func prefillChunkFor(free, kept, per int64, at, tokens int) int {
 	perToken := int64(1<<20) + 256*int64(tokens)
+	room := free / 2
+	if per > 0 {
+		perToken = per + 256*int64(max(0, tokens-at))
+		room = (free + kept) / 4 * 3
+	}
 	c := 256
-	for c < 2048 && int64(2*c)*perToken <= free/2 {
+	for c < 2048 && int64(2*c)*perToken <= room {
 		c *= 2
 	}
 	return c

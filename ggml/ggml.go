@@ -259,6 +259,15 @@ type Backend struct {
 		results int
 		held    int
 	}
+	// chunk measures a prompt chunk's forward (PrefillChunk): the tokens
+	// of the chunk asked for, the largest batch laid out since, and what a
+	// token took in the largest chunk measured (its tokens and bytes).
+	chunk struct {
+		asked    int
+		peak     C.size_t
+		seenAt   int
+		perToken int64
+	}
 	// Small constants every layer re-asks for: the RoPE positions of a step
 	// and the causal mask of a shape. Uploaded once, pinned.
 	positions map[[2]int]*tensor
@@ -1301,6 +1310,9 @@ func (b *Backend) flushLocked() {
 		panic(fmt.Sprintf("ggml: no room on the device for a batch of %d results, %d of them held (%.1f MiB without reuse)", len(pending), len(live), float64(total)/(1<<20)))
 	}
 	b.lastBatch.bytes, b.lastBatch.results, b.lastBatch.held = C.ggml_gallocr_get_buffer_size(galloc, 0), len(pending), len(live)
+	if b.chunk.asked > 0 {
+		b.chunk.peak = max(b.chunk.peak, b.lastBatch.bytes)
+	}
 	b.noteGalloc(galloc, heldBatches)
 	b.logResident()
 	ageOwned()
