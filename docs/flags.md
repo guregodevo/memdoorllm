@@ -192,7 +192,7 @@ The JIT compiles its kernels for the shapes a model's graph has and tunes each s
 |---|---|---|
 | Dense 4-bit products of 64 tokens or fewer on the JIT kernel (`MEMDOORLLM_GGML_JIT_DENSE=0` off) | on, CUDA, Q4_1 weights (MLX's affine 4-bit), where the site's plan says it is faster; ggml's kernel elsewhere (finding 389). The input is read in f32, where ggml rounds it to 8 bits: 0.00015 off the CPU against ggml's 0.0035 at one row (2048 × 1000) | `=0` keeps ggml's |
 | Expert products of 64 tokens or fewer on the JIT kernel (`MEMDOORLLM_GGML_JIT_MOE=0` off) | on, as the dense products, for any model's experts (finding 389): Qwen4-35B on an RTX 5090, the mean of two rounds, 4 streams 448 → 505 tok/s, 40 short 1,724 → 1,804; its next token 0.0345 nats from one pass where ggml's steps are 0.0400 | `=0` keeps ggml's |
-| Pointwise regions fused into one kernel (`MEMDOORLLM_GGML_JIT_FUSE=1`) | off: Qwen4's tiny model reading several prompts in one forward crashed in the graph (SIGSEGV), and Inkling 2 Mini's one stream ran 181 against 196 tok/s with it (finding 389) | `=1` turns it on |
+| Pointwise regions fused into one kernel (`MEMDOORLLM_GGML_JIT_FUSE=1`) | off: Inkling 2 Mini loses every load with it (one stream 196 → 181 tok/s, a burst of 40 −6.9%), Qwen4-35B gains 1–2% but lost a burst of 40 by 2.6% in a round (finding 394); its crash was a cache write's freed destination, fixed (finding 393) | `=1` turns it on |
 
 ## Library patches with no switch
 
