@@ -65,3 +65,18 @@ func (b *Backend) cudaFree() (int64, bool) {
 	free := int64(C.memdoorllm_cuda_free(f))
 	return free, free >= 0
 }
+
+// quickFree is the device's free memory by cudaMemGetInfo alone wherever
+// cudaFree could read it, whatever MEMDOORLLM_GGML_FAST_FREE says: for a check
+// made at every flush (askRoom), where ggml's read, 0.78 ms, cost a burst of
+// 8 and 40 short prompts at 20 streams of the 27B 0.4% (finding 384).
+func (b *Backend) quickFree() int64 {
+	if !b.cpu {
+		if f := cudaMemInfo(); f != nil {
+			if free := int64(C.memdoorllm_cuda_free(f)); free >= 0 {
+				return free
+			}
+		}
+	}
+	return b.devFree()
+}

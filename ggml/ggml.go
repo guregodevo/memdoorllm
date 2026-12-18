@@ -1248,6 +1248,7 @@ func (b *Backend) flushLocked() {
 	b.jitFuse(g)
 	noteGraph(g)
 	t1 := time.Now()
+	b.askRoom(g)
 	galloc := C.ggml_gallocr_new(b.buft)
 	laid := allocGraph(galloc, g)
 	if !laid {
@@ -1449,6 +1450,65 @@ func (b *Backend) flushLocked() {
 		panic(fmt.Sprintf("ggml: compute failed (%d)", int(st)))
 	}
 }
+
+// askRoom makes room for g's layout before it is tried, when the device is
+// low (rule 19): the layout's size is measured by an allocator of its own
+// (ggml_gallocr_reserve_n_size allocates nothing), and while the device has
+// less free the kept buffers are freed, then what nobody holds is
+// collected once, then waiting conversations are given up (KeepRoom). The
+// layout was tried first and failed: at 40 streams of the 27B, 64 to 80
+// failed cudaMalloc calls of 520-560 MiB in a run of every load, each
+// followed by up to three rounds of six collections (finding 384).
+// MEMDOORLLM_GGML_ASK_ROOM=0: tried first, as before.
+func (b *Backend) askRoom(g *C.struct_ggml_cgraph) {
+	if !askRoomOn || b.cpu || failAllocs > 0 {
+		return
+	}
+	free := b.quickFree()
+	if free >= askRoomBelow {
+		return
+	}
+	m := C.ggml_gallocr_new(b.buft)
+	var size C.size_t
+	C.ggml_gallocr_reserve_n_size(m, g, nil, nil, &size)
+	C.ggml_gallocr_free(m)
+	want := int64(size) + askRoomMargin
+	if free >= want {
+		return
+	}
+	memMu.Lock()
+	drainOwned(b.buft)
+	memMu.Unlock()
+	if b.quickFree() >= want {
+		b.noteAsk("kept buffers freed", free, want)
+		return
+	}
+	b.reclaimRound()
+	if b.quickFree() >= want {
+		b.noteAsk("a collection", free, want)
+		return
+	}
+	b.noteAsk(fmt.Sprintf("%d conversations given up", b.KeepRoom(want)), free, want)
+}
+
+// noteAsk prints what askRoom did, with MEMDOORLLM_GGML_MEMLOG=1.
+func (b *Backend) noteAsk(what string, free, want int64) {
+	if memLog {
+		fmt.Fprintf(os.Stderr, "ggml: room asked for a layout of %.1f MiB with %.1f free: %s, %.1f free now\n",
+			float64(want-askRoomMargin)/(1<<20), float64(free)/(1<<20), what, float64(b.quickFree())/(1<<20))
+	}
+}
+
+// askRoomOn is MEMDOORLLM_GGML_ASK_ROOM (on unless 0).
+var askRoomOn = envvar.Getenv("MEMDOORLLM_GGML_ASK_ROOM") != "0"
+
+// askRoomBelow is the free device memory under which a layout's size is
+// measured first; askRoomMargin what is asked past it, for the temporaries
+// ggml-cuda takes while it computes and the survivors' copies.
+const (
+	askRoomBelow  = 2 << 30
+	askRoomMargin = 64 << 20
+)
 
 // allocGraph lays out g's tensors in galloc's buffer; false when the
 // device has no room.
