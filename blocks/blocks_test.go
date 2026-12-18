@@ -45,7 +45,7 @@ func TestTheCheckComparesTheDescriptionWithTheCheckpoint(t *testing.T) {
 	if missing, unclaimed := m.Check(names); len(missing)+len(unclaimed) != 0 {
 		t.Fatalf("the description's own names: missing %v, unclaimed %v", missing, unclaimed)
 	}
-	drop := m.Prefix + "model.layers.1.self_attn.q_norm.weight"
+	drop := m.Prefix + "model.layers.1.self_attn.q_proj.weight"
 	extra := m.Prefix + "model.layers.0.mlp.gate_proj.scales" // a quantized projection's: claimed
 	stray := m.Prefix + "model.layers.0.mystery.weight"
 	other := "vision_tower.blocks.0.weight"
