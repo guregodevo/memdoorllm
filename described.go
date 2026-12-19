@@ -538,7 +538,8 @@ func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer
 var _, vecdotF32Set = envvar.Lookup("MEMDOORLLM_GGML_VECDOT_F32")
 
 // setVecdotF32 turns ggml-cuda's affine block scales multiplied in f32 on
-// for a model with no family and off for a family's, unless set by hand
+// or off (on CUDA measureScales decides it as the model opens), unless set
+// by hand
 // (scripts/ggml-patches/vecdot-subnormal.py, read when a step launches):
 // in half precision Trinity-Mini's small products were subnormal and its
 // replies broke; in f32 Qwen4-35B-A3B lost 6% at 8 streams, and the

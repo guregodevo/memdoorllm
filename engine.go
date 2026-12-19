@@ -400,6 +400,12 @@ func Open(modelDir string) (*Engine, error) {
 		e.indexParams(pl.Params())
 	}
 	pinAll(e.bk) // protect the weights across requests (no-op on GC backends)
+	if e.tok, err = tokenizer.New(modelDir); err != nil {
+		return nil, err
+	}
+	// Before any step is recorded: a recorded step keeps the kernels it was
+	// launched with.
+	measureScales(b, sm, e.tok, cfg)
 	if w, ok := sm.(interface{ Warm() }); ok {
 		w.Warm()
 	}
@@ -410,9 +416,6 @@ func Open(modelDir string) (*Engine, error) {
 	e.utilSession = sm.NewSession()
 	e.decideSession = sm.NewSession()
 
-	if e.tok, err = tokenizer.New(modelDir); err != nil {
-		return nil, err
-	}
 	if describedModel == nil {
 		// A family's chat follows its checkpoint's template where they
 		// differ by model: one with no thinking switch never thinks.
