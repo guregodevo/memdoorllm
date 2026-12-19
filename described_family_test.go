@@ -2,6 +2,7 @@ package llm
 
 import (
 	"math"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -81,6 +82,12 @@ func TestAModelAFamilyRunsRunsTheSameFromItsDescription(t *testing.T) {
 				steps = append(steps, s.Prefill(b, ids[:i+1], nil)...)
 			}
 			pStep := math.Exp(qwen.MeanNLL(steps, ids))
+			// Attention's q·k in f32, as the engine reads a model from its
+			// description: in f16 Qwen2.5's keys, biased, overflow on CUDA.
+			if sf, ok := b.(interface{ SetScoresF32(bool) }); ok && os.Getenv("MEMDOORLLM_GGML_SCORES_F32") != "0" {
+				sf.SetScoresF32(true)
+				defer sf.SetScoresF32(false)
+			}
 			desc, err := qwen35.LoadDescribed(b, st, cfg, d)
 			if err != nil {
 				t.Fatal(err)
@@ -106,6 +113,9 @@ func TestAModelAFamilyRunsRunsTheSameFromItsDescription(t *testing.T) {
 			}
 			t.Logf("%s (%s, RoPE scaling %q): %d tokens, last token's max |diff| %.3g of %.3g (the family's floor %.3g); perplexity family %.4f (a token at a time %.4f), described %.4f",
 				name, cfg.ModelType, cfg.RopeScaling, len(ids), worst, scale, floor, pw, pStep, pg)
+			if math.IsNaN(klDesc) || math.IsNaN(worst) || math.IsNaN(pg) {
+				t.Fatalf("the described forward reads NaN")
+			}
 			if worst > max(scale/128, 2*floor) {
 				t.Errorf("the described forward is %.3g off the family's (largest logit %.3g, the family's floor %.3g)", worst, scale, floor)
 			}
