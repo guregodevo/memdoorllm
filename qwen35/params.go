@@ -83,7 +83,9 @@ func (m *Model) Params() []qwen.Param {
 			}
 		}
 	}
-	ps = append(ps, qwen.NormParam(root+m.Desc.Norm.Path, m.Norm))
+	if m.Norm != nil { // none on streams: their mixer is in its place
+		ps = append(ps, qwen.NormParam(root+m.Desc.Norm.Path, m.Norm))
+	}
 	if m.LMHead != nil {
 		ps = append(ps, qwen.QuantParam(root+m.Desc.Head.Path, m.LMHead))
 	}
