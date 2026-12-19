@@ -52,7 +52,11 @@ func ggmlModel(t *testing.T) (*ggml.Backend, *Model) {
 	b := ggml.New()
 	var m *Model
 	if cfg.ModelType == "qwen3_5" {
-		m, err = LoadModel(b, st, cfg)
+		var d blocks.Model
+		if d, err = blocks.InferDir(dirs[0]); err != nil {
+			t.Fatal(err)
+		}
+		m, err = LoadDescribed(b, st, cfg, d)
 	} else {
 		// A model with no family, as the engine loads it: its description
 		// inferred from the checkpoint, its blocks on this stack. RoPE's
