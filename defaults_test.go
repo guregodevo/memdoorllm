@@ -101,6 +101,9 @@ func TestTheExpertsSumIsOnForADescribedModelOfFewExperts(t *testing.T) {
 			}
 		}
 	}
+	if v := defaultFastPaths(true, arch{plain: true}, 35)["MEMDOORLLM_MMQ_FEW_ROWS"]; v != "40" {
+		t.Errorf("a plain model's few-row MMQ: %q, want 40", v)
+	}
 	if a := archOf(qwen.Config{ModelType: "nemotron_h", TopK: 6}, false); a.routed != 6 {
 		t.Errorf("experts a token from the config: %+v", a)
 	}

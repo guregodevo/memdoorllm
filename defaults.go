@@ -188,6 +188,12 @@ var fastPaths = func() []fastPath {
 	// ±1.3 points (finding 402).
 	routedPlain := func(a arch, cuda bool, _ int) bool { return cuda && a.plain && a.routed >= 2 && a.routed <= 15 }
 	out = append(out, fastPath{"MEMDOORLLM_GGML_EXPERT_SUM", "1", routedPlain})
+	// A step of 25 to 40 replies on the few-row MMQ, as for Qwen4 below:
+	// Muse Glimmer on an RTX 3090 at 35 streams (the working reserve its
+	// self-check measured), alternated twice (2026-12-19): 40 short
+	// prompts 452.4, 479.1 -> 484.7, 485.6 tok/s; one stream 41.1, 41.0
+	// -> 41.1, 41.1; a burst of 8 204.9, 207.1 -> 206.4, 207.0 (finding 403).
+	out = append(out, fastPath{"MEMDOORLLM_MMQ_FEW_ROWS", "40", plain})
 	// A step of 25 to 40 replies on the few-row MMQ, which upstream leaves
 	// to MMQ past 24 (49% of a 40-row step's kernel time): alternated
 	// twice, 40 short prompts 1,540 -> 1,620 tok/s, a burst of 40 prompts
