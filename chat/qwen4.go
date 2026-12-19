@@ -66,6 +66,9 @@ func qwen4(msgs []Message, effort string) string {
 // ThinkOpenFor is how the family's template ends the prompt of a turn that
 // thinks: Qwen3.5's opens the block and a line, Qwen4's the block alone.
 func ThinkOpenFor(modelType string) string {
+	if modelTemplate(modelType) != nil {
+		return "" // its prompt opened it (ModelTemplate.OpensThinking)
+	}
 	if modelType == Qwen4 {
 		return "<think>"
 	}
@@ -77,6 +80,9 @@ func ThinkOpenFor(modelType string) string {
 // opens the call): Qwen4's template opens every assistant turn with a think
 // block, so an empty one; nothing for the other families.
 func ThinkSkipped(modelType, effort string) string {
+	if mt := modelTemplate(modelType); mt != nil {
+		return mt.Closing(effort)
+	}
 	if modelType == Qwen4 && qwenThinks(effort) {
 		return "<think></think>"
 	}
