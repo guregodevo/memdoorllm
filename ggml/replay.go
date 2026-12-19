@@ -128,27 +128,76 @@ func (b *Backend) replayOn() bool {
 }
 
 // PrefillChunk is how many tokens of a prompt of tokens are read in one
-// forward on CUDA (engine.PrefillChunker), from the device's free memory:
-// prefillChunkFor.
+// forward on CUDA (engine.PrefillChunker): prefillChunkFor, from the room
+// the device has and what a prompt token's forward took on this model.
 func (b *Backend) PrefillChunk(tokens int) int {
 	if !strings.HasPrefix(b.name, "CUDA") {
 		return 0
 	}
-	return prefillChunkFor(b.devFree(), tokens)
+	b.mu.Lock()
+	b.measureChunk()
+	per, at := b.chunk.perToken, b.chunk.seenAt
+	b.mu.Unlock()
+	memMu.Lock()
+	kept := int64(ownPool.bytes)
+	memMu.Unlock()
+	free := b.devFree()
+	c := prefillChunkFor(free, kept, per, at, tokens)
+	b.mu.Lock()
+	b.chunk.asked, b.chunk.peak = min(c, tokens), 0
+	b.mu.Unlock()
+	if memLog {
+		fmt.Fprintf(os.Stderr, "ggml alloc: prompt of %d tokens read in chunks of %d, %.1f MiB free, %.1f MiB kept, %.2f MiB a token measured at %d\n",
+			tokens, c, float64(free)/(1<<20), float64(kept)/(1<<20), float64(per)/(1<<20), at)
+	}
+	return c
+}
+
+// measureChunk takes what the last chunk asked for took a token: the
+// largest batch laid out since, over its tokens. The largest measure is
+// kept, of chunks of 512 tokens or more: a read's first batch can be a
+// part of its forward (0.19 MiB a token where the others gave 1.00, Qwen4),
+// and a small chunk counts the forward's fixed part high. Called with b.mu
+// held.
+func (b *Backend) measureChunk() {
+	n, peak := b.chunk.asked, int64(b.chunk.peak)
+	b.chunk.asked, b.chunk.peak = 0, 0
+	if n < 512 || peak == 0 {
+		return
+	}
+	if per := peak / int64(n); per > b.chunk.perToken {
+		b.chunk.seenAt, b.chunk.perToken = n, per
+	}
 }
 
 // prefillChunkFor is the largest of 256, 512, 1,024 and 2,048 tokens whose
-// forward fits in half of the free memory, counted as 1 MiB a chunk token
-// (its activations) and 256 bytes a chunk token for each token of the
-// context (the attention scores of 64 heads). The other half is left to the
-// caches the prompt fills. The count is generous: the 27B on a 12k-token
-// prompt held 0.4 GB more at 1,024 than at 256 and 0.9 GB more at 2,048
-// (A100, 2026-11-26), where this counts 4 and 8 GB; it read 890, 1,088 and
-// 1,115 tokens a second.
-func prefillChunkFor(free int64, tokens int) int {
+// forward fits. Measured (per > 0, at a chunk of at tokens), a chunk's
+// forward is per a token, plus 256 bytes a token for each context token
+// past at (the attention scores of 64 heads), and it fits in three
+// quarters of the room: the device's free memory and the buffers kept for
+// reuse, which a layout that finds no room gives back first. The last
+// quarter is for the prompt's caches and ggml's temporaries. Qwen4-35B at
+// 40 streams: 2.5 GB free and 0.9 GB kept in a burst, its 1,151-token
+// prompt's forward 1,146 MiB and its caches 37.5 MiB; chunks of 2,048, not
+// 512 to 1,024, read a burst of 40 at 1,392 and 1,421 tok/s against 1,285
+// and 1,308 (RTX 5090, finding 392).
+//
+// Not measured yet (the first prompt), a token counts 1 MiB (its
+// activations) and the 256 bytes a context token, and the chunk fits in
+// half of the free memory, the other half left to the caches the prompt
+// fills. The count is generous: the 27B on a 12k-token prompt held 0.4 GB
+// more at 1,024 than at 256 and 0.9 GB more at 2,048 (A100, 2026-11-26),
+// where this counts 4 and 8 GB; it read 890, 1,088 and 1,115 tokens a
+// second.
+func prefillChunkFor(free, kept, per int64, at, tokens int) int {
 	perToken := int64(1<<20) + 256*int64(tokens)
+	room := free / 2
+	if per > 0 {
+		perToken = per + 256*int64(max(0, tokens-at))
+		room = (free + kept) / 4 * 3
+	}
 	c := 256
-	for c < 2048 && int64(2*c)*perToken <= free/2 {
+	for c < 2048 && int64(2*c)*perToken <= room {
 		c *= 2
 	}
 	return c
@@ -173,7 +222,7 @@ type recording struct {
 	row    *tensor            // I32 [1]: the token's row in a key cache
 	cols   map[[3]int]*tensor // I32 [m] per (capacity, m, first position): the token's elements in a transposed value cache
 	rows   map[int]*tensor    // I32 [1] per first position other than 0: the token's row in a key cache cut at its front
-	masks  map[int]*tensor    // F32 [bucket] per bucket
+	masks  map[[2]int]*tensor // F32 [bucket] per (bucket, window)
 	limit  int                // the least room of the caches the step writes
 	carry  []*tensor
 	leaves []*tensor // made while recording: the token input
@@ -183,13 +232,14 @@ type recording struct {
 	offs   []int
 	posB   *tensor            // I32 [B]: each row's RoPE position
 	colsB  map[[3]int]*tensor // per (row, capacity, m): its elements in a transposed value cache
-	masksB map[[2]int]*tensor // F32 [bucket] per (row, bucket)
+	masksB map[[3]int]*tensor // F32 [bucket] per (row, bucket, window)
 	limits []int              // per row: the least room of the caches it writes
 	soft   []int              // per row: limits, less replayAhead where a bucket set it (FitsRows)
 	cur    int                // the row the cache appends are for (AppendRow)
-	// A pool's inputs: the value elements per (room, m), the mask per length.
+	// A pool's inputs: the value elements per (room, m), the mask per
+	// (length, window).
 	poolCols  map[[2]int]*tensor
-	poolMasks map[int]*tensor
+	poolMasks map[[2]int]*tensor
 	// The rows on and off ([B, 1, 1, 1], 1 and 0) of a step with rows
 	// held (RowsOn), nil until asked for.
 	onB, offB *tensor
@@ -204,6 +254,57 @@ type recording struct {
 	// and the model's own tensors (StepFloats).
 	rel    map[[4]int]*relInputs
 	floats []stepFloats
+	// tokIns are the model's own inputs made of the step's tokens
+	// (StepTokenFloats), filled again at each run.
+	tokIns []tokFloats
+}
+
+// tokFloats is an input a step fills with f of the tokens it runs on and
+// their positions.
+type tokFloats struct {
+	t *tensor
+	f func(toks []int32, offs []int) []float32
+}
+
+// StepTokenFloats is f(toks, offs) as a tensor; in a recorded step, an
+// input the step fills with f of the tokens and positions of each run
+// (engine.TokenInputs): what a model reads of a token on the host (Qwen4's
+// n-gram embedding, rows of tables kept on disk).
+func (b *Backend) StepTokenFloats(toks []int32, offs []int, f func(toks []int32, offs []int) []float32, shape ...int) engine.Tensor {
+	b.mu.Lock()
+	rs := b.rec0
+	b.mu.Unlock()
+	if rs == nil {
+		return b.FromFloats(f(toks, offs), shape...)
+	}
+	if n := len(toks); (rs.offs == nil && n != 1) || (rs.offs != nil && n != len(rs.offs)) {
+		rs.spoil("a token input of other tokens than the step's")
+		return b.FromFloats(f(toks, offs), shape...)
+	}
+	t := b.replayInput(engine.F32, shape...)
+	setFloat32(t, f(toks, offs))
+	b.mu.Lock()
+	rs.tokIns = append(rs.tokIns, tokFloats{t: t, f: f})
+	b.mu.Unlock()
+	return t
+}
+
+// StepLimit says the step being recorded holds only below offset limit
+// (engine.StepLimiter): Fits answers no from there, and the step is
+// recorded again. Nothing outside a recording.
+func (b *Backend) StepLimit(limit int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if rs := b.rec0; rs != nil {
+		if rs.offs != nil {
+			for j := range rs.limits {
+				rs.limits[j] = min(rs.limits[j], limit)
+				rs.soft[j] = min(rs.soft[j], limit)
+			}
+			return
+		}
+		rs.limit = min(rs.limit, limit)
+	}
 }
 
 // relInputs are a relative-bias attention's inputs: for each cache slot,
@@ -330,6 +431,9 @@ func (s *step) fillRun(toks []int32, offs []int) {
 		for _, e := range rs.embeds {
 			rs.setF(e.out, dequantRows(e.w, e.s, e.b, toks, e.groupSize, e.bits))
 		}
+		for _, in := range rs.tokIns {
+			rs.setF(in.t, in.f(toks, offs))
+		}
 		rs.fillRows(offs)
 	}
 	s.ids.host = append([]int32(nil), toks...)
@@ -446,7 +550,7 @@ func (b *Backend) BeginStep(offset int, carry []engine.Tensor) []engine.Tensor {
 	}
 	b.flush()
 	b.gdnInPlace() // before the recording: its check flushes
-	rs := &recording{be: b.be, offset: offset, ok: true, cols: map[[3]int]*tensor{}, masks: map[int]*tensor{}, limit: math.MaxInt}
+	rs := &recording{be: b.be, offset: offset, ok: true, cols: map[[3]int]*tensor{}, masks: map[[2]int]*tensor{}, limit: math.MaxInt}
 	rs.pos = b.replayInput(engine.I32, 1)
 	rs.row = b.replayInput(engine.I32, 1)
 	moved := make([]engine.Tensor, len(carry))
@@ -475,12 +579,8 @@ func (rs *recording) fill(offset int) {
 	for off, t := range rs.rows {
 		setInt32(t, []int32{int32(offset - off)})
 	}
-	for n, t := range rs.masks {
-		v := make([]float32, n)
-		for j := offset + 1; j < n; j++ {
-			v[j] = float32(math.Inf(-1))
-		}
-		setFloat32(t, v)
+	for k, t := range rs.masks {
+		setFloat32(t, maskAt(offset, k[0], k[1]))
 	}
 	for k, in := range rs.rel {
 		idx, hidden := relMask(offset, k[0], k[1], k[2], k[3])
@@ -558,30 +658,34 @@ func colsAt(offset, capacity, m int) []int32 {
 	return v
 }
 
-// maskAt is a [n] mask: 0 up to offset, -inf past it.
-func maskAt(offset, n int) []float32 {
+// maskAt is a [n] mask: 0 up to offset, -inf past it, and -inf at or
+// before offset-w when w (a sliding window: the w most recent keys) is
+// not 0.
+func maskAt(offset, n, w int) []float32 {
 	v := make([]float32, n)
-	for j := offset + 1; j < n; j++ {
-		v[j] = float32(math.Inf(-1))
+	for j := range v {
+		if j > offset || w > 0 && j <= offset-w {
+			v[j] = float32(math.Inf(-1))
+		}
 	}
 	return v
 }
 
 // replayMaskRow is replayMask for row j of a batched step. Called without
 // b.mu.
-func (b *Backend) replayMaskRow(j, n int) *tensor {
+func (b *Backend) replayMaskRow(j, n, w int) *tensor {
 	b.mu.Lock()
 	rs := b.rec0
-	t, ok := rs.masksB[[2]int{j, n}]
+	t, ok := rs.masksB[[3]int{j, n, w}]
 	b.mu.Unlock()
 	if ok {
 		return t
 	}
 	t = as(b.FromFloats(make([]float32, n), 1, n))
 	t.pin = true
-	setFloat32(t, maskAt(rs.offs[j], n))
+	setFloat32(t, maskAt(rs.offs[j], n, w))
 	b.mu.Lock()
-	rs.masksB[[2]int{j, n}] = t
+	rs.masksB[[3]int{j, n, w}] = t
 	b.mu.Unlock()
 	return t
 }
@@ -595,9 +699,9 @@ func (b *Backend) BeginBatchStep(offsets []int, carry []engine.Tensor) []engine.
 	b.flush()
 	b.gdnInPlace() // before the recording: its check flushes
 	B := len(offsets)
-	rs := &recording{be: b.be, offset: -1, ok: true, cols: map[[3]int]*tensor{}, masks: map[int]*tensor{}, limit: math.MaxInt,
-		offs: append([]int(nil), offsets...), colsB: map[[3]int]*tensor{}, masksB: map[[2]int]*tensor{}, limits: make([]int, B),
-		poolCols: map[[2]int]*tensor{}, poolMasks: map[int]*tensor{}}
+	rs := &recording{be: b.be, offset: -1, ok: true, cols: map[[3]int]*tensor{}, masks: map[[2]int]*tensor{}, limit: math.MaxInt,
+		offs: append([]int(nil), offsets...), colsB: map[[3]int]*tensor{}, masksB: map[[3]int]*tensor{}, limits: make([]int, B),
+		poolCols: map[[2]int]*tensor{}, poolMasks: map[[2]int]*tensor{}}
 	rs.pos = b.replayInput(engine.I32, 1)
 	rs.row = b.replayInput(engine.I32, 1)
 	rs.posB = b.replayInput(engine.I32, B)
@@ -677,9 +781,10 @@ func (b *Backend) WritePrefix(dst, src engine.Tensor) bool {
 }
 
 // ownsBuffer reports whether x is computed into a buffer of its own, the
-// whole of it: not a view, not a result a batch holds.
+// whole of it, or a piece of a slab (slab.go): not a view, not a result a
+// batch holds.
 func ownsBuffer(x *tensor) bool {
-	return x.buf != nil && x.grp == nil && x.t != nil && x.t.data != nil && x.t.view_src == nil && bool(C.ggml_is_contiguous(x.t))
+	return (x.buf != nil || x.piece != nil) && x.grp == nil && x.t != nil && x.t.data != nil && x.t.view_src == nil && bool(C.ggml_is_contiguous(x.t))
 }
 
 // AppendRow names the row the next cache appends are for
@@ -704,7 +809,7 @@ func (rs *recording) fillRows(offs []int) {
 		rs.setI(t, colsAt(offs[k[0]], k[1], k[2]))
 	}
 	for k, t := range rs.masksB {
-		rs.setF(t, maskAt(offs[k[0]], k[1]))
+		rs.setF(t, maskAt(offs[k[0]], k[1], k[2]))
 	}
 	for k, t := range rs.poolCols {
 		rs.setI(t, poolColsAt(offs, k[0], k[1]))
@@ -713,8 +818,8 @@ func (rs *recording) fillRows(offs []int) {
 	for j, o := range offs {
 		lens[j] = o + 1
 	}
-	for n, t := range rs.poolMasks {
-		rs.setF(t, poolMaskAt(lens, n))
+	for k, t := range rs.poolMasks {
+		rs.setF(t, poolMaskAt(lens, k[0], k[1]))
 	}
 	if rs.onB != nil {
 		on, off := rowsOnAt(rs.on)
@@ -779,12 +884,12 @@ func (b *Backend) replayPoolCols(room, m int) *tensor {
 	return t
 }
 
-// replayPoolMask is a pool's [B, n] mask input for a batched step being
-// recorded. Called without b.mu.
-func (b *Backend) replayPoolMask(n int) *tensor {
+// replayPoolMask is a pool's [B, n] mask input, window w, for a batched
+// step being recorded. Called without b.mu.
+func (b *Backend) replayPoolMask(n, w int) *tensor {
 	b.mu.Lock()
 	rs := b.rec0
-	t, ok := rs.poolMasks[n]
+	t, ok := rs.poolMasks[[2]int{n, w}]
 	b.mu.Unlock()
 	if ok {
 		return t
@@ -795,32 +900,28 @@ func (b *Backend) replayPoolMask(n int) *tensor {
 	for j, o := range rs.offs {
 		lens[j] = o + 1
 	}
-	setFloat32(t, poolMaskAt(lens, n))
+	setFloat32(t, poolMaskAt(lens, n, w))
 	b.mu.Lock()
-	rs.poolMasks[n] = t
+	rs.poolMasks[[2]int{n, w}] = t
 	b.mu.Unlock()
 	return t
 }
 
 // replayMask is the [bucket] mask input: 0 up to the step's position,
 // -inf past it. Called without b.mu.
-func (b *Backend) replayMask(n int) *tensor {
+func (b *Backend) replayMask(n, w int) *tensor {
 	b.mu.Lock()
 	rs := b.rec0
-	t, ok := rs.masks[n]
+	t, ok := rs.masks[[2]int{n, w}]
 	b.mu.Unlock()
 	if ok {
 		return t
 	}
 	t = as(b.FromFloats(make([]float32, n), 1, n))
 	t.pin = true
-	v := make([]float32, n)
-	for j := rs.offset + 1; j < n; j++ {
-		v[j] = float32(math.Inf(-1))
-	}
-	setFloat32(t, v)
+	setFloat32(t, maskAt(rs.offset, n, w))
 	b.mu.Lock()
-	rs.masks[n] = t
+	rs.masks[[2]int{n, w}] = t
 	b.mu.Unlock()
 	return t
 }
@@ -949,7 +1050,6 @@ func SetGPUSample(on bool) bool {
 // SampleWindow is engine.SampleWindow.
 const SampleWindow = engine.SampleWindow
 
-// EndStep ends the recording and computes the step (engine.StepReplayer).
 // AbortStep drops a step being recorded whose recording failed partway
 // (out of device memory): the ops that follow are computed as usual.
 func (b *Backend) AbortStep() {
@@ -962,6 +1062,7 @@ func (b *Backend) AbortStep() {
 	}
 }
 
+// EndStep ends the recording and computes the step (engine.StepReplayer).
 func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engine.Step, []float32) {
 	b.mu.Lock()
 	rs := b.rec0
@@ -976,6 +1077,7 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 	}
 	ctx, pending, extra, extraDeps, nodes := b.rec, b.pending, b.extra, b.extraDeps, b.recCap
 	b.rec, b.pending, b.extra, b.extraDeps = nil, nil, nil, nil
+	defer releaseGrps(b.takeGrps())
 	b.mu.Unlock()
 	// A result the model dropped is one until the collector has run: the
 	// step would compute it, and keep its memory apart, on every run. Once
@@ -1047,6 +1149,8 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 		}
 		C.ggml_build_forward_expand(g, C.ggml_cpy(ctx, src, rs.carry[i].t))
 	}
+	b.jitFuse(g)
+	noteGraph(g)
 	galloc := C.ggml_gallocr_new(b.buft)
 	for !C.ggml_gallocr_alloc_graph(galloc, g) {
 		C.ggml_gallocr_free(galloc)
@@ -1317,7 +1421,7 @@ func (s *step) RunRowsSampled(toks []int32, offs []int, set, ring []int32) ([]in
 // draws its tokens on the device, reads its embeddings there, and its
 // device has pinned memory and events.
 func (s *step) Piped() bool {
-	if s.sampled == nil || len(s.rs.embeds) > 0 {
+	if s.sampled == nil || len(s.rs.embeds) > 0 || len(s.rs.tokIns) > 0 {
 		return false
 	}
 	if s.rs.pipe == nil {
@@ -1503,6 +1607,9 @@ func (s *step) Run(tok int32, offset int) []float32 {
 	for _, e := range s.rs.embeds {
 		setFloat32(e.out, dequantRows(e.w, e.s, e.b, []int32{tok}, e.groupSize, e.bits))
 	}
+	for _, in := range s.rs.tokIns {
+		setFloat32(in.t, in.f([]int32{tok}, []int{offset}))
+	}
 	s.rs.fill(offset)
 	// One conversation's logits are read and sampled before its next step:
 	// the megabyte they take is the step's, not a new one a token.
@@ -1554,6 +1661,9 @@ func (rs *recording) free() {
 		in.hidden.free()
 	}
 	for _, in := range rs.floats {
+		in.t.free()
+	}
+	for _, in := range rs.tokIns {
 		in.t.free()
 	}
 	if rs.offs != nil {

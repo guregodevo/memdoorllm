@@ -1,6 +1,7 @@
 package qwen35
 
 import (
+	"fmt"
 	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/envvar"
 	"github.com/guregodevo/memdoorllm/qwen"
@@ -12,7 +13,7 @@ import (
 // conversations in an order and run again while the same ones decode in
 // the same order and their caches have room, then recorded again.
 type BatchDecoder struct {
-	m       *Model
+	m       BatchForward
 	rp      engine.BatchStepReplayer
 	step    engine.BatchStep
 	members []qwen.LayerCache // each conversation's first cache, in the step's order
@@ -70,6 +71,52 @@ func SetRecordAtJoin(on bool) bool {
 // NewBatchDecoder is a batch decoder for the model.
 func (m *Model) NewBatchDecoder() *BatchDecoder { return &BatchDecoder{m: m} }
 
+// BatchForward is a model a BatchDecoder decodes: ForwardBatchT is the
+// logits [1, B, vocab] of B conversations' next tokens idsT [B], row j at
+// offsets[j] on caches[j], a list of LinearCache and KVCache (and caches
+// of the model's own, which the decoder leaves alone); held, when not nil,
+// are the rows on and off. A model whose step is not always the step
+// before it also says so: RecordsAt(offsets) false has the step computed
+// as usual, not recorded (Qwen4 past its indexer's budget).
+type BatchForward interface {
+	ForwardBatchT(b engine.Backend, idsT engine.Tensor, offsets []int, caches [][]qwen.LayerCache, held *RowsOn) engine.Tensor
+	// JoinLayers is, for each cache of a conversation's list, the layer
+	// whose sizes its rows are stacked or pooled by before a step
+	// (joinAhead); neither for a cache that is left as it is.
+	JoinLayers() []JoinLayer
+}
+
+// JoinLayer is the layer a cache belongs to: a delta net layer for a
+// LinearCache, an attention layer for a KVCache.
+type JoinLayer struct {
+	Linear *GatedDeltaNet
+	Attn   *Attention
+}
+
+// JoinLayers is the model's blocks, a cache each (BatchForward).
+func (m *Model) JoinLayers() []JoinLayer {
+	out := make([]JoinLayer, len(m.Blocks))
+	for i, blk := range m.Blocks {
+		out[i] = JoinLayer{Linear: blk.Linear, Attn: blk.Attn}
+		if c := blk.Conv; c != nil {
+			out[i].Linear = TailLayer(c.K-1, c.C)
+		}
+		if mb := blk.Mamba; mb != nil {
+			out[i].Linear = mb.joinLayer()
+		}
+	}
+	return out
+}
+
+// NewBatchDecoderFor is a BatchDecoder of another model made of this
+// family's layers (qwen4).
+func NewBatchDecoderFor(m BatchForward) *BatchDecoder { return &BatchDecoder{m: m} }
+
+// ForwardBatchT is the model's batched forward (BatchForward).
+func (m *Model) ForwardBatchT(b engine.Backend, idsT engine.Tensor, offsets []int, caches [][]qwen.LayerCache, held *RowsOn) engine.Tensor {
+	return m.forwardBatchT(b, idsT, offsets, caches, held)
+}
+
 // Step computes one decode step: conversation j reads toks[j] at
 // offsets[j] on caches[j]. It returns B rows of vocab logits.
 func (d *BatchDecoder) Step(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache) []float32 {
@@ -125,7 +172,7 @@ func (d *BatchDecoder) StepOn(b engine.Backend, toks []int32, offsets []int, cac
 	if on != nil {
 		held = rowsOnFor(b, on)
 	}
-	floats := b.Floats(d.m.forwardBatchT(b, b.FromInt32(toks, len(toks)), offsets, caches, held))
+	floats := b.Floats(d.m.ForwardBatchT(b, b.FromInt32(toks, len(toks)), offsets, caches, held))
 	holdRows(b, caches, offsets, on)
 	return floats
 }
@@ -244,13 +291,8 @@ func (d *BatchDecoder) replayed(caches [][]qwen.LayerCache, offsets []int, on []
 			continue
 		}
 		for _, c := range cs {
-			switch c := c.(type) {
-			case *LinearCache:
-				c.steps++
-			case *qwen.KVCache:
-				if p, _ := c.Lent(); p != nil {
-					c.Grow(offsets[j] + 1)
-				}
+			if rc, ok := c.(qwen.RowCache); ok {
+				rc.RowReplayed(offsets[j])
 			}
 		}
 		d.lens[j] = offsets[j] + 1
@@ -285,10 +327,14 @@ func (d *BatchDecoder) StepCandidates(b engine.Backend, toks []int32, offsets []
 func (d *BatchDecoder) StepLaunch(b engine.Backend, offsets []int, caches [][]qwen.LayerCache, k int, toks, set, ring []int32) bool {
 	st := d.stepOver(caches)
 	if st == nil || !st.FitsRows(offsets) {
+		qwen.LogPipe(fmt.Sprintf("StepLaunch: no step over these rows (%v) or no room", st != nil))
 		return false
 	}
 	ps, can := st.(engine.PipeStep)
 	if !can || ps.Sampled() < k || !ps.Piped() || !ps.LaunchRows(offsets, toks, set, ring) {
+		if can {
+			qwen.LogPipe(fmt.Sprintf("StepLaunch: sampled %d of %d, piped %v", ps.Sampled(), k, ps.Piped()))
+		}
 		return false
 	}
 	if d.flying = nil; st != d.step {
@@ -415,15 +461,8 @@ func holdRows(b engine.Backend, caches [][]qwen.LayerCache, offsets []int, on []
 			continue
 		}
 		for _, c := range cs {
-			switch c := c.(type) {
-			case *LinearCache:
-				c.steps = offsets[j]
-			case *qwen.KVCache:
-				if p, _ := c.Lent(); p != nil {
-					c.Grow(offsets[j])
-				} else if c.Len() > offsets[j] {
-					c.Truncate(b, offsets[j])
-				}
+			if rc, ok := c.(qwen.RowCache); ok {
+				rc.RowHeld(b, offsets[j])
 			}
 		}
 	}
@@ -479,8 +518,8 @@ func (d *BatchDecoder) Settle() {
 	}
 	for j, cs := range d.all {
 		for _, c := range cs {
-			if kv, ok := c.(*qwen.KVCache); ok {
-				settleKV(kv, d.rp, d.lens[j])
+			if rc, ok := c.(qwen.RowCache); ok {
+				rc.RowSettled(d.rp, d.lens[j])
 			}
 		}
 	}
@@ -549,6 +588,9 @@ func (d *BatchDecoder) record(b engine.Backend, toks []int32, offsets []int, cac
 	if _, holds := b.(engine.RowHolder); on != nil && !holds {
 		return nil // computed as usual
 	}
+	if ra, ok := d.m.(interface{ RecordsAt(offsets []int) bool }); ok && !ra.RecordsAt(offsets) {
+		return nil // computed as usual
+	}
 	var stacks []*lentRow // per recurrent layer, the batch's stack
 	var layers []int
 	for i, c := range caches[0] {
@@ -600,7 +642,7 @@ func (d *BatchDecoder) record(b engine.Backend, toks []int32, offsets []int, cac
 		held = rowsOnFor(b, on)
 	}
 	idsT := b.FromInt32(toks, len(toks))
-	logits := d.m.forwardBatchT(b, idsT, offsets, caches, held)
+	logits := d.m.ForwardBatchT(b, idsT, offsets, caches, held)
 	var next []engine.Tensor
 	for _, i := range layers {
 		l := caches[0][i].(*LinearCache).lent
@@ -635,8 +677,8 @@ func (d *BatchDecoder) record(b engine.Backend, toks []int32, offsets []int, cac
 		d.off = d.failed >= 3
 		for j, cs := range caches {
 			for _, c := range cs {
-				if kv, ok := c.(*qwen.KVCache); ok {
-					settleKV(kv, rp, lens[j])
+				if rc, ok := c.(qwen.RowCache); ok {
+					rc.RowSettled(rp, lens[j])
 				}
 			}
 		}
@@ -654,11 +696,4 @@ func (d *BatchDecoder) record(b engine.Backend, toks []int32, offsets []int, cac
 		d.members[j], d.all[j] = cs[0], cs
 	}
 	return floats
-}
-
-// settleKV views a key and value cache a recorded step wrote at n tokens.
-func settleKV(kv *qwen.KVCache, rp engine.BatchStepReplayer, n int) {
-	if kv.K != nil {
-		kv.K, kv.V = rp.CacheView(kv.K, n), rp.CacheView(kv.V, n)
-	}
 }

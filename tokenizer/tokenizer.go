@@ -21,6 +21,7 @@ package tokenizer
 import "C"
 
 import (
+	"os"
 	"path/filepath"
 
 	"github.com/daulet/tokenizers"
@@ -29,10 +30,20 @@ import (
 // Tokenizer encodes text to token IDs and back.
 type Tokenizer struct {
 	tk *tokenizers.Tokenizer
+	sp *spTokenizer // a checkpoint with tokenizer.model and no tokenizer.json
 }
 
 // New loads the tokenizer.json from a model directory.
 func New(modelDir string) (*Tokenizer, error) {
+	if _, err := os.Stat(filepath.Join(modelDir, "tokenizer.json")); os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(modelDir, "tokenizer.model")); err == nil {
+			sp, err := newSentencePiece(modelDir)
+			if err != nil {
+				return nil, err
+			}
+			return &Tokenizer{sp: sp}, nil
+		}
+	}
 	tk, err := tokenizers.FromFile(filepath.Join(modelDir, "tokenizer.json"))
 	if err != nil {
 		return nil, err
@@ -43,6 +54,9 @@ func New(modelDir string) (*Tokenizer, error) {
 // Encode returns the token IDs for text (special tokens in the text, e.g. chat
 // markers, are mapped to their IDs; no extra BOS/EOS is added).
 func (t *Tokenizer) Encode(text string) []int32 {
+	if t.sp != nil {
+		return t.sp.encode(text)
+	}
 	ids, _ := t.tk.Encode(text, false)
 	out := make([]int32, len(ids))
 	for i, id := range ids {
@@ -55,6 +69,13 @@ func (t *Tokenizer) Encode(text string) []int32 {
 // added (e.g. BOS/EOS) — used by encoder/embedding models like bge-m3 whose
 // reference adds <s>…</s>.
 func (t *Tokenizer) EncodeSpecial(text string) []int32 {
+	if t.sp != nil {
+		ids := t.sp.encode(text)
+		if t.sp.bos >= 0 {
+			ids = append([]int32{t.sp.bos}, ids...)
+		}
+		return ids
+	}
 	ids, _ := t.tk.Encode(text, true)
 	out := make([]int32, len(ids))
 	for i, id := range ids {
@@ -66,6 +87,9 @@ func (t *Tokenizer) EncodeSpecial(text string) []int32 {
 // Decode renders token IDs back to text, skipping special tokens (clean chat
 // output).
 func (t *Tokenizer) Decode(ids []int32) string {
+	if t.sp != nil {
+		return t.sp.decode(ids)
+	}
 	u := make([]uint32, len(ids))
 	for i, id := range ids {
 		u[i] = uint32(id)
@@ -73,4 +97,8 @@ func (t *Tokenizer) Decode(ids []int32) string {
 	return t.tk.Decode(u, true)
 }
 
-func (t *Tokenizer) Close() { t.tk.Close() }
+func (t *Tokenizer) Close() {
+	if t.tk != nil {
+		t.tk.Close()
+	}
+}

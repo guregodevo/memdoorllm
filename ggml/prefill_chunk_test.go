@@ -5,7 +5,8 @@ package ggml
 import "testing"
 
 // The prefill window follows the free memory and the prompt: the largest of
-// 256 to 2,048 tokens whose forward fits in half of what is free.
+// 256 to 2,048 tokens whose forward fits in half of what is free, before a
+// chunk's forward is measured.
 func TestPrefillChunkFollowsFreeMemory(t *testing.T) {
 	const gb = int64(1) << 30
 	for _, tc := range []struct {
@@ -22,7 +23,31 @@ func TestPrefillChunkFollowsFreeMemory(t *testing.T) {
 		{"nothing free", 0, 1000, 256},
 		{"a device that names no memory", -1, 1000, 256},
 	} {
-		if got := prefillChunkFor(tc.free, tc.tokens); got != tc.want {
+		if got := prefillChunkFor(tc.free, 0, 0, 0, tc.tokens); got != tc.want {
+			t.Errorf("%s: %d tokens a forward, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+// Once a chunk's forward is measured, the window is what a token took on
+// this model, in three quarters of what is free and kept for reuse.
+func TestPrefillChunkFollowsWhatAChunkTook(t *testing.T) {
+	const mb, gb = int64(1) << 20, int64(1) << 30
+	for _, tc := range []struct {
+		name             string
+		free, kept, per  int64
+		at, tokens, want int
+	}{
+		// Qwen4-35B at 40 streams in a burst (finding 392): 1,146 MiB for
+		// 1,151 tokens, 2.5 GB free and 0.9 GB kept.
+		{"Qwen4 in a burst", 2500 * mb, 900 * mb, 1020 * 1024, 1151, 1151, 2048},
+		{"the same, nothing kept", 2500 * mb, 0, 1020 * 1024, 1151, 1151, 1024},
+		{"the same, measured unread", 2500 * mb, 900 * mb, 0, 0, 1151, 512},
+		{"a longer prompt counts its scores past the measure", 2500 * mb, 900 * mb, 1020 * 1024, 1151, 12000, 512},
+		{"nothing free", 0, 0, 1 * mb, 1151, 1151, 256},
+		{"room for all", 20 * gb, 0, 1 * mb, 2048, 2048, 2048},
+	} {
+		if got := prefillChunkFor(tc.free, tc.kept, tc.per, tc.at, tc.tokens); got != tc.want {
 			t.Errorf("%s: %d tokens a forward, want %d", tc.name, got, tc.want)
 		}
 	}

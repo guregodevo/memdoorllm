@@ -5,6 +5,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/guregodevo/memdoorllm/hfconfig"
 )
 
 // Config holds the architecture dimensions needed to build a Qwen2 model.
@@ -24,13 +28,19 @@ type Config struct {
 	TieWordEmbeddings bool
 	AttentionBias     bool // qwen2 q/k/v projections carry a bias
 	QKNorm            bool // qwen3 per-head Q/K RMSNorm
+	// QKNormPlain: each head's q and k normed by its RMS with no weight
+	// (a described model's, blocks.Model.QKNormPlain).
+	QKNormPlain bool
+	// RopeTraditional: RoPE rotates adjacent pairs, not halves (a described
+	// model's layout, chosen by measurement: engine's ropeLayout).
+	RopeTraditional bool
 
 	// gemma2-specific (zero/unset for qwen2)
 	AttnSoftcap        float32
 	FinalSoftcap       float32
 	QueryPreAttnScalar float32
 
-	// llama3 rope scaling ("" = none)
+	// RoPE scaling: "llama3", "linear" ("" = none); ScaledRopeFreqs
 	RopeScaling                           string
 	RopeFactor, RopeLowFreq, RopeHighFreq float32
 	RopeOrigMaxPos                        int
@@ -58,14 +68,19 @@ type Config struct {
 	// from the global GroupSize/Bits — mlx-community MoE checkpoints quantize
 	// the per-layer routers at 8-bit while everything else is 4-bit.
 	QuantOverrides map[string]QuantSpec
+	// QuantMode is the global quantization's mode (MLX's "mode": "affine"
+	// with zero points, or a floating-point format such as "mxfp4"); ""
+	// for affine.
+	QuantMode string
 
 	EosTokens []int32 // end-of-sequence token ids (stop tokens)
 }
 
 // QuantSpec is one tensor's affine-quantization parameters.
 type QuantSpec struct {
-	GroupSize int `json:"group_size"`
-	Bits      int `json:"bits"`
+	Mode      string `json:"mode"` // "" for affine
+	GroupSize int    `json:"group_size"`
+	Bits      int    `json:"bits"`
 }
 
 // QuantFor resolves the quantization for a named tensor: its override if the
@@ -75,6 +90,60 @@ func (c Config) QuantFor(name string) (groupSize, bits int) {
 		return q.GroupSize, q.Bits
 	}
 	return c.GroupSize, c.Bits
+}
+
+// QuantModeFor is the quantization mode of a named tensor: its override's
+// (affine when the override names none, as MLX quantizes it), else the
+// global one. "" for affine.
+func (c Config) QuantModeFor(name string) string {
+	m := c.QuantMode
+	if q, ok := c.QuantOverrides[name]; ok {
+		m = q.Mode
+	}
+	if m == "affine" {
+		m = ""
+	}
+	return m
+}
+
+// RenameQuant is c with the overrides under the names a description reads
+// the tensors by: renames maps a tensor's name in the checkpoint to its
+// new one (….weight to ….weight), stacks a stacked tensor to its parts
+// (the stack takes its first part's override; parts are named as after
+// renames).
+func (c Config) RenameQuant(renames map[string]string, stacks map[string][]string) Config {
+	if len(c.QuantOverrides) == 0 {
+		return c
+	}
+	out := make(map[string]QuantSpec, len(c.QuantOverrides))
+	for k, v := range c.QuantOverrides {
+		out[k] = v
+	}
+	prefix := func(n string) (string, bool) {
+		if !strings.HasSuffix(n, ".weight") {
+			return "", false
+		}
+		return strings.TrimSuffix(n, ".weight"), true
+	}
+	for from, to := range renames {
+		f, ok1 := prefix(from)
+		t, ok2 := prefix(to)
+		if q, ok := c.QuantOverrides[f]; ok && ok1 && ok2 {
+			out[t] = q
+		}
+	}
+	for to, parts := range stacks {
+		if len(parts) == 0 {
+			continue
+		}
+		f, ok1 := prefix(parts[0]) // a name after renames
+		t, ok2 := prefix(to)
+		if q, ok := out[f]; ok && ok1 && ok2 {
+			out[t] = q
+		}
+	}
+	c.QuantOverrides = out
+	return c
 }
 
 // rawConfig mirrors the HF config.json fields we consume.
@@ -96,6 +165,7 @@ type rawConfig struct {
 	QueryPreAttnScalar    float64         `json:"query_pre_attn_scalar"`
 	RopeScaling           *struct {
 		RopeType                      string  `json:"rope_type"`
+		Type                          string  `json:"type"` // the older configs' name for rope_type
 		Factor                        float64 `json:"factor"`
 		LowFreqFactor                 float64 `json:"low_freq_factor"`
 		HighFreqFactor                float64 `json:"high_freq_factor"`
@@ -125,7 +195,7 @@ type rawConfig struct {
 
 // LoadConfig reads config.json from a model directory.
 func LoadConfig(modelDir string) (Config, error) {
-	raw, err := os.ReadFile(filepath.Join(modelDir, "config.json"))
+	raw, err := hfconfig.Read(modelDir)
 	if err != nil {
 		return Config{}, fmt.Errorf("read config.json: %w", err)
 	}
@@ -139,15 +209,35 @@ func LoadConfig(modelDir string) (Config, error) {
 	// tie_word_embeddings stay top-level. Hoist the nest so the rest of the
 	// loader sees one flat config. Other text_config families (no engine
 	// support for their text stack) still refuse below.
-	if r.ModelType == "qwen3_5" && len(r.TextConfig) > 0 {
+	// Any other multimodal checkpoint whose text stack nests the same way
+	// (Gemma 3, Mistral 3, Qwen3-VL) is hoisted alike, its type the top
+	// level's; a tie the top level does not give is the text_config's.
+	// Every id the checkpoint stops on: its own and its text stack's, and
+	// generation_config.json's, what transformers' generate stops on
+	// (Gemma 4: [1, 106, 50] where its text_config says 1, and 106 ends a
+	// turn).
+	eos := eosIDs(r.EosTokenID)
+	if b, err := os.ReadFile(filepath.Join(modelDir, "generation_config.json")); err == nil {
+		var g struct {
+			EosTokenID json.RawMessage `json:"eos_token_id"`
+		}
+		if json.Unmarshal(b, &g) == nil {
+			eos = append(eos, eosIDs(g.EosTokenID)...)
+		}
+	}
+	if len(r.TextConfig) > 0 && (r.ModelType == "qwen3_5" || r.NumAttentionHeads == 0) {
 		var tr rawConfig
 		if err := json.Unmarshal(r.TextConfig, &tr); err != nil {
 			return Config{}, fmt.Errorf("parse text_config: %w", err)
 		}
 		tr.ModelType = r.ModelType
 		tr.Quantization = r.Quantization
-		tr.TieWordEmbeddings = r.TieWordEmbeddings
-		if tr.RopeParameters != nil {
+		if r.TieWordEmbeddings != nil || r.ModelType == "qwen3_5" {
+			tr.TieWordEmbeddings = r.TieWordEmbeddings
+		}
+		// rope_parameters by layer type (Gemma 4's) has no rope_theta of
+		// its own: the full layers' is already rope_theta (hfconfig).
+		if tr.RopeParameters != nil && tr.RopeParameters.RopeTheta != 0 {
 			tr.RopeTheta = tr.RopeParameters.RopeTheta
 		}
 		r = tr
@@ -188,9 +278,6 @@ func LoadConfig(modelDir string) (Config, error) {
 	// Qwen3.5-9B took the whole process down; the boot path degrades cleanly
 	// on an error, and the panic was the only thing that could bypass it).
 	if r.NumAttentionHeads == 0 || r.HiddenSize == 0 {
-		if hasNestedTextConfig(modelDir) {
-			return Config{}, fmt.Errorf("%s: multimodal config (fields nested under text_config) is not supported by this engine — pick a text-only model (`memdoorllm pull` with no name picks one)", modelDir)
-		}
 		return Config{}, fmt.Errorf("%s: config has no attention heads / hidden size — not a model this engine can load", modelDir)
 	}
 	headDim := r.HeadDim
@@ -217,6 +304,7 @@ func LoadConfig(modelDir string) (Config, error) {
 		GroupSize:          globalQ.GroupSize,
 		Bits:               globalQ.Bits,
 		QuantOverrides:     quantOverrides,
+		QuantMode:          globalQ.Mode,
 		TieWordEmbeddings:  tie,
 		AttentionBias:      r.ModelType == "qwen2", // qwen2 always has q/k/v bias
 		QKNorm:             r.ModelType == "qwen3" || r.ModelType == "qwen3_moe" || r.ModelType == "qwen3_5",
@@ -249,36 +337,38 @@ func LoadConfig(modelDir string) (Config, error) {
 			return Config{}, fmt.Errorf("%s: linear_num_value_heads (%d) not divisible by linear_num_key_heads (%d)", modelDir, cfg.LinearVHeads, cfg.LinearKHeads)
 		}
 	}
-	if raw := r.EosTokenID; len(raw) > 0 {
-		var single int32
-		if json.Unmarshal(raw, &single) == nil {
-			cfg.EosTokens = []int32{single}
-		} else {
-			var arr []int32
-			_ = json.Unmarshal(raw, &arr)
-			cfg.EosTokens = arr
+	for _, id := range append(eosIDs(r.EosTokenID), eos...) {
+		if !slices.Contains(cfg.EosTokens, id) {
+			cfg.EosTokens = append(cfg.EosTokens, id)
 		}
 	}
-	if rs := r.RopeScaling; rs != nil && rs.RopeType == "llama3" {
-		cfg.RopeScaling = "llama3"
-		cfg.RopeFactor = float32(rs.Factor)
-		cfg.RopeLowFreq = float32(rs.LowFreqFactor)
-		cfg.RopeHighFreq = float32(rs.HighFreqFactor)
-		cfg.RopeOrigMaxPos = rs.OriginalMaxPositionEmbeddings
+	if rs := r.RopeScaling; rs != nil {
+		t := rs.RopeType
+		if t == "" {
+			t = rs.Type
+		}
+		switch t {
+		case "llama3":
+			cfg.RopeScaling = "llama3"
+			cfg.RopeFactor = float32(rs.Factor)
+			cfg.RopeLowFreq = float32(rs.LowFreqFactor)
+			cfg.RopeHighFreq = float32(rs.HighFreqFactor)
+			cfg.RopeOrigMaxPos = rs.OriginalMaxPositionEmbeddings
+		case "linear":
+			cfg.RopeScaling = "linear"
+			cfg.RopeFactor = float32(rs.Factor)
+		}
 	}
 	return cfg, nil
 }
 
-// hasNestedTextConfig reports whether the model's config nests its text fields
-// under "text_config" — the multimodal layout, named in the error so the
-// reader learns why a real model from a real org refuses to load.
-func hasNestedTextConfig(modelDir string) bool {
-	b, err := os.ReadFile(filepath.Join(modelDir, "config.json"))
-	if err != nil {
-		return false
+// eosIDs reads an eos_token_id: one id, a list, or nothing.
+func eosIDs(raw json.RawMessage) []int32 {
+	var single int32
+	if json.Unmarshal(raw, &single) == nil {
+		return []int32{single}
 	}
-	var probe struct {
-		TextConfig map[string]json.RawMessage `json:"text_config"`
-	}
-	return json.Unmarshal(b, &probe) == nil && len(probe.TextConfig) > 0
+	var arr []int32
+	_ = json.Unmarshal(raw, &arr)
+	return arr
 }

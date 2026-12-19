@@ -17,7 +17,7 @@ import (
 // next-token distribution, restricted to the option letters, IS the answer —
 // a probability per option, always one of the caller's options, never prose
 // to parse. This is what a "System One" / Jev-style call does, on the local
-// engine already loaded (see docs/features/DECIDE.md).
+// engine already loaded (see docs/decisions.md).
 //
 // Questions about the same state share the session's KV prefix (the state is
 // materialized once; each further question prefills only its own suffix), on

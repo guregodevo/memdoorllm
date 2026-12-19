@@ -212,7 +212,6 @@ func (b *Backend) Concat(a, bb engine.Tensor, axis int) engine.Tensor {
 	return out
 }
 
-// Slice keeps [start:end] along axis, full extent elsewhere.
 // ScatterRows returns dst with the rows at the given leading-axis indices
 // replaced by the rows of updates ([len(indices), ...dst.shape[1:]]).
 func (b *Backend) ScatterRows(dst engine.Tensor, indices []int32, updates engine.Tensor) engine.Tensor {
@@ -232,6 +231,7 @@ func (b *Backend) ScatterRows(dst engine.Tensor, indices []int32, updates engine
 	return out
 }
 
+// Slice keeps [start:end] along axis, full extent elsewhere.
 func (b *Backend) Slice(x engine.Tensor, axis, start, end int) engine.Tensor {
 	tx := as(x)
 	if axis < 0 {

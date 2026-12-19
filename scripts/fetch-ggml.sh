@@ -34,6 +34,12 @@ if [ "$(uname -s)" = Linux ]; then
 	if [ -f "$DEST/.tag" ] && [ "$(cat "$DEST/.tag")" = "$TAG-$flavor" ]; then
 		exit 0
 	fi
+	# A rented box given the build a box of its architecture made before (scripts/box-cache.sh, keyed by this tag:
+	# box.sh copies it in) takes it; without one it builds as below.
+	if [ -n "$cuda" ] && { [ -d "${BOX_CACHE_IN:-/root/box-cache-in}" ] || [ -n "${BOX_CACHE_URL:-}" ]; } &&
+		"$ROOT/scripts/box-cache.sh" fetch-ggml "$DEST" "$TAG-$flavor" && [ "$(cat "$DEST/.tag" 2>/dev/null)" = "$TAG-$flavor" ]; then
+		exit 0
+	fi
 	rm -rf "$DEST/lib" && mkdir -p "$DEST/lib" "$DEST/include"
 	# The source and the build live under the repo (gitignored), not /tmp: a
 	# machine stopped mid-build resumes where it was instead of starting over.

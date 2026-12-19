@@ -10,4 +10,5 @@ import (
 func init() {
 	ggmlBackend = func() engine.Backend { return ggml.New() }
 	ggmlFastPath = ggml.SetFastPath
+	jitNodes = ggml.JITNodes
 }

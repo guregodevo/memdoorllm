@@ -12,7 +12,7 @@ Q = ["Continue the story at length.", "Go on, with more details.", "Continue, an
 import re
 def gen_tokens():
     m = urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=30).read().decode()
-    return sum(float(x) for x in re.findall(r"^(?:memdoorllm_|vllm:)generation_tokens_total(?:\{[^}]*\})? ([0-9.e+]+)$", m, re.M))
+    return sum(float(x) for x in re.findall(r"^(?:memdoorllm_generation_tokens_total|vllm:generation_tokens_total|llamacpp:tokens_predicted_total)(?:\{[^}]*\})? ([0-9.e+]+)$", m, re.M))
 toks, times, lock = [0], [], threading.Lock()
 g0 = gen_tokens()
 def run(i):

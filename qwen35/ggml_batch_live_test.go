@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/guregodevo/memdoorllm/blocks"
 	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/ggml"
 	"github.com/guregodevo/memdoorllm/hostfit"
@@ -49,7 +50,44 @@ func ggmlModel(t *testing.T) (*ggml.Backend, *Model) {
 		t.Fatal(err)
 	}
 	b := ggml.New()
-	m, err := LoadModel(b, st, cfg)
+	var m *Model
+	if cfg.ModelType == "qwen3_5" {
+		m, err = LoadModel(b, st, cfg)
+	} else {
+		// A model with no family, as the engine loads it: its description
+		// inferred from the checkpoint, its blocks on this stack. RoPE's
+		// layout is the engine's to measure; MEMDOORLLM_BATCH_ROPE_PAIRS=1
+		// takes adjacent pairs.
+		var d blocks.Model
+		if d, err = blocks.InferDir(dirs[0]); err != nil {
+			t.Fatal(err)
+		}
+		cfg.QKNorm, cfg.AttentionBias = d.QKNorm, d.QKVBias
+		cfg.RopeTraditional = envvar.Getenv("MEMDOORLLM_BATCH_ROPE_PAIRS") == "1"
+		b.SetScoresF32(true) // as the engine opens a model with no family
+		m, err = LoadDescribed(b, st, cfg, d)
+		if err == nil {
+			// What the engine's self-check picks for a model whose
+			// checkpoint does not say: MEMDOORLLM_BATCH_NORM_PLUS=1 norms by
+			// weight + 1, MEMDOORLLM_BATCH_EMBED_SCALE the embedding's scale.
+			m.SetNormOffset(b, envvar.Getenv("MEMDOORLLM_BATCH_NORM_PLUS") == "1")
+			// MEMDOORLLM_BATCH_QK_AFTER_ROPE=1: q and k normed after RoPE;
+			// MEMDOORLLM_BATCH_GLOBAL_NOROPE=1: the layers reading every key
+			// do not rotate.
+			m.SetQKNormAfterRope(envvar.Getenv("MEMDOORLLM_BATCH_QK_AFTER_ROPE") == "1")
+			// MEMDOORLLM_BATCH_NOROPE=1: no attention rotates;
+			// MEMDOORLLM_BATCH_MAMBA_WHOLE=1: Mamba-2's norm over every channel.
+			m.SetNoRope(envvar.Getenv("MEMDOORLLM_BATCH_GLOBAL_NOROPE") == "1", envvar.Getenv("MEMDOORLLM_BATCH_NOROPE") == "1")
+			m.SetMambaNormWhole(b, envvar.Getenv("MEMDOORLLM_BATCH_MAMBA_WHOLE") == "1")
+			if v := envvar.Getenv("MEMDOORLLM_BATCH_VALUES_NORMED"); v != "" {
+				m.SetNormedValues(b, true, v == "unscaled")
+			}
+			m.KeepNormOffset()
+			if s, err := strconv.ParseFloat(envvar.Getenv("MEMDOORLLM_BATCH_EMBED_SCALE"), 32); err == nil {
+				m.SetEmbedScale(float32(s))
+			}
+		}
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

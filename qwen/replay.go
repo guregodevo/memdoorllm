@@ -46,6 +46,11 @@ func (s *Session) replay(b engine.Backend, r *replaying, tok int32, at int) []fl
 		r.off = true
 		return nil
 	}
+	// A model whose step at this offset is not the one before it (Qwen4's
+	// attention past its indexer's budget): this step is computed as usual.
+	if s.ReplaysAt != nil && !s.ReplaysAt(at) {
+		return nil
+	}
 	caches := make([]replayCache, len(s.Caches))
 	var carry []engine.Tensor
 	for i, c := range s.Caches {

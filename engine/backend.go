@@ -116,14 +116,6 @@ type RawReader interface {
 	Bytes(t Tensor) []byte
 }
 
-// Sweeper is implemented by backends that need manual array lifecycle (e.g. a
-// cgo backend over MLX). Backends with GC-managed memory (a pure-Go backend)
-// simply don't implement it; callers use it opportunistically.
-//
-// Usage per decode step: Pin the survivors (weights are PinAll'd once; the new
-// KV caches each step), Unpin the replaced ones, then Sweep frees the rest.
-// ValueCache is a backend that keeps an attention value cache in a layout of
-// its own: AppendValues is Concat along the token axis (2) for it.
 // KVAppender is implemented by backends that write a step's keys or values
 // into a buffer kept with spare room, as mlx-lm's KVCache does, instead of
 // concatenating a new cache every step: a concatenation copies the whole
@@ -145,6 +137,35 @@ type RowAttention interface {
 	RoPEPositions(x Tensor, dims int, traditional bool, base, scale float32, pos []int) Tensor
 }
 
+// WindowAttention is a backend whose attention ops read a sliding window:
+// each query only the w most recent keys up to its own (Gemma's, Mistral's
+// windowed layers). SDPAWindow is SDPA's; SDPARowsWindow is
+// RowAttention's.
+type WindowAttention interface {
+	SDPAWindow(q, k, v Tensor, scale float32, causal bool, w int) Tensor
+	SDPARowsWindow(q Tensor, ks, vs []Tensor, scale float32, w int) Tensor
+}
+
+// WindowPool is a Pool whose attention reads a sliding window: row j only
+// the last w of its first lens[j] keys.
+type WindowPool interface {
+	AttendWindow(q Tensor, lens []int, w int, scale float32) Tensor
+}
+
+// SSMScanner is a backend with Mamba-2's selective scan as one op. For each
+// row b, head h and token t, with d = softplus(dt[b, t, h]) and g the head's
+// group (h / (H/G)):
+//
+//	S = exp(d * A[h]) S + d * x[b, t, h] ⊗ B[b, t, g]
+//	y[b, t, h] = S · C[b, t, g]
+//
+// x [B, T, H, P], dt [B, T, H] (the bias added, not softplus'd), A [H],
+// B and C [B, T, G, N], state [B, H, P, N] f32 -> y [B, T, H, P] and the
+// new state. ok is false when the backend cannot run these sizes.
+type SSMScanner interface {
+	SSMScan(x, dt, A, B, C, state Tensor) (y, newState Tensor, ok bool)
+}
+
 // RowRoPE is a backend whose RoPE reads a decode step's rows where the
 // projection left them: x [1, B, H, D], row j at position pos[j], with no
 // permuted copy on the way in or out.
@@ -152,6 +173,16 @@ type RowRoPE interface {
 	RoPERows(x Tensor, dims int, traditional bool, base, scale float32, pos []int) Tensor
 }
 
+// RowRoPEFreqs is RowAttention's and RowRoPE's RoPE with explicit per-dim
+// frequencies, as RoPEFreqs (theta_i = pos*scale/freqs[i]): a scaled RoPE
+// (Llama 3's, linear) in a batched step.
+type RowRoPEFreqs interface {
+	RoPEPositionsFreqs(x Tensor, dims int, traditional bool, scale float32, pos []int, freqs Tensor) Tensor
+	RoPERowsFreqs(x Tensor, dims int, traditional bool, scale float32, pos []int, freqs Tensor) Tensor
+}
+
+// ValueCache is a backend that keeps an attention value cache in a layout of
+// its own: AppendValues is Concat along the token axis (2) for it.
 type ValueCache interface {
 	AppendValues(cache, x Tensor) Tensor
 }
@@ -333,12 +364,6 @@ type DeltaConvScanner interface {
 	GatedDeltaConvScan(conv, logG, beta, state Tensor, Hk, Hv, D int) (y, newState Tensor)
 }
 
-// CutConvolver is a backend that runs a depthwise causal conv over a conv
-// tail [B, K-1, width] and the channels [start, start+width) of a wider input
-// y [B, S, W], reading that cut where it lies: cut out first, then joined to
-// the tail and transposed, it was three copies of the conv's input a layer of
-// a prefill. nil when the backend does not take this path (then cut, join
-// and convolve as before). The result is [B, K-1+S-K+1, width], the conv's.
 // EmbedRower is a backend that looks rows of an affine-quantized embedding
 // up on the device, as llama.cpp does: [numel(ids), in] in f32, the rows
 // the host would dequantize. nil where it does not (then the rows are
@@ -347,7 +372,12 @@ type EmbedRower interface {
 	EmbedRows(w, scales, biases, ids Tensor, groupSize, bits int) Tensor
 }
 
-// CutConvolver is the backend side of the conv over a cut (see above).
+// CutConvolver is a backend that runs a depthwise causal conv over a conv
+// tail [B, K-1, width] and the channels [start, start+width) of a wider input
+// y [B, S, W], reading that cut where it lies: cut out first, then joined to
+// the tail and transposed, it was three copies of the conv's input a layer of
+// a prefill. nil when the backend does not take this path (then cut, join
+// and convolve as before). The result is [B, K-1+S-K+1, width], the conv's.
 type CutConvolver interface {
 	Conv1dDepthwiseOver(tail, y Tensor, start, width int, w Tensor) Tensor
 }
@@ -385,6 +415,53 @@ type Step interface {
 	Close()
 }
 
+// GatedGatherer is a backend that runs an MoE layer's gate and up
+// projections as one: silu(x @ gateᵀ) * (x @ upᵀ) over the experts idx
+// chooses, the arguments of GatherQuantMatmul for each (transposed). nil
+// when it does not take the shapes or is off; the caller runs the two.
+type GatedGatherer interface {
+	GatherQuantGated(x, gw, gs, gb, uw, us, ub, idx Tensor, groupSize, bits int) Tensor
+}
+
+// StreamMixer is a backend with ops for a model's hyper-connection streams
+// (Qwen4's GatedResidual), as llama.cpp's graph of it uses them.
+type StreamMixer interface {
+	// StreamMix is the mean over hc streams of xn times sigmoid(gate),
+	// both [.., rows, hc*d]: [.., rows, d]. nil when the op is off.
+	StreamMix(xn, gate Tensor, hc int) Tensor
+	// StreamCombine adds a sublayer's output x [.., rows, d] to each
+	// stream of h [.., rows, hc*d] by twice the sigmoid of its weight:
+	// stream k's is scaled[.., rows, at+k], scaled [.., rows, n] with
+	// at+hc <= n. nil when the op is off.
+	StreamCombine(h, x, scaled Tensor, at, hc int) Tensor
+	// NormWeightBroadcasts reports that RMSNorm's weight may be of any
+	// shape that broadcasts to x, not the last axis only.
+	NormWeightBroadcasts() bool
+}
+
+// TokenInputs is a backend whose recorded step takes inputs the model
+// makes of the step's tokens on the host.
+type TokenInputs interface {
+	// StepTokenFloats is a tensor of shape holding f(toks, offs), which a
+	// recorded step fills again with f of each run's tokens and their
+	// positions: one conversation's tokens from offs[0] on, or, in a
+	// batched step, row j's token at offs[j]. f is called once a run; a
+	// row held by a step is given its token again at the same position.
+	StepTokenFloats(toks []int32, offs []int, f func(toks []int32, offs []int) []float32, shape ...int) Tensor
+}
+
+// StepLimiter is a backend whose step being recorded can be told the
+// offset it holds below: past it the model's forward is another graph.
+type StepLimiter interface {
+	StepLimit(limit int)
+}
+
+// Sweeper is implemented by backends that need manual array lifecycle (e.g. a
+// cgo backend over MLX). Backends with GC-managed memory (a pure-Go backend)
+// simply don't implement it; callers use it opportunistically.
+//
+// Usage per decode step: Pin the survivors (weights are PinAll'd once; the new
+// KV caches each step), Unpin the replaced ones, then Sweep frees the rest.
 type Sweeper interface {
 	// PinAll pins everything created so far (used once after weight load).
 	PinAll()
@@ -406,15 +483,6 @@ type Freer interface {
 	Free(ts ...Tensor)
 }
 
-// RowScatterer is implemented by backends that can replace selected leading-
-// axis rows of a stacked tensor in one fused op. MoE expert slot caches use it
-// to land a token's missed experts into persistent [slots, ...] tensors — one
-// scatter per tensor instead of per-row updates or concat chains, which is
-// what keeps the op count flat as the cache fills. Optional; callers fall back
-// to rebuilding transient stacks per token.
-// ViewSlicer is a backend whose slice of a result it computes can stay a
-// strided view when the values are not together: a cut of a joint
-// projection's last axis, read by operations that take strides.
 // NodeZeroer makes zeros as a node of the graph that reads them: no
 // buffer of their own and no upload. Nil where the backend does not; the
 // caller then makes them as a leaf.
@@ -429,12 +497,21 @@ type TransposeCaster interface {
 	TransposeCast(x Tensor, dt DType, axes ...int) Tensor
 }
 
+// ViewSlicer is a backend whose slice of a result it computes can stay a
+// strided view when the values are not together: a cut of a joint
+// projection's last axis, read by operations that take strides.
 type ViewSlicer interface {
 	// SliceView is Slice, a view where it can be; nil where it cannot,
 	// and the caller calls Slice.
 	SliceView(x Tensor, axis, start, end int) Tensor
 }
 
+// RowScatterer is implemented by backends that can replace selected leading-
+// axis rows of a stacked tensor in one fused op. MoE expert slot caches use it
+// to land a token's missed experts into persistent [slots, ...] tensors — one
+// scatter per tensor instead of per-row updates or concat chains, which is
+// what keeps the op count flat as the cache fills. Optional; callers fall back
+// to rebuilding transient stacks per token.
 type RowScatterer interface {
 	// ScatterRows returns dst with dst[indices[i]] = updates[i] along axis 0.
 	// updates is [len(indices), ...] with trailing dims equal to dst's.
@@ -569,6 +646,22 @@ type RelAttention interface {
 	GateMixRows(h, messages Tensor, downT, forgetT, admitT []Tensor, eps float32) Tensor
 }
 
+// BatchPeaker reports the largest batch of results a backend laid out since
+// ResetBatchPeak: the device memory one forward's intermediates took.
+type BatchPeaker interface {
+	ResetBatchPeak()
+	BatchPeak() int64
+}
+
+// ExpertSummer sums a mixture's experts: the sum over k of y [1, L, K, D]
+// times w [1, L, K] -> [1, L, D], as the products and then their rows
+// added in turn (ggml-cuda's one kernel for 2 to 15 experts). It returns
+// nil where the backend has no such operation for these shapes, and the
+// caller sums as before.
+type ExpertSummer interface {
+	ExpertSum(y, w Tensor) Tensor
+}
+
 // LoopOps is implemented by backends that carry the operations the looped
 // Inkling 2 decoder needs beyond Backend: the L2 clip of its queries and
 // keys, the lookup of its relative-position bias, and experts stored in
@@ -597,6 +690,38 @@ type LoopOps interface {
 	// stacked [E, out, in] over experts, x is [..., 1, 1, in] and the result
 	// is rhsIndices.shape + [1, out].
 	GatherModeMatmul(x, w, scales, rhsIndices Tensor, groupSize, bits int, mode string) Tensor
+}
+
+// Sinks is a backend whose attention adds a learned sink logit a query
+// head (gpt-oss): each head's softmax runs over its keys and that logit,
+// whose share is dropped. SetSinks(s), s f32 [H], applies to the attention
+// ops built after it; nil for none.
+type Sinks interface {
+	SetSinks(s Tensor)
+}
+
+// DenseLinear is x @ wᵀ for a dense weight w [out, in] as a checkpoint
+// keeps it (f32, f16 or bf16): read in place, no transposed copy.
+type DenseLinear interface {
+	LinearW(x, w Tensor) Tensor
+}
+
+// ReluSquarer is relu(x)², Nemotron-H's MLP activation (relu2).
+type ReluSquarer interface {
+	ReluSquared(x Tensor) Tensor
+}
+
+// XIELUer is xIELU, Apertus's MLP activation, from its checkpoint's raw
+// parameters: with ap = softplus(alphaP) and an = beta + softplus(alphaN),
+// ap·x² + beta·x where x > 0, else (expm1(min(x, eps)) − x)·an + beta·x.
+type XIELUer interface {
+	XIELU(x Tensor, alphaN, alphaP, beta, eps float32) Tensor
+}
+
+// ClampedSwiGLU is gpt-oss's SwiGLU as one op: g = min(gate, limit),
+// u = clamp(up, -limit, limit), (u + 1) · g · σ(alpha · g).
+type ClampedSwiGLU interface {
+	SwiGLUClamped(gate, up Tensor, alpha, limit float32) Tensor
 }
 
 // ScaledExperts is GatherModeMatmul with each expert's own scale applied in

@@ -17,6 +17,28 @@ type Attention struct {
 	QNorm, KNorm *RMSNorm
 	// RopeFreqs holds precomputed llama3-scaled frequencies (nil = plain RoPE).
 	RopeFreqs engine.Tensor
+	// RopeTraditional rotates adjacent pairs (ERNIE 4.5) instead of the
+	// two halves of a head (Llama, Qwen).
+	RopeTraditional bool
+}
+
+// ScaledRopeFreqs is the per-dim frequencies of the config's RoPE
+// scaling over dims rotated dimensions (theta_i = pos/freqs[i], as
+// RoPEFreqs reads them), nil for plain RoPE: Llama 3's smooth scaling of
+// the long wavelengths (mlx-lm Llama3RoPE), or a linear one (every
+// position divided by the factor).
+func ScaledRopeFreqs(cfg Config, dims int) []float32 {
+	switch cfg.RopeScaling {
+	case "llama3":
+		return llama3Freqs(dims, cfg.RopeBase, cfg.RopeFactor, cfg.RopeLowFreq, cfg.RopeHighFreq, cfg.RopeOrigMaxPos)
+	case "linear":
+		out := make([]float32, dims/2)
+		for i := range out {
+			out[i] = float32(math.Pow(float64(cfg.RopeBase), float64(2*i)/float64(dims)) * float64(cfg.RopeFactor))
+		}
+		return out
+	}
+	return nil
 }
 
 // llama3Freqs computes the rope-scaled per-dim frequencies (mlx-lm Llama3RoPE).
@@ -68,10 +90,10 @@ func LoadAttention(b engine.Backend, st *safetensors.File, prefix string, cfg Co
 		QProj: q, KProj: k, VProj: v, OProj: o,
 		NHeads: cfg.NHeads, NKVHeads: cfg.NKVHeads, HeadDim: cfg.HeadDim,
 		RopeBase: cfg.RopeBase, Scale: float32(1.0 / math.Sqrt(float64(cfg.HeadDim))),
+		RopeTraditional: cfg.RopeTraditional,
 	}
-	// llama3 rope scaling: precompute the scaled frequencies once per layer.
-	if cfg.RopeScaling == "llama3" {
-		freqs := llama3Freqs(cfg.HeadDim, cfg.RopeBase, cfg.RopeFactor, cfg.RopeLowFreq, cfg.RopeHighFreq, cfg.RopeOrigMaxPos)
+	// Scaled RoPE: the frequencies once a layer.
+	if freqs := ScaledRopeFreqs(cfg, cfg.HeadDim); freqs != nil {
 		a.RopeFreqs = b.FromFloats(freqs, len(freqs))
 	}
 	// Qwen3 adds a per-head RMSNorm on Q and K (over head_dim).
@@ -110,11 +132,11 @@ func (a *Attention) ForwardCached(b engine.Backend, x engine.Tensor, cache *KVCa
 	v := b.Transpose(b.Reshape(a.VProj.Forward(b, x), B, L, a.NKVHeads, a.HeadDim), 0, 2, 1, 3)
 
 	if a.RopeFreqs != nil {
-		q = b.RoPEFreqs(q, a.HeadDim, false, 1.0, offset, a.RopeFreqs)
-		k = b.RoPEFreqs(k, a.HeadDim, false, 1.0, offset, a.RopeFreqs)
+		q = b.RoPEFreqs(q, a.HeadDim, a.RopeTraditional, 1.0, offset, a.RopeFreqs)
+		k = b.RoPEFreqs(k, a.HeadDim, a.RopeTraditional, 1.0, offset, a.RopeFreqs)
 	} else {
-		q = b.RoPE(q, a.HeadDim, false, a.RopeBase, 1.0, offset)
-		k = b.RoPE(k, a.HeadDim, false, a.RopeBase, 1.0, offset)
+		q = b.RoPE(q, a.HeadDim, a.RopeTraditional, a.RopeBase, 1.0, offset)
+		k = b.RoPE(k, a.HeadDim, a.RopeTraditional, a.RopeBase, 1.0, offset)
 	}
 
 	if cache != nil {

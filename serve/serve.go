@@ -300,6 +300,7 @@ func (s *Server) ensure(name string) error {
 	s.current, s.name = eng, pick.Name
 	s.xmlTools = usesXMLTools(pick.Path)
 	s.sampling = modelSampling(pick.Path)
+	llm.DrawCandidates(s.sampling.topK, s.sampling.repeatPenalty)
 	s.setLoaded(pick.Name)
 	s.logf("loaded %s (%s)", pick.Name, eng.ModelType())
 	return nil

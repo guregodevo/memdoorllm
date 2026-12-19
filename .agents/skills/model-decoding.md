@@ -60,7 +60,7 @@ A check that the tests catch a broken batch: read one conversation's cache for a
 
 | Step | How |
 |---|---|
-| Card | one on-demand vast box, `hyperscalr up --with memdoorllm --model M --memdoorllm-ref BRANCH`, under $1, destroyed after |
+| Card | one on-demand vast box, `hyperscalr up --with memdoorllm --model M --memdoorllm-ref BRANCH`, under $1 an hour, reused across checks: stopped between them, not destroyed (`perf-ab.md`, The host) |
 | Requests | N at once, `MEMDOORLLM_PARALLEL=N`, each its own prompt, the same `max_tokens`, streamed |
 | Rate | each stream from its first token to its last; the box's is tokens ÷ wall time |
 | Together or queued | time to first token growing by a fixed step per request means queued |

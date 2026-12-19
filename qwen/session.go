@@ -135,8 +135,11 @@ type Session struct {
 	// caches instead of reading them again.
 	Reused  int
 	NLayers int
-	Vocab   int
-	Forward ForwardFunc
+	// ReplaysAt, when set, says whether the decode step at an offset is
+	// the step before it, to be recorded and run again; nil: always.
+	ReplaysAt func(offset int) bool
+	Vocab     int
+	Forward   ForwardFunc
 
 	// PrefillChunk overrides the global prefill window for this session (0 = use
 	// the global default). MoE models set it to 1 so each prompt token is

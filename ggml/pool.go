@@ -70,6 +70,7 @@ func (b *Backend) writeCacheRow(grp *batch, x *tensor, j int) { b.writeCacheRowA
 // writeCacheRowAt is writeCacheRow at token off of the row. Called with
 // b.mu held.
 func (b *Backend) writeCacheRowAt(grp *batch, x *tensor, j, off int) {
+	b.holdGrp(grp)
 	m := ne(x.shape)
 	base := grp.base
 	if base._type == C.GGML_TYPE_Q8_0 {
@@ -180,6 +181,16 @@ func poolColsAt(at []int, room, m int) []int32 {
 // keys -> [B, H, 1, Dv]. The rows read the pool padded to one length, the
 // keys past each row's masked.
 func (p *kvPool) Attend(q engine.Tensor, lens []int, scale float32) engine.Tensor {
+	return p.attend(q, lens, scale, 0)
+}
+
+// AttendWindow is Attend, row j over its last w of its first lens[j] keys
+// (a sliding window; engine.WindowPool).
+func (p *kvPool) AttendWindow(q engine.Tensor, lens []int, w int, scale float32) engine.Tensor {
+	return p.attend(q, lens, scale, w)
+}
+
+func (p *kvPool) attend(q engine.Tensor, lens []int, scale float32, w int) engine.Tensor {
 	b := p.b
 	tq := as(q)
 	B, H := tq.shape[0], tq.shape[1]
@@ -204,7 +215,7 @@ func (p *kvPool) Attend(q engine.Tensor, lens []int, scale float32) engine.Tenso
 			rs.limits[j] = min(rs.limits[j], L)
 			rs.soft[j] = min(rs.soft[j], soft)
 		}
-		mask = b.replayPoolMask(L)
+		mask = b.replayPoolMask(L, w)
 	} else {
 		if rs != nil {
 			rs.spoil("pool attention outside a batched step")
@@ -214,30 +225,31 @@ func (p *kvPool) Attend(q engine.Tensor, lens []int, scale float32) engine.Tenso
 			// Read as a recorded step reads: padded to its bucket, masked.
 			L = min(p.room, (longest-1+replayBucket)/replayBucket*replayBucket)
 		}
-		mask = as(b.FromFloats(poolMaskAt(lens, L), B, 1, 1, L))
+		mask = as(b.FromFloats(poolMaskAt(lens, L, w), B, 1, 1, L))
 	}
 	kShape, vShape := []int{B, p.hk, L, p.d}, []int{B, p.hk, L, p.dv}
+	sk := b.sinks
 	if rep := H / p.hk; gqaRows && rep > 1 && H%p.hk == 0 {
 		// The rep query heads that share a key head are the rows of one
 		// matmul against it (MEMDOORLLM_GGML_GQA_ROWS=1), so each key and value
 		// is read once: broadcast to every query head, the 27B's keys
 		// were read six times, 3.6 ms of a 25 ms step at 20 rows (RTX 5090).
-		return b.op(engine.F32, []int{B, H, 1, p.dv}, []*tensor{tq, p.k, p.v, mask}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		return b.op(engine.F32, []int{B, H, 1, p.dv}, withSinks([]*tensor{tq, p.k, p.v, mask}, sk), func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 			kk := cachePrefix(ctx, p.k.grp, kShape) // ne (D, L, Hk, B)
 			vv := cachePrefix(ctx, p.v.grp, vShape) // ne (Dv, L, Hk, B)
 			q := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tq)), C.int64_t(p.d), C.int64_t(rep), C.int64_t(p.hk), C.int64_t(B))
-			kq := C.ggml_mul_mat(ctx, kk, q) // ne (L, rep, Hk, B)
+			kq := b.scores(C.ggml_mul_mat(ctx, kk, q)) // ne (L, rep, Hk, B)
 			m := C.ggml_repeat_4d(ctx, mask.t, C.int64_t(L), C.int64_t(rep), 1, C.int64_t(B))
-			pr := C.ggml_soft_max_ext(ctx, kq, m, C.float(scale), 0)
+			pr := b.softmax(ctx, kq, m, scale, sk)
 			out := C.ggml_mul_mat(ctx, valuesT(ctx, vv, p.v.kv8()), pr) // ne (Dv, rep, Hk, B)
 			return C.ggml_reshape_4d(ctx, out, C.int64_t(p.dv), 1, C.int64_t(H), C.int64_t(B))
 		})
 	}
-	return b.op(engine.F32, []int{B, H, 1, p.dv}, []*tensor{tq, p.k, p.v, mask}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
-		kk := cachePrefix(ctx, p.k.grp, kShape)     // ne (D, L, Hk, B)
-		vv := cachePrefix(ctx, p.v.grp, vShape)     // ne (Dv, L, Hk, B)
-		kq := C.ggml_mul_mat(ctx, kk, f32(ctx, tq)) // ne (L, 1, H, B)
-		pr := C.ggml_soft_max_ext(ctx, kq, mask.t, C.float(scale), 0)
+	return b.op(engine.F32, []int{B, H, 1, p.dv}, withSinks([]*tensor{tq, p.k, p.v, mask}, sk), func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		kk := cachePrefix(ctx, p.k.grp, kShape)               // ne (D, L, Hk, B)
+		vv := cachePrefix(ctx, p.v.grp, vShape)               // ne (Dv, L, Hk, B)
+		kq := b.scores(C.ggml_mul_mat(ctx, kk, f32(ctx, tq))) // ne (L, 1, H, B)
+		pr := b.softmax(ctx, kq, mask.t, scale, sk)
 		return C.ggml_mul_mat(ctx, valuesT(ctx, vv, p.v.kv8()), pr) // ne (Dv, 1, H, B)
 	})
 }
@@ -245,12 +257,12 @@ func (p *kvPool) Attend(q engine.Tensor, lens []int, scale float32) engine.Tenso
 // gqaRows is MEMDOORLLM_GGML_GQA_ROWS=1 (kvPool.Attend).
 var gqaRows = envvar.Getenv("MEMDOORLLM_GGML_GQA_ROWS") == "1"
 
-// poolMaskAt is the [B, n] mask: row j 0 for its first lens[j] keys, -inf
-// past them.
-func poolMaskAt(lens []int, n int) []float32 {
+// poolMaskAt is the [B, n] mask: row j 0 for its first lens[j] keys
+// (their last w when w is not 0), -inf elsewhere.
+func poolMaskAt(lens []int, n, w int) []float32 {
 	v := make([]float32, 0, len(lens)*n)
 	for _, l := range lens {
-		v = append(v, maskAt(l-1, n)...)
+		v = append(v, maskAt(l-1, n, w)...)
 	}
 	return v
 }

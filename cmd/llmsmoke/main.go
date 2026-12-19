@@ -49,6 +49,16 @@ func main() {
 	defer eng.Close()
 	fmt.Println("loaded:", eng.ModelType())
 
+	// MEMDOORLLM_WARMUP=1 runs the chat once before the one timed and
+	// profiled: weights converted or read at their first use are not in it.
+	if envvar.Getenv("MEMDOORLLM_WARMUP") == "1" {
+		n, _ := strconv.Atoi(envvar.Getenv("MEMDOORLLM_MAXTOK"))
+		if n <= 0 {
+			n = 32
+		}
+		eng.Chat([]llm.Message{{Role: "user", Content: prompt}}, llm.Options{Temp: 0, MaxTokens: n})
+	}
+
 	// MEMDOORLLM_CPUPROFILE=path writes a CPU profile around the generation.
 	if p := envvar.Getenv("MEMDOORLLM_CPUPROFILE"); p != "" {
 		f, ferr := os.Create(p)

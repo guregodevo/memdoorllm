@@ -170,6 +170,17 @@ type Backend struct {
 	// repack is the CPU's weight-repacking buffer type, nil on a device:
 	// where a dense 4-bit weight goes as Q4_K (see q4K).
 	repack C.ggml_backend_buffer_type_t
+	// scoresF32: attention's q·k in f32 (SetScoresF32).
+	scoresF32 bool
+	// fp4Q8: the FP4 experts' input quantized to 8 bits, not 4
+	// (SetFP4InputQ8); keepAffine8: an 8-bit affine weight kept as 8 bits
+	// (SetAffine8).
+	fp4Q8, keepAffine8 bool
+	// softcap caps the attention's scores, c·tanh(s/c) (SetAttnSoftcap).
+	softcap float32
+	// sinks is a sink logit a query head, f32 [H], for the attention ops
+	// built until it is set again (SetSinks); nil for none.
+	sinks *tensor
 	// cpu is whether the backend runs on the cores.
 	cpu bool
 	// cp copies the marks to host memory on a stream of its own (hostcopy.go).
@@ -226,6 +237,12 @@ type Backend struct {
 	// result depends on through the graph. extraDeps keeps what they read.
 	extra     []*C.struct_ggml_tensor
 	extraDeps []*tensor
+	// extraGrps are the caches the writes go into, a reference each
+	// (holdGrp) until the graph is laid out and run: a conversation's
+	// caches dropped between the write and the flush freed the buffer
+	// under it, and the copy wrote into freed memory (a SIGSEGV in the
+	// driver, Qwen4's tiny model reading prompts together, 2026-12-18).
+	extraGrps []*batch
 	// tracked is every tensor made since Open, weakly: Sweep frees the ones
 	// that are alive and not pinned; a collected one needs nothing.
 	tracked map[weak.Pointer[tensor]]struct{}
@@ -243,15 +260,29 @@ type Backend struct {
 	flushes  int
 	// lastBatch is what the last flush's batch took on the device, and how
 	// many of its results were held: what a test of the reuse reads.
+	// batchPeak is the largest batch laid out since ResetBatchPeak
+	// (engine.BatchPeaker).
+	batchPeak C.size_t
 	lastBatch struct {
 		bytes   C.size_t
 		results int
 		held    int
 	}
+	// chunk measures a prompt chunk's forward (PrefillChunk): the tokens
+	// of the chunk asked for, the largest batch laid out since, and what a
+	// token took in the largest chunk measured (its tokens and bytes).
+	chunk struct {
+		asked    int
+		peak     C.size_t
+		seenAt   int
+		perToken int64
+	}
 	// Small constants every layer re-asks for: the RoPE positions of a step
 	// and the causal mask of a shape. Uploaded once, pinned.
 	positions map[[2]int]*tensor
-	masks     map[[3]int]*tensor
+	masks     map[[4]int]*tensor
+	// seqIDs are 0..n-1 by n, the states ssm_scan reads (SSMScan).
+	seqIDs map[int]*tensor
 	// lagOrder holds, per (heads, kernel), the index that puts a dynamic
 	// convolution's taps in the window's order (ConvTapsDyn).
 	lagOrder map[[2]int]*tensor
@@ -315,7 +346,7 @@ func (b *Backend) newRec() {
 	if rs := b.rec0; rs != nil && rs.offs != nil {
 		n = batchNodes
 	}
-	b.rec = C.memdoorllm_ctx(C.size_t(C.ggml_tensor_overhead())*C.size_t(n) + C.ggml_graph_overhead_custom(C.size_t(n), false))
+	b.rec = newCtx(C.size_t(C.ggml_tensor_overhead())*C.size_t(n) + C.ggml_graph_overhead_custom(C.size_t(n), false))
 	b.recCap = n
 }
 
@@ -328,7 +359,7 @@ func (b *Backend) newRec() {
 // on one gets it (it was the CPU, 2026-12-03). MEMDOORLLM_GGML_DEVICE=gpu also
 // tries Metal (libggml-metal, unmeasured); =cpu keeps the CPU.
 func New() *Backend {
-	b := &Backend{kvQ8: kvSetting()}
+	b := &Backend{kvQ8: kvSetting(), keepAffine8: affine8On}
 	if libs := deviceLibs(envvar.Getenv("MEMDOORLLM_GGML_DEVICE")); len(libs) > 0 {
 		for _, lib := range libs {
 			if path := deviceLib(lib); path != "" {
@@ -357,7 +388,8 @@ func New() *Backend {
 	b.name = C.GoString(C.ggml_backend_name(b.be))
 	b.tracked = map[weak.Pointer[tensor]]struct{}{}
 	b.positions = map[[2]int]*tensor{}
-	b.masks = map[[3]int]*tensor{}
+	b.masks = map[[4]int]*tensor{}
+	b.seqIDs = map[int]*tensor{}
 	return b
 }
 
@@ -497,7 +529,10 @@ type tensor struct {
 	hostRowsMu sync.Mutex
 	dropped    bool // the words are gone: only QuantMatmul may use it now
 	pooled     bool // buf came from ownPool and goes back to it
-	replay     bool // a cache view a recorded step reads, padded to its bucket
+	// piece: the tensor's memory is piece pieceAt of a slab (slab.go), buf nil.
+	piece   *slab
+	pieceAt int
+	replay  bool // a cache view a recorded step reads, padded to its bucket
 	// host holds a small I32 leaf's values (token ids, made from Go), and
 	// gather marks rows taken from a leaf at such ids: Dequantize reads
 	// those rows of the weight itself instead of reading the graph back.
@@ -505,6 +540,10 @@ type tensor struct {
 	gather   *gatherRef
 	cacheLen int  // a cache view: tokens in use along the token axis
 	q8       bool // a copy of a Q8_0 cache, kept Q8_0 (kv8)
+
+	// jitRoute is an MoE layer's expert ids made into each expert's token
+	// list once (jitmoe.go), shared by the layer's gathered matmuls.
+	jitRoute *tensor
 }
 
 type quantCall struct{ groupSize, bits int }
@@ -662,7 +701,7 @@ func (g *batch) release() {
 		freeGalloc(g.galloc)
 	}
 	if g.ctx != nil {
-		C.ggml_free(g.ctx)
+		freeCtx(g.ctx, "a batch's context")
 	}
 	g.buf, g.galloc, g.ctx = nil, nil, nil
 }
@@ -718,7 +757,7 @@ func (t *tensor) free() {
 		t.freeLater = true
 		return
 	}
-	if t.freed || t.grp == nil && t.ctx == nil && t.buf == nil && t.q4 == nil && t.f32w == nil {
+	if t.freed || t.grp == nil && t.ctx == nil && t.buf == nil && t.piece == nil && t.q4 == nil && t.f32w == nil {
 		return
 	}
 	t.freed = true
@@ -733,12 +772,18 @@ func (t *tensor) free() {
 		if t.pooled {
 			giveOwned(t.buf)
 		} else {
+			freeingWhere = fmt.Sprintf("%v made at %s", t.shape, t.where)
 			freeBuf(t.buf)
+			freeingWhere = ""
 		}
 		t.buf, t.pooled = nil, false
 	}
+	if t.piece != nil {
+		giveSurvivor(nil, t.piece, t.pieceAt)
+		t.piece = nil
+	}
 	if t.ctx != nil {
-		C.ggml_free(t.ctx)
+		freeCtx(t.ctx, fmt.Sprintf("a tensor's context %v %s", t.shape, t.where))
 		t.ctx = nil
 	}
 	if t.q4 != nil {
@@ -814,7 +859,7 @@ const ctxMem = 64 * 1024 // tensors and graph metadata, no data (no_alloc)
 
 // newFrom allocates a tensor of dt/shape in its own buffer and fills it.
 func (b *Backend) newFrom(dt engine.DType, shape []int, raw unsafe.Pointer, size int) *tensor {
-	ctx := C.memdoorllm_ctx(ctxMem)
+	ctx := newCtx(ctxMem)
 	n := ne(shape)
 	t := C.memdoorllm_new(ctx, ggmlType(dt), n[0], n[1], n[2], n[3])
 	buf := b.allocCtx(ctx)
@@ -850,7 +895,7 @@ func (b *Backend) Zeros(dt engine.DType, shape ...int) engine.Tensor {
 // newWeight is a pinned weight of a ggml type (a repacked quantized one),
 // filled from raw.
 func (b *Backend) newWeight(typ C.enum_ggml_type, shape []int, raw []byte, what string) *tensor {
-	ctx := C.memdoorllm_ctx(ctxMem)
+	ctx := newCtx(ctxMem)
 	n := ne(shape)
 	t := C.memdoorllm_new(ctx, typ, n[0], n[1], n[2], n[3])
 	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
@@ -880,7 +925,7 @@ func (b *Backend) dropPacked(tw *tensor, rest ...*tensor) {
 			continue
 		}
 		freeBuf(t.buf)
-		C.ggml_free(t.ctx)
+		freeCtx(t.ctx, fmt.Sprintf("a packed weight's source %v", t.shape))
 		t.buf, t.ctx, t.t, t.dropped = nil, nil, nil, true
 		if w := t.f32w; w != nil {
 			t.f32w = nil
@@ -891,9 +936,13 @@ func (b *Backend) dropPacked(tw *tensor, rest ...*tensor) {
 
 // track registers a tensor for Sweep (weakly) and for the collector.
 func (b *Backend) track(t *tensor) {
-	if freeLog && t.where == "" {
-		_, file, line, _ := runtime.Caller(2)
-		t.where = fmt.Sprintf("%s:%d", file[strings.LastIndex(file, "/")+1:], line)
+	if (freeLog || ctxCheck) && t.where == "" {
+		if ctxCheck {
+			t.where = stackNames(8)
+		} else {
+			_, file, line, _ := runtime.Caller(2)
+			t.where = fmt.Sprintf("%s:%d", file[strings.LastIndex(file, "/")+1:], line)
+		}
 	}
 	runtime.SetFinalizer(t, func(x *tensor) {
 		if freeLog && !x.freed {
@@ -1107,6 +1156,9 @@ func (b *Backend) op(dt engine.DType, shape []int, inputs []*tensor, fn func(ctx
 		b.newRec()
 	}
 	node := fn(b.rec)
+	if ctxCheck {
+		noteNodeSite(node, stackNames(4))
+	}
 	out := &tensor{t: node, shape: append([]int(nil), shape...), dt: dt}
 	if check {
 		_, file, line, _ := runtime.Caller(1)
@@ -1214,13 +1266,24 @@ func (b *Backend) flushLocked() {
 	g := C.ggml_new_graph_custom(ctx, C.size_t(b.recCap), false)
 	extra, extraDeps := b.extra, b.extraDeps
 	b.extra, b.extraDeps = nil, nil
+	defer releaseGrps(b.takeGrps())
+	if ctxCheck {
+		roots := append([]*C.struct_ggml_tensor(nil), extra...)
+		for _, t := range live {
+			roots = append(roots, t.t)
+		}
+		checkFreedSrcs(roots)
+	}
 	for _, e := range extra {
 		C.ggml_build_forward_expand(g, e) // first in the graph: the cache writes
 	}
 	for _, t := range live {
 		C.ggml_build_forward_expand(g, t.t) // a dropped result nothing reads is not computed at all
 	}
+	b.jitFuse(g)
+	noteGraph(g)
 	t1 := time.Now()
+	b.askRoom(g)
 	galloc := C.ggml_gallocr_new(b.buft)
 	laid := allocGraph(galloc, g)
 	if !laid {
@@ -1272,7 +1335,14 @@ func (b *Backend) flushLocked() {
 		C.ggml_free(ctx)
 		panic(fmt.Sprintf("ggml: no room on the device for a batch of %d results, %d of them held (%.1f MiB without reuse)", len(pending), len(live), float64(total)/(1<<20)))
 	}
+	if ctxCheck {
+		checkFreedData(g)
+	}
 	b.lastBatch.bytes, b.lastBatch.results, b.lastBatch.held = C.ggml_gallocr_get_buffer_size(galloc, 0), len(pending), len(live)
+	b.batchPeak = max(b.batchPeak, b.lastBatch.bytes)
+	if b.chunk.asked > 0 {
+		b.chunk.peak = max(b.chunk.peak, b.lastBatch.bytes)
+	}
 	b.noteGalloc(galloc, heldBatches)
 	b.logResident()
 	ageOwned()
@@ -1422,6 +1492,65 @@ func (b *Backend) flushLocked() {
 		panic(fmt.Sprintf("ggml: compute failed (%d)", int(st)))
 	}
 }
+
+// askRoom makes room for g's layout before it is tried, when the device is
+// low (rule 19): the layout's size is measured by an allocator of its own
+// (ggml_gallocr_reserve_n_size allocates nothing), and while the device has
+// less free the kept buffers are freed, then what nobody holds is
+// collected once, then waiting conversations are given up (KeepRoom). The
+// layout was tried first and failed: at 40 streams of the 27B, 64 to 80
+// failed cudaMalloc calls of 520-560 MiB in a run of every load, each
+// followed by up to three rounds of six collections (finding 384).
+// MEMDOORLLM_GGML_ASK_ROOM=0: tried first, as before.
+func (b *Backend) askRoom(g *C.struct_ggml_cgraph) {
+	if !askRoomOn || b.cpu || failAllocs > 0 {
+		return
+	}
+	free := b.quickFree()
+	if free >= askRoomBelow {
+		return
+	}
+	m := C.ggml_gallocr_new(b.buft)
+	var size C.size_t
+	C.ggml_gallocr_reserve_n_size(m, g, nil, nil, &size)
+	C.ggml_gallocr_free(m)
+	want := int64(size) + askRoomMargin
+	if free >= want {
+		return
+	}
+	memMu.Lock()
+	drainOwned(b.buft)
+	memMu.Unlock()
+	if b.quickFree() >= want {
+		b.noteAsk("kept buffers freed", free, want)
+		return
+	}
+	b.reclaimRound()
+	if b.quickFree() >= want {
+		b.noteAsk("a collection", free, want)
+		return
+	}
+	b.noteAsk(fmt.Sprintf("%d conversations given up", b.KeepRoom(want)), free, want)
+}
+
+// noteAsk prints what askRoom did, with MEMDOORLLM_GGML_MEMLOG=1.
+func (b *Backend) noteAsk(what string, free, want int64) {
+	if memLog {
+		fmt.Fprintf(os.Stderr, "ggml: room asked for a layout of %.1f MiB with %.1f free: %s, %.1f free now\n",
+			float64(want-askRoomMargin)/(1<<20), float64(free)/(1<<20), what, float64(b.quickFree())/(1<<20))
+	}
+}
+
+// askRoomOn is MEMDOORLLM_GGML_ASK_ROOM (on unless 0).
+var askRoomOn = envvar.Getenv("MEMDOORLLM_GGML_ASK_ROOM") != "0"
+
+// askRoomBelow is the free device memory under which a layout's size is
+// measured first; askRoomMargin what is asked past it, for the temporaries
+// ggml-cuda takes while it computes and the survivors' copies.
+const (
+	askRoomBelow  = 2 << 30
+	askRoomMargin = 64 << 20
+)
 
 // allocGraph lays out g's tensors in galloc's buffer; false when the
 // device has no room.
@@ -1671,6 +1800,23 @@ func (b *Backend) AsyncEval(ts ...engine.Tensor) { b.flush() }
 
 // ---- the engine's lifetime protocol (engine.Sweeper) ----
 
+// ResetBatchPeak starts BatchPeak again (engine.BatchPeaker).
+func (b *Backend) ResetBatchPeak() {
+	b.flush()
+	b.mu.Lock()
+	b.batchPeak = 0
+	b.mu.Unlock()
+}
+
+// BatchPeak is the largest batch of results laid out since ResetBatchPeak,
+// in bytes (engine.BatchPeaker).
+func (b *Backend) BatchPeak() int64 {
+	b.flush()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return int64(b.batchPeak)
+}
+
 // PinAll pins everything made so far: the weights, after the load.
 func (b *Backend) PinAll() {
 	b.flush()
@@ -1737,21 +1883,21 @@ func (b *Backend) ownPending(x *tensor) bool {
 	if i < 0 {
 		return false
 	}
-	ctx := C.memdoorllm_ctx(ctxMem)
+	ctx := newCtx(ctxMem)
 	n := ne(x.shape)
 	t := C.memdoorllm_new(ctx, x.t._type, n[0], n[1], n[2], n[3])
 	size := C.ggml_backend_buft_get_alloc_size(b.buft, t)
 	memMu.Lock()
-	buf := b.takeOwned(b.buft, size)
+	buf, addr, sl, at := b.takeSurvivor(size)
 	memMu.Unlock()
 	logAlloc("survivor, copied at the flush", size, x.shape)
 	if buf == nil {
 		C.ggml_free(ctx)
 		return false
 	}
-	if C.ggml_backend_tensor_alloc(buf, t, C.ggml_backend_buffer_get_base(buf)) != C.GGML_STATUS_SUCCESS {
+	if C.ggml_backend_tensor_alloc(buf, t, addr) != C.GGML_STATUS_SUCCESS {
 		memMu.Lock()
-		giveOwned(buf)
+		giveSurvivor(buf, sl, at)
 		memMu.Unlock()
 		C.ggml_free(ctx)
 		return false
@@ -1759,7 +1905,8 @@ func (b *Backend) ownPending(x *tensor) bool {
 	b.extra = append(b.extra, C.ggml_cpy(b.rec, x.t, t))
 	b.extraDeps = append(b.extraDeps, &tensor{deps: x.deps, via: x.via}) // what the node reads, until the flush
 	b.pending[i].wp, b.pending[i].strong = weak.Pointer[tensor]{}, nil
-	x.t, x.ctx, x.buf, x.pooled, x.deps, x.via = t, ctx, buf, true, nil, nil
+	x.t, x.ctx, x.deps, x.via = t, ctx, nil, nil
+	x.setSurvivor(buf, sl, at)
 	return true
 }
 
@@ -1773,21 +1920,21 @@ func (b *Backend) ownLocked(x *tensor) {
 	if x.grp == nil || x.t == nil || x.grp.base != nil {
 		return // a leaf, or a cache view: both already own their memory
 	}
-	ctx := C.memdoorllm_ctx(ctxMem)
+	ctx := newCtx(ctxMem)
 	n := ne(x.shape)
 	t := C.memdoorllm_new(ctx, x.t._type, n[0], n[1], n[2], n[3])
 	size := C.ggml_backend_buft_get_alloc_size(b.buft, t)
 	memMu.Lock()
-	buf := b.takeOwned(b.buft, size)
+	buf, addr, sl, at := b.takeSurvivor(size)
 	memMu.Unlock()
 	logAlloc("survivor", size, x.shape)
 	if buf == nil {
 		C.ggml_free(ctx)
 		return // no room for the copy: it stays in its batch
 	}
-	if C.ggml_backend_tensor_alloc(buf, t, C.ggml_backend_buffer_get_base(buf)) != C.GGML_STATUS_SUCCESS {
+	if C.ggml_backend_tensor_alloc(buf, t, addr) != C.GGML_STATUS_SUCCESS {
 		memMu.Lock()
-		giveOwned(buf)
+		giveSurvivor(buf, sl, at)
 		memMu.Unlock()
 		C.ggml_free(ctx)
 		return
@@ -1802,7 +1949,18 @@ func (b *Backend) ownLocked(x *tensor) {
 	memMu.Lock()
 	x.grp.release()
 	memMu.Unlock()
-	x.grp, x.t, x.ctx, x.buf, x.pooled = nil, t, ctx, buf, true
+	x.grp, x.t, x.ctx = nil, t, ctx
+	x.setSurvivor(buf, sl, at)
+}
+
+// setSurvivor records the memory takeSurvivor gave x: its own buffer, or a
+// piece of a slab.
+func (x *tensor) setSurvivor(buf C.ggml_backend_buffer_t, s *slab, i int) {
+	if s != nil {
+		x.buf, x.pooled, x.piece, x.pieceAt = nil, false, s, i
+		return
+	}
+	x.buf, x.pooled = buf, true
 }
 
 func (b *Backend) Unpin(ts ...engine.Tensor) {
@@ -1892,7 +2050,7 @@ func (b *Backend) Ints(t engine.Tensor) []int32 {
 	return out
 }
 
-// Bytes and DTypeOf let the loader read a tensor back raw (engine.RawReader).
+// DTypeOf and Bytes let the loader read a tensor back raw (engine.RawReader).
 func (b *Backend) DTypeOf(t engine.Tensor) engine.DType { return as(t).dt }
 func (b *Backend) Bytes(t engine.Tensor) []byte {
 	b.flush()
@@ -1990,6 +2148,24 @@ func (b *Backend) SiLU(x engine.Tensor) engine.Tensor {
 		return C.ggml_silu(c, t)
 	})
 }
+
+// ReluSquared is relu(x)², in f32 (engine.ReluSquarer).
+func (b *Backend) ReluSquared(x engine.Tensor) engine.Tensor {
+	return b.unary(x, func(c *C.struct_ggml_context, t *C.struct_ggml_tensor) *C.struct_ggml_tensor {
+		return C.ggml_sqr(c, C.ggml_relu(c, t))
+	})
+}
+
+var _ engine.ReluSquarer = (*Backend)(nil)
+
+// XIELU is ggml_xielu (engine.XIELUer), which takes the raw parameters.
+func (b *Backend) XIELU(x engine.Tensor, alphaN, alphaP, beta, eps float32) engine.Tensor {
+	return b.unary(x, func(c *C.struct_ggml_context, t *C.struct_ggml_tensor) *C.struct_ggml_tensor {
+		return C.ggml_xielu(c, t, C.float(alphaN), C.float(alphaP), C.float(beta), C.float(eps))
+	})
+}
+
+var _ engine.XIELUer = (*Backend)(nil)
 
 // SwiGLU is ggml_swiglu: silu of the first half of x's last axis times the
 // second half (engine.GatedSwiGLU).
@@ -2434,7 +2610,7 @@ func (b *Backend) newCacheBufferSpare(shape []int, axis int, vt bool, off, spare
 	// life (one a step, up to spare of them, two tensors each for a
 	// transposed value cache): it must outlive the recording contexts
 	// those steps flush.
-	ctx := C.memdoorllm_ctx(ctxMem + C.size_t(C.ggml_tensor_overhead())*C.size_t(2*(spare+64)))
+	ctx := newCtx(ctxMem + C.size_t(C.ggml_tensor_overhead())*C.size_t(2*(spare+64)))
 	cne := ne(capShape)
 	if vt {
 		cne[0], cne[1] = cne[1], cne[0]
@@ -2500,7 +2676,7 @@ func (b *Backend) takeCacheBuffer(base *C.struct_ggml_tensor) C.ggml_backend_buf
 // poolBuffer is a cleared cache buffer of shape [B, H, room, D], of type
 // typ, and a view of the whole of it, which holds it.
 func (b *Backend) poolBuffer(shape []int, vt bool, typ C.enum_ggml_type) *tensor {
-	ctx := C.memdoorllm_ctx(ctxMem + C.size_t(C.ggml_tensor_overhead())*64)
+	ctx := newCtx(ctxMem + C.size_t(C.ggml_tensor_overhead())*64)
 	cne := ne(shape)
 	if vt {
 		cne[0], cne[1] = cne[1], cne[0]
@@ -2717,12 +2893,45 @@ func padTokens(shape []int, n int) []int {
 	return s
 }
 
+// holdGrp takes a reference on the cache a pending write goes into, given
+// back after the flush that runs it (extraGrps). Called with b.mu held.
+func (b *Backend) holdGrp(g *batch) {
+	if g == nil {
+		return
+	}
+	memMu.Lock()
+	g.refs++
+	memMu.Unlock()
+	b.extraGrps = append(b.extraGrps, g)
+}
+
+// takeGrps is the caches the pending writes hold, which the caller gives
+// back (releaseGrps) once their graph has run. Called with b.mu held.
+func (b *Backend) takeGrps() []*batch {
+	gs := b.extraGrps
+	b.extraGrps = nil
+	return gs
+}
+
+// releaseGrps gives back the references holdGrp took.
+func releaseGrps(gs []*batch) {
+	if len(gs) == 0 {
+		return
+	}
+	memMu.Lock()
+	for _, g := range gs {
+		g.release()
+	}
+	memMu.Unlock()
+}
+
 // writeCache records the copy of x into the cache buffer at token offset
 // off along the token axis (nd-2, ggml's ne1), to run first in the next
 // flush.
 func (b *Backend) writeCache(grp *batch, x *tensor, off int) {
 	base := grp.base
 	if base._type == C.GGML_TYPE_Q8_0 {
+		b.holdGrp(grp)
 		b.writeQ8(base, -1, x, off)
 		return
 	}
@@ -2732,6 +2941,7 @@ func (b *Backend) writeCache(grp *batch, x *tensor, off int) {
 // writeCacheFrom copies src, of shape, into the f16 cache buffer grp at
 // token off; dep holds what src reads until the flush.
 func (b *Backend) writeCacheFrom(grp *batch, shape []int, src *C.struct_ggml_tensor, dep *tensor, off int) {
+	b.holdGrp(grp)
 	m := ne(shape)
 	base := grp.base
 	var dst *C.struct_ggml_tensor
@@ -2874,16 +3084,30 @@ func (b *Backend) Mean(x engine.Tensor, axis int) engine.Tensor {
 	if axis < 0 {
 		axis += nd
 	}
+	if n := tx.shape[max(axis, 0)]; axis == nd-2 && nd <= 4 && meanPool() && n <= 8 && n&(n-1) == 0 {
+		// The mean over the axis before the last, of 2, 4 or 8: an average
+		// pooling of windows of n along it, read where the values lie. The
+		// kernel adds each value times 1/n in the axis' order, the sum in
+		// that order over n to the bit when n is a power of two.
+		shape := append(append([]int(nil), tx.shape[:axis]...), tx.shape[axis+1:]...)
+		return b.op(engine.F32, shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+			p := C.ggml_pool_2d(ctx, contig(ctx, f32(ctx, tx)), C.GGML_OP_POOL_AVG, 1, C.int(n), 1, C.int(n), 0, 0)
+			m := ne(shape)
+			return C.ggml_reshape_4d(ctx, p, m[0], m[1], m[2], m[3])
+		})
+	}
 	if axis != nd-1 {
-		order := make([]int, nd)
-		for i := range order {
-			order[i] = i
+		// The axis moved to the end, the others kept in their order. (It was
+		// swapped with the last one, which left the others in order only
+		// for the axis before the last: the mean over axis 0 of [2, 6, 16]
+		// came back as [16, 6] read as [6, 16].)
+		order := make([]int, 0, nd)
+		for i := 0; i < nd; i++ {
+			if i != axis {
+				order = append(order, i)
+			}
 		}
-		order[axis], order[nd-1] = order[nd-1], order[axis]
-		m := b.Mean(b.Transpose(x, order...), -1)
-		// Put the remaining axes back in their order.
-		rest := append(append([]int(nil), tx.shape[:axis]...), tx.shape[axis+1:]...)
-		return b.Reshape(m, rest...)
+		return b.Mean(b.Transpose(x, append(order, axis)...), -1)
 	}
 	shape := append([]int(nil), tx.shape[:nd-1]...)
 	return b.op(engine.F32, shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
@@ -2891,6 +3115,13 @@ func (b *Backend) Mean(x engine.Tensor, axis int) engine.Tensor {
 		return C.ggml_cont(ctx, C.ggml_reshape_4d(ctx, C.ggml_mean(ctx, f32(ctx, tx)), m[0], m[1], m[2], m[3]))
 	})
 }
+
+// meanPool (MEMDOORLLM_GGML_MEAN_POOL=1) takes the mean over the axis before
+// the last, of 2, 4 or 8 values, as an average pooling: Qwen4 mixes its 4
+// streams and sums its 8 experts that way in every layer, and the
+// transposed copy and the row reduce it replaces were 1.82 ms of an 8-row
+// decode step's 9.23 ms of kernels on an RTX 5090 (0.35 of one row's 4.77).
+func meanPool() bool { return envvar.Getenv("MEMDOORLLM_GGML_MEAN_POOL") == "1" }
 
 // f32Weight gives a small bf16 weight its f32 copy, converted once and kept
 // with it (f32 reads it): each was cast again in every step, a copy node
@@ -2919,6 +3150,75 @@ func (b *Backend) RMSNorm(x, weight engine.Tensor, eps float32) engine.Tensor {
 		return C.ggml_mul(ctx, C.ggml_rms_norm(ctx, f32(ctx, tx), C.float(eps)), f32(ctx, tw))
 	})
 }
+
+// hcOps (MEMDOORLLM_GGML_HC_OPS=1, on for Qwen4 on CUDA, defaults.go) takes
+// a hyper-connection's mix and combine as ggml's ops for them
+// (ggml_dsv4_hc_pre_gated, ggml_dsv4_hc_post), as llama.cpp's qwen4exp
+// graph does: the sigmoid of the gate, its product with the normed streams
+// and their mean in one kernel, and the weights' sigmoid, their scale, the
+// product with the sublayer's output and the add to the streams in one
+// (ggml-cuda fuses the sigmoid and the scale into the combine). The
+// separate kernels were 19% of a 1,149-token prompt's kernel time on an RTX
+// 5090 as broadcasts alone. Read at each graph build.
+func hcOps() bool { return envvar.Getenv("MEMDOORLLM_GGML_HC_OPS") == "1" }
+
+// NormWeightBroadcasts: RMSNorm multiplies by its weight with ggml's
+// broadcast, whatever the weight's shape (engine.StreamMixer).
+func (b *Backend) NormWeightBroadcasts() bool { return true }
+
+// rowsOf is the product of a shape's axes before the last.
+func rowsOf(shape []int) int {
+	n := 1
+	for _, d := range shape[:len(shape)-1] {
+		n *= d
+	}
+	return n
+}
+
+// StreamMix is engine.StreamMixer's mix: scale * sum over the streams of
+// xn * sigmoid(gate), the scale 1/hc.
+func (b *Backend) StreamMix(xn, gate engine.Tensor, hc int) engine.Tensor {
+	tx, tg := as(xn), as(gate)
+	nd := len(tx.shape)
+	if !hcOps() || nd > 4 || tx.shape[nd-1]%hc != 0 || !slices.Equal(tx.shape, tg.shape) {
+		return nil
+	}
+	D, rows := tx.shape[nd-1]/hc, rowsOf(tx.shape)
+	shape := append(append([]int(nil), tx.shape[:nd-1]...), D)
+	return b.op(engine.F32, shape, []*tensor{tx, tg}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		x3 := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tx)), C.int64_t(D), C.int64_t(hc), C.int64_t(rows))
+		g3 := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tg)), C.int64_t(D), C.int64_t(hc), C.int64_t(rows))
+		m := ne(shape)
+		return C.ggml_reshape_4d(ctx, C.ggml_dsv4_hc_pre_gated(ctx, x3, g3, C.float(1/float32(hc))), m[0], m[1], m[2], m[3])
+	})
+}
+
+// StreamCombine is engine.StreamMixer's combine: h + x * 2*sigmoid(w), w
+// the hc values a row of scaled from at, read where they lie. The sigmoid,
+// the scale and the op are three nodes one after another, which ggml-cuda
+// runs as one kernel (fusion.cu, hc_post_gate_ops_3).
+func (b *Backend) StreamCombine(h, x, scaled engine.Tensor, at, hc int) engine.Tensor {
+	th, tx, ts := as(h), as(x), as(scaled)
+	nd := len(th.shape)
+	if !hcOps() || nd > 4 || th.shape[nd-1]%hc != 0 || len(ts.shape) != nd || at+hc > ts.shape[nd-1] {
+		return nil
+	}
+	D, rows, n := th.shape[nd-1]/hc, rowsOf(th.shape), ts.shape[nd-1]
+	if tx.shape[len(tx.shape)-1] != D || rowsOf(tx.shape) != rows || rowsOf(ts.shape) != rows {
+		return nil
+	}
+	return b.op(engine.F32, th.shape, []*tensor{th, tx, ts}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		x2 := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tx)), C.int64_t(D), C.int64_t(rows))
+		h3 := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, th)), C.int64_t(D), C.int64_t(hc), C.int64_t(rows))
+		s2 := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, ts)), C.int64_t(n), C.int64_t(rows))
+		w := C.ggml_view_2d(ctx, s2, C.int64_t(hc), C.int64_t(rows), s2.nb[1], C.size_t(at)*s2.nb[0])
+		w = C.ggml_scale(ctx, C.ggml_sigmoid(ctx, w), 2)
+		m := ne(th.shape)
+		return C.ggml_reshape_4d(ctx, C.ggml_dsv4_hc_post(ctx, x2, h3, w, nil), m[0], m[1], m[2], m[3])
+	})
+}
+
+var _ engine.StreamMixer = (*Backend)(nil)
 
 func (b *Backend) LayerNorm(x, weight, bias engine.Tensor, eps float32) engine.Tensor {
 	tx, tw, tb := as(x), as(weight), as(bias)
@@ -3053,6 +3353,16 @@ func (b *Backend) rope(tx *tensor, dims int, traditional bool, base, scale float
 // (engine.RowAttention): a batched step's rows, each at its conversation's
 // position.
 func (b *Backend) RoPEPositions(x engine.Tensor, dims int, traditional bool, base, scale float32, pos []int) engine.Tensor {
+	return b.ropePositions(x, dims, traditional, base, scale, pos, nil)
+}
+
+// RoPEPositionsFreqs is RoPEPositions with per-dim frequencies, as
+// RoPEFreqs (engine.RowRoPEFreqs).
+func (b *Backend) RoPEPositionsFreqs(x engine.Tensor, dims int, traditional bool, scale float32, pos []int, freqs engine.Tensor) engine.Tensor {
+	return b.ropePositions(x, dims, traditional, 1, scale, pos, as(freqs))
+}
+
+func (b *Backend) ropePositions(x engine.Tensor, dims int, traditional bool, base, scale float32, pos []int, freqs *tensor) engine.Tensor {
 	p := make([]int32, len(pos))
 	for i, v := range pos {
 		p[i] = int32(v)
@@ -3062,11 +3372,11 @@ func (b *Backend) RoPEPositions(x engine.Tensor, dims int, traditional bool, bas
 	b.mu.Unlock()
 	if rs != nil {
 		if rs.offs != nil && len(pos) == len(rs.offs) {
-			return b.ropeAt(as(x), dims, traditional, base, scale, rs.posB, nil)
+			return b.ropeAt(as(x), dims, traditional, base, scale, rs.posB, freqs)
 		}
 		rs.spoil("RoPE at several positions")
 	}
-	return b.ropeAt(as(x), dims, traditional, base, scale, as(b.FromInt32(p, len(p))), nil)
+	return b.ropeAt(as(x), dims, traditional, base, scale, as(b.FromInt32(p, len(p))), freqs)
 }
 
 // RoPERows is RoPE over a decode step's rows x [1, B, H, D], row j at
@@ -3075,6 +3385,16 @@ func (b *Backend) RoPEPositions(x engine.Tensor, dims int, traditional bool, bas
 // took [1, H, B, D], which its caller permuted to and from, and permuted
 // it again each way itself: 8 copies a layer of a decode step for q and k.
 func (b *Backend) RoPERows(x engine.Tensor, dims int, traditional bool, base, scale float32, pos []int) engine.Tensor {
+	return b.ropeRows(x, dims, traditional, base, scale, pos, nil)
+}
+
+// RoPERowsFreqs is RoPERows with per-dim frequencies, as RoPEFreqs
+// (engine.RowRoPEFreqs).
+func (b *Backend) RoPERowsFreqs(x engine.Tensor, dims int, traditional bool, scale float32, pos []int, freqs engine.Tensor) engine.Tensor {
+	return b.ropeRows(x, dims, traditional, 1, scale, pos, as(freqs))
+}
+
+func (b *Backend) ropeRows(x engine.Tensor, dims int, traditional bool, base, scale float32, pos []int, freqs *tensor) engine.Tensor {
 	tx := as(x)
 	b.mu.Lock()
 	rs := b.rec0
@@ -3098,8 +3418,12 @@ func (b *Backend) RoPERows(x engine.Tensor, dims int, traditional bool, base, sc
 	if traditional {
 		mode = C.GGML_ROPE_TYPE_NORMAL
 	}
-	return b.op(engine.F32, tx.shape, []*tensor{tx, tpos}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
-		return C.ggml_rope_ext(ctx, contig(ctx, f32(ctx, tx)), tpos.t, nil, C.int(dims), mode, 0, C.float(base), C.float(scale), 0, 1, 32, 1)
+	return b.op(engine.F32, tx.shape, []*tensor{tx, tpos, freqs}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		var c *C.struct_ggml_tensor
+		if freqs != nil {
+			c = f32(ctx, freqs)
+		}
+		return C.ggml_rope_ext(ctx, contig(ctx, f32(ctx, tx)), tpos.t, c, C.int(dims), mode, 0, C.float(base), C.float(scale), 0, 1, 32, 1)
 	})
 }
 
@@ -3135,6 +3459,31 @@ func (b *Backend) ropeAt(tx *tensor, dims int, traditional bool, base, scale flo
 // broadcasting doing the GQA share. With flash attention (flashOnCPU): ggml's
 // fused kernel, which does not hold the Lq×Lk scores of every head.
 func (b *Backend) SDPA(q, k, v engine.Tensor, scale float32, causal bool) engine.Tensor {
+	return b.sdpa(q, k, v, scale, causal, 0)
+}
+
+// SDPAWindow is SDPA, each query reading only the w most recent keys up
+// to its own (a sliding window; engine.WindowAttention).
+func (b *Backend) SDPAWindow(q, k, v engine.Tensor, scale float32, causal bool, w int) engine.Tensor {
+	return b.sdpa(q, k, v, scale, causal, w)
+}
+
+// flashHeads: ggml-cuda (b13070) has a flash attention kernel for keys d
+// wide, values dv, h query heads over kvh, lk keys, with a mask
+// (ggml_cuda_get_best_fattn_kernel): the usual widths when the values'
+// are the keys'; 512 only with heads grouped and the keys a multiple of
+// 256 (Gemma 4's global layers abort on a prompt's otherwise).
+func flashHeads(d, dv, h, kvh, lk int) bool {
+	switch d {
+	case 40, 64, 72, 80, 96, 112, 128, 256:
+		return dv == d
+	case 512:
+		return dv == d && kvh > 0 && h/kvh >= 2 && lk%256 == 0
+	}
+	return false
+}
+
+func (b *Backend) sdpa(q, k, v engine.Tensor, scale float32, causal bool, w int) engine.Tensor {
 	tq, tk, tv := as(q), as(k), as(v)
 	B, H, Lq := tq.shape[0], tq.shape[1], tq.shape[2]
 	Lk := tk.shape[2]
@@ -3153,29 +3502,35 @@ func (b *Backend) SDPA(q, k, v engine.Tensor, scale float32, causal bool) engine
 		// Read as a recorded step reads: padded to its bucket, masked.
 		if p := tk.replayPad(tv); p > Lk {
 			Lkp = p
-			tmask = b.maskFor(1, Lk, Lkp)
+			tmask = b.maskFor(1, Lk, Lkp, w)
 		}
 	}
 	switch {
 	case tk.replay && tv.replay && Lq == 1:
-		tmask = b.replayMask(Lk)
+		tmask = b.replayMask(Lk, w)
 	case causal:
-		tmask = b.maskFor(Lq, Lk, Lkp)
+		tmask = b.maskFor(Lq, Lk, Lkp, w)
+	case w > 0 && Lk > w && tmask == nil:
+		tmask = b.maskFor(Lq, Lk, Lkp, w)
 	}
 	shape := []int{B, H, Lq, Dv}
-	if freshFlash && !b.flash && !b.cpu && causal && Lq >= 32 && !tk.kv8() && !tv.kv8() {
-		fmask := b.maskFor(Lq, Lk, Lk)
-		return b.op(engine.F32, shape, []*tensor{tq, tk, tv, fmask}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+	sk := b.sinks
+	if freshFlash && !b.flash && !b.cpu && causal && Lq >= 32 && !tk.kv8() && !tv.kv8() && flashHeads(tk.shape[3], Dv, H, tk.shape[1], Lk) {
+		fmask := b.maskFor(Lq, Lk, Lk, w)
+		return b.op(engine.F32, shape, withSinks([]*tensor{tq, tk, tv, fmask}, sk), func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 			kk := C.ggml_cast(ctx, contig(ctx, tk.t), C.GGML_TYPE_F16)
 			vv := C.ggml_cast(ctx, contig(ctx, tv.t), C.GGML_TYPE_F16) // a value cache kept transposed, copied back
 			mask := C.ggml_cast(ctx, fmask.t, C.GGML_TYPE_F16)
-			r := C.ggml_flash_attn_ext(ctx, f32(ctx, tq), kk, vv, mask, C.float(scale), 0, 0) // ne (Dv, H, Lq, B)
+			r := C.ggml_flash_attn_ext(ctx, f32(ctx, tq), kk, vv, mask, C.float(scale), 0, C.float(b.softcap)) // ne (Dv, H, Lq, B)
 			C.ggml_prec_set_acc(r, C.GGML_PREC_F32)
+			if sk != nil {
+				C.ggml_flash_attn_ext_set_sinks(r, sk.t)
+			}
 			return C.ggml_cont(ctx, C.ggml_permute(ctx, r, 0, 2, 1, 3)) // ne (Dv, Lq, H, B)
 		})
 	}
 	if b.flash {
-		return b.op(engine.F32, shape, []*tensor{tq, tk, tv, tmask}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		return b.op(engine.F32, shape, withSinks([]*tensor{tq, tk, tv, tmask}, sk), func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 			kk, vv := tk.t, tv.t
 			if tk.dt != engine.F32 && tk.dt != engine.F16 {
 				kk = f32(ctx, tk)
@@ -3187,11 +3542,17 @@ func (b *Backend) SDPA(q, k, v engine.Tensor, scale float32, causal bool) engine
 			if tmask != nil {
 				mask = C.ggml_cast(ctx, tmask.t, C.GGML_TYPE_F16)
 			}
-			r := C.ggml_flash_attn_ext(ctx, f32(ctx, tq), kk, vv, mask, C.float(scale), 0, 0) // ne (Dv, H, Lq, B)
-			return C.ggml_cont(ctx, C.ggml_permute(ctx, r, 0, 2, 1, 3))                       // ne (Dv, Lq, H, B)
+			r := C.ggml_flash_attn_ext(ctx, f32(ctx, tq), kk, vv, mask, C.float(scale), 0, C.float(b.softcap)) // ne (Dv, H, Lq, B)
+			if b.scoresF32 {
+				C.ggml_prec_set_acc(r, C.GGML_PREC_F32)
+			}
+			if sk != nil {
+				C.ggml_flash_attn_ext_set_sinks(r, sk.t)
+			}
+			return C.ggml_cont(ctx, C.ggml_permute(ctx, r, 0, 2, 1, 3)) // ne (Dv, Lq, H, B)
 		})
 	}
-	return b.op(engine.F32, shape, []*tensor{tq, tk, tv, tmask}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+	return b.op(engine.F32, shape, withSinks([]*tensor{tq, tk, tv, tmask}, sk), func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		// Keys and values may be f16 (the cache): mul_mat takes an f16
 		// first operand against f32 as it is, no cast over the whole cache.
 		qq := f32(ctx, tq)
@@ -3217,20 +3578,134 @@ func (b *Backend) SDPA(q, k, v engine.Tensor, scale float32, causal bool) engine
 			// in a batch take the same kernels.
 			rep := H / Hk
 			qq = C.ggml_reshape_4d(ctx, contig(ctx, qq), C.int64_t(tq.shape[3]), C.int64_t(rep), C.int64_t(Hk), C.int64_t(B))
-			kq := C.ggml_mul_mat(ctx, kk, qq) // ne (Lk, rep, Hk, B)
+			kq := b.scores(C.ggml_mul_mat(ctx, kk, qq)) // ne (Lk, rep, Hk, B)
 			if mask != nil {
 				mask = C.ggml_repeat_4d(ctx, mask, mask.ne[0], C.int64_t(rep), mask.ne[2], mask.ne[3])
 			}
-			p := C.ggml_soft_max_ext(ctx, kq, mask, C.float(scale), 0)
+			p := b.softmax(ctx, kq, mask, scale, sk)
 			out := C.ggml_mul_mat(ctx, valuesT(ctx, vv, tv.kv8()), p) // ne (Dv, rep, Hk, B)
 			return C.ggml_reshape_4d(ctx, out, C.int64_t(Dv), 1, C.int64_t(H), C.int64_t(B))
 		}
-		kq := C.ggml_mul_mat(ctx, kk, qq) // ne (Lk, Lq, H, B)
-		p := C.ggml_soft_max_ext(ctx, kq, mask, C.float(scale), 0)
+		kq := b.scores(C.ggml_mul_mat(ctx, kk, qq)) // ne (Lk, Lq, H, B)
+		p := b.softmax(ctx, kq, mask, scale, sk)
 		// A value cache kept transposed (AppendValues) is read as it is;
 		// any other V is copied transposed.
 		return C.ggml_mul_mat(ctx, valuesT(ctx, vv, tv.kv8()), p) // ne (Dv, Lq, H, B)
 	})
+}
+
+// scores has attention's q·k accumulated in f32 when the backend's
+// scoresF32 is on (SetScoresF32). At the default precision ggml-cuda adds
+// an f16 key cache's dot in f16: past 65,504 an infinity, and the
+// softmax's row NaN. Qwen2.5-VL 7B's first token, its keys up to 173 with
+// their bias, read so on the first layer (llama.cpp sets it on every
+// model's scores, build_attn_mha). Off, Qwen3.5-9B decoded 0.5% faster at
+// 1, 8 and 20 streams and kept its bits, so the families keep it off. A key
+// cache in another type is cast to f32 or quantized first, where it
+// changes nothing; the CPU ignores it.
+func (b *Backend) scores(kq *C.struct_ggml_tensor) *C.struct_ggml_tensor {
+	if b.scoresF32 {
+		C.ggml_prec_set_acc(kq, C.GGML_PREC_F32)
+	}
+	return kq
+}
+
+// softmax is the attention's probabilities from its scores kq: softmax(kq·
+// scale + mask), the scaled scores capped first, c·tanh(s/c), when the
+// model caps them (softcap).
+//
+// sk, f32 [H], adds a sink logit a query head (SetSinks): ggml takes a
+// row's sink by the scores' third axis, so scores laid out (Lk, rep, Hk, B),
+// a key head's rep query heads as rows of one query (the GQA rows), are read
+// as (Lk, 1, rep·Hk, B), head hk·rep+r, for it, then laid back out.
+func (b *Backend) softmax(ctx *C.struct_ggml_context, kq, mask *C.struct_ggml_tensor, scale float32, sk *tensor) *C.struct_ggml_tensor {
+	var ne [4]C.int64_t
+	folded := false
+	if sk != nil {
+		H := C.int64_t(numel(sk.shape))
+		ne = [4]C.int64_t{kq.ne[0], kq.ne[1], kq.ne[2], kq.ne[3]}
+		switch {
+		case kq.ne[2] == H:
+		case kq.ne[1]*kq.ne[2] == H:
+			kq = C.ggml_reshape_4d(ctx, contig(ctx, kq), ne[0], 1, H, ne[3])
+			folded = true
+		default:
+			panic(fmt.Sprintf("ggml: %d attention sinks for scores ne %v", H, ne))
+		}
+	}
+	var p *C.struct_ggml_tensor
+	if c := b.softcap; c > 0 {
+		kq = C.ggml_tanh(ctx, C.ggml_scale(ctx, kq, C.float(scale/c)))
+		p = C.ggml_soft_max_ext(ctx, kq, mask, C.float(c), 0)
+	} else {
+		p = C.ggml_soft_max_ext(ctx, kq, mask, C.float(scale), 0)
+	}
+	if sk != nil {
+		C.ggml_soft_max_add_sinks(p, sk.t)
+	}
+	if folded {
+		p = C.ggml_reshape_4d(ctx, p, ne[0], ne[1], ne[2], ne[3])
+	}
+	return p
+}
+
+// withSinks is an op's inputs with its sinks, when it has them.
+func withSinks(in []*tensor, sk *tensor) []*tensor {
+	if sk != nil {
+		in = append(in, sk)
+	}
+	return in
+}
+
+// SetSinks sets the sink logits, f32 [H], of the attention ops built
+// after it, nil for none (engine.Sinks): each head's softmax over its keys
+// and one more logit, whose share is dropped (gpt-oss).
+func (b *Backend) SetSinks(s engine.Tensor) {
+	if s == nil {
+		b.sinks = nil
+		return
+	}
+	b.sinks = as(s)
+}
+
+var _ engine.Sinks = (*Backend)(nil)
+
+// LinearW is x @ wᵀ for a dense weight w [out, in] (engine.DenseLinear):
+// ggml_mul_mat reads it as it lies, in its own type.
+func (b *Backend) LinearW(x, w engine.Tensor) engine.Tensor {
+	tx, tw := as(x), as(w)
+	shape := append(append([]int(nil), tx.shape[:len(tx.shape)-1]...), tw.shape[0])
+	return b.op(engine.F32, shape, []*tensor{tx, tw}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		return C.ggml_mul_mat(ctx, tw.t, contig(ctx, f32(ctx, tx)))
+	})
+}
+
+var _ engine.DenseLinear = (*Backend)(nil)
+
+// SwiGLUClamped is gpt-oss's SwiGLU (engine.ClampedSwiGLU), one op.
+func (b *Backend) SwiGLUClamped(gate, up engine.Tensor, alpha, limit float32) engine.Tensor {
+	return b.binary(gate, up, func(ctx *C.struct_ggml_context, x, y *C.struct_ggml_tensor) *C.struct_ggml_tensor {
+		return C.ggml_swiglu_oai(ctx, contig(ctx, x), contig(ctx, y), C.float(alpha), C.float(limit))
+	}, false)
+}
+
+var _ engine.ClampedSwiGLU = (*Backend)(nil)
+
+// SetAttnSoftcap caps the attention's scores at c (c·tanh(s/c), Gemma 2's
+// attn_logit_softcapping) in every attention after it, 0 for none.
+func (b *Backend) SetAttnSoftcap(c float32) { b.softcap = c }
+
+// SetScoresF32 sets whether attention's q·k is accumulated in f32
+// (scores): on for a model with no family, as the engine opens one.
+// MEMDOORLLM_GGML_SCORES_F32=1 or 0 sets it for every model instead.
+func (b *Backend) SetScoresF32(on bool) {
+	switch envvar.Getenv("MEMDOORLLM_GGML_SCORES_F32") {
+	case "1":
+		on = true
+	case "0":
+		on = false
+	}
+	b.scoresF32 = on
 }
 
 // freshFlash is MEMDOORLLM_GGML_FLASH_PROMPT=1: a prompt chunk on a GPU attends
@@ -3256,6 +3731,16 @@ func SetFreshFlash(on bool) bool {
 // (k·q, softmax with the scale, then v·scores, the value cache read
 // transposed in place) -> [B, H, 1, Dv].
 func (b *Backend) SDPARows(q engine.Tensor, ks, vs []engine.Tensor, scale float32) engine.Tensor {
+	return b.sdpaRows(q, ks, vs, scale, 0)
+}
+
+// SDPARowsWindow is SDPARows, each row reading only its w most recent
+// keys (a sliding window; engine.WindowAttention).
+func (b *Backend) SDPARowsWindow(q engine.Tensor, ks, vs []engine.Tensor, scale float32, w int) engine.Tensor {
+	return b.sdpaRows(q, ks, vs, scale, w)
+}
+
+func (b *Backend) sdpaRows(q engine.Tensor, ks, vs []engine.Tensor, scale float32, w int) engine.Tensor {
 	tq := as(q)
 	B, H, D := tq.shape[0], tq.shape[1], tq.shape[3]
 	Dv := as(vs[0]).shape[3]
@@ -3275,13 +3760,21 @@ func (b *Backend) SDPARows(q engine.Tensor, ks, vs []engine.Tensor, scale float3
 		} else {
 			for j := range ks {
 				if tk, tv := as(ks[j]), as(vs[j]); tk.replay && tv.replay {
-					masks[j] = b.replayMaskRow(j, tk.shape[2])
+					masks[j] = b.replayMaskRow(j, tk.shape[2], w)
 					inputs = append(inputs, masks[j])
 				}
 			}
 		}
 	}
-	return b.op(engine.F32, []int{B, H, 1, Dv}, inputs, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+	for j := range ks {
+		// Unrecorded, a row past its window masks its oldest keys.
+		if n := as(ks[j]).shape[2]; masks[j] == nil && w > 0 && n > w {
+			masks[j] = b.maskFor(1, n, n, w)
+			inputs = append(inputs, masks[j])
+		}
+	}
+	sk := b.sinks
+	return b.op(engine.F32, []int{B, H, 1, Dv}, withSinks(inputs, sk), func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		qq := C.ggml_cont(ctx, f32(ctx, tq)) // ne (D, 1, H, B)
 		var out *C.struct_ggml_tensor
 		for j := 0; j < B; j++ {
@@ -3294,12 +3787,12 @@ func (b *Backend) SDPARows(q engine.Tensor, ks, vs []engine.Tensor, scale float3
 			if tv.dt != engine.F32 && tv.dt != engine.F16 {
 				vv = f32(ctx, tv)
 			}
-			kq := C.ggml_mul_mat(ctx, kk, qj) // ne (Lj, 1, H, 1)
+			kq := b.scores(C.ggml_mul_mat(ctx, kk, qj)) // ne (Lj, 1, H, 1)
 			var mask *C.struct_ggml_tensor
 			if masks[j] != nil {
 				mask = masks[j].t
 			}
-			p := C.ggml_soft_max_ext(ctx, kq, mask, C.float(scale), 0)
+			p := b.softmax(ctx, kq, mask, scale, sk)
 			o := C.ggml_mul_mat(ctx, valuesT(ctx, vv, tv.kv8()), p) // ne (Dv, 1, H, 1)
 			if out == nil {
 				out = o
@@ -3324,8 +3817,7 @@ func (b *Backend) positionsFor(offset, L int) *tensor {
 	for i := range pos {
 		pos[i] = int32(offset + i)
 	}
-	t = as(b.FromInt32(pos, L))
-	t.pin = true
+	t = b.kept(as(b.FromInt32(pos, L))) // the backend's, not a recorded step's (finding 399)
 	b.mu.Lock()
 	if len(b.positions) > 64 { // a decode step moves on: let the old ones go
 		b.flushHeld()
@@ -3340,9 +3832,11 @@ func (b *Backend) positionsFor(offset, L int) *tensor {
 }
 
 // maskFor is the pinned causal mask [Lq, Lkp] (0 kept, -inf above the
-// diagonal offset by Lk-Lq, and on the padding past Lk), made once per shape.
-func (b *Backend) maskFor(Lq, Lk, Lkp int) *tensor {
-	key := [3]int{Lq, Lk, Lkp}
+// diagonal offset by Lk-Lq, and on the padding past Lk), made once per
+// shape; with w, a sliding window, -inf also on the keys w or more before
+// each query's own.
+func (b *Backend) maskFor(Lq, Lk, Lkp, w int) *tensor {
+	key := [4]int{Lq, Lk, Lkp, w}
 	b.mu.Lock()
 	t, ok := b.masks[key]
 	b.mu.Unlock()
@@ -3352,20 +3846,19 @@ func (b *Backend) maskFor(Lq, Lk, Lkp int) *tensor {
 	m := make([]float32, Lkp*Lq)
 	for i := 0; i < Lq; i++ {
 		for j := 0; j < Lkp; j++ {
-			if j > i+(Lk-Lq) || j >= Lk {
+			if j > i+(Lk-Lq) || j >= Lk || w > 0 && j <= i+(Lk-Lq)-w {
 				m[i*Lkp+j] = float32(math.Inf(-1))
 			}
 		}
 	}
-	t = as(b.FromFloats(m, Lq, Lkp))
-	t.pin = true
+	t = b.kept(as(b.FromFloats(m, Lq, Lkp))) // the backend's, not a recorded step's (finding 399)
 	b.mu.Lock()
 	if len(b.masks) > 64 {
 		b.flushHeld()
 		for _, old := range b.masks {
 			old.free()
 		}
-		b.masks = map[[3]int]*tensor{}
+		b.masks = map[[4]int]*tensor{}
 	}
 	b.masks[key] = t
 	b.mu.Unlock()
@@ -3578,7 +4071,7 @@ func (b *Backend) q8_0(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	wg.Wait()
 	shape := append([]int(nil), tw.shape...)
 	shape[len(shape)-1] = in
-	ctx := C.memdoorllm_ctx(ctxMem)
+	ctx := newCtx(ctxMem)
 	n := ne(shape)
 	t := C.memdoorllm_new(ctx, C.GGML_TYPE_Q8_0, n[0], n[1], n[2], n[3])
 	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
@@ -3680,7 +4173,7 @@ func (b *Backend) q4_1(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	}
 	shape := append([]int(nil), tw.shape...)
 	shape[len(shape)-1] = in
-	ctx := C.memdoorllm_ctx(ctxMem)
+	ctx := newCtx(ctxMem)
 	n := ne(shape)
 	t := C.memdoorllm_new(ctx, C.GGML_TYPE_Q4_1, n[0], n[1], n[2], n[3])
 	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
@@ -3741,7 +4234,7 @@ func (b *Backend) q4K(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	}
 	wg.Wait()
 	shape := []int{rows, in}
-	ctx := C.memdoorllm_ctx(ctxMem)
+	ctx := newCtx(ctxMem)
 	n := ne(shape)
 	t := C.memdoorllm_new(ctx, C.GGML_TYPE_Q4_K, n[0], n[1], n[2], n[3])
 	buf := C.ggml_backend_alloc_ctx_tensors_from_buft(ctx, b.repack)
@@ -3853,9 +4346,45 @@ func unpackQ4K(raw []byte, n int) []float32 {
 	return out
 }
 
-// affine8On keeps an 8-bit weight as 8 bits on the device (affine8).
-// MEMDOORLLM_GGML_AFFINE8=0 keeps it as f16, as before.
+// affine8On keeps an 8-bit weight as 8 bits on the device (affine8), the
+// default until SetAffine8. MEMDOORLLM_GGML_AFFINE8=0 keeps it as f16, as
+// before; =1 or 0 holds for every model.
 var affine8On = envvar.Getenv("MEMDOORLLM_GGML_AFFINE8") != "0"
+
+// SetAffine8 sets whether an 8-bit affine weight loaded after it is kept as
+// 8 bits (affine8), else as f16: off for a model with no family, as the
+// engine opens one. ggml quantizes the input of the offsets' columns to 8
+// bits, so a group's offset multiplies its input's sum to within 1/254 of
+// the largest sum: gpt-oss-20b's attention, whose groups are far from
+// centred, read q 2.9% off MLX's on the same input, v 3.7% (f16: 0.14%,
+// 0.07%). MEMDOORLLM_GGML_AFFINE8 set holds for every model instead.
+func (b *Backend) SetAffine8(on bool) {
+	switch envvar.Getenv("MEMDOORLLM_GGML_AFFINE8") {
+	case "1":
+		on = true
+	case "0":
+		on = false
+	}
+	b.keepAffine8 = on
+}
+
+// SetFP4InputQ8 sets whether the FP4 experts' matmuls (MXFP4, NVFP4) take
+// their input at 8 bits: on for a model with no family, as the engine opens
+// one. On Blackwell ggml-cuda defaults to 4-bit inputs (its W4A4 MMQ):
+// gpt-oss-20b's experts read 10.8% off MLX's on the same input, at 8 bits
+// 0.9% (ggml's CPU 0.6%), and its next-token KL against MLX 0.26 -> 0.029
+// with SetAffine8 off. The families keep ggml's default (Inkling 2's NVFP4
+// speeds were measured with it). MEMDOORLLM_GGML_FP4_Q8=1 or 0 sets it for
+// every model instead.
+func (b *Backend) SetFP4InputQ8(on bool) {
+	switch envvar.Getenv("MEMDOORLLM_GGML_FP4_Q8") {
+	case "1":
+		on = true
+	case "0":
+		on = false
+	}
+	b.fp4Q8 = on
+}
 
 // affine8 is the device form of an 8-bit affine weight [out, in]: one ggml
 // Q8_0 matrix (blocks of 32: f16 scale d, 32 int8) of its codes and, after
@@ -3937,7 +4466,7 @@ func (b *Backend) affine8(tw, ts, tb *tensor, groupSize int) *tensor {
 	wg.Wait()
 	shape := append([]int(nil), tw.shape...)
 	shape[len(shape)-1] = cols
-	ctx := C.memdoorllm_ctx(ctxMem)
+	ctx := newCtx(ctxMem)
 	n := ne(shape)
 	t := C.memdoorllm_new(ctx, C.GGML_TYPE_Q8_0, n[0], n[1], n[2], n[3])
 	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
@@ -3997,7 +4526,7 @@ func (b *Backend) affine8Input(x *tensor, gs int) *tensor {
 			}
 		}
 		spread = b.newFrom(engine.F32, []int{extra, G}, unsafe.Pointer(&m[0]), len(m)*4)
-		spread.pin = true
+		b.kept(spread) // the backend's, not a recorded step's (finding 399)
 		b.mu.Lock()
 		if b.spreads == nil {
 			b.spreads = map[int]*tensor{}
@@ -4046,17 +4575,20 @@ func (b *Backend) deviceF16(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	return q
 }
 
-// QuantMatmul: x @ Wᵀ with W [out, in] affine 4-bit, on ggml's Q4_1 kernel.
+// QuantMatmul computes x @ Wᵀ with W [out, in] affine 4-bit, on ggml's Q4_1 kernel.
 func (b *Backend) QuantMatmul(x, w, scales, biases engine.Tensor, transpose bool, groupSize, bits int) engine.Tensor {
 	if !transpose {
 		return b.MatMul(x, b.Dequantize(w, scales, biases, groupSize, bits))
 	}
 	tx := as(x)
 	var q *tensor
-	if tw := as(w); affine8On && bits == 8 && groupSize%32 == 0 && len(tw.shape) == 2 {
+	if tw := as(w); b.keepAffine8 && bits == 8 && groupSize%32 == 0 && len(tw.shape) == 2 {
 		q = b.affine8(tw, as(scales), as(biases), groupSize)
 	} else {
 		q = b.packed(tx, tw, as(scales), as(biases), groupSize, bits)
+	}
+	if r := b.jitDense(tx, q, w, scales, biases, groupSize, bits); r != nil {
+		return r
 	}
 	nx := len(tx.shape)
 	shape := append(append([]int(nil), tx.shape[:nx-1]...), q.shape[0])
@@ -4084,6 +4616,9 @@ func (b *Backend) GatherQuantMatmul(x, w, scales, biases, rhsIndices engine.Tens
 	}
 	tx, ti := as(x), as(rhsIndices)
 	q := b.packed(tx, as(w), as(scales), as(biases), groupSize, bits)
+	if r := b.jitMoEGather(tx, ti, q, nil, jitSiteWeight{w, scales, biases, groupSize, bits}, as(w)); r != nil {
+		return r
+	}
 	xs, rs := tx.shape, ti.shape
 	in, A := xs[len(xs)-1], xs[len(xs)-3]
 	K := rs[len(rs)-1]
@@ -4093,8 +4628,8 @@ func (b *Backend) GatherQuantMatmul(x, w, scales, biases, rhsIndices engine.Tens
 	return b.op(engine.F32, shape, []*tensor{tx, ti, q, as(w)}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		xb := C.ggml_reshape_3d(ctx, f32(ctx, tx), C.int64_t(in), C.int64_t(A), C.int64_t(nTok))
 		ids := C.ggml_reshape_2d(ctx, ti.t, C.int64_t(K), C.int64_t(nTok))
-		r := C.ggml_mul_mat_id(ctx, q.t, xb, ids) // ne (out, K, nTok)
 		m := ne(shape)
+		r := C.ggml_mul_mat_id(ctx, q.t, xb, ids) // ne (out, K, nTok)
 		return C.ggml_cont(ctx, C.ggml_reshape_4d(ctx, r, m[0], m[1], m[2], m[3]))
 	})
 }
@@ -4116,6 +4651,56 @@ func (b *Backend) Conv1dDepthwise(x, w engine.Tensor) engine.Tensor {
 		c := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tw)), C.int64_t(K), C.int64_t(Cn))
 		return C.ggml_ssm_conv(ctx, sx, c)
 	})
+}
+
+// SSMScan is ggml_ssm_scan (engine.SSMScanner), Mamba-2's form: A one
+// decay a head. ggml takes softplus of dt itself and picks a head's group
+// as h / (H/G). Its result packs y and the new states one after the other;
+// they are cut out as two views. ggml-cuda's Mamba-2 kernel takes a state
+// of 64, 96, 128 or 256.
+func (b *Backend) SSMScan(x, dt, A, Bm, Cm, state engine.Tensor) (engine.Tensor, engine.Tensor, bool) {
+	tx, tdt, ta, tB, tC, ts := as(x), as(dt), as(A), as(Bm), as(Cm), as(state)
+	Bs, T, H, P := tx.shape[0], tx.shape[1], tx.shape[2], tx.shape[3]
+	G, N := tB.shape[2], tB.shape[3]
+	if N != 64 && N != 96 && N != 128 && N != 256 || H%G != 0 {
+		return nil, nil, false
+	}
+	b.mu.Lock()
+	ids, ok := b.seqIDs[Bs]
+	b.mu.Unlock()
+	if ok {
+		memMu.Lock()
+		ok = !ids.freed && ids.t != nil
+		memMu.Unlock()
+	}
+	if !ok {
+		is := make([]int32, Bs)
+		for i := range is {
+			is[i] = int32(i)
+		}
+		// The backend's (kept): a leaf made while a step is recorded is
+		// the step's, unpinned when the step closes, and a pin flag alone
+		// left it to the next Sweep; the next scan of Bs rows read
+		// whatever took its place (GGML_ASSERT(ids->type ==
+		// GGML_TYPE_I32), Nemotron 3.5 Lightning at 20 rows, finding 399).
+		ids = b.kept(as(b.FromInt32(is, Bs)))
+		b.mu.Lock()
+		b.seqIDs[Bs] = ids
+		b.mu.Unlock()
+	}
+	ny, ns := Bs*T*H*P, Bs*H*P*N
+	res := b.op(engine.F32, []int{ny + ns}, []*tensor{tx, tdt, ta, tB, tC, ts, ids}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		xs := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tx)), C.int64_t(P), C.int64_t(H), C.int64_t(T), C.int64_t(Bs))
+		dts := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tdt)), C.int64_t(H), C.int64_t(T), C.int64_t(Bs))
+		as := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, ta)), 1, C.int64_t(H))
+		bs := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tB)), C.int64_t(N), C.int64_t(G), C.int64_t(T), C.int64_t(Bs))
+		cs := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tC)), C.int64_t(N), C.int64_t(G), C.int64_t(T), C.int64_t(Bs))
+		ss := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, ts)), C.int64_t(N), C.int64_t(P), C.int64_t(H), C.int64_t(Bs))
+		return C.ggml_ssm_scan(ctx, ss, xs, dts, as, bs, cs, ids.t, 1) // the last state only
+	})
+	y := b.Reshape(b.Slice(res, 0, 0, ny), Bs, T, H, P)
+	st := b.Reshape(b.Slice(res, 0, ny, ny+ns), Bs, H, P, N)
+	return y, st, true
 }
 
 // Conv1dDepthwiseOver is Conv1dDepthwise over [tail ++ y[..., start:start+width]]

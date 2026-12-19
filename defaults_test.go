@@ -58,10 +58,84 @@ func TestTheFastPathsAreOnByDefaultOnlyWhereTheyWereMeasuredBetter(t *testing.T)
 			"MEMDOORLLM_INKLING_CELLS": "1", "MEMDOORLLM_INKLING_PERM_ROWS": "1", "MEMDOORLLM_INKLING_PARK": "1"}},
 		{false, inkling, 40, map[string]string{}},
 		{true, dense, 20, map[string]string{}},
+		// Qwen4: the delta net layers' paths of one stream and the router's
+		// warp top-k, measured on it as a set; nothing off CUDA.
+		{true, arch{hyper: true}, 1, with(map[string]string{"MEMDOORLLM_GGML_TOPK_WARP": "1", "MEMDOORLLM_GGML_MEAN_POOL": "1", "MEMDOORLLM_MMQ_FEW_ROWS": "40", "MEMDOORLLM_GGML_HC_OPS": "1"})},
+		{false, arch{hyper: true}, 1, map[string]string{}},
+		// Several replies: rows moved and the waiting requests begun
+		// together; not the Qwen3.5 family's fixed rows, which lost on it.
+		{true, arch{hyper: true}, 2, with(map[string]string{"MEMDOORLLM_GGML_TOPK_WARP": "1", "MEMDOORLLM_GGML_MEAN_POOL": "1", "MEMDOORLLM_MMQ_FEW_ROWS": "40", "MEMDOORLLM_GGML_HC_OPS": "1", "MEMDOORLLM_MOVE_ROWS": "1"})},
+		{true, arch{hyper: true}, 40, with(map[string]string{"MEMDOORLLM_GGML_TOPK_WARP": "1", "MEMDOORLLM_GGML_MEAN_POOL": "1", "MEMDOORLLM_MMQ_FEW_ROWS": "40", "MEMDOORLLM_GGML_HC_OPS": "1", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_PREFILL_ALL": "20"})},
 	} {
 		if got := defaultFastPaths(c.cuda, c.model, c.parallel); !reflect.DeepEqual(got, c.want) {
 			t.Errorf("cuda %v, %+v, %d streams: %v; want %v", c.cuda, c.model, c.parallel, got, c.want)
 		}
+	}
+}
+
+// THE EXPERTS' SUM AS ADDED ROWS IS ON WHERE IT WAS MEASURED: on CUDA, for a
+// model with no family whose config routes 2 to 15 experts a token
+// (Nemotron 3.5 Lightning's 6, finding 402), the fused sum's range; not for
+// 1 or 16, not for a family's model (Qwen4 sums its 8 by a pooling), not
+// off CUDA.
+func TestTheExpertsSumIsOnForADescribedModelOfFewExperts(t *testing.T) {
+	const k = "MEMDOORLLM_GGML_EXPERT_SUM"
+	for _, c := range []struct {
+		cuda  bool
+		model arch
+		want  bool
+	}{
+		{true, arch{plain: true, routed: 6}, true},
+		{true, arch{plain: true, routed: 2}, true},
+		{true, arch{plain: true, routed: 15}, true},
+		{true, arch{plain: true}, false},
+		{true, arch{plain: true, routed: 1}, false},
+		{true, arch{plain: true, routed: 16}, false},
+		{true, arch{hyper: true, routed: 8}, false},
+		{true, arch{deltaNet: true, routed: 8}, false},
+		{false, arch{plain: true, routed: 6}, false},
+	} {
+		for _, n := range []int{1, 19} {
+			if got := defaultFastPaths(c.cuda, c.model, n)[k] == "1"; got != c.want {
+				t.Errorf("cuda %v, %+v, %d streams: %s on %v, want %v", c.cuda, c.model, n, k, got, c.want)
+			}
+		}
+	}
+	if v := defaultFastPaths(true, arch{plain: true}, 35)["MEMDOORLLM_MMQ_FEW_ROWS"]; v != "40" {
+		t.Errorf("a plain model's few-row MMQ: %q, want 40", v)
+	}
+	if a := archOf(qwen.Config{ModelType: "nemotron_h", TopK: 6}, false); a.routed != 6 {
+		t.Errorf("experts a token from the config: %+v", a)
+	}
+}
+
+// A PLAIN MODEL'S WORKING RESERVE IS TWICE ITS SELF-CHECK'S LARGEST BATCH, AT
+// MOST WORKINGBYTES: nothing measured leaves workingBytes; Nemotron 3.5
+// Lightning's 1,032 MiB on an RTX 3090 (finding 403) leaves more streams and
+// tokens beside its 20.6 GB than 4 GB did, a family's model the same.
+func TestAPlainModelsWorkingReserveIsItsSelfChecksBatchTwice(t *testing.T) {
+	if got := measuredWorking(0); got != 0 {
+		t.Errorf("nothing measured: %d", got)
+	}
+	if got := measuredWorking(1082130432); got != 2164260864 {
+		t.Errorf("1,032 MiB: %d", got)
+	}
+	if got := measuredWorking(3e9); got != int64(workingBytes) {
+		t.Errorf("3 GB: %d, want workingBytes", got)
+	}
+	const device, used = 25.4e9, 20.6e9
+	nemo := arch{plain: true, routed: 6, tokenBytes: 6144, stateBytes: 48e6}
+	measured := nemo
+	measured.working = measuredWorking(1082130432)
+	if a, b := defaultStreams(nemo, device, used), defaultStreams(measured, device, used); b <= a {
+		t.Errorf("streams with the measured reserve %d, with workingBytes %d", b, a)
+	}
+	q27 := qwen.Config{Layers: 64, NKVHeads: 4, HeadDim: 256, FullAttnInterval: 4, LinearVHeads: 48}
+	dn := arch{deltaNet: true}
+	dnMeasured := dn
+	dnMeasured.working = 1e9
+	if a, b := defaultTokenBudget(dn, q27, 33.7e9, 16054541349), defaultTokenBudget(dnMeasured, q27, 33.7e9, 16054541349); a != b {
+		t.Errorf("the delta net budget moved with a working reserve: %d -> %d", a, b)
 	}
 }
 
@@ -116,6 +190,10 @@ func TestTheStreamsFollowTheMemoryLeftBesideTheWeights(t *testing.T) {
 		}
 		if got := defaultStreams(inkling, rtx5090, 17308326283); got != 40 {
 			t.Errorf("Inkling 2 Mini on an RTX 5090 of %d bytes: %d streams, want 40", rtx5090, got)
+		}
+		// Qwen4-35B-A3B: its weights without the n-gram tables the host keeps.
+		if got := defaultStreams(arch{hyper: true}, rtx5090, 19.76e9); got != 40 {
+			t.Errorf("Qwen4-35B-A3B on an RTX 5090 of %d bytes: %d streams, want 40", rtx5090, got)
 		}
 	}
 	if got := defaultStreams(deltaNet, 50.9e9, 16054541349); got <= 20 {
@@ -190,6 +268,71 @@ func TestDeviceRoomIsWhatIsFreeLessTheWorkingReserve(t *testing.T) {
 		stackFree = func(engine.Backend) int64 { return c.free }
 		if got := deviceRoom(nil, c.need); got != c.want {
 			t.Errorf("%d free, %d needed: room %v, want %v", c.free, c.need, got, c.want)
+		}
+	}
+}
+
+// THE EXPERTS STAY ON THE DEVICE ONLY WHERE THEY FIT WITH ROOM TO WORK.
+//
+// Qwen4-35B-A3B holds 19.6 GB of weights on the device (its n-gram tables
+// stay on disk). With workingBytes and as much again for caches that is
+// 27.6 GB: an RTX 5090's 33.7 GB holds it, a 24 GB card does not and keeps
+// the experts on disk, as before. A device that does not say its size
+// keeps them on disk too.
+func TestTheExpertsStayOnTheDeviceOnlyWhereTheyFit(t *testing.T) {
+	for _, c := range []struct {
+		device, weights int64
+		want            bool
+	}{
+		{33.7e9, 19.6e9, true},
+		{48e9, 19.6e9, true},
+		{24e9, 19.6e9, false},
+		{27.5e9, 19.6e9, false},
+		{0, 19.6e9, false},
+		{33.7e9, 0, false},
+	} {
+		if got := residentFits(c.device, c.weights); got != c.want {
+			t.Errorf("%.1f GB of device, %.1f GB of weights: %v, want %v", float64(c.device)/1e9, float64(c.weights)/1e9, got, c.want)
+		}
+	}
+}
+
+// A model's default draw raises the candidates a step keeps to what it
+// needs, and only then: the engine's own penalty adds its window, a draw
+// that needs fewer leaves the floor, and a count in the environment stays.
+func TestTheDrawSetsTheCandidatesItNeeds(t *testing.T) {
+	savedHook, savedNow := ggmlFastPath, candidatesNow
+	defer func() { ggmlFastPath, candidatesNow = savedHook, savedNow }()
+	got := 0
+	ggmlFastPath = func(name string, on bool, n int) {
+		if name == "MEMDOORLLM_GGML_TOPK" {
+			got = n
+		}
+	}
+	cases := []struct {
+		name      string
+		now, topK int
+		penalty   float32
+		env       string
+		want      int
+	}{
+		{"no generation config: top-k 40, the engine's penalty", 84, 40, 0, "", 40 + repeatLastN},
+		{"a released top-k of 20 and no penalty", 84, 20, 1, "", 0},
+		{"no top-k: no draw on the device", 84, 0, 0, "", 0},
+		{"candidates off", 0, 40, 0, "", 0},
+		{"set in the environment", 84, 40, 0, "84", 0},
+	}
+	for _, c := range cases {
+		got, candidatesNow = 0, c.now
+		if c.env != "" {
+			t.Setenv("MEMDOORLLM_GGML_TOPK", c.env)
+		}
+		if repeatPenalty <= 1 && c.want > c.topK {
+			c.want = 0 // the engine's penalty is off here: no window
+		}
+		DrawCandidates(c.topK, c.penalty)
+		if got != c.want {
+			t.Errorf("%s: set %d, want %d", c.name, got, c.want)
 		}
 	}
 }

@@ -57,7 +57,7 @@ func sliceTokens() int {
 // slicesOn: on moving rows a prompt is read in slices of at most
 // prefillSlice tokens with a step of the replies decoding between them.
 func (e *Engine) slicesOn() bool {
-	return sliceTokens() > 0 && e.q35 != nil && e.moveRowsOn()
+	return sliceTokens() > 0 && e.deltaRows() && e.moveRowsOn()
 }
 
 // PromptsWaiting tells the engine how many prompts wait behind the one the
@@ -271,11 +271,15 @@ type chatGen struct {
 
 func (c *chatGen) Done() bool { return c.g.Done() }
 
+// deltaRows is whether the model decodes its replies together on a
+// qwen35.BatchDecoder: Qwen3.5's family, and Qwen4, made of its layers.
+func (e *Engine) deltaRows() bool { return e.q35 != nil || e.q4 != nil }
+
 // Slots is how many replies StepChats decodes together: MEMDOORLLM_PARALLEL on a
 // Qwen3.5 text model or on Inkling 2, whose batch decoders read the weights
 // once for every reply; 1 on any other model, and with MEMDOORLLM_PARALLEL unset.
 func (e *Engine) Slots() int {
-	if parallel < 2 || (e.q35 == nil && e.ink2 == nil) {
+	if parallel < 2 || (!e.deltaRows() && e.ink2 == nil) {
 		return 1
 	}
 	return parallel
@@ -327,7 +331,7 @@ func (e *Engine) drainSteps() {
 // (MEMDOORLLM_INKLING_ROWS=1 on ggml). Inkling 2's per-conversation batch holds
 // no row, and decodes as with MEMDOORLLM_FIXED_ROWS unset.
 func (e *Engine) fixedRowsOn() bool {
-	return fixedRows && !e.rowsApart && (e.q35 != nil || (e.ink2 != nil && e.ink2.PoolsRows()))
+	return fixedRows && !e.rowsApart && (e.deltaRows() || (e.ink2 != nil && e.ink2.PoolsRows()))
 }
 
 // placeRows decides, before slot reads a prompt that with its reply holds
@@ -347,7 +351,7 @@ func (e *Engine) fixedRowsOn() bool {
 // and waits for them, as one the token budget holds back. Called under
 // mlxComputeMu, nothing in flight.
 func (e *Engine) placeRows(slot, need int) error {
-	if !fixedRows || e.q35 == nil || rowsInPlaceTokens <= 0 {
+	if !fixedRows || !e.deltaRows() || rowsInPlaceTokens <= 0 {
 		return nil
 	}
 	hi, longest := slot+1, need
@@ -451,11 +455,16 @@ func (e *Engine) slotSessions() {
 	if e.ink2 != nil {
 		e.slotDecoder = e.ink2.NewBatchDecoder()
 	} else {
-		bd := e.q35.NewBatchDecoder()
+		var bd *qwen35.BatchDecoder
+		if e.q4 != nil {
+			bd = e.q4.NewBatchDecoder()
+		} else {
+			bd = e.q35.NewBatchDecoder()
+		}
 		bd.Rows = n
 		e.slotDecoder = bd
 	}
-	if e.fixedRowsOn() && e.q35 != nil && envvar.Getenv("MEMDOORLLM_POOL_SPARE") == "" {
+	if e.fixedRowsOn() && e.deltaRows() && envvar.Getenv("MEMDOORLLM_POOL_SPARE") == "" {
 		// A pool with room for a few more turns: a reply that joins a
 		// pool with no room for it stacks every row again. Inkling 2's
 		// full visits are rings on fixed rows, which a reply joins at any
@@ -472,6 +481,9 @@ func (e *Engine) slotSessions() {
 func (e *Engine) newSlotSession() func() *qwen.Session {
 	if e.ink2 != nil {
 		return e.ink2.NewBatchSession
+	}
+	if e.q4 != nil {
+		return e.q4.NewSession
 	}
 	return e.q35.NewSession
 }
@@ -515,6 +527,7 @@ func (e *Engine) settleStep(slot int) {
 // is made while the rows' copies are held; the old pool held too ran a
 // 6-slot 27B out of a 48 GB card.
 func (e *Engine) restackSlots(why string) {
+	e.restacks++
 	if e.slotStats != nil {
 		// With MEMDOORLLM_BATCH_STATS=1: why, at once. A restack of many rows can
 		// run out of memory before the stats' next line.
@@ -541,7 +554,7 @@ func (e *Engine) restackSlots(why string) {
 // rows are stacked again, as before.
 func (e *Engine) growPools() {
 	e.slotDecoder.Settle()
-	if e.q35 != nil && qwen.GrowPools(e.slots, qwen35.PoolSpare()) {
+	if e.deltaRows() && qwen.GrowPools(e.slots, qwen35.PoolSpare()) {
 		e.poolGrows++
 		return
 	}
@@ -732,6 +745,59 @@ func (e *Engine) giveUpWaiting() []engine.Tensor {
 	}
 }
 
+// dropIdle drops the conversations no reply holds, the least recently used
+// first, while more than idleKeep of them hold caches on the device, before
+// prompts begin; never one that ids, the prompts' tokens, resume.
+func (e *Engine) dropIdle(prompts [][]int32) {
+	if idleKeep <= 0 || idleKeep >= len(e.slots) {
+		return
+	}
+	sw, ok := e.bk.(engine.Sweeper)
+	fr, ok2 := e.bk.(engine.Freer)
+	if !ok || !ok2 {
+		return
+	}
+	skip := map[int]bool{}
+	for _, ids := range prompts {
+		if slot := e.pickSlot(ids); slot >= 0 {
+			skip[slot] = true
+		}
+	}
+	idle := func(i int) bool {
+		s := e.slots[i]
+		return !e.slotBusy[i] && i != e.beginning && s != nil && s.Caches != nil && !s.Parked() && s != e.startsFrom
+	}
+	n := 0
+	for i := range e.slots {
+		if idle(i) {
+			n++
+		}
+	}
+	for n > idleKeep {
+		lru := -1
+		for i := range e.slots {
+			if idle(i) && !skip[i] && (lru < 0 || e.slotUsed[i] < e.slotUsed[lru]) {
+				lru = i
+			}
+		}
+		if lru < 0 {
+			return
+		}
+		skip[lru] = true
+		n--
+		ts := e.slots[lru].GiveUp()
+		if len(ts) == 0 {
+			continue // a row of a stack: left as it is
+		}
+		sw.Unpin(ts...)
+		fr.Free(ts...)
+		e.slotFirst[lru] = 0
+		if e.slotStats != nil {
+			e.slotStats.dropped++
+		}
+	}
+}
+
 // forgetParkedOver drops parked conversations, the least recently used
 // first and never the one on slot keep, while they take more host memory
 // than parkBudget; it returns the device tensors they still held. Called
@@ -844,6 +910,7 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 	defer mlxComputeMu.Unlock()
 	e.drainSteps()
 	e.slotSessions()
+	e.dropIdle([][]int32{q.ids})
 	return e.beginEncoded(q, nil)
 }
 
@@ -1082,7 +1149,7 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 	}
 	t = time.Now()
 	var g *qwen.Gen
-	if e.fixedRowsOn() || (beginLate && e.q35 != nil && e.Slots() > 1) {
+	if e.fixedRowsOn() || (beginLate && e.deltaRows() && e.Slots() > 1) {
 		s := e.slots[slot]
 		if prefillSlice > 0 && e.replaysRows() && e.fixedRowsOn() {
 			chunk, between := s.PrefillChunk, s.BetweenChunks
@@ -1187,6 +1254,9 @@ func (e *Engine) StepChats(rs []Reply) {
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
 	e.stepChats(rs)
+	if p, ok := e.bk.(interface{ JITProfileTick() }); ok {
+		p.JITProfileTick() // the JIT's routing profile (MEMDOORLLM_GGML_JIT_PROFILE=1)
+	}
 }
 
 // stepChats is StepChats with the engine's lock held: a prefill in slices
@@ -1264,7 +1334,7 @@ func (e *Engine) stepChats(rs []Reply) {
 			e.growPools()
 			e.slotStats.add("grow", time.Since(t0))
 		}
-		if engine.RowPrefix > 0 && e.q35 != nil {
+		if engine.RowPrefix > 0 && e.deltaRows() {
 			e.packSlots(rs)
 			for i, r := range rs {
 				set[i] = r.(*chatGen).slot
@@ -1565,7 +1635,7 @@ func (e *Engine) replaysRows() bool {
 // caches, 4.4 GB of pools beside them and a graph of 3.25 GB, and every
 // reply failed for room (RTX 5090, the 27B, 2026-12-07, finding 157).
 func (e *Engine) StackFirst() bool {
-	if !e.fixedRowsOn() || e.q35 == nil || !stackFirst {
+	if !e.fixedRowsOn() || !e.deltaRows() || !stackFirst {
 		return false
 	}
 	busy := false
@@ -1750,10 +1820,7 @@ func (e *Engine) finishSlot(c *chatGen) []int32 {
 // left is taken by the last row, and the new slots come after, so a
 // change moves as few rows as left (engine.RoomyRows).
 func rowsKept(before, now []int) []int {
-	rows := make([]int, 0, len(now))
-	for _, s := range before {
-		rows = append(rows, s)
-	}
+	rows := append(make([]int, 0, len(now)), before...)
 	for i := 0; i < len(rows); {
 		if slices.Contains(now, rows[i]) {
 			i++

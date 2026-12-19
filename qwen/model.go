@@ -865,3 +865,29 @@ func topProbs[T float32 | float64](probs []T, k int, allow func(int) bool) []int
 	sort.Slice(h, func(a, b int) bool { return before(probs, h[a], h[b]) })
 	return h
 }
+
+// MeanNLLFrom is MeanNLL over the tokens ids[from:] only: the ones
+// before frame the text (a BOS, a turn's opening).
+func MeanNLLFrom(logits []float32, ids []int32, from int) float64 {
+	v := len(logits) / len(ids)
+	var sum float64
+	n := 0
+	for t := max(from, 1) - 1; t+1 < len(ids); t++ {
+		row := logits[t*v : (t+1)*v]
+		mx := float64(row[0])
+		for _, x := range row {
+			mx = max(mx, float64(x))
+		}
+		var s float64
+		for _, x := range row {
+			s += math.Exp(float64(x) - mx)
+		}
+		sum += mx + math.Log(s) - float64(row[ids[t+1]])
+		n++
+	}
+	return sum / float64(n)
+}
+
+// MeanNLL is the mean negative log-likelihood of ids[t+1] under row t of
+// logits [len(ids), vocab].
+func MeanNLL(logits []float32, ids []int32) float64 { return MeanNLLFrom(logits, ids, 1) }

@@ -28,44 +28,9 @@ type keptStep struct {
 	on   []engine.Tensor
 }
 
-// stacksOf is the stacks and pools the conversations decode in, layer
-// after layer: nil unless conversation j is row j of each.
-func stacksOf(caches [][]qwen.LayerCache) []engine.Tensor {
-	var out []engine.Tensor
-	for i := range caches[0] {
-		switch c0 := caches[0][i].(type) {
-		case *LinearCache:
-			if c0.lent == nil {
-				return nil
-			}
-			for j := range caches {
-				c, ok := caches[j][i].(*LinearCache)
-				if !ok || c.lent == nil || c.lent.row != j || c.lent.conv != c0.lent.conv || c.lent.state != c0.lent.state {
-					return nil
-				}
-			}
-			out = append(out, c0.lent.conv, c0.lent.state)
-		case *qwen.KVCache:
-			p, _ := c0.Lent()
-			if p == nil {
-				return nil
-			}
-			for j := range caches {
-				c, ok := caches[j][i].(*qwen.KVCache)
-				if !ok {
-					return nil
-				}
-				if q, r := c.Lent(); q != p || r != j {
-					return nil
-				}
-			}
-			out = append(out, p.Tensors()...)
-		default:
-			return nil
-		}
-	}
-	return out
-}
+// stacksOf is qwen.StacksOf: the stacks and pools the conversations
+// decode in, nil unless conversation j is row j of each.
+func stacksOf(caches [][]qwen.LayerCache) []engine.Tensor { return qwen.StacksOf(caches) }
 
 // keep keeps a step that ran rows conversations, the least recently kept
 // ended past stepsKept.
