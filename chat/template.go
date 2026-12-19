@@ -264,33 +264,43 @@ func (mt *ModelTemplate) Closing(effort string) string {
 }
 
 // priming is what the template writes after a reply's header in a prompt
-// and not before a past reply, when it is a whole block: Qwen3's empty
-// think block with thinking off. "" otherwise.
-func (mt *ModelTemplate) priming(effort string) string {
+// and not before a past reply, when it is a whole block (Qwen3's empty
+// think block with thinking off), and the header's own turn from its turn
+// opener on (ChatML's "<|im_start|>assistant\n"). "" otherwise.
+func (mt *ModelTemplate) priming(effort string) (p, header string) {
 	header, prompt, ok := mt.opening(effort)
 	if !ok || !strings.HasPrefix(prompt, header) || opensThink(prompt) {
-		return ""
+		return "", ""
 	}
-	return prompt[len(header):]
+	if o := mt.TurnOpener(); o != "" {
+		if k := strings.LastIndex(header, o); k >= 0 {
+			header = header[k:]
+		}
+	}
+	return prompt[len(header):], header
 }
 
-// Prompt is Render with the past replies that carry no reasoning written
-// as they were prompted: after the block the template primes a reply with
-// (priming), as the model read it then, so a prompt extends the tokens of
-// the one before and its reply, and a conversation's cache is read on.
-// Qwen3's template leaves the empty block out of a past reply. Where the
+// Prompt is Render with the past replies the template writes right after
+// their header written as they were prompted: after the block the template
+// primes a reply with (priming), as the model read it then, so a prompt
+// extends the tokens of the one before and its reply, and a conversation's
+// cache is read on. Qwen3's template leaves the empty block out of a past
+// reply. A reply whose thinking the template writes keeps it. Where the
 // template changes a reply's text (Qwen4's trims it), the replies are as
 // it writes them.
 func (mt *ModelTemplate) Prompt(msgs []Message, effort string) (string, error) {
 	out, err := mt.Render(msgs, effort)
-	p := mt.priming(effort)
-	if err != nil || p == "" {
+	if err != nil {
 		return out, err
+	}
+	p, header := mt.priming(effort)
+	if p == "" {
+		return out, nil
 	}
 	marked := append([]Message(nil), msgs...)
 	var marks []int
 	for i, m := range marked {
-		if m.Role == "assistant" && m.Reasoning == "" {
+		if m.Role == "assistant" {
 			marked[i].Content = fmt.Sprintf("\x00reply%d\x00", i)
 			marks = append(marks, i)
 		}
@@ -307,7 +317,7 @@ func (mt *ModelTemplate) Prompt(msgs []Message, effort string) (string, error) {
 			return out, nil
 		}
 		plain = strings.Replace(plain, mark, msgs[i].Content, 1)
-		if strings.HasSuffix(primed[:k], p) {
+		if !strings.HasSuffix(primed[:k], header) {
 			primed = strings.Replace(primed, mark, msgs[i].Content, 1)
 		} else {
 			primed = strings.Replace(primed, mark, p+msgs[i].Content, 1)
