@@ -431,11 +431,18 @@ func Open(modelDir string) (*Engine, error) {
 		if _, err := mt.Render([]chat.Message{{Role: "system", Content: "Be brief."}, {Role: "user", Content: "Hello."}}, ""); err != nil {
 			return nil, fmt.Errorf("%s: its chat template does not render: %w", cfg.ModelType, err)
 		}
+		if bp, ok := b.(engine.BatchPeaker); ok {
+			bp.ResetBatchPeak()
+		}
 		if err := fitDescribed(b, describedModel, cfg.ModelType, e.tok, mt.Opening(), mt.ReplyOpening(), embedScales(bc, desc), e.window); err != nil {
 			return nil, err
 		}
 		pinAll(e.bk) // the norms' weights the self-check made (SetNormOffset)
-		recountStreams(b, a, cfg)
+		var peak int64
+		if bp, ok := b.(engine.BatchPeaker); ok {
+			peak = bp.BatchPeak()
+		}
+		recountStreams(b, a, cfg, peak)
 	}
 	markers := append([]string{chat.StopMarker(cfg.ModelType)}, chat.ControlMarkers(cfg.ModelType)...)
 	if describedModel != nil {

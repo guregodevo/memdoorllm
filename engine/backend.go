@@ -647,6 +647,13 @@ type RelAttention interface {
 	GateMixRows(h, messages Tensor, downT, forgetT, admitT []Tensor, eps float32) Tensor
 }
 
+// BatchPeaker reports the largest batch of results a backend laid out since
+// ResetBatchPeak: the device memory one forward's intermediates took.
+type BatchPeaker interface {
+	ResetBatchPeak()
+	BatchPeak() int64
+}
+
 // ExpertSummer sums a mixture's experts: the sum over k of y [1, L, K, D]
 // times w [1, L, K] -> [1, L, D], as the products and then their rows
 // added in turn (ggml-cuda's one kernel for 2 to 15 experts). It returns

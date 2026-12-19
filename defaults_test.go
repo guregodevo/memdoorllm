@@ -106,6 +106,36 @@ func TestTheExpertsSumIsOnForADescribedModelOfFewExperts(t *testing.T) {
 	}
 }
 
+// A PLAIN MODEL'S WORKING RESERVE IS TWICE ITS SELF-CHECK'S LARGEST BATCH, AT
+// MOST WORKINGBYTES: nothing measured leaves workingBytes; Nemotron 3.5
+// Lightning's 1,032 MiB on an RTX 3090 (finding 403) leaves more streams and
+// tokens beside its 20.6 GB than 4 GB did, a family's model the same.
+func TestAPlainModelsWorkingReserveIsItsSelfChecksBatchTwice(t *testing.T) {
+	if got := measuredWorking(0); got != 0 {
+		t.Errorf("nothing measured: %d", got)
+	}
+	if got := measuredWorking(1082130432); got != 2164260864 {
+		t.Errorf("1,032 MiB: %d", got)
+	}
+	if got := measuredWorking(3e9); got != int64(workingBytes) {
+		t.Errorf("3 GB: %d, want workingBytes", got)
+	}
+	const device, used = 25.4e9, 20.6e9
+	nemo := arch{plain: true, routed: 6, tokenBytes: 6144, stateBytes: 48e6}
+	measured := nemo
+	measured.working = measuredWorking(1082130432)
+	if a, b := defaultStreams(nemo, device, used), defaultStreams(measured, device, used); b <= a {
+		t.Errorf("streams with the measured reserve %d, with workingBytes %d", b, a)
+	}
+	q27 := qwen.Config{Layers: 64, NKVHeads: 4, HeadDim: 256, FullAttnInterval: 4, LinearVHeads: 48}
+	dn := arch{deltaNet: true}
+	dnMeasured := dn
+	dnMeasured.working = 1e9
+	if a, b := defaultTokenBudget(dn, q27, 33.7e9, 16054541349), defaultTokenBudget(dnMeasured, q27, 33.7e9, 16054541349); a != b {
+		t.Errorf("the delta net budget moved with a working reserve: %d -> %d", a, b)
+	}
+}
+
 // AN ENV VAR SET DECIDES ITS FAST PATH: MEMDOORLLM_GGML_TOPK=0 and
 // MEMDOORLLM_PREFILL_ALL=2 set, their defaults are not applied; the others are.
 func TestAnEnvVarSetDecidesItsFastPath(t *testing.T) {

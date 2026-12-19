@@ -54,6 +54,33 @@ type arch struct {
 	// routed is the experts a token routes to (num_experts_per_tok), 0
 	// for a model with none.
 	routed int
+	// working is the device memory a plain model's prompts and steps take
+	// beside its weights and caches, as its self-check measured it
+	// (measuredWorking); 0 for workingBytes.
+	working int64
+}
+
+// reserve is the working memory a's count leaves beside its weights and
+// caches: its measured working, else workingBytes.
+func (a arch) reserve() int64 {
+	if a.working > 0 {
+		return a.working
+	}
+	return int64(workingBytes)
+}
+
+// measuredWorking is a plain model's working memory from the largest batch
+// its self-check laid out (a long text read in one pass, ~1,800 tokens, a
+// prompt chunk's size): twice it, a batch laid out while the one before is
+// still held by its results, and at most workingBytes; 0 when nothing was
+// measured. Nemotron 3.5 Lightning on an RTX 3090: a batch of 1,032 MiB,
+// and 19 streams in 13,865 tokens peaked 23.9 of 24 GB beside weights
+// that hold 20.6 GB, where workingBytes left room for 4 (finding 403).
+func measuredWorking(peak int64) int64 {
+	if peak <= 0 {
+		return 0
+	}
+	return min(int64(workingBytes), 2*peak)
 }
 
 // archOf is the architecture of a model whose shared config is cfg;
@@ -453,7 +480,7 @@ const maxStreams = 64
 // that finds no room for its cache waits for a reply to end (#141).
 func defaultStreams(a arch, device, weights int64) int {
 	if a.plain {
-		return plainStreams(a.tokenBytes, a.stateBytes, device, weights)
+		return plainStreams(a.tokenBytes, a.stateBytes, device, weights, a.reserve())
 	}
 	per, ok := streamBytes[a]
 	if !ok || device <= 0 || device <= weights {
@@ -472,13 +499,13 @@ const plainStreamTokens = 2048
 const plainMaxStreams = 40
 
 // plainStreams is the streams a plain model decodes together on a device:
-// the memory left beside its weights and workingBytes over a stream's
+// the memory left beside its weights and its working reserve over a stream's
 // cache of plainStreamTokens and its state, at most plainMaxStreams; a
 // prompt past the token budget waits for a reply to end. Granite 4.0 H
 // Small by its attention's cache alone took 40, its 36 Mamba-2 layers'
 // states 151 MB a stream beside, and its first prompt found no room.
-func plainStreams(tokenBytes, stateBytes, device, weights int64) int {
-	left := device - weights - int64(workingBytes)
+func plainStreams(tokenBytes, stateBytes, device, weights, reserve int64) int {
+	left := device - weights - reserve
 	per := tokenBytes*plainStreamTokens + heldState(stateBytes)
 	if per <= 0 || left <= 0 {
 		return 1
@@ -658,8 +685,10 @@ var idleKeep = func() int {
 // place of the checkpoint's (resolveStreams), and lowers them when they
 // come out fewer. GLM-4.7-Flash held 20.2 GB after it, for 16.9 GB of
 // weights: its 6 streams by the checkpoint ran out of memory at the
-// second prompt. Fast paths keep what the first count turned on.
-func recountStreams(b engine.Backend, a arch, cfg qwen.Config) {
+// second prompt. A plain model's working reserve is the one its self-check
+// measured (peak, measuredWorking). Fast paths keep what the first count
+// turned on.
+func recountStreams(b engine.Backend, a arch, cfg qwen.Config, peak int64) {
 	d, ok := b.(interface {
 		DeviceTotal() int64
 		DeviceFree() int64
@@ -672,10 +701,13 @@ func recountStreams(b engine.Backend, a arch, cfg qwen.Config) {
 		return
 	}
 	used := total - free
+	if a.plain {
+		a.working = measuredWorking(peak)
+	}
 	if _, set := envvar.Lookup("MEMDOORLLM_PARALLEL"); !set && parallel > 1 {
 		if n := max(1, defaultStreams(a, total, used)); n < parallel {
 			parallel = n
-			fmt.Fprintf(os.Stderr, "memdoorllm: %d streams by default after the self-check (%.1f GB in use; MEMDOORLLM_PARALLEL=N sets them)\n", n, float64(used)/1e9)
+			fmt.Fprintf(os.Stderr, "memdoorllm: %d streams by default after the self-check (%.1f GB in use, %.1f GB kept for a prompt's work; MEMDOORLLM_PARALLEL=N sets them)\n", n, float64(used)/1e9, float64(a.reserve())/1e9)
 		}
 	}
 	if _, set := envvar.Lookup("MEMDOORLLM_TOKEN_BUDGET"); !set && tokenBudget > 0 {
@@ -723,7 +755,7 @@ const workingBytes = 4e9
 func defaultTokenBudget(a arch, cfg qwen.Config, device, weights int64) int {
 	if a.plain {
 		// The streams' states first: the tokens share what is left.
-		return tokenBudgetFor(a.tokenBytes, device, weights+int64(max(parallel, 1))*heldState(a.stateBytes))
+		return tokenBudgetFor(a.tokenBytes, device, weights+int64(max(parallel, 1))*heldState(a.stateBytes), a.reserve())
 	}
 	if a.relAttn || device <= 0 || cfg.Layers <= 0 || cfg.NKVHeads <= 0 || cfg.HeadDim <= 0 {
 		return 0
@@ -735,14 +767,14 @@ func defaultTokenBudget(a arch, cfg qwen.Config, device, weights int64) int {
 		}
 		perToken = qwen35.Describe(cfg).TokenBytes() // the blocks' own (rule 7)
 	}
-	return tokenBudgetFor(perToken, device, weights)
+	return tokenBudgetFor(perToken, device, weights, int64(workingBytes))
 }
 
 // tokenBudgetFor is the tokens a device holds beside weights bytes and
-// workingBytes, at perToken bytes of caches a token, three times over
-// (defaultTokenBudget).
-func tokenBudgetFor(perToken, device, weights int64) int {
-	left := device - weights - int64(workingBytes)
+// reserve bytes of working memory, at perToken bytes of caches a token,
+// three times over (defaultTokenBudget).
+func tokenBudgetFor(perToken, device, weights, reserve int64) int {
+	left := device - weights - reserve
 	if perToken <= 0 || left <= 0 {
 		return 0
 	}
@@ -763,7 +795,7 @@ func resolveHyperBudget(b engine.Backend, modelDir string, perToken, hostBytes i
 	if !ok {
 		return
 	}
-	if n := tokenBudgetFor(perToken, d.DeviceTotal(), weightBytes(modelDir)-hostBytes); n > 0 {
+	if n := tokenBudgetFor(perToken, d.DeviceTotal(), weightBytes(modelDir)-hostBytes, int64(workingBytes)); n > 0 {
 		tokenBudget = n
 		fmt.Fprintf(os.Stderr, "memdoorllm: the replies decoding together hold up to %d tokens, a prompt and its reply's room each (%d bytes of caches a token; MEMDOORLLM_TOKEN_BUDGET=N sets it, 0 turns it off)\n", n, perToken)
 	}

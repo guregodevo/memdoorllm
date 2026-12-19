@@ -260,6 +260,9 @@ type Backend struct {
 	flushes  int
 	// lastBatch is what the last flush's batch took on the device, and how
 	// many of its results were held: what a test of the reuse reads.
+	// batchPeak is the largest batch laid out since ResetBatchPeak
+	// (engine.BatchPeaker).
+	batchPeak C.size_t
 	lastBatch struct {
 		bytes   C.size_t
 		results int
@@ -1336,6 +1339,7 @@ func (b *Backend) flushLocked() {
 		checkFreedData(g)
 	}
 	b.lastBatch.bytes, b.lastBatch.results, b.lastBatch.held = C.ggml_gallocr_get_buffer_size(galloc, 0), len(pending), len(live)
+	b.batchPeak = max(b.batchPeak, b.lastBatch.bytes)
 	if b.chunk.asked > 0 {
 		b.chunk.peak = max(b.chunk.peak, b.lastBatch.bytes)
 	}
@@ -1795,6 +1799,23 @@ func (b *Backend) Eval(ts ...engine.Tensor) { b.flush() }
 func (b *Backend) AsyncEval(ts ...engine.Tensor) { b.flush() }
 
 // ---- the engine's lifetime protocol (engine.Sweeper) ----
+
+// ResetBatchPeak starts BatchPeak again (engine.BatchPeaker).
+func (b *Backend) ResetBatchPeak() {
+	b.flush()
+	b.mu.Lock()
+	b.batchPeak = 0
+	b.mu.Unlock()
+}
+
+// BatchPeak is the largest batch of results laid out since ResetBatchPeak,
+// in bytes (engine.BatchPeaker).
+func (b *Backend) BatchPeak() int64 {
+	b.flush()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return int64(b.batchPeak)
+}
 
 // PinAll pins everything made so far: the weights, after the load.
 func (b *Backend) PinAll() {
