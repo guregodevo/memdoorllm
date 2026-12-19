@@ -51,12 +51,15 @@ type arch struct {
 	// a conversation of it holds whatever its length (a Mamba-2 or
 	// convolution layer's state and tail: blocks.Model.StateBytes).
 	tokenBytes, stateBytes int64
+	// routed is the experts a token routes to (num_experts_per_tok), 0
+	// for a model with none.
+	routed int
 }
 
 // archOf is the architecture of a model whose shared config is cfg;
 // inkling says its config is Inkling 2's own.
 func archOf(cfg qwen.Config, inkling bool) arch {
-	return arch{deltaNet: cfg.FullAttnInterval > 0 && cfg.LinearVHeads > 0, relAttn: inkling}
+	return arch{deltaNet: cfg.FullAttnInterval > 0 && cfg.LinearVHeads > 0, relAttn: inkling, routed: cfg.TopK}
 }
 
 // fastPath is a measured fast path: the value its env var takes when not
@@ -147,6 +150,17 @@ var fastPaths = func() []fastPath {
 	}
 	out = append(out, fastPath{"MEMDOORLLM_GGML_REPLAY_AHEAD", "32", plainFrom(2)}, fastPath{"MEMDOORLLM_PREFILL_SLICE", "512", plainFrom(2)},
 		fastPath{"MEMDOORLLM_PREFILL_ALL", "20", plainFrom(6)})
+	// The experts' sum of a model with no family that routes 2 to 15
+	// experts a token as the products and their rows added in turn, one
+	// kernel on ggml-cuda (ggml.ExpertSum), not a mean over the experts'
+	// axis copied transposed: Nemotron 3.5 Lightning 30B-A3B (6 experts)
+	// on an RTX 3090, alternated twice (2026-12-19): a 1,100-token prompt
+	// 223.9 -> 172.5 ms of kernels, first token 0.30 -> 0.25 s; 4 streams
+	// 242 -> 257 tok/s, a burst of 8 243 -> 256, agents 199 -> 214, the
+	// other loads 1-3% up; its texts' perplexity against vLLM's within
+	// ±1.3 points (finding 402).
+	routedPlain := func(a arch, cuda bool, _ int) bool { return cuda && a.plain && a.routed >= 2 && a.routed <= 15 }
+	out = append(out, fastPath{"MEMDOORLLM_GGML_EXPERT_SUM", "1", routedPlain})
 	// A step of 25 to 40 replies on the few-row MMQ, which upstream leaves
 	// to MMQ past 24 (49% of a 40-row step's kernel time): alternated
 	// twice, 40 short prompts 1,540 -> 1,620 tok/s, a burst of 40 prompts
@@ -544,7 +558,7 @@ func applyFastPath(k, v string, n int) {
 		permRows = true
 	case "MEMDOORLLM_INKLING_HOST_MARKS":
 		inkling2.SetHostMarks(true)
-	case "MEMDOORLLM_GGML_FLATCONV", "MEMDOORLLM_GGML_SHORTDOTS", "MEMDOORLLM_GGML_MXFP8", "MEMDOORLLM_INKLING_ROWS", "MEMDOORLLM_GGML_REL_FA", "MEMDOORLLM_GGML_REL_FA_POOL",
+	case "MEMDOORLLM_GGML_EXPERT_SUM", "MEMDOORLLM_GGML_FLATCONV", "MEMDOORLLM_GGML_SHORTDOTS", "MEMDOORLLM_GGML_MXFP8", "MEMDOORLLM_INKLING_ROWS", "MEMDOORLLM_GGML_REL_FA", "MEMDOORLLM_GGML_REL_FA_POOL",
 		"MEMDOORLLM_GGML_EXPERT_SCALE", "MEMDOORLLM_INKLING_PROMPT_ROWS", "MEMDOORLLM_GGML_CACHE_POOL",
 		"MEMDOORLLM_GGML_MEAN_POOL", "MEMDOORLLM_GGML_HC_OPS", "MEMDOORLLM_GGML_MOE_REDUCE", "MEMDOORLLM_GGML_ROUTE", "MEMDOORLLM_GGML_ROUTE_ONE", "MEMDOORLLM_GGML_MOE_REDUCE_TEMP", "MEMDOORLLM_GGML_GATE_TAIL", "MEMDOORLLM_GGML_GATE_DOWN", "MEMDOORLLM_GGML_CONV_TAPS", "MEMDOORLLM_GGML_CELL_UNIT", "MEMDOORLLM_GGML_DEPTH_MIX_TEMP", "MEMDOORLLM_GGML_DEPTH_MIX_SPLIT", "MEMDOORLLM_GGML_MMID_VEC_MAX", "MEMDOORLLM_GGML_CONV_PLUS", "MEMDOORLLM_GGML_CONV_ADD", "MEMDOORLLM_INKLING_FRESH_TAILS", "MEMDOORLLM_INKLING_LAZY_MARKS", "MEMDOORLLM_INKLING_KEEP_EMPTY", "MEMDOORLLM_GGML_GATES_IN_PLACE", "MEMDOORLLM_GGML_REL_TOKENS", "MEMDOORLLM_INKLING_MESSAGE_MIX", "MEMDOORLLM_GGML_SLICE_VIEWS", "MEMDOORLLM_GGML_GRAPH_ZEROS", "MEMDOORLLM_GGML_HOST_ROWS", "MEMDOORLLM_GGML_FAST_FREE", "MEMDOORLLM_IDLE_ROWS_BACK", "MEMDOORLLM_INKLING_FIRST_POW2", "MEMDOORLLM_GGML_CONV_SSM", "MEMDOORLLM_GGML_GATES_SWAP", "MEMDOORLLM_GGML_LOOP_CTRL", "MEMDOORLLM_GGML_THIN_ROWS", "MEMDOORLLM_GGML_GATES_STACK", "MEMDOORLLM_GGML_REL_JOIN", "MEMDOORLLM_GGML_REL_ONE", "MEMDOORLLM_GGML_CAST_VIEWS", "MEMDOORLLM_GGML_KV_WRITE", "MEMDOORLLM_GGML_CELL_ATTN", "MEMDOORLLM_GGML_FLAT_SHIFT_ROWS", "MEMDOORLLM_GGML_TOPK_WARP", "MEMDOORLLM_GGML_CONV_WINDOW", "MEMDOORLLM_GGML_FA_LIVE", "MEMDOORLLM_GGML_STAGE_INPUTS", "MEMDOORLLM_GGML_GRAPH_UID", "MEMDOORLLM_MARK_GAP_TOKENS", "MEMDOORLLM_INKLING_CELLS", "MEMDOORLLM_INKLING_PARK":
 		// Read where they act, at each call.

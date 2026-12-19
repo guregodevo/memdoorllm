@@ -320,7 +320,13 @@ func (e *Experts) ForwardFrom(b engine.Backend, x, stream engine.Tensor) engine.
 		}
 	}
 	d := b.Reshape(e.project(b, h, idx, e.Down, e.DownBias), 1, L, K, hidden)
-	out := b.ScalarMul(b.Mean(b.Mul(d, b.Reshape(weights, 1, L, K, 1)), 2), float32(K))
+	var out engine.Tensor
+	if es, ok := b.(engine.ExpertSummer); ok {
+		out = es.ExpertSum(d, b.Reshape(weights, 1, L, K))
+	}
+	if out == nil {
+		out = b.ScalarMul(b.Mean(b.Mul(d, b.Reshape(weights, 1, L, K, 1)), 2), float32(K))
+	}
 	if rr, ok := b.(engine.RawReader); ok {
 		out = b.Cast(out, rr.DTypeOf(x))
 	}

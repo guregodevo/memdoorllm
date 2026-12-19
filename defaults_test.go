@@ -73,6 +73,39 @@ func TestTheFastPathsAreOnByDefaultOnlyWhereTheyWereMeasuredBetter(t *testing.T)
 	}
 }
 
+// THE EXPERTS' SUM AS ADDED ROWS IS ON WHERE IT WAS MEASURED: on CUDA, for a
+// model with no family whose config routes 2 to 15 experts a token
+// (Nemotron 3.5 Lightning's 6, finding 402), the fused sum's range; not for
+// 1 or 16, not for a family's model (Qwen4 sums its 8 by a pooling), not
+// off CUDA.
+func TestTheExpertsSumIsOnForADescribedModelOfFewExperts(t *testing.T) {
+	const k = "MEMDOORLLM_GGML_EXPERT_SUM"
+	for _, c := range []struct {
+		cuda  bool
+		model arch
+		want  bool
+	}{
+		{true, arch{plain: true, routed: 6}, true},
+		{true, arch{plain: true, routed: 2}, true},
+		{true, arch{plain: true, routed: 15}, true},
+		{true, arch{plain: true}, false},
+		{true, arch{plain: true, routed: 1}, false},
+		{true, arch{plain: true, routed: 16}, false},
+		{true, arch{hyper: true, routed: 8}, false},
+		{true, arch{deltaNet: true, routed: 8}, false},
+		{false, arch{plain: true, routed: 6}, false},
+	} {
+		for _, n := range []int{1, 19} {
+			if got := defaultFastPaths(c.cuda, c.model, n)[k] == "1"; got != c.want {
+				t.Errorf("cuda %v, %+v, %d streams: %s on %v, want %v", c.cuda, c.model, n, k, got, c.want)
+			}
+		}
+	}
+	if a := archOf(qwen.Config{ModelType: "nemotron_h", TopK: 6}, false); a.routed != 6 {
+		t.Errorf("experts a token from the config: %+v", a)
+	}
+}
+
 // AN ENV VAR SET DECIDES ITS FAST PATH: MEMDOORLLM_GGML_TOPK=0 and
 // MEMDOORLLM_PREFILL_ALL=2 set, their defaults are not applied; the others are.
 func TestAnEnvVarSetDecidesItsFastPath(t *testing.T) {

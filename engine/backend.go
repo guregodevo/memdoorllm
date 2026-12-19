@@ -647,6 +647,15 @@ type RelAttention interface {
 	GateMixRows(h, messages Tensor, downT, forgetT, admitT []Tensor, eps float32) Tensor
 }
 
+// ExpertSummer sums a mixture's experts: the sum over k of y [1, L, K, D]
+// times w [1, L, K] -> [1, L, D], as the products and then their rows
+// added in turn (ggml-cuda's one kernel for 2 to 15 experts). It returns
+// nil where the backend has no such operation for these shapes, and the
+// caller sums as before.
+type ExpertSummer interface {
+	ExpertSum(y, w Tensor) Tensor
+}
+
 // LoopOps is implemented by backends that carry the operations the looped
 // Inkling 2 decoder needs beyond Backend: the L2 clip of its queries and
 // keys, the lookup of its relative-position bias, and experts stored in

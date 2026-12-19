@@ -992,6 +992,33 @@ func rowChain(ctx *C.struct_ggml_context, prod *C.struct_ggml_tensor) *C.struct_
 	return sum
 }
 
+// expertSum is MEMDOORLLM_GGML_EXPERT_SUM=1: a mixture's experts summed by
+// ExpertSum, the products and their rows added in turn (rowChain), which
+// ggml-cuda runs as one kernel, not as a mean over the experts' axis: the
+// products copied transposed and each token's K values reduced (Nemotron 3.5
+// Lightning on an RTX 3090: 52 of a 1,100-token prompt's 224 ms of kernels).
+func expertSum() bool { return envvar.Getenv("MEMDOORLLM_GGML_EXPERT_SUM") == "1" }
+
+// ExpertSum is engine.ExpertSummer: y [1, L, K, D] times w [1, L, K], the
+// rows added in turn; nil without MEMDOORLLM_GGML_EXPERT_SUM=1 or past the
+// fused sum's 2 to 15 experts.
+func (b *Backend) ExpertSum(y, w engine.Tensor) engine.Tensor {
+	ty, tw := as(y), as(w)
+	if !expertSum() || len(ty.shape) != 4 || ty.shape[0] != 1 {
+		return nil
+	}
+	L, K, D := ty.shape[1], ty.shape[2], ty.shape[3]
+	if K < 2 || K > moeReduceMax {
+		return nil
+	}
+	return b.op(engine.F32, []int{1, L, D}, []*tensor{ty, tw}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		cL, cK, cD := C.int64_t(L), C.int64_t(K), C.int64_t(D)
+		yy := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, ty)), cD, cK, cL)
+		ww := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tw)), 1, cK, cL)
+		return C.ggml_reshape_3d(ctx, rowChain(ctx, C.ggml_mul(ctx, yy, ww)), cD, cL, 1)
+	})
+}
+
 // WeightedSum is y's k rows summed by w (engine.RelAttention): the rows
 // copied transposed, then one matmul; with shortDots, laneDot, or the rows
 // added in turn (moeReduce).
