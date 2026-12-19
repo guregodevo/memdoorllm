@@ -31,7 +31,7 @@ func hasFamily(t string) bool {
 // ownConventions are the families whose forward is the description their
 // config and tensors give, on Qwen3.5's stack, and whose chat and numeric
 // settings are still their family's (no self-check reads them).
-var ownConventions = map[string]bool{"qwen3_5": true, "qwen4_moe": true}
+var ownConventions = map[string]bool{"qwen3_5": true}
 
 // describedFamilies are the types the qwen family's code runs whose
 // forward from their description is the family's

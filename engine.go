@@ -317,6 +317,9 @@ func Open(modelDir string) (*Engine, error) {
 	}
 	switch family {
 	case "described":
+		if a.hyper {
+			resolveHyperBudget(b, modelDir, desc.TokenBytes(), hostBytes)
+		}
 		m, err := qwen35.LoadDescribed(b, st, cfg, desc)
 		if err != nil {
 			return nil, err
@@ -332,12 +335,9 @@ func Open(modelDir string) (*Engine, error) {
 		}
 		sm = m
 		e.experts = m.Experts
-	case "qwen3_5", "qwen4_moe":
+	case "qwen3_5":
 		// Its stack from the description its config and tensors give, as a
 		// model with no family's (ownConventions).
-		if a.hyper {
-			resolveHyperBudget(b, modelDir, desc.TokenBytes(), hostBytes)
-		}
 		m, err := qwen35.LoadDescribed(b, st, cfg, desc)
 		if err != nil {
 			return nil, err
