@@ -476,6 +476,12 @@ var streamBytes = map[arch]int64{
 	{hyper: true}: perStream(33.7e9, 19.76e9, 40.5),
 }
 
+// kind is the architecture alone, as streamBytes is keyed: what a model
+// holds and has measured (tokenBytes, stateBytes, working) left out.
+func (a arch) kind() arch {
+	return arch{deltaNet: a.deltaNet, relAttn: a.relAttn, hyper: a.hyper, plain: a.plain, routed: a.routed}
+}
+
 // perStream is a stream's share of the memory left beside the weights.
 func perStream(device, weights, streams float64) int64 { return int64((device - weights) / streams) }
 
@@ -490,7 +496,7 @@ func defaultStreams(a arch, device, weights int64) int {
 	if a.plain {
 		return plainStreams(a.tokenBytes, a.stateBytes, device, weights, a.reserve())
 	}
-	per, ok := streamBytes[a]
+	per, ok := streamBytes[a.kind()]
 	if !ok || device <= 0 || device <= weights {
 		return 1
 	}
