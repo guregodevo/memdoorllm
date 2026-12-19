@@ -257,7 +257,7 @@ func (e *Experts) ForwardFrom(b engine.Backend, x, stream engine.Tensor) engine.
 	if e.RouterNorm != nil {
 		in = e.RouterNorm.Forward(b, stream)
 	}
-	logits := b.Cast(e.Router.Forward(b, in), engine.F32) // [1, L, experts]
+	logits := e.routerLogits(b, in) // [1, L, experts]
 	var idx, weights engine.Tensor
 	switch {
 	case e.Sigmoid || e.SelBias != nil:
@@ -340,6 +340,23 @@ func (e *Experts) ForwardFrom(b engine.Backend, x, stream engine.Tensor) engine.
 		out = b.Add(out, e.Shared.Forward(b, x))
 	}
 	return out
+}
+
+// routerLogits is the router's logits over in, in f32. A router the
+// checkpoint left out of its quantization multiplies in f32, in and its
+// weight cast: in the weight's own type the logits round to it, and which
+// experts a token takes changes at a near tie (Qwen4-35B-A3B's replies
+// were not the ones its family's f32 router gave, on all six prompts).
+func (e *Experts) routerLogits(b engine.Backend, in engine.Tensor) engine.Tensor {
+	r := e.Router
+	if r.Scales != nil {
+		return b.Cast(r.Forward(b, in), engine.F32)
+	}
+	y := b.MatMul(b.Cast(in, engine.F32), b.Transpose(b.Cast(r.Weight, engine.F32), 1, 0))
+	if r.Bias != nil {
+		y = b.Add(y, b.Cast(r.Bias, engine.F32))
+	}
+	return y
 }
 
 // loadSharedGated loads a gated shared expert at prefix
