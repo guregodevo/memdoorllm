@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"time"
 
 	"github.com/guregodevo/memdoorllm/engine"
-	"github.com/guregodevo/memdoorllm/qwen"
 	"github.com/guregodevo/memdoorllm/tokenizer"
 )
 
@@ -22,17 +22,13 @@ const scalesKL = 0.1
 // what its steps read, not by its name: the self-check's text read a token
 // a step in half and in f32; f32 is kept only where the two part by more
 // than scalesKL (it cost Qwen4-35B-A3B 6% at 8 streams). A model with no
-// 4- or 5-bit affine weights has no such products: half. Set by hand, the
-// variable is kept.
-func measureScales(b engine.Backend, sm sessionMaker, tok *tokenizer.Tokenizer, cfg qwen.Config) {
+// 4- or 5-bit affine weights reads the same both ways: half. Set by hand,
+// the variable is kept.
+func measureScales(b engine.Backend, sm sessionMaker, tok *tokenizer.Tokenizer) {
 	if vecdotF32Set {
 		return
 	}
 	if c, ok := b.(interface{ IsCUDA() bool }); !ok || !c.IsCUDA() {
-		return
-	}
-	if cfg.Bits != 4 && cfg.Bits != 5 || cfg.QuantMode != "" && cfg.QuantMode != "affine" {
-		setVecdotF32(false)
 		return
 	}
 	ids := tok.Encode(selfCheckText)
@@ -45,6 +41,7 @@ func measureScales(b engine.Backend, sm sessionMaker, tok *tokenizer.Tokenizer, 
 		}
 		return out
 	}
+	t0 := time.Now()
 	half, full := read(false), read(true)
 	if len(half) == 0 || len(half) != len(full) {
 		return
@@ -56,7 +53,7 @@ func measureScales(b engine.Backend, sm sessionMaker, tok *tokenizer.Tokenizer, 
 	if on {
 		says = "f32"
 	}
-	fmt.Fprintf(os.Stderr, "memdoorllm: a step's affine block scales in %s: %d tokens read a step at a time, KL %.5f between half and f32 (top token the same %.1f%%, f32 past %g; MEMDOORLLM_GGML_VECDOT_F32=0 or 1 sets it)\n", says, len(ids), kl, 100*same, scalesKL)
+	fmt.Fprintf(os.Stderr, "memdoorllm: a step's affine block scales in %s: %d tokens read a step at a time, KL %.5f between half and f32 (top token the same %.1f%%, f32 past %g; %.1f s; MEMDOORLLM_GGML_VECDOT_F32=0 or 1 sets it)\n", says, len(ids), kl, 100*same, scalesKL, time.Since(t0).Seconds())
 }
 
 // nextTokenKL is the mean over positions of KL(p || q), p and q logits of

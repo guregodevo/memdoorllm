@@ -405,7 +405,7 @@ func Open(modelDir string) (*Engine, error) {
 	}
 	// Before any step is recorded: a recorded step keeps the kernels it was
 	// launched with.
-	measureScales(b, sm, e.tok, cfg)
+	measureScales(b, sm, e.tok)
 	if w, ok := sm.(interface{ Warm() }); ok {
 		w.Warm()
 	}
