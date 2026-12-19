@@ -87,6 +87,14 @@ func TestAModelAFamilyRunsRunsTheSameFromItsDescription(t *testing.T) {
 			}
 			pinAll(b)
 			got := b.Floats(desc.Logits(b, ids)) // the last token's
+			all := b.Floats(desc.LogitsAll(b, ids))
+			// The next token's KL from the family's one pass over the whole
+			// text (AGENTS.md rule 9's figure): the description's, and the
+			// family's own a token at a time (its floor).
+			klDesc, topDesc := nextTokenKL(want, all, cfg.Vocab)
+			klStep, topStep := nextTokenKL(want, steps, cfg.Vocab)
+			t.Logf("%s: next token's KL from the family's one pass: described %.5f (top token the same %.1f%%), the family a token at a time %.5f (%.1f%%)",
+				name, klDesc, 100*topDesc, klStep, 100*topStep)
 			pw, pg := math.Exp(qwen.MeanNLL(want, ids)), math.Exp(desc.NLL(b, ids, 1))
 			want = want[len(want)-len(got):]
 			steps = steps[len(steps)-len(got):]
@@ -204,4 +212,44 @@ func TestAWindowedModelsOtherBlocksReadAShortText(t *testing.T) {
 	if ran == 0 {
 		t.Skip("no windowed model installed")
 	}
+}
+
+// nextTokenKL is the mean over positions of KL(p || q), p and q logits of
+// vocab a position laid end to end, and the share of positions whose top
+// token is the same.
+func nextTokenKL(p, q []float32, vocab int) (kl, same float64) {
+	n := min(len(p), len(q)) / vocab
+	for i := 0; i < n; i++ {
+		lp, lq := logSoftmax64(p[i*vocab:(i+1)*vocab]), logSoftmax64(q[i*vocab:(i+1)*vocab])
+		ap, aq := 0, 0
+		for j := range lp {
+			kl += math.Exp(lp[j]) * (lp[j] - lq[j])
+			if lp[j] > lp[ap] {
+				ap = j
+			}
+			if lq[j] > lq[aq] {
+				aq = j
+			}
+		}
+		if ap == aq {
+			same++
+		}
+	}
+	return kl / float64(n), same / float64(n)
+}
+
+func logSoftmax64(x []float32) []float64 {
+	m := float64(x[0])
+	for _, v := range x {
+		m = max(m, float64(v))
+	}
+	s := 0.0
+	for _, v := range x {
+		s += math.Exp(float64(v) - m)
+	}
+	out := make([]float64, len(x))
+	for i, v := range x {
+		out[i] = float64(v) - m - math.Log(s)
+	}
+	return out
 }
