@@ -36,11 +36,17 @@ func hasFamily(t string) bool {
 var describedFamilies = map[string]bool{"qwen2": true, "qwen3": true, "qwen3_moe": true, "llama": true}
 
 // describedByDefault are the types of describedFamilies that take their
-// description with nothing set on CUDA: qwen3_moe's family streams its
-// experts from disk there, and a request to Qwen3-30B-A3B-Instruct-2507
-// hung 11 minutes, where its description answered at once and right
-// (RTX 5090, 2026-12-17). Elsewhere the family runs, as before.
-var describedByDefault = map[string]bool{"qwen3_moe": true}
+// description with nothing set on CUDA, where it was measured (RTX 5090):
+// qwen3_moe's family streams its experts from disk there, and a request to
+// Qwen3-30B-A3B-Instruct-2507 hung 11 minutes, where its description
+// answered at once and right (2026-12-17). Qwen2, Qwen3 and Llama
+// (2026-12-19, performance.md finding 408): the next token's KL within the
+// family's own floor (Llama 3.2 3B 0.00043 against 0.00029, Qwen3-8B
+// 0.00194 against 0.00229, Qwen2.5-1.5B 0.0033 against 0.0029), every load
+// faster, one stream 1.6x to 2.6x, a burst of 40 11x to 20x (the family
+// decodes one conversation at a time); Qwen2.5-1.5B's family replied
+// "!!!!" to every prompt. Elsewhere the family runs, as before.
+var describedByDefault = describedFamilies
 
 // describedFamily is whether a model of type t, which has a family, takes
 // its forward from its description on Qwen3.5's stack, which batches
