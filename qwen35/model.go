@@ -52,6 +52,13 @@ type Block struct {
 	// plIn is the layer's per-layer input while the stack runs on one
 	// stream (streamsOf.run), nil otherwise.
 	plIn engine.Tensor
+	// mixHC and ffnHC are the hyper-connections around the mixer and the
+	// feed-forward block, in the norms' place (blocks.HyperConnection);
+	// ple the n-gram embedding added before the layer; indexed the
+	// attention with its indexer (Attn its base). Nil for none.
+	mixHC, ffnHC *GatedResidual
+	ple          *PLE
+	indexed      *IndexedAttention
 }
 
 // loadLayer loads a described layer of d: its norms, its mixer (a gated
@@ -159,6 +166,22 @@ func loadLayer(b engine.Backend, st *safetensors.File, prefix string, d blocks.M
 			return nil, err
 		}
 	}
+	if l.Shared.Kind != "" {
+		if experts == nil {
+			return nil, fmt.Errorf("%s: a gated shared expert beside no routed experts", prefix+l.Shared.Path)
+		}
+		if err = experts.loadSharedGated(b, st, prefix+l.Shared.Path, cfg); err != nil {
+			return nil, err
+		}
+	}
+	if l.MixerHC.Kind != "" {
+		if bl.mixHC, err = loadGatedResidual(b, st, prefix+l.MixerHC.Path, d, cfg, true); err != nil {
+			return nil, err
+		}
+		if bl.ffnHC, err = loadGatedResidual(b, st, prefix+l.FFNHC.Path, d, cfg, true); err != nil {
+			return nil, err
+		}
+	}
 	if l.HeadDim > 0 { // the layer's own heads (Gemma 4's global layers)
 		cfg.HeadDim, cfg.NKVHeads = l.HeadDim, l.KVHeads
 	}
@@ -184,6 +207,19 @@ func loadLayer(b engine.Backend, st *safetensors.File, prefix string, d blocks.M
 	}
 	if err != nil {
 		return nil, err
+	}
+	if bl.Linear != nil && d.DeltaGate == "sigmoid" {
+		bl.Linear.SigmoidGate = true
+	}
+	if l.Indexer.Kind != "" {
+		if bl.Attn == nil {
+			return nil, fmt.Errorf("%s: an indexer beside no attention", prefix+l.Indexer.Path)
+		}
+		idx, err := loadIndexer(b, st, prefix+l.Indexer.Path, d.Indexer, cfg)
+		if err != nil {
+			return nil, err
+		}
+		bl.indexed = &IndexedAttention{Base: bl.Attn, Idx: idx}
 	}
 	if a := bl.Attn; a != nil {
 		if d.AttnScale > 0 {
@@ -430,6 +466,9 @@ type Model struct {
 	// streams are the parallel streams and per-layer inputs around the
 	// layers (streams.go), nil for one stream.
 	streams *streamsOf
+	// hc is the hyper-connections' streams and the caches past the layers
+	// (hyperstack.go), nil for one stream.
+	hc *hyperStack
 }
 
 // LoadModel loads the full text stack from a multimodal Qwen3.5 checkpoint,
@@ -477,9 +516,11 @@ func LoadDescribed(b engine.Backend, st *safetensors.File, cfg qwen.Config, d bl
 			return nil, err
 		}
 	}
-	norm, err := loadNorm(b, st, prefix, d.Norm, cfg.RMSEps)
-	if err != nil {
-		return nil, err
+	var norm *qwen.RMSNorm
+	if d.Norm.Kind != "" { // none where the streams' mixer is last
+		if norm, err = loadNorm(b, st, prefix, d.Norm, cfg.RMSEps); err != nil {
+			return nil, err
+		}
 	}
 	// Layers reading an earlier layer's keys and values (blocks.Layer.KVShared).
 	for i, l := range d.Layers {
@@ -491,6 +532,9 @@ func LoadDescribed(b engine.Backend, st *safetensors.File, cfg qwen.Config, d bl
 	}
 	m := &Model{Embed: emb, Blocks: layers, Norm: norm, Cfg: cfg, Desc: d, EmbedScale: float32(d.EmbedScale)}
 	if m.streams, err = loadStreams(b, st, prefix, cfg, d); err != nil {
+		return nil, err
+	}
+	if m.hc, err = loadHyperStack(b, st, prefix, cfg, d, layers); err != nil {
 		return nil, err
 	}
 	if d.Head != nil {
@@ -521,6 +565,9 @@ func (m *Model) head(b engine.Backend, h engine.Tensor) engine.Tensor {
 // forwardCachedT is the ForwardFunc for the shared session loop: logits
 // [1, 1, vocab] for the last position of a device index tensor.
 func (m *Model) forwardCachedT(b engine.Backend, idsT engine.Tensor, seqLen, offset int, caches []qwen.LayerCache) engine.Tensor {
+	if m.hc != nil {
+		return m.hyperForward(b, idsT, seqLen, offset, caches, false)
+	}
 	h := m.runCached(b, idsT, seqLen, offset, caches)
 	h = m.Norm.Forward(b, h)
 	h = b.Slice(h, 1, seqLen-1, seqLen)
@@ -529,6 +576,9 @@ func (m *Model) forwardCachedT(b engine.Backend, idsT engine.Tensor, seqLen, off
 
 // forwardAllT is forwardCachedT for every position: [1, seqLen, vocab].
 func (m *Model) forwardAllT(b engine.Backend, idsT engine.Tensor, seqLen, offset int, caches []qwen.LayerCache) engine.Tensor {
+	if m.hc != nil {
+		return m.hyperForward(b, idsT, seqLen, offset, caches, true)
+	}
 	return m.head(b, m.Norm.Forward(b, m.runCached(b, idsT, seqLen, offset, caches)))
 }
 
@@ -553,6 +603,9 @@ func (m *Model) ForwardBatch(b engine.Backend, ids []int32, offsets []int, cache
 }
 
 func (m *Model) forwardBatchT(b engine.Backend, idsT engine.Tensor, offsets []int, caches [][]qwen.LayerCache, held *rowsOn) engine.Tensor {
+	if m.hc != nil {
+		return m.hyperBatch(b, idsT, offsets, caches, held)
+	}
 	B := len(offsets)
 	h := b.Reshape(m.embed(b, idsT), 1, B, m.Cfg.Hidden)
 	layer := make([]qwen.LayerCache, B)
@@ -588,14 +641,19 @@ func (m *Model) Hidden(b engine.Backend, ids []int32, layers []int) []engine.Ten
 	out := make([]engine.Tensor, len(layers))
 	caches := m.newCaches()
 	idsT := b.FromInt32(ids, len(ids))
-	h := b.Reshape(m.embed(b, idsT), 1, len(ids), m.Cfg.Hidden)
-	m.run(b, idsT, h, len(ids), func(i int, blk *Block, x engine.Tensor) engine.Tensor {
-		return blk.ForwardCached(b, x, caches[i], 0)
-	}, func(i int, h engine.Tensor) {
+	seen := func(i int, h engine.Tensor) {
 		for _, j := range at[i] {
 			out[j] = h
 		}
-	})
+	}
+	if m.hc != nil { // the streams after each layer, [1, T, streams·hidden]
+		m.hyperStreams(b, idsT, len(ids), 0, caches, seen)
+		return out
+	}
+	h := b.Reshape(m.embed(b, idsT), 1, len(ids), m.Cfg.Hidden)
+	m.run(b, idsT, h, len(ids), func(i int, blk *Block, x engine.Tensor) engine.Tensor {
+		return blk.ForwardCached(b, x, caches[i], 0)
+	}, seen)
 	return out
 }
 
@@ -603,14 +661,26 @@ func (m *Model) Hidden(b engine.Backend, ids []int32, layers []int) []engine.Ten
 func (m *Model) NewCaches() []qwen.LayerCache { return m.newCaches() }
 
 func (m *Model) newCaches() []qwen.LayerCache {
-	caches := make([]qwen.LayerCache, m.Cfg.Layers)
+	caches := make([]qwen.LayerCache, m.nCaches())
 	for i := range caches {
 		caches[i] = m.newCache(i)
 	}
 	return caches
 }
 
+// nCaches is a conversation's caches: a layer's each, and on streams those
+// past the layers (hyperStack).
+func (m *Model) nCaches() int {
+	if m.hc != nil {
+		return len(m.hc.kinds)
+	}
+	return m.Cfg.Layers
+}
+
 func (m *Model) newCache(layer int) qwen.LayerCache {
+	if m.hc != nil {
+		return m.hyperCache(layer)
+	}
 	if k := m.Desc.Layers[layer].Mixer.Kind; k == blocks.GatedDeltaNet || k == blocks.ShortConv || k == blocks.Mamba2 {
 		return &LinearCache{}
 	}
@@ -623,10 +693,15 @@ func (m *Model) newCache(layer int) qwen.LayerCache {
 func (m *Model) NewSession() *qwen.Session {
 	n, k := qwen.LookupFromEnv()
 	s := &qwen.Session{
-		NLayers:  m.Cfg.Layers,
+		NLayers:  m.nCaches(),
 		Vocab:    m.Cfg.Vocab,
 		Forward:  m.forwardCachedT,
 		NewCache: m.newCache,
+	}
+	if m.hc != nil && m.hc.budget > 0 {
+		// Past the indexers' budget a step's keys are picked on the host.
+		budget := m.hc.budget
+		s.ReplaysAt = func(offset int) bool { return offset < budget }
 	}
 	if n > 0 {
 		s.ForwardAll, s.LookupN, s.LookupK = m.forwardAllT, n, k
@@ -859,7 +934,10 @@ func (m *Model) norms() []*qwen.RMSNorm {
 	if s := m.streams; s != nil && s.perNorm != nil {
 		out = append(out, s.perNorm)
 	}
-	return append(out, m.Norm)
+	if m.Norm != nil { // none on streams, whose mixer is last
+		out = append(out, m.Norm)
+	}
+	return out
 }
 
 // SetNormOffset makes every norm scale by its weight plus one (on), as

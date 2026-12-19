@@ -95,6 +95,9 @@ type JoinLayer struct {
 
 // JoinLayers is the model's blocks, a cache each (BatchForward).
 func (m *Model) JoinLayers() []JoinLayer {
+	if m.hc != nil {
+		return m.hyperJoinLayers()
+	}
 	out := make([]JoinLayer, len(m.Blocks))
 	for i, blk := range m.Blocks {
 		out[i] = JoinLayer{Linear: blk.Linear, Attn: blk.Attn}
@@ -107,10 +110,6 @@ func (m *Model) JoinLayers() []JoinLayer {
 	}
 	return out
 }
-
-// NewBatchDecoderFor is a BatchDecoder of another model made of this
-// family's layers (qwen4).
-func NewBatchDecoderFor(m BatchForward) *BatchDecoder { return &BatchDecoder{m: m} }
 
 // ForwardBatchT is the model's batched forward (BatchForward).
 func (m *Model) ForwardBatchT(b engine.Backend, idsT engine.Tensor, offsets []int, caches [][]qwen.LayerCache, held *RowsOn) engine.Tensor {

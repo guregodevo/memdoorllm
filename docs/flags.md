@@ -66,7 +66,7 @@ Since #131 memdoorllm resolves these when it opens a model (`defaults.go`, `reso
 
 ## Qwen4 family (hyper-connections)
 
-Qwen4-35B-A3B (`qwen4_moe`): delta net and indexed attention layers read through 4 hyper-connection streams, an n-gram embedding read on the host, 256 routed experts. `archOf` names it `hyper`; its fast paths are a list of their own (`defaults.go`), all CUDA only. Numbers: `mlx-community/Qwen4-35B-A3B-4bit-text` on an RTX 5090, arms alternated twice on one host (2026-12-16; findings 369–372).
+Qwen4-35B-A3B (`qwen4_moe`): delta net and indexed attention layers read through 4 hyper-connection streams, an n-gram embedding read on the host, 256 routed experts, built from its description (`blocks.Model.HC`: streams name it `hyper`); its fast paths are a list of their own (`defaults.go`), all CUDA only. Numbers: `mlx-community/Qwen4-35B-A3B-4bit-text` on an RTX 5090, arms alternated twice on one host (2026-12-16; findings 369–372).
 
 | Flag | What it does | Measured | Today |
 |---|---|---|---|
@@ -76,9 +76,9 @@ Qwen4-35B-A3B (`qwen4_moe`): delta net and indexed attention layers read through
 | `MEMDOORLLM_MOVE_ROWS=1` | a reply that ends moves the last row into its place, so the step stays recorded | one request on a server of 8 slots 48.5 → 182.7 tok/s, 8 streams 691.5 → 747.0 | on from 2 streams |
 | `MEMDOORLLM_PREFILL_ALL=20` | up to 20 waiting requests begin before the next step (`startsBeforeStep`); begun all at once, a burst of 40 held 40 caches of their own and ran out of room 17 to 51 times (1,257 → 1,142 tok/s) | 40 slots: 40 short 1,183 → 1,574 tok/s, first token 4.52 → 2.02 s; a burst of 40 855 → 1,091, 9.7 → 6.9 s | on from 6 streams |
 | `MEMDOORLLM_MMQ_FEW_ROWS=40` | steps of 25 to 40 replies on the few-row MMQ (49% of a 40-row step's kernel time) | 40 short 1,540 → 1,620 tok/s, a burst of 40 1,057 → 1,104; one stream and 12 short the same. A model with no family, Muse Glimmer at 35 streams on an RTX 3090: 40 short 452–480 → 453–486 over every run, within the spread; one stream and a burst of 8 the same (findings 403, 404) | on; for a model with no family too (2026-12-19) |
-| The experts on the device (`MEMDOORLLM_MOE_RESIDENT=1`; `MEMDOORLLM_MOE_STREAM=1` keeps them on disk) | resolved when the model opens (`resolveResidentExperts`): on CUDA when the weights the device holds (19.76 GB: the checkpoint less the 11.5 GB n-gram tables, read from disk on the host), the working memory and as much again for caches fit | one stream 26.4 tok/s with the router's choice read on the host, 40.5 on the device, 122 recorded | on where it fits (a 32 GB card) |
-| The tokens the replies hold (`MEMDOORLLM_TOKEN_BUDGET`) | from the config's cache bytes a token (`qwen4.Config.CacheBytesPerToken`) and the weights the device holds (`resolveHyperBudget`) | — | resolved at open |
-| `MEMDOORLLM_PROMPT_ROWS=1` | the prompts waiting read in one forward (`qwen4.Model.PrefillRows`), their tokens end to end | 8 agents 7.7 → 8.8 s: the rows loop begins each continuation as it arrives (row changes 13 → 35, recordings 15 → 37); three long prompts read together 201 ms of kernels against 213 alone, 0.40 s of wall against 0.36 (finding 370) | off |
+| The experts on the device | always: the model is its description's on Qwen3.5's stack (`qwen35.Experts`), the 19.76 GB the device holds (the checkpoint less the 11.5 GB n-gram tables, read from disk on the host) on CUDA; the experts read from disk (`MEMDOORLLM_MOE_STREAM=1`, `resolveResidentExperts`) went with the `qwen4` package | one stream 26.4 tok/s with the router's choice read on the host, 40.5 with it on the device, 122 recorded (2026-12-16) | on |
+| The tokens the replies hold (`MEMDOORLLM_TOKEN_BUDGET`) | from the description's cache bytes a token (`blocks.Model.TokenBytes`) and the weights the device holds (`resolveHyperBudget`) | — | resolved at open |
+| `MEMDOORLLM_PROMPT_ROWS=1` | the prompts waiting read in one forward (`qwen35.Model.PrefillRows`), their tokens end to end | 8 agents 7.7 → 8.8 s: the rows loop begins each continuation as it arrives (row changes 13 → 35, recordings 15 → 37); three long prompts read together 201 ms of kernels against 213 alone, 0.40 s of wall against 0.36 (finding 370) | off |
 | `MEMDOORLLM_FIXED_ROWS=1` and the Qwen3.5 set | rows that stay in place (finding 371: its history cache is `qwen.HostOnly`) | one stream 165.8, 164.4 against 180.8, 178.1; 12 short 896 against 937; a burst of 40's lead was the cell before it (4.30) | off |
 | `MEMDOORLLM_MOE_HOST_ROUTE=1` | the router's choice made on the host where the device would make it (`qwen/moe.go`): the reference's path, for tests | — | off |
 
@@ -216,7 +216,7 @@ A constant of ggml's kernel tables is compiled in: it has no switch at run time.
 |---|---|
 | `MEMDOORLLM_GGML_MEMLOG=1` | what device memory each buffer holds (`ggml resident`) |
 | `MEMDOORLLM_PPROF=ADDR` | Go's profiles over HTTP (`cmd/memdoorllm/run.go`) |
-| `MEMDOORLLM_QWEN4_MODEL=DIR MEMDOORLLM_QWEN4_EXPECTED=FILE` | `qwen4`'s live test: one prompt on the real checkpoint against the reference's activations, layer by layer (`qwen4/ggml_live_test.go`) |
+| `MEMDOORLLM_QWEN4_MODEL=DIR MEMDOORLLM_QWEN4_EXPECTED=FILE` | Qwen4's live test: one prompt on the real checkpoint against the reference's activations, layer by layer (`qwen35/qwen4_ggml_live_test.go`) |
 | `MEMDOORLLM_PREFILL_TRACE=1`, `MEMDOORLLM_BATCH_STATS=1`, `MEMDOORLLM_GGML_TIMING=1` | where a prefill's and a step's wall time goes |
 
 ## Before a default changes

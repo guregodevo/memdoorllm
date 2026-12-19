@@ -1,8 +1,9 @@
-package qwen4
+package qwen35
 
 import (
 	"math"
 
+	"github.com/guregodevo/memdoorllm/blocks"
 	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/qwen"
 	"github.com/guregodevo/memdoorllm/safetensors"
@@ -70,14 +71,17 @@ type GatedResidual struct {
 	Combine  bool
 }
 
-func loadGatedResidual(b engine.Backend, st *safetensors.File, prefix string, cfg Config, combine bool) (*GatedResidual, error) {
-	g := &GatedResidual{HC: cfg.HC, D: cfg.Base.Hidden, LowRank: cfg.HCLowRank, Combine: combine}
+// loadGatedResidual loads a hyper-connection (blocks.HyperConnection) of
+// d's streams; combine: a layer's, its inject weights in the down
+// projection.
+func loadGatedResidual(b engine.Backend, st *safetensors.File, prefix string, d blocks.Model, cfg qwen.Config, combine bool) (*GatedResidual, error) {
+	g := &GatedResidual{HC: d.HC, D: cfg.Hidden, LowRank: d.HCLowRank, Combine: combine}
 	var err error
-	if g.Norm, err = loadGroupNorm(b, st, prefix+".hc_norm.weight", g.HC, g.D, cfg.Base.RMSEps); err != nil {
+	if g.Norm, err = loadGroupNorm(b, st, prefix+".hc_norm.weight", g.HC, g.D, cfg.RMSEps); err != nil {
 		return nil, err
 	}
 	load := func(name string) (*qwen.QuantLinear, error) {
-		gs, bits := cfg.Base.QuantFor(prefix + "." + name)
+		gs, bits := cfg.QuantFor(prefix + "." + name)
 		return qwen.LoadQuantLinear(b, st, prefix+"."+name, gs, bits, false)
 	}
 	if g.Down, err = load("input_mix_weight_down"); err != nil {

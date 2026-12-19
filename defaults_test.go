@@ -272,31 +272,6 @@ func TestDeviceRoomIsWhatIsFreeLessTheWorkingReserve(t *testing.T) {
 	}
 }
 
-// THE EXPERTS STAY ON THE DEVICE ONLY WHERE THEY FIT WITH ROOM TO WORK.
-//
-// Qwen4-35B-A3B holds 19.6 GB of weights on the device (its n-gram tables
-// stay on disk). With workingBytes and as much again for caches that is
-// 27.6 GB: an RTX 5090's 33.7 GB holds it, a 24 GB card does not and keeps
-// the experts on disk, as before. A device that does not say its size
-// keeps them on disk too.
-func TestTheExpertsStayOnTheDeviceOnlyWhereTheyFit(t *testing.T) {
-	for _, c := range []struct {
-		device, weights int64
-		want            bool
-	}{
-		{33.7e9, 19.6e9, true},
-		{48e9, 19.6e9, true},
-		{24e9, 19.6e9, false},
-		{27.5e9, 19.6e9, false},
-		{0, 19.6e9, false},
-		{33.7e9, 0, false},
-	} {
-		if got := residentFits(c.device, c.weights); got != c.want {
-			t.Errorf("%.1f GB of device, %.1f GB of weights: %v, want %v", float64(c.device)/1e9, float64(c.weights)/1e9, got, c.want)
-		}
-	}
-}
-
 // A model's default draw raises the candidates a step keeps to what it
 // needs, and only then: the engine's own penalty adds its window, a draw
 // that needs fewer leaves the floor, and a count in the environment stays.

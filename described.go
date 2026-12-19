@@ -11,7 +11,6 @@ import (
 	"github.com/guregodevo/memdoorllm/envvar"
 	"github.com/guregodevo/memdoorllm/inkling2"
 	"github.com/guregodevo/memdoorllm/qwen"
-	"github.com/guregodevo/memdoorllm/qwen4"
 	"github.com/guregodevo/memdoorllm/tokenizer"
 )
 
@@ -26,8 +25,13 @@ func hasFamily(t string) bool {
 	case "qwen2", "qwen3", "qwen3_moe", "llama", "qwen3_5":
 		return true
 	}
-	return inkling2.Handles(t) || qwen4.Handles(t)
+	return inkling2.Handles(t) || ownConventions[t]
 }
+
+// ownConventions are the families whose forward is the description their
+// config and tensors give, on Qwen3.5's stack, and whose chat and numeric
+// settings are still their family's (no self-check reads them).
+var ownConventions = map[string]bool{"qwen3_5": true, "qwen4_moe": true}
 
 // describedFamilies are the types the qwen family's code runs whose
 // forward from their description is the family's
@@ -81,12 +85,6 @@ func describe(dir string, cfg *qwen.Config) (blocks.Model, error) {
 			l.Mixer.Kind != blocks.GatedDeltaNet && l.Mixer.Kind != blocks.GatedAttention ||
 			l.FFN.Kind != "" && l.FFN.Kind != blocks.MLP && l.FFN.Kind != blocks.FusedMLP && l.FFN.Kind != blocks.PlainMLP && l.FFN.Kind != blocks.RoutedExperts {
 			return blocks.Model{}, fmt.Errorf("%s: layer %d is %s and %s; outside their families only attention (plain, latent or gated), a gated delta net, a short convolution, Mamba-2, an MLP and routed experts run so far", cfg.ModelType, i, l.Mixer.Kind, l.FFN.Kind)
-		}
-	}
-	// Qwen4's blocks are described, not yet built on the stack.
-	for i, l := range d.Layers {
-		if l.Shared.Kind != "" || l.Indexer.Kind != "" || l.NGram.Kind != "" || l.MixerHC.Kind != "" {
-			return blocks.Model{}, fmt.Errorf("%s: layer %d has a hyper-connection, an n-gram embedding, an indexer or a gated shared expert: described, not yet run outside their family", cfg.ModelType, i)
 		}
 	}
 	cfg.QKNorm, cfg.QKNormPlain, cfg.AttentionBias = d.QKNorm, d.QKNormPlain, d.QKVBias

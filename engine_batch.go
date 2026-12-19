@@ -273,7 +273,7 @@ func (c *chatGen) Done() bool { return c.g.Done() }
 
 // deltaRows is whether the model decodes its replies together on a
 // qwen35.BatchDecoder: Qwen3.5's family, and Qwen4, made of its layers.
-func (e *Engine) deltaRows() bool { return e.q35 != nil || e.q4 != nil }
+func (e *Engine) deltaRows() bool { return e.q35 != nil }
 
 // Slots is how many replies StepChats decodes together: MEMDOORLLM_PARALLEL on a
 // Qwen3.5 text model or on Inkling 2, whose batch decoders read the weights
@@ -455,12 +455,7 @@ func (e *Engine) slotSessions() {
 	if e.ink2 != nil {
 		e.slotDecoder = e.ink2.NewBatchDecoder()
 	} else {
-		var bd *qwen35.BatchDecoder
-		if e.q4 != nil {
-			bd = e.q4.NewBatchDecoder()
-		} else {
-			bd = e.q35.NewBatchDecoder()
-		}
+		bd := e.q35.NewBatchDecoder()
 		bd.Rows = n
 		e.slotDecoder = bd
 	}
@@ -481,9 +476,6 @@ func (e *Engine) slotSessions() {
 func (e *Engine) newSlotSession() func() *qwen.Session {
 	if e.ink2 != nil {
 		return e.ink2.NewBatchSession
-	}
-	if e.q4 != nil {
-		return e.q4.NewSession
 	}
 	return e.q35.NewSession
 }
