@@ -18,6 +18,12 @@ import (
 // f32; models whose steps read right part by a few thousandths.
 const scalesKL = 0.1
 
+// scalesSteps is how many of the self-check's tokens are read a step at a
+// time, the text before them in one pass: Trinity-Mini's replies broke
+// after a dozen tokens; the whole text a step at a time held Qwen4-35B-A3B's
+// open 46.4 s.
+const scalesSteps = 16
+
 // measureScales decides MEMDOORLLM_GGML_VECDOT_F32 for a model on CUDA by
 // what its steps read, not by its name: the self-check's text read a token
 // a step in half and in f32; f32 is kept only where the two part by more
@@ -32,11 +38,13 @@ func measureScales(b engine.Backend, sm sessionMaker, tok *tokenizer.Tokenizer) 
 		return
 	}
 	ids := tok.Encode(selfCheckText)
+	from := max(1, len(ids)-scalesSteps)
 	read := func(f32 bool) []float32 {
 		setVecdotF32(f32)
 		s := sm.NewSession()
+		s.Prefill(b, ids[:from], nil) // many rows: MMQ, f32 either way
 		var out []float32
-		for i := range ids {
+		for i := from; i < len(ids); i++ {
 			out = append(out, s.Prefill(b, ids[:i+1], nil)...)
 		}
 		return out
@@ -46,14 +54,14 @@ func measureScales(b engine.Backend, sm sessionMaker, tok *tokenizer.Tokenizer) 
 	if len(half) == 0 || len(half) != len(full) {
 		return
 	}
-	kl, same := nextTokenKL(full, half, len(half)/len(ids))
+	kl, same := nextTokenKL(full, half, len(half)/(len(ids)-from))
 	on := kl > scalesKL || math.IsNaN(kl)
 	setVecdotF32(on)
 	says := "half precision"
 	if on {
 		says = "f32"
 	}
-	fmt.Fprintf(os.Stderr, "memdoorllm: a step's affine block scales in %s: %d tokens read a step at a time, KL %.5f between half and f32 (top token the same %.1f%%, f32 past %g; %.1f s; MEMDOORLLM_GGML_VECDOT_F32=0 or 1 sets it)\n", says, len(ids), kl, 100*same, scalesKL, time.Since(t0).Seconds())
+	fmt.Fprintf(os.Stderr, "memdoorllm: a step's affine block scales in %s: the last %d tokens of %d read a step at a time, KL %.5f between half and f32 (top token the same %.1f%%, f32 past %g; %.1f s; MEMDOORLLM_GGML_VECDOT_F32=0 or 1 sets it)\n", says, len(ids)-from, len(ids), kl, 100*same, scalesKL, time.Since(t0).Seconds())
 }
 
 // nextTokenKL is the mean over positions of KL(p || q), p and q logits of
