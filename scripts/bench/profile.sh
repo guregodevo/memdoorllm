@@ -4,7 +4,7 @@
 # under nsys: decode at 40 and at 8 streams (trace.sh; excl.py: a step's kernels by exclusive time), 6 prompts of
 # 1,100 words read alone and a burst of 40 (64 out), each with its kernels by name and the CUDA API calls; then Go's CPU
 # profile of the host at 40 streams. BIN the server (/usr/local/bin/memdoorllm), BENCH_LOGS the traces (/root/profile).
-R=$(cd "$(dirname "$0")/../.." && pwd); MODEL=$1
+R=$(cd "$(dirname "$0")/../.." && pwd); MODEL=${1##*/} # the server takes the name, not its organization
 BIN=${BIN:-/usr/local/bin/memdoorllm}; export BENCH_LOGS=${BENCH_LOGS:-/root/profile}; mkdir -p "$BENCH_LOGS"
 export PATH=/usr/local/go/bin:/usr/local/cuda/bin:$PATH MODEL
 source "$R/scripts/bench/lib.sh"; L=$BENCH_LOGS; B=$BIN; H=$R/scripts/bench
