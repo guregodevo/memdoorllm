@@ -118,7 +118,7 @@ import (
 )
 
 // convUpdateOp is op_params[0] of an SSM_CONV node in update mode
-// (MEMDOORLLM_CONV_UPDATE in scripts/ggml-patches/conv-update.py).
+// (JANIS_CONV_UPDATE in scripts/ggml-patches/conv-update.py).
 const convUpdateOp = 0x4a435550
 
 // convUpdateWanted is MEMDOORLLM_GGML_CONV_UPDATE=1: a decode step's

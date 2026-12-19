@@ -1163,21 +1163,6 @@ func MarksToHost(b engine.Backend, sessions []*Session, all bool) int {
 	return moved
 }
 
-// PoolsFull reports whether a session's keys and values fill the pool
-// they are lent to: the next step makes a new pool, every row copied.
-func PoolsFull(sessions []*Session) bool {
-	for _, s := range sessions {
-		for _, c := range s.Caches {
-			if kv, ok := c.(*KVCache); ok {
-				if p, _ := kv.Lent(); p != nil && kv.Len() >= p.Room() {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
 // GrowPools gives the pools the sessions are lent to room for what each
 // session reaches (LengthHinter) and spare tokens more, where a pool has
 // less: the keys and values are copied, the sessions stay lent, and the

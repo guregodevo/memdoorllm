@@ -800,27 +800,6 @@ func (b *Backend) denseBase(x, w, sc, bi engine.Tensor, groupSize, bits int, bas
 // jitBaseOnly makes the next gathers ggml's (a tuning run's baseline).
 var jitBaseOnly bool
 
-// jitPlanSummary lists the plans, for a log.
-func jitPlanSummary() string {
-	jitPlanMu.Lock()
-	defer jitPlanMu.Unlock()
-	var out []string
-	for s, p := range jitPlans {
-		var bs []int
-		for k := range p {
-			bs = append(bs, k)
-		}
-		sort.Ints(bs)
-		line := fmt.Sprintf("%+v:", s)
-		for _, k := range bs {
-			line += fmt.Sprintf(" %d=%s", k, p[k].V)
-		}
-		out = append(out, line)
-	}
-	sort.Strings(out)
-	return fmt.Sprint(out)
-}
-
 // The profile (a JVM's profiling tier): while a bucket runs the guessed
 // variant, the route kernel copies each step's routing into a device buffer,
 // [count, then jitProfCap samples of jitProfStride: T, K, E, ids...]. The tuner

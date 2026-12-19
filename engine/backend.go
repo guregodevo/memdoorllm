@@ -116,14 +116,6 @@ type RawReader interface {
 	Bytes(t Tensor) []byte
 }
 
-// Sweeper is implemented by backends that need manual array lifecycle (e.g. a
-// cgo backend over MLX). Backends with GC-managed memory (a pure-Go backend)
-// simply don't implement it; callers use it opportunistically.
-//
-// Usage per decode step: Pin the survivors (weights are PinAll'd once; the new
-// KV caches each step), Unpin the replaced ones, then Sweep frees the rest.
-// ValueCache is a backend that keeps an attention value cache in a layout of
-// its own: AppendValues is Concat along the token axis (2) for it.
 // KVAppender is implemented by backends that write a step's keys or values
 // into a buffer kept with spare room, as mlx-lm's KVCache does, instead of
 // concatenating a new cache every step: a concatenation copies the whole
@@ -189,6 +181,8 @@ type RowRoPEFreqs interface {
 	RoPERowsFreqs(x Tensor, dims int, traditional bool, scale float32, pos []int, freqs Tensor) Tensor
 }
 
+// ValueCache is a backend that keeps an attention value cache in a layout of
+// its own: AppendValues is Concat along the token axis (2) for it.
 type ValueCache interface {
 	AppendValues(cache, x Tensor) Tensor
 }
@@ -370,12 +364,6 @@ type DeltaConvScanner interface {
 	GatedDeltaConvScan(conv, logG, beta, state Tensor, Hk, Hv, D int) (y, newState Tensor)
 }
 
-// CutConvolver is a backend that runs a depthwise causal conv over a conv
-// tail [B, K-1, width] and the channels [start, start+width) of a wider input
-// y [B, S, W], reading that cut where it lies: cut out first, then joined to
-// the tail and transposed, it was three copies of the conv's input a layer of
-// a prefill. nil when the backend does not take this path (then cut, join
-// and convolve as before). The result is [B, K-1+S-K+1, width], the conv's.
 // EmbedRower is a backend that looks rows of an affine-quantized embedding
 // up on the device, as llama.cpp does: [numel(ids), in] in f32, the rows
 // the host would dequantize. nil where it does not (then the rows are
@@ -384,7 +372,12 @@ type EmbedRower interface {
 	EmbedRows(w, scales, biases, ids Tensor, groupSize, bits int) Tensor
 }
 
-// CutConvolver is the backend side of the conv over a cut (see above).
+// CutConvolver is a backend that runs a depthwise causal conv over a conv
+// tail [B, K-1, width] and the channels [start, start+width) of a wider input
+// y [B, S, W], reading that cut where it lies: cut out first, then joined to
+// the tail and transposed, it was three copies of the conv's input a layer of
+// a prefill. nil when the backend does not take this path (then cut, join
+// and convolve as before). The result is [B, K-1+S-K+1, width], the conv's.
 type CutConvolver interface {
 	Conv1dDepthwiseOver(tail, y Tensor, start, width int, w Tensor) Tensor
 }
@@ -463,6 +456,12 @@ type StepLimiter interface {
 	StepLimit(limit int)
 }
 
+// Sweeper is implemented by backends that need manual array lifecycle (e.g. a
+// cgo backend over MLX). Backends with GC-managed memory (a pure-Go backend)
+// simply don't implement it; callers use it opportunistically.
+//
+// Usage per decode step: Pin the survivors (weights are PinAll'd once; the new
+// KV caches each step), Unpin the replaced ones, then Sweep frees the rest.
 type Sweeper interface {
 	// PinAll pins everything created so far (used once after weight load).
 	PinAll()
@@ -484,15 +483,6 @@ type Freer interface {
 	Free(ts ...Tensor)
 }
 
-// RowScatterer is implemented by backends that can replace selected leading-
-// axis rows of a stacked tensor in one fused op. MoE expert slot caches use it
-// to land a token's missed experts into persistent [slots, ...] tensors — one
-// scatter per tensor instead of per-row updates or concat chains, which is
-// what keeps the op count flat as the cache fills. Optional; callers fall back
-// to rebuilding transient stacks per token.
-// ViewSlicer is a backend whose slice of a result it computes can stay a
-// strided view when the values are not together: a cut of a joint
-// projection's last axis, read by operations that take strides.
 // NodeZeroer makes zeros as a node of the graph that reads them: no
 // buffer of their own and no upload. Nil where the backend does not; the
 // caller then makes them as a leaf.
@@ -507,12 +497,21 @@ type TransposeCaster interface {
 	TransposeCast(x Tensor, dt DType, axes ...int) Tensor
 }
 
+// ViewSlicer is a backend whose slice of a result it computes can stay a
+// strided view when the values are not together: a cut of a joint
+// projection's last axis, read by operations that take strides.
 type ViewSlicer interface {
 	// SliceView is Slice, a view where it can be; nil where it cannot,
 	// and the caller calls Slice.
 	SliceView(x Tensor, axis, start, end int) Tensor
 }
 
+// RowScatterer is implemented by backends that can replace selected leading-
+// axis rows of a stacked tensor in one fused op. MoE expert slot caches use it
+// to land a token's missed experts into persistent [slots, ...] tensors — one
+// scatter per tensor instead of per-row updates or concat chains, which is
+// what keeps the op count flat as the cache fills. Optional; callers fall back
+// to rebuilding transient stacks per token.
 type RowScatterer interface {
 	// ScatterRows returns dst with dst[indices[i]] = updates[i] along axis 0.
 	// updates is [len(indices), ...] with trailing dims equal to dst's.

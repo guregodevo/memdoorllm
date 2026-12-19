@@ -160,13 +160,6 @@ func (b *Backend) Dequantize(w, scales, biases engine.Tensor, groupSize, bits in
 	return out
 }
 
-// QuantMatmul computes x @ w with w affine-quantized. transpose=true (the
-// QuantizedLinear convention) treats w as [out, in] and returns x @ Wᵀ ->
-// [..., out]. Fused: parallel over output channels, each goroutine dequantizes
-// one weight row into a reused buffer and dots it against every x row — so the
-// unpack is amortized across the batch and NOTHING materializes the full
-// [out,in] weight or a transpose (the old dequantize-then-dense-matmul path did
-// both, every token, which dominated decode latency).
 // GatherQuantMatmul is a correct (unoptimized) fallback for mlx's gather_qmm,
 // matching the convention MoEBlock.Forward uses: x is [..lead.., 1, 1, in]
 // (mlx-lm's double expand_dims, so one input vector per lead position),
@@ -229,6 +222,13 @@ func (b *Backend) GatherQuantMatmul(x, w, scales, biases, rhsIndices engine.Tens
 	return out
 }
 
+// QuantMatmul computes x @ w with w affine-quantized. transpose=true (the
+// QuantizedLinear convention) treats w as [out, in] and returns x @ Wᵀ ->
+// [..., out]. Fused: parallel over output channels, each goroutine dequantizes
+// one weight row into a reused buffer and dots it against every x row — so the
+// unpack is amortized across the batch and NOTHING materializes the full
+// [out,in] weight or a transpose (the old dequantize-then-dense-matmul path did
+// both, every token, which dominated decode latency).
 func (b *Backend) QuantMatmul(x, w, scales, biases engine.Tensor, transpose bool, groupSize, bits int) engine.Tensor {
 	if !transpose {
 		// The models never hit this; keep a correct fallback.

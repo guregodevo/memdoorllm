@@ -62,7 +62,8 @@ func Write(path string, tensors map[string]Entry, metadata map[string]string) er
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if err := binary.Write(tmp, binary.LittleEndian, uint64(len(hdrJSON))); err == nil {
+	// One err through the writes and the close: the first failure is the one returned.
+	if err = binary.Write(tmp, binary.LittleEndian, uint64(len(hdrJSON))); err == nil {
 		if _, err = tmp.Write(hdrJSON); err == nil {
 			_, err = tmp.Write(data.Bytes())
 		}

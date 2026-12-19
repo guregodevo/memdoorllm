@@ -1820,10 +1820,7 @@ func (e *Engine) finishSlot(c *chatGen) []int32 {
 // left is taken by the last row, and the new slots come after, so a
 // change moves as few rows as left (engine.RoomyRows).
 func rowsKept(before, now []int) []int {
-	rows := make([]int, 0, len(now))
-	for _, s := range before {
-		rows = append(rows, s)
-	}
+	rows := append(make([]int, 0, len(now)), before...)
 	for i := 0; i < len(rows); {
 		if slices.Contains(now, rows[i]) {
 			i++

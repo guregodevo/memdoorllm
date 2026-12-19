@@ -54,12 +54,6 @@ type Block struct {
 	plIn engine.Tensor
 }
 
-// LoadBlock loads decoder layer i as the description says (Describe).
-func LoadBlock(b engine.Backend, st *safetensors.File, i int, cfg qwen.Config) (*Block, error) {
-	d := Describe(cfg)
-	return loadLayer(b, st, prefix, d, d.Layers[i], cfg)
-}
-
 // loadLayer loads a described layer of d: its norms, its mixer (a gated
 // delta net, gated or plain attention) and its MLP, each from its block's
 // path.
@@ -661,8 +655,6 @@ func (m *Model) NormsHeads() bool {
 	return false
 }
 
-// SetQKNormAfterRope runs every attention's per-head q and k norms on the
-// rotated q and k (on), or before RoPE.
 // SetNormedValues norms every attention's value heads (no weight) and reads
 // q·k at scale 1, or as loaded: a head's width's inverse root, or the
 // config's (blocks.Model.AttnScale).
@@ -683,6 +675,8 @@ func (m *Model) SetNormedValues(b engine.Backend, values, unscaled bool) {
 	}
 }
 
+// SetQKNormAfterRope runs every attention's per-head q and k norms on the
+// rotated q and k (on), or before RoPE.
 func (m *Model) SetQKNormAfterRope(on bool) {
 	for _, blk := range m.Blocks {
 		if blk.Attn != nil {

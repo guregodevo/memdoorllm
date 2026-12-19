@@ -473,14 +473,6 @@ func (m *Model) poolRows(caches [][]qwen.LayerCache, on []bool) *rowBatch {
 	return rb
 }
 
-func numel(shape []int) int {
-	n := 1
-	for _, d := range shape {
-		n *= d
-	}
-	return n
-}
-
 // release gives every row its caches back: its keys and values from the
 // pool, as caches of their own, and its convolution windows, visit by
 // visit, each pool freed as soon as its rows are copied out. The rows'

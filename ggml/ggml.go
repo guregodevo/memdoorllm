@@ -2050,7 +2050,7 @@ func (b *Backend) Ints(t engine.Tensor) []int32 {
 	return out
 }
 
-// Bytes and DTypeOf let the loader read a tensor back raw (engine.RawReader).
+// DTypeOf and Bytes let the loader read a tensor back raw (engine.RawReader).
 func (b *Backend) DTypeOf(t engine.Tensor) engine.DType { return as(t).dt }
 func (b *Backend) Bytes(t engine.Tensor) []byte {
 	b.flush()
@@ -4575,7 +4575,7 @@ func (b *Backend) deviceF16(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	return q
 }
 
-// QuantMatmul: x @ Wᵀ with W [out, in] affine 4-bit, on ggml's Q4_1 kernel.
+// QuantMatmul computes x @ Wᵀ with W [out, in] affine 4-bit, on ggml's Q4_1 kernel.
 func (b *Backend) QuantMatmul(x, w, scales, biases engine.Tensor, transpose bool, groupSize, bits int) engine.Tensor {
 	if !transpose {
 		return b.MatMul(x, b.Dequantize(w, scales, biases, groupSize, bits))

@@ -1050,7 +1050,6 @@ func SetGPUSample(on bool) bool {
 // SampleWindow is engine.SampleWindow.
 const SampleWindow = engine.SampleWindow
 
-// EndStep ends the recording and computes the step (engine.StepReplayer).
 // AbortStep drops a step being recorded whose recording failed partway
 // (out of device memory): the ops that follow are computed as usual.
 func (b *Backend) AbortStep() {
@@ -1063,6 +1062,7 @@ func (b *Backend) AbortStep() {
 	}
 }
 
+// EndStep ends the recording and computes the step (engine.StepReplayer).
 func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engine.Step, []float32) {
 	b.mu.Lock()
 	rs := b.rec0
