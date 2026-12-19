@@ -215,8 +215,6 @@ A constant of ggml's kernel tables is compiled in: it has no switch at run time.
 | Flag | Prints |
 |---|---|
 | `MEMDOORLLM_GGML_MEMLOG=1` | what device memory each buffer holds (`ggml resident`) |
-| `MEMDOORLLM_GGML_COPYLOG=1` | the bytes each backend method copies, by call site (branch `host-paths`) |
-| `MEMDOORLLM_GGML_HOSTLOG=1` | the host's reads, writes and waits on the device, by call site, with time, every 10 s (branch `host-paths`) |
 | `MEMDOORLLM_PPROF=ADDR` | Go's profiles over HTTP (`cmd/memdoorllm/run.go`) |
 | `MEMDOORLLM_QWEN4_MODEL=DIR MEMDOORLLM_QWEN4_EXPECTED=FILE` | `qwen4`'s live test: one prompt on the real checkpoint against the reference's activations, layer by layer (`qwen4/ggml_live_test.go`) |
 | `MEMDOORLLM_PREFILL_TRACE=1`, `MEMDOORLLM_BATCH_STATS=1`, `MEMDOORLLM_GGML_TIMING=1` | where a prefill's and a step's wall time goes |

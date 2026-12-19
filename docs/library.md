@@ -23,7 +23,7 @@ a seed, a cancel hook and the tool-call grammar.
 | `serve`, `cmd/memdoorllm` | the OpenAI endpoints over the engine (`memdoorllm serve`, `start`, `stop`, `restart`, `status`, `list`, `pull`) |
 | `memdoorllm` (the root package) | load a model, chat, stream, decide, swap the loaded model live |
 | `engine` | the tensor interface every backend implements |
-| `qwen`, `qwen35`, `gemma`, `inkling2` | model families |
+| `qwen`, `qwen35`, `inkling2` | model families |
 | `whisper`, `bge`, `reranker` | speech to text, embeddings, reranking |
 | `grammar` | constrained decoding for tool calls |
 | `hostfit` | which model fits this host's RAM, and how well it will run |

@@ -83,5 +83,5 @@ Write one line with numbers before keeping or dropping anything: "f32-vec: 4 str
 | Finding | a row in `docs/performance.md`: what changed, every version tried with its numbers, the host and main's hash |
 | Principle | a row in `docs/playbook/0N-*.md` citing the finding |
 | Flag | a row in `docs/flags.md`: what turning it off does, the gain, whether it changes output, the default |
-| PR | `.github/PULL_REQUEST_TEMPLATE.md` as tables: what was replaced and its time, the versions, the test results that ran (CI builds the CPU library only; the release workflow builds CUDA with the patches), the A/B and cells tables |
+| PR | its body as tables: what was replaced and its time, the versions, the test results that ran (CI builds the CPU library only; the release workflow builds CUDA with the patches), the A/B and cells tables |
 | After merge | rebuild main into the comparison's binary directory, `vs-vllm.sh`, then the README rows and a new table in `docs/benchmarks.md` |
