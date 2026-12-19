@@ -299,10 +299,12 @@ func Open(modelDir string) (*Engine, error) {
 		// (pooled rows, recorded steps).
 		family = "described"
 	}
-	// Attention's q·k in f32 for a model with no family: one whose keys
-	// pass f16's range (Qwen2.5-VL's) reads NaN otherwise (ggml scores).
+	// Attention's q·k in f32 for a forward from its description: one whose
+	// keys pass f16's range reads NaN otherwise (ggml scores): Qwen2.5-VL
+	// with no family, and Qwen2.5-1.5B from its description with
+	// MEMDOORLLM_DESCRIBED=1, where its family's f16 was kept (RTX 5090).
 	if s, ok := b.(interface{ SetScoresF32(bool) }); ok {
-		s.SetScoresF32(described)
+		s.SetScoresF32(onDescription)
 	}
 	// And its FP4 experts' input at 8 bits, its 8-bit weights as f16: each
 	// read gpt-oss-20b several percent off MLX's (ggml SetFP4InputQ8,
