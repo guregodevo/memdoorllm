@@ -14,6 +14,7 @@ o() { echo "== $(date +%T) $*"; }
 (while :; do echo "$(date +%T) host used/available GB $(free -g | awk '/Mem/ {print $3"/"$7}') device MiB $(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits) disk free $(df -h /root | awk 'NR==2 {print $4}')"; sleep 15; done) >> "$L/memwatch.log" 2>&1 &
 MW=$!; trap 'kill $MW 2>/dev/null' EXIT
 o "box: $(nvidia-smi --query-gpu=name,memory.total,power.limit,driver_version --format=csv,noheader); $(lscpu | sed -n 's/^Model name: *//p'), $(nproc) threads; host $(free -g | awk '/Mem/ {print $2}') GB; $(cd "$R" && git log --oneline -1)"
+bash "$R/scripts/box-cache.sh" fetch-jit
 o "tests ${PKGS:-./ggml}"
 (cd "$R" && go test -tags ggml -count=1 -timeout 60m ${PKGS:-./ggml} 2>&1 | tee "$L/tests.log" | grep -a -E "^(ok|FAIL|--- FAIL|panic)")
 case "$MODEL" in */*) repo=$MODEL ;; *) repo=mlx-community/$MODEL ;; esac
@@ -39,5 +40,6 @@ for rep in $(seq 1 "${BOX_ROUNDS:-2}"); do
   echo "md: device $(nvidia-smi --query-gpu=memory.used --format=csv,noheader), asserts $(grep -ac GGML_ASSERT "$L/md$rep.log"), alive $(pgrep -f "$BIN serve" > /dev/null && echo yes || echo NO)"
 done
 stop "$BIN"
+o "box cache"; bash "$R/scripts/box-cache.sh" pack /root/box-cache
 echo "memory at its highest: $(sort -t' ' -k8 -n "$L/memwatch.log" | tail -1)"
 o done; echo BOX_CHECK_DONE
