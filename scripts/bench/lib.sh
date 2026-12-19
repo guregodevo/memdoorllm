@@ -23,6 +23,21 @@ warm() {
   done
   echo "warm: $k passes, $((SECONDS-t0)) s, $(grep -aEc "$WARMED" "$4" 2>/dev/null) kernels compiled or tuned" >&2
 }
+# cells PORT MODEL USAGE SEED NAME: the eight loads vs-vllm.sh compares (one stream, 4 streams, a burst of 8, a burst
+# of 40, 40 short, 12 short, 20 arrivals one a second, 8 agents), seeds SEED+1 to SEED+8, a line each led by NAME.
+CELL_J='import json,sys; d=json.loads(sys.stdin.read().strip().splitlines()[-1]); t=sorted(d["ttfts"]); print("tok/s", d["box_tok_s"], "stream", d["mean_stream"], "first token p50", t[len(t)//2], "max", t[-1])'
+CELL_S='import json,sys; d=json.loads(sys.stdin.read().strip().splitlines()[-1]); print(" ".join(f"{k} {d[k]}" for k in ("box_tok_s","wall","ttft_p50","ttft_max","stream_longest_gap_p50") if k in d))'
+cells() {
+  local C="python3 $HERE/streams.py $1 $2" u=$3 sd=$4 n=$5
+  echo "$n one stream: $($C 1 1100 512 $u $((sd+1)) | python3 -c "$CELL_J")"
+  echo "$n 4 streams: $($C 4 1100 512 $u $((sd+2)) | python3 -c "$CELL_J")"
+  echo "$n burst of 8: $($C 8 1100 512 $u $((sd+3)) | python3 -c "$CELL_J")"
+  echo "$n burst of 40: $($C 40 1100 512 $u $((sd+4)) | python3 -c "$CELL_J")"
+  echo "$n 40 short: $($C 40 100 500 $u $((sd+5)) | python3 -c "$CELL_J")"
+  echo "$n 12 short: $($C 12 100 500 $u $((sd+6)) | python3 -c "$CELL_J")"
+  echo "$n 20 one every 1.0 s: $(STAGGER_SEED=$((sd+7)) python3 "$HERE/arrivals.py" $1 $2 20 1.0 1100 512 $u 2>&1 | python3 -c "$CELL_S")"
+  echo "$n 8 agents: $(python3 "$HERE/agents.py" $1 $2 8 6 96 $((sd+8)) 2>&1 | tail -1)"
+}
 # stop BIN: kill the processes running BIN, by pid, then wait for the GPU's memory to come back.
 stop() {
   for p in $(ps -eo pid,comm | awk -v b="$(basename "$1" | cut -c1-15)" '$2==b{print $1}'); do kill "$p"; done
