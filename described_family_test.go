@@ -2,6 +2,7 @@ package llm
 
 import (
 	"math"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -81,12 +82,27 @@ func TestAModelAFamilyRunsRunsTheSameFromItsDescription(t *testing.T) {
 				steps = append(steps, s.Prefill(b, ids[:i+1], nil)...)
 			}
 			pStep := math.Exp(qwen.MeanNLL(steps, ids))
+			// Attention's q·k as the engine reads a model from its
+			// description (scoresF32): in f16 Qwen2.5's keys, biased and not
+			// normed, overflow on CUDA.
+			if sf, ok := b.(interface{ SetScoresF32(bool) }); ok && scoresF32(true, d) && os.Getenv("MEMDOORLLM_GGML_SCORES_F32") != "0" {
+				sf.SetScoresF32(true)
+				defer sf.SetScoresF32(false)
+			}
 			desc, err := qwen35.LoadDescribed(b, st, cfg, d)
 			if err != nil {
 				t.Fatal(err)
 			}
 			pinAll(b)
 			got := b.Floats(desc.Logits(b, ids)) // the last token's
+			all := b.Floats(desc.LogitsAll(b, ids))
+			// The next token's KL from the family's one pass over the whole
+			// text (AGENTS.md rule 9's figure): the description's, and the
+			// family's own a token at a time (its floor).
+			klDesc, topDesc := nextTokenKL(want, all, cfg.Vocab)
+			klStep, topStep := nextTokenKL(want, steps, cfg.Vocab)
+			t.Logf("%s: next token's KL from the family's one pass: described %.5f (top token the same %.1f%%), the family a token at a time %.5f (%.1f%%)",
+				name, klDesc, 100*topDesc, klStep, 100*topStep)
 			pw, pg := math.Exp(qwen.MeanNLL(want, ids)), math.Exp(desc.NLL(b, ids, 1))
 			want = want[len(want)-len(got):]
 			steps = steps[len(steps)-len(got):]
@@ -98,6 +114,9 @@ func TestAModelAFamilyRunsRunsTheSameFromItsDescription(t *testing.T) {
 			}
 			t.Logf("%s (%s, RoPE scaling %q): %d tokens, last token's max |diff| %.3g of %.3g (the family's floor %.3g); perplexity family %.4f (a token at a time %.4f), described %.4f",
 				name, cfg.ModelType, cfg.RopeScaling, len(ids), worst, scale, floor, pw, pStep, pg)
+			if math.IsNaN(klDesc) || math.IsNaN(worst) || math.IsNaN(pg) {
+				t.Fatalf("the described forward reads NaN")
+			}
 			if worst > max(scale/128, 2*floor) {
 				t.Errorf("the described forward is %.3g off the family's (largest logit %.3g, the family's floor %.3g)", worst, scale, floor)
 			}
