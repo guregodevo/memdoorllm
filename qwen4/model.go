@@ -66,6 +66,11 @@ func (m *Model) layout() {
 // LoadModel loads the text stack of an MLX conversion in the text-only
 // layout (model.*, lm_head.*: mlx-community/Qwen4-35B-A3B-4bit-text).
 func LoadModel(b engine.Backend, st *safetensors.File, cfg Config) (*Model, error) {
+	// Its attention and n-gram embedding need them (engine.LoopOps): refused
+	// here, not at the first forward.
+	if _, ok := b.(engine.LoopOps); !ok {
+		return nil, fmt.Errorf("qwen4: the backend has no Sqrt, Div and Minimum (engine.LoopOps)")
+	}
 	if _, _, err := st.Info("model.embed_tokens.weight"); err != nil {
 		return nil, fmt.Errorf("qwen4: no model.embed_tokens: the text-only MLX conversions are read (…-text)")
 	}
