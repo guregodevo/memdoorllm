@@ -711,6 +711,39 @@ A model with no family is read from its config and tensors (`blocks.Infer`, `qwe
 | OLMo-2-32B, Olmo-3.1-32B, Seed-OSS-36B, GLM-4-32B | 0.00037, 0.0006, 0.0009, 0.0027 | |
 | EXAONE-4.0-32B | 0.034 (f32) | its global layers rotate; not rotating 0.00098 (finding 375); open |
 
+## On a 24 GB card (RTX 3090, 2026-12-19)
+
+One RTX 3090 (vast 66782102, $0.22/h), memdoorllm at dcd7604 with no flag set, the eight loads of `vs-llama.sh` (`cells` in `scripts/bench/lib.sh`), two rounds alternated. tok/s.
+
+Muse Glimmer 30B against llama.cpp (finding 406): memdoorllm on `RadixArk/Muse-Glimmer-q4-MLX`, 35 streams; llama-server at master 055a5ff on unsloth's `Muse-Glimmer-30B-UD-Q4_K_XL.gguf` (15.88 GB), 32 slots of 4,096 tokens.
+
+| Load | memdoorllm | llama.cpp | memdoorllm / llama.cpp |
+|---|---|---|---|
+| One stream | 41.4, 41.3 | 38.7, 38.3 | 107–108% (first token 0.76 / 2.24 s) |
+| 4 streams | 129.7, 128.6 | 127.4, 125.8 | 102% |
+| A burst of 8 | 209.0, 207.1 | 191.8, 190.4 | 109% |
+| A burst of 40 | 269.8, 266.2 | 262.4, 258.8 | 103% (first token p50 31.3–31.7 / 24.5–24.9 s) |
+| 40 short | 488.6, 478.1 | 326.8, 273.1 | 150–175% |
+| 12 short | 396.9, 389.8 | 78.7, 79.5 | ~5× (llama.cpp's step 128 ms at 12 rows) |
+| 20 arrivals one a second | 220.2, 217.9 | 100.5, 101.1 | 216–219% (first token max 13.6–14.0 / 5.2–5.5 s) |
+| 8 agents | 202.5, 193.0 | 171.1, 172.2 | 112–118% |
+| Device | 22.7 GB | 19.7 GB | |
+
+vLLM does not fit: its 4-bit checkpoint of Muse (`cyankiwi/Muse-Glimmer-30B-AWQ-INT4`, ahead of which memdoorllm was on an RTX 5090, finding 397) is 20.17 GB of text weights, its embedding and output head bf16, beside memdoorllm's 15.7 GB (finding 405).
+
+Nemotron 3.5 Lightning 30B-A3B, memdoorllm alone, before (c43ad6d) and after the expert sum and the measured working reserve (findings 402–404):
+
+| Load | Before | After |
+|---|---|---|
+| One stream | 175.7 | 180.5, 176.8 |
+| 4 streams | 241.7 | 334.5, 329.7 |
+| A burst of 8 | 242.1 | 396.1, 390.8 |
+| A burst of 40 | 245.7 | 394.2, 391.6 |
+| 40 short | 382.6 | 562.6, 559.0 |
+| 12 short | 382.6 | 513.4, 545.8 |
+| 20 arrivals one a second | 250.7 | 343.5, 344.0 |
+| 8 agents | 200.9 | 325.5, 331.0 |
+
 ## Fixed rows (Qwen3.8-27B 4-bit, RTX 5090, 2026-12-02)
 
 Fixed rows on the 27B (`MEMDOORLLM_FIXED_ROWS=1`), with a held row blended as on main and kept by its gates (`MEMDOORLLM_HOLD_BY_GATE=1`), against moving rows; one host, branch 89b815d (r51):
