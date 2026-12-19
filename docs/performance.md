@@ -30,6 +30,21 @@ A decode step makes one token for each of the B conversations decoding together.
 | Cache a stream at 16k tokens, bf16 | 0.70 GB | 1.23 GB |
 | Sampling (`generation_config.json`) | temperature 1.0 | temperature 1.0, top_p 0.95, top_k 20 |
 
+## Every result so far
+
+memdoorllm against another server on the same card, both warmed, the eight loads of `cells` (`scripts/bench/lib.sh`), tok/s: the ratio, then memdoorllm / the other server, the mean of the rounds. Each row is the latest comparison of that model, card and server; first tokens, memory and the settings are in its finding.
+
+| Model | Card | Against | One stream | 4 streams | A burst of 8 | A burst of 40 | 40 short | 12 short | 20 arrivals | 8 agents | Finding |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Qwen3.8-27B 4-bit | RTX 5090 | vLLM 0.34.0 | **113%** (84.0 / 74.6) | **112%** (271.5 / 242.3) | **105%** (445.5 / 425.4) | **106%** (677.3 / 638.9) | **100%** (995.0 / 992.8) | **103%** (770.9 / 751.5) | **102%** (392.3 / 385.1) | **129%** (410.5 / 317.5) | 387 |
+| Qwen4-35B-A3B | RTX PRO 6000 | vLLM 0.36.0rc1 | **113%** (192.2 / 169.6) | 78% (423.8 / 546.4) | 85% (791.0 / 932.0) | 48% (1,211 / 2,503) | 50% (1,498 / 2,987) | 70% (925.9 / 1,330) | 99% (455.4 / 458.1) | 67% (624.0 / 927.6) | 390 |
+| Inkling 2 Mini | RTX PRO 6000 | vLLM 0.36.0rc1 | **117%** (199.6 / 170.4) | **103%** (460.2 / 448.6) | 92% (625.8 / 683.4) | 84% (1,318 / 1,575) | 88% (1,895 / 2,146) | 93% (943.2 / 1,017) | 94% (416.9 / 445.0) | **2.9×** (622.2 / 215.4) | 391 |
+| Muse Glimmer 30B | RTX 5090 | vLLM 0.34.0 | **123%** (77.8 / 63.3) | **115%** (261.2 / 227.1) | **121%** (446.5 / 367.5) | **128%** (903.8 / 706.8) | **113%** (1,671 / 1,485) | **115%** (817.6 / 713.1) | **107%** (389.6 / 363.1) | **102%** (421.4 / 413.0) | 397 |
+| Muse Glimmer 30B | RTX 3090 | llama.cpp 055a5ff | **107%** (41.3 / 38.5) | **102%** (129.1 / 126.6) | **109%** (208.1 / 191.1) | **103%** (268.0 / 260.6) | **161%** (483.4 / 300.0) | **5.0×** (393.4 / 79.1) | **2.2×** (219.1 / 100.8) | **115%** (197.8 / 171.6) | 406 |
+| Muse Glimmer 30B | RTX 3090 | vLLM 0.34.0 | its AWQ checkpoint does not fit: 20.17 GB of text weights | | | | | | | | 405 |
+| Nemotron 3.5 Lightning 30B-A3B | RTX 3090 | none run | 178.7 | 332.1 | 393.5 | 392.9 | 560.8 | 529.6 | 343.8 | 328.2 | 404 |
+
+
 ## Measured on GPUs (Inkling 2 Mini, 2026-11-28)
 
 Requests: N at once, each its own ~1,400-token prompt, 1,024 tokens out, streamed. Ceilings at a 1,900-token context.
