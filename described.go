@@ -65,6 +65,13 @@ func describedFamily(t string, b engine.Backend) bool {
 	return describedByDefault[t] && ok && c.IsCUDA()
 }
 
+// scoresF32 is whether attention's q·k accumulates in f32: a forward from
+// its description whose attention leaves q and k unnormed (by its tensors:
+// no q_norm, and no key saying its norms have no weight).
+func scoresF32(onDescription bool, d blocks.Model) bool {
+	return onDescription && !d.QKNorm && !d.QKNormPlain
+}
+
 // describe fits cfg to a model with no family from what its checkpoint
 // says, and returns its description: refused, naming why, when a config
 // key or a tensor needs a block the library does not have, or a layer is
