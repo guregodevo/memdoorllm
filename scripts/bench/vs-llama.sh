@@ -5,7 +5,7 @@
 # flags (default: every layer on the device, flash attention, the GGUF's chat template, 16 slots of 4,096 tokens).
 source "$(dirname "$0")/lib.sh"; BIN=$1
 LLAMA=${LLAMA:-/root/llama.cpp/build/bin/llama-server}
-LLAMA_ARGS=${LLAMA_ARGS:--ngl 999 -fa on --jinja -np 16 -c 65536}
+LLAMA_ARGS=${LLAMA_ARGS:--ngl 999 -fa on --jinja -np 16 -c 65536}; LLAMA_ARGS="$LLAMA_ARGS --metrics" # agents.py counts tokens from /metrics
 out=$L/vs-llama.out; rm -f "$out"
 echo "$(nvidia-smi --query-gpu=name,power.limit --format=csv,noheader), $(lscpu | grep "Model name" | sed "s/.*: *//"), llama.cpp $(cd "$(dirname "$LLAMA")/../.." && git log --oneline -1 2>/dev/null), $LLAMA_ARGS" >> "$out"
 stopall() {
