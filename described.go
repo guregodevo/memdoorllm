@@ -83,6 +83,12 @@ func describe(dir string, cfg *qwen.Config) (blocks.Model, error) {
 			return blocks.Model{}, fmt.Errorf("%s: layer %d is %s and %s; outside their families only attention (plain, latent or gated), a gated delta net, a short convolution, Mamba-2, an MLP and routed experts run so far", cfg.ModelType, i, l.Mixer.Kind, l.FFN.Kind)
 		}
 	}
+	// Qwen4's blocks are described, not yet built on the stack.
+	for i, l := range d.Layers {
+		if l.Shared.Kind != "" || l.Indexer.Kind != "" || l.NGram.Kind != "" || l.MixerHC.Kind != "" {
+			return blocks.Model{}, fmt.Errorf("%s: layer %d has a hyper-connection, an n-gram embedding, an indexer or a gated shared expert: described, not yet run outside their family", cfg.ModelType, i)
+		}
+	}
 	cfg.QKNorm, cfg.QKNormPlain, cfg.AttentionBias = d.QKNorm, d.QKNormPlain, d.QKVBias
 	// The stack's layers as the description pairs them: Nemotron-H's
 	// mixers and MLPs, each a layer in the checkpoint, are one here.
