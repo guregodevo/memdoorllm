@@ -272,12 +272,13 @@ func (mt *ModelTemplate) priming(effort string) (p, header string) {
 	if !ok || !strings.HasPrefix(prompt, header) || opensThink(prompt) {
 		return "", ""
 	}
+	p = prompt[len(header):]
 	if o := mt.TurnOpener(); o != "" {
 		if k := strings.LastIndex(header, o); k >= 0 {
 			header = header[k:]
 		}
 	}
-	return prompt[len(header):], header
+	return p, header
 }
 
 // Prompt is Render with the past replies the template writes right after
