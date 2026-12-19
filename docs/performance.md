@@ -30,6 +30,21 @@ A decode step makes one token for each of the B conversations decoding together.
 | Cache a stream at 16k tokens, bf16 | 0.70 GB | 1.23 GB |
 | Sampling (`generation_config.json`) | temperature 1.0 | temperature 1.0, top_p 0.95, top_k 20 |
 
+## Every result so far
+
+memdoorllm against another server on the same card, both warmed, the eight loads of `cells` (`scripts/bench/lib.sh`), tok/s: the ratio, then memdoorllm / the other server, the mean of the rounds. Each row is the latest comparison of that model, card and server; first tokens, memory and the settings are in its finding.
+
+| Model | Card | Against | One stream | 4 streams | A burst of 8 | A burst of 40 | 40 short | 12 short | 20 arrivals | 8 agents | Finding |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Qwen3.8-27B 4-bit | RTX 5090 | vLLM 0.34.0 | **113%** (84.0 / 74.6) | **112%** (271.5 / 242.3) | **105%** (445.5 / 425.4) | **106%** (677.3 / 638.9) | **100%** (995.0 / 992.8) | **103%** (770.9 / 751.5) | **102%** (392.3 / 385.1) | **129%** (410.5 / 317.5) | 387 |
+| Qwen4-35B-A3B | RTX PRO 6000 | vLLM 0.36.0rc1 | **113%** (192.2 / 169.6) | 78% (423.8 / 546.4) | 85% (791.0 / 932.0) | 48% (1,211 / 2,503) | 50% (1,498 / 2,987) | 70% (925.9 / 1,330) | 99% (455.4 / 458.1) | 67% (624.0 / 927.6) | 390 |
+| Inkling 2 Mini | RTX PRO 6000 | vLLM 0.36.0rc1 | **117%** (199.6 / 170.4) | **103%** (460.2 / 448.6) | 92% (625.8 / 683.4) | 84% (1,318 / 1,575) | 88% (1,895 / 2,146) | 93% (943.2 / 1,017) | 94% (416.9 / 445.0) | **2.9×** (622.2 / 215.4) | 391 |
+| Muse Glimmer 30B | RTX 5090 | vLLM 0.34.0 | **123%** (77.8 / 63.3) | **115%** (261.2 / 227.1) | **121%** (446.5 / 367.5) | **128%** (903.8 / 706.8) | **113%** (1,671 / 1,485) | **115%** (817.6 / 713.1) | **107%** (389.6 / 363.1) | **102%** (421.4 / 413.0) | 397 |
+| Muse Glimmer 30B | RTX 3090 | llama.cpp 055a5ff | **107%** (41.3 / 38.5) | **102%** (129.1 / 126.6) | **109%** (208.1 / 191.1) | **103%** (268.0 / 260.6) | **161%** (483.4 / 300.0) | **5.0×** (393.4 / 79.1) | **2.2×** (219.1 / 100.8) | **115%** (197.8 / 171.6) | 406 |
+| Muse Glimmer 30B | RTX 3090 | vLLM 0.34.0 | its AWQ checkpoint does not fit: 20.17 GB of text weights | | | | | | | | 405 |
+| Nemotron 3.5 Lightning 30B-A3B | RTX 3090 | none run | 178.7 | 332.1 | 393.5 | 392.9 | 560.8 | 529.6 | 343.8 | 328.2 | 404 |
+
+
 ## Measured on GPUs (Inkling 2 Mini, 2026-11-28)
 
 Requests: N at once, each its own ~1,400-token prompt, 1,024 tokens out, streamed. Ceilings at a 1,900-token context.
@@ -710,39 +725,6 @@ A model with no family is read from its config and tensors (`blocks.Infer`, `qwe
 | Trinity-Mini, ERNIE-4.5-21B, Ling-mini-2.0, GLM-4.7-Flash | 0.010, 0.0033, 0.019, 0.012 | Ling 0.27 before `normLateMargin` |
 | OLMo-2-32B, Olmo-3.1-32B, Seed-OSS-36B, GLM-4-32B | 0.00037, 0.0006, 0.0009, 0.0027 | |
 | EXAONE-4.0-32B | 0.034 (f32) | its global layers rotate; not rotating 0.00098 (finding 375); open |
-
-## On a 24 GB card (RTX 3090, 2026-12-19)
-
-One RTX 3090 (vast 66782102, $0.22/h), memdoorllm at dcd7604 with no flag set, the eight loads of `vs-llama.sh` (`cells` in `scripts/bench/lib.sh`), two rounds alternated. tok/s.
-
-Muse Glimmer 30B against llama.cpp (finding 406): memdoorllm on `RadixArk/Muse-Glimmer-q4-MLX`, 35 streams; llama-server at master 055a5ff on unsloth's `Muse-Glimmer-30B-UD-Q4_K_XL.gguf` (15.88 GB), 32 slots of 4,096 tokens.
-
-| Load | memdoorllm | llama.cpp | memdoorllm / llama.cpp |
-|---|---|---|---|
-| One stream | 41.4, 41.3 | 38.7, 38.3 | 107–108% (first token 0.76 / 2.24 s) |
-| 4 streams | 129.7, 128.6 | 127.4, 125.8 | 102% |
-| A burst of 8 | 209.0, 207.1 | 191.8, 190.4 | 109% |
-| A burst of 40 | 269.8, 266.2 | 262.4, 258.8 | 103% (first token p50 31.3–31.7 / 24.5–24.9 s) |
-| 40 short | 488.6, 478.1 | 326.8, 273.1 | 150–175% |
-| 12 short | 396.9, 389.8 | 78.7, 79.5 | ~5× (llama.cpp's step 128 ms at 12 rows) |
-| 20 arrivals one a second | 220.2, 217.9 | 100.5, 101.1 | 216–219% (first token max 13.6–14.0 / 5.2–5.5 s) |
-| 8 agents | 202.5, 193.0 | 171.1, 172.2 | 112–118% |
-| Device | 22.7 GB | 19.7 GB | |
-
-vLLM does not fit: its 4-bit checkpoint of Muse (`cyankiwi/Muse-Glimmer-30B-AWQ-INT4`, ahead of which memdoorllm was on an RTX 5090, finding 397) is 20.17 GB of text weights, its embedding and output head bf16, beside memdoorllm's 15.7 GB (finding 405).
-
-Nemotron 3.5 Lightning 30B-A3B, memdoorllm alone, before (c43ad6d) and after the expert sum and the measured working reserve (findings 402–404):
-
-| Load | Before | After |
-|---|---|---|
-| One stream | 175.7 | 180.5, 176.8 |
-| 4 streams | 241.7 | 334.5, 329.7 |
-| A burst of 8 | 242.1 | 396.1, 390.8 |
-| A burst of 40 | 245.7 | 394.2, 391.6 |
-| 40 short | 382.6 | 562.6, 559.0 |
-| 12 short | 382.6 | 513.4, 545.8 |
-| 20 arrivals one a second | 250.7 | 343.5, 344.0 |
-| 8 agents | 200.9 | 325.5, 331.0 |
 
 ## Fixed rows (Qwen3.8-27B 4-bit, RTX 5090, 2026-12-02)
 
