@@ -117,7 +117,7 @@ func (b *Backend) reshapedWeight(w *tensor, shape []int) *tensor {
 		C.ggml_free(ctx)
 		return nil
 	}
-	t = &tensor{t: a, ctx: ctx, shape: append([]int(nil), shape...), dt: w.dt, pin: true, aliasOf: w}
+	t = &tensor{t: a, ctx: ctx, shape: append([]int(nil), shape...), dt: w.dt, pin: true, aliasOf: w, loaded: w.loaded || w.ofLoaded}
 	b.mu.Lock()
 	if w.made == nil {
 		w.made = map[string]*tensor{}

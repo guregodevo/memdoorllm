@@ -695,7 +695,7 @@ func (b *Backend) replayMaskRow(j, n, w int) *tensor {
 		return t
 	}
 	t = as(b.FromFloats(make([]float32, n), 1, n))
-	t.pin = true
+	t.pin, t.input = true, true // written again at each run
 	setFloat32(t, maskAt(rs.offs[j], n, w))
 	b.mu.Lock()
 	rs.masksB[[3]int{j, n, w}] = t
@@ -931,7 +931,7 @@ func (b *Backend) replayMask(n, w int) *tensor {
 		return t
 	}
 	t = as(b.FromFloats(make([]float32, n), 1, n))
-	t.pin = true
+	t.pin, t.input = true, true // written again at each run
 	setFloat32(t, maskAt(rs.offset, n, w))
 	b.mu.Lock()
 	rs.masks[[2]int{n, w}] = t
