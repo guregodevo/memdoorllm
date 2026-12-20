@@ -541,6 +541,9 @@ type tensor struct {
 	// across is this result's copy on device acrossDev (acrossLocked).
 	across    *tensor
 	acrossDev int
+	// loaded: pinned by PinAll, a weight of the load; a state the model
+	// pins after each step (Pin) is not one, whatever isWeight says.
+	loaded bool
 	// made holds what was made of a weight once and is kept with it, by
 	// what it is for: its transpose for a matmul, a convolution's taps.
 	// Each lives as long as it is held: by the weight or by a node that
@@ -1916,7 +1919,7 @@ func (b *Backend) PinAll() {
 	defer b.mu.Unlock()
 	for wp := range b.tracked {
 		if t := wp.Value(); t != nil {
-			t.pin = true
+			t.pin, t.loaded = true, true
 		} else {
 			delete(b.tracked, wp)
 		}
