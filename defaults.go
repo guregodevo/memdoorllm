@@ -47,7 +47,7 @@ type arch struct {
 	// family, described from its checkpoint. Its cache a token is its
 	// config's (blocks.Model.TokenBytes).
 	plain bool
-	// tokenBytes is a plain model's cache bytes a token; stateBytes what
+	// tokenBytes is a described model's cache bytes a token; stateBytes what
 	// a conversation of it holds whatever its length (a Mamba-2 or
 	// convolution layer's state and tail: blocks.Model.StateBytes).
 	tokenBytes, stateBytes int64
@@ -476,6 +476,12 @@ var streamBytes = map[arch]int64{
 	{hyper: true}: perStream(33.7e9, 19.76e9, 40.5),
 }
 
+// kind is the architecture alone, as streamBytes is keyed: what a model
+// holds and has measured (tokenBytes, stateBytes, working) left out.
+func (a arch) kind() arch {
+	return arch{deltaNet: a.deltaNet, relAttn: a.relAttn, hyper: a.hyper, plain: a.plain, routed: a.routed}
+}
+
 // perStream is a stream's share of the memory left beside the weights.
 func perStream(device, weights, streams float64) int64 { return int64((device - weights) / streams) }
 
@@ -490,7 +496,7 @@ func defaultStreams(a arch, device, weights int64) int {
 	if a.plain {
 		return plainStreams(a.tokenBytes, a.stateBytes, device, weights, a.reserve())
 	}
-	per, ok := streamBytes[a]
+	per, ok := streamBytes[a.kind()]
 	if !ok || device <= 0 || device <= weights {
 		return 1
 	}
@@ -770,10 +776,10 @@ func defaultTokenBudget(a arch, cfg qwen.Config, device, weights int64) int {
 	}
 	perToken := int64(cfg.Layers) * 2 * int64(cfg.NKVHeads) * int64(cfg.HeadDim) * 2 // f16 keys and values
 	if a.deltaNet {
-		if cfg.FullAttnInterval <= 0 {
+		if a.tokenBytes <= 0 {
 			return 0
 		}
-		perToken = qwen35.Describe(cfg).TokenBytes() // the blocks' own (rule 7)
+		perToken = a.tokenBytes // its description's (rule 7)
 	}
 	return tokenBudgetFor(perToken, device, weights, int64(workingBytes))
 }

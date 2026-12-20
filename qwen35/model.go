@@ -11,10 +11,6 @@ import (
 	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
-// prefix is the multimodal checkpoint's text-stack root; the vision tower
-// ("vision_tower.*") is deliberately never loaded.
-const prefix = "language_model."
-
 // Block is one decoder layer: pre-norm + (DeltaNet | gated attention) +
 // residual, then pre-norm + dense MLP + residual.
 type Block struct {
@@ -265,10 +261,6 @@ func loadNorm(b engine.Backend, st *safetensors.File, prefix string, n blocks.Bl
 	return qwen.LoadRMSNorm(b, st, prefix+n.Path, eps)
 }
 
-func isLinear(layer int, cfg qwen.Config) bool {
-	return (layer+1)%cfg.FullAttnInterval != 0
-}
-
 // ForwardCached runs the block with its layer cache and position offset.
 func (bl *Block) ForwardCached(b engine.Backend, x engine.Tensor, cache qwen.LayerCache, offset int) engine.Tensor {
 	var r engine.Tensor
@@ -432,15 +424,8 @@ type Model struct {
 	streams *streamsOf
 }
 
-// LoadModel loads the full text stack from a multimodal Qwen3.5 checkpoint,
-// as its description says (Describe).
-func LoadModel(b engine.Backend, st *safetensors.File, cfg qwen.Config) (*Model, error) {
-	return LoadDescribed(b, st, cfg, Describe(cfg))
-}
-
-// LoadDescribed loads the stack a description gives: Qwen3.5's own
-// (Describe), or a model with no family's (blocks.InferDir), its layers
-// attention or gated delta nets with MLPs, under the description's root.
+// LoadDescribed loads the stack the description a checkpoint gives
+// (blocks.InferDir), under the description's root.
 func LoadDescribed(b engine.Backend, st *safetensors.File, cfg qwen.Config, d blocks.Model) (*Model, error) {
 	prefix := d.Prefix
 	st.Rename(d.Renames) // the names the description reads

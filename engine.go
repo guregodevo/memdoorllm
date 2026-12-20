@@ -261,9 +261,17 @@ func Open(modelDir string) (*Engine, error) {
 	described := !hasFamily(cfg.ModelType)
 	setVecdotF32(described)
 	onDescription := described || describedFamily(cfg.ModelType, bk)
+	// Qwen3.5 runs from its description as well, its config kept as its
+	// family reads it (its chat and fast paths are the family's).
+	fromDescription := onDescription || cfg.ModelType == "qwen3_5"
 	var desc blocks.Model
-	if onDescription {
-		if desc, err = describe(modelDir, &cfg); err != nil {
+	if fromDescription {
+		c := &cfg
+		if !onDescription {
+			own := cfg
+			c = &own
+		}
+		if desc, err = describe(modelDir, c); err != nil {
 			return nil, err
 		}
 	}
@@ -271,8 +279,11 @@ func Open(modelDir string) (*Engine, error) {
 	b := e.bk
 	a := archOf(cfg, inkling2.Handles(cfg.ModelType))
 	a.hyper = qwen4.Handles(cfg.ModelType)
+	if fromDescription {
+		a.tokenBytes = desc.TokenBytes()
+	}
 	if onDescription { // on qwen35's stack (below)
-		a.plain, a.tokenBytes, a.stateBytes = true, desc.TokenBytes(), desc.StateBytes()
+		a.plain, a.stateBytes = true, desc.StateBytes()
 	}
 	st, err := safetensors.OpenModel(modelDir)
 	if err != nil {
@@ -335,15 +346,7 @@ func Open(modelDir string) (*Engine, error) {
 		sm = m
 		e.experts = m.Experts
 	case "qwen3_5":
-		// Its stack from the description its config and tensors give, as a
-		// model with no family's: layer by layer the one written for it
-		// (TestQwen35sDescriptionIsTheOneItsCheckpointGives).
-		c := cfg
-		d, err := describe(modelDir, &c)
-		if err != nil {
-			return nil, err
-		}
-		m, err := qwen35.LoadDescribed(b, st, cfg, d)
+		m, err := qwen35.LoadDescribed(b, st, cfg, desc)
 		if err != nil {
 			return nil, err
 		}
