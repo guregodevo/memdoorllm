@@ -587,6 +587,9 @@ func (b *Backend) replicable(inputs []*tensor) bool {
 			continue
 		}
 		if !isWeight(in) || !in.loaded || in.t.view_src != nil {
+			if timing && b.rec0 != nil {
+				fmt.Fprintf(os.Stderr, "ggml: an op moves to device %d for %v %v (weight %v, loaded %v, of loaded %v, view %v) %s\n", d, in.shape, in.dt, isWeight(in), in.loaded, in.ofLoaded, in.t.view_src != nil, callers())
+			}
 			return false
 		}
 		if in.across == nil || in.acrossDev != b.cur {
