@@ -25,6 +25,10 @@ import (
 func TestASplitModelGivesTheReplyOfOneDevice(t *testing.T) {
 	t.Setenv("MEMDOORLLM_GGML_PADDECODE", "1")
 	t.Setenv("MEMDOORLLM_GGML_REPLAY", "0") // one device as the split decodes: each step computed as it comes
+	// The JIT kernels run on one device only (JITAvailable): both arms take
+	// ggml's, or the one-device reply is another kernel's (2x RTX 3090,
+	// 2026-12-20: the JIT's one-device tokens differed, ggml's were equal).
+	t.Setenv("MEMDOORLLM_GGML_JIT", "0")
 	reply := func(devices string) ([]int32, int, int) {
 		t.Setenv("MEMDOORLLM_GGML_DEVICES", devices)
 		b := ggml.New()
