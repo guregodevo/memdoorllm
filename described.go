@@ -221,6 +221,15 @@ func selfCheckLongText() string {
 // checkpoint): a user's text it was not trained to predict.
 const maxSelfCheckPerplexity = 1000
 
+// ropeMargin is how much better adjacent pairs must read the text than
+// the halves to replace them: where the layout is the model's, the other
+// reads it far worse (ERNIE's pairs 23.41 against 77.57, Mistral's halves
+// 6.88 against 146.75, Qwen4's 6.15 against 6.68); where a quarter of the
+// head rotates in 6 layers of 24 (Qwen3.5-0.8B) the two read it 2% apart,
+// pairs as its reply and halves in a user's turn, and pairs changed 5 of 6
+// greedy replies from its family's.
+const ropeMargin = 0.05
+
 // replyRetryPerplexity is the perplexity past which the self-check reads
 // the text again as the model's reply, and keeps the lower. Under it the
 // text is read as the reply too, and kept where it reads under the user's
@@ -434,9 +443,14 @@ func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer
 		}
 		layout := "no layer rotates by RoPE"
 		if rotates {
+			// Adjacent pairs replace the halves only past ropeMargin.
 			r := best
 			r.pairs = true
-			try(r)
+			p := ppl(r)
+			tried = append(tried, fmt.Sprintf("pairs %.2f", p))
+			if p < bestPPL*(1-ropeMargin) {
+				best, bestPPL = r, p
+			}
 			layout = "RoPE rotates halves"
 			if best.pairs {
 				layout = "RoPE rotates adjacent pairs"
