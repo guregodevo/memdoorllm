@@ -175,7 +175,7 @@ func (b *Backend) placeLocked(inputs []*tensor) []crossing {
 			target = max(target, b.devOf(in))
 		}
 	}
-	if target < 0 {
+	if target < 0 || target != b.cur && b.replicable(inputs) {
 		target = b.cur
 	}
 	if target != b.cur {
@@ -212,7 +212,8 @@ func restore(moved []crossing) {
 // acrossLocked is x's values on device d, the current one: a copy, kept on
 // x while x is a result (nothing writes one again). Called with b.mu held.
 func (b *Backend) acrossLocked(x *tensor, d int) *tensor {
-	if rs := b.rec0; rs != nil && rs.ok {
+	st := isWeight(x) && x.t.view_src == nil
+	if rs := b.rec0; rs != nil && rs.ok && !st {
 		return b.sendLocked(rs, x, d)
 	}
 	if x.across != nil && x.acrossDev == d && x.across.t != nil {
@@ -232,10 +233,11 @@ func (b *Backend) acrossLocked(x *tensor, d int) *tensor {
 	settle()
 	C.ggml_backend_synchronize(b.devs[b.devOf(x)].be)
 	C.ggml_backend_tensor_copy(x.t, t)
-	cp := &tensor{t: t, ctx: ctx, buf: buf, shape: append([]int(nil), x.shape...), dt: x.dt}
+	// A weight's copy stays as the weight does (pinned): no sweep takes it.
+	cp := &tensor{t: t, ctx: ctx, buf: buf, shape: append([]int(nil), x.shape...), dt: x.dt, pin: st}
 	b.crossed++
-	if x.pin {
-		// A weight or a cache read on two devices: copied at every read.
+	if x.pin && !st {
+		// A cache read on two devices: copied at every read.
 		if !b.warnedPinned {
 			b.warnedPinned = true
 			fmt.Fprintf(os.Stderr, "ggml: a pinned tensor of %v on device %d is read on device %d: copied at each read\n", x.shape, b.devOf(x), d)
@@ -562,4 +564,39 @@ func (b *Backend) postGraph(d int, pairs [][2]*tensor) segment {
 	}
 	b.noteGalloc(galloc, heldSteps)
 	return segment{be: b.devs[d].be, g: g, grp: &batch{ctx: ctx, galloc: galloc, refs: 1}}
+}
+
+// replicaMax is the most bytes of weights an op reads from other devices
+// that are copied to the current one, once, rather than the op moved there:
+// a weight every layer reads (Qwen4's hyper-connection mixer) moved each
+// layer on the second device back to the first, 2 parts a layer.
+const replicaMax = 64 << 20
+
+// isWeight reports whether x is a weight: pinned, not a step's input, not
+// a cache, the same at every read.
+func isWeight(x *tensor) bool {
+	return x != nil && x.pin && !x.input && (x.grp == nil || x.grp.base == nil) && x.t != nil
+}
+
+// replicable reports whether the op of these inputs can stay on the
+// current device: every pinned input elsewhere a weight, under replicaMax
+// together, each then copied here once (acrossLocked keeps the copy).
+func (b *Backend) replicable(inputs []*tensor) bool {
+	var bytes C.size_t
+	for _, in := range inputs {
+		if in == nil || !in.pin || in.input {
+			continue
+		}
+		d := b.devOf(in)
+		if d < 0 || d == b.cur {
+			continue
+		}
+		if !isWeight(in) || in.t.view_src != nil {
+			return false
+		}
+		if in.across == nil || in.acrossDev != b.cur {
+			bytes += C.ggml_nbytes(in.t)
+		}
+	}
+	return bytes <= replicaMax
 }
