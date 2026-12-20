@@ -573,9 +573,10 @@ func (b *Backend) postGraph(d int, pairs [][2]*tensor) segment {
 const replicaMax = 64 << 20
 
 // replicable reports whether the op of these inputs can stay on the
-// current device: every pinned input elsewhere a weight of the load
-// (PinAll: not a state the model pins after each step), under replicaMax
-// together, each then copied here once (acrossLocked keeps the copy).
+// current device: every pinned input elsewhere not a cache and under
+// replicaMax together. A weight of the load is then copied here once
+// (acrossLocked keeps the copy); anything else (a state the model pins) is
+// copied at each read, or sent at each run of a recorded step.
 func (b *Backend) replicable(inputs []*tensor) bool {
 	var bytes C.size_t
 	for _, in := range inputs {
@@ -586,9 +587,9 @@ func (b *Backend) replicable(inputs []*tensor) bool {
 		if d < 0 || d == b.cur {
 			continue
 		}
-		if !isWeight(in) || !in.loaded || in.t.view_src != nil {
+		if in.t == nil || in.t.view_src != nil || in.grp != nil && in.grp.base != nil {
 			if timing && b.rec0 != nil {
-				fmt.Fprintf(os.Stderr, "ggml: an op moves to device %d for %v %v (weight %v, loaded %v, of loaded %v, view %v) %s\n", d, in.shape, in.dt, isWeight(in), in.loaded, in.ofLoaded, in.t.view_src != nil, callers())
+				fmt.Fprintf(os.Stderr, "ggml: an op moves to device %d for %v %v (a cache or a view)\n", d, in.shape, in.dt)
 			}
 			return false
 		}
