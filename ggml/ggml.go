@@ -544,6 +544,9 @@ type tensor struct {
 	// loaded: pinned by PinAll, a weight of the load; a state the model
 	// pins after each step (Pin) is not one, whatever isWeight says.
 	loaded bool
+	// ofLoaded: computed from weights of the load alone (a cast, a norm's
+	// f32 copy): pinned (Pin), it is one too.
+	ofLoaded bool
 	// made holds what was made of a weight once and is kept with it, by
 	// what it is for: its transpose for a matmul, a convolution's taps.
 	// Each lives as long as it is held: by the weight or by a node that
@@ -1217,6 +1220,9 @@ func (b *Backend) op(dt engine.DType, shape []int, inputs []*tensor, fn func(ctx
 		noteNodeSite(node, stackNames(4))
 	}
 	out := &tensor{t: node, shape: append([]int(nil), shape...), dt: dt}
+	if len(b.devs) > 1 {
+		out.ofLoaded = ofLoaded(inputs)
+	}
 	for _, m := range moved {
 		out.deps = append(out.deps, m.cp) // the copy the node reads, until it is computed
 	}
@@ -1939,6 +1945,7 @@ func (b *Backend) Pin(ts ...engine.Tensor) {
 		}
 		x := as(t)
 		x.pin = true
+		x.loaded = x.loaded || x.ofLoaded
 		if x.grp == nil && (x.t == nil || x.t.data != nil) {
 			continue // a leaf or a result with its own buffer: own does nothing
 		}
