@@ -560,3 +560,298 @@ func TestAn8BitWeightsFormIsItsFirstInputs(t *testing.T) {
 		g.Close()
 	}
 }
+
+// A reshape of a result an earlier flush computed has memory of its own: the
+// result is not held once the reshape is computed, and a view would read its
+// memory after it was given back. Qwen3's attention reshapes each projection
+// after the weight's first use flushed it; on a 1,500-token prompt that was a
+// CUDA illegal memory access. Within one graph the reshape stays a view.
+func TestAReshapeOfAnEarlierResultIsNotAViewOfIt(t *testing.T) {
+	g := New()
+	defer g.Close()
+	const n = 1 << 18
+	vals := rnd(n, 40)
+	for name, shape := range map[string]func(x engine.Tensor) engine.Tensor{
+		"Reshape":   func(x engine.Tensor) engine.Tensor { return g.Reshape(x, 8, n/8) },
+		"Transpose": func(x engine.Tensor) engine.Tensor { return g.Transpose(x, 1, 0, 2) },
+	} {
+		x := g.ScalarMul(g.FromFloats(vals, 1, 8, n/8), 1)
+		g.Eval(x)
+		y := shape(x)
+		g.Eval(y)
+		if as(y).t.data == as(x).t.data {
+			t.Errorf("%s of an earlier result reads that result's memory", name)
+		}
+		x = nil
+		for i := 0; i < 3; i++ {
+			runtime.GC()
+			time.Sleep(10 * time.Millisecond)
+			g.Eval(g.ScalarMul(g.FromFloats(rnd(n, int64(41+i)), 1, 8, n/8), 1))
+		}
+		diffOK(t, name+" of an earlier result, after that result is gone", 0, g.Floats(y), vals)
+
+		v := shape(g.ScalarMul(g.FromFloats(vals, 1, 8, n/8), 1))
+		if as(v).t.view_src == nil {
+			t.Errorf("%s of a result of the same graph is a copy", name)
+		}
+		diffOK(t, name+" in one graph", 0, g.Floats(v), vals)
+	}
+}
+
+// An 8-bit weight's offset, written as three base-128 digits of its row's
+// scale, is the offset to 2^-21 of the row's largest: for offsets across the
+// range, and a row scale that 127 times reaches the largest.
+func TestAnOffsetsDigitsAreTheOffset(t *testing.T) {
+	for _, most := range []float64{1e-4, 0.03, 0.7531, 2, 41.9} {
+		d := float64(f16tof32(offsetScale(most)))
+		if d*127 < most {
+			t.Fatalf("the scale %g times 127 does not reach %g", d, most)
+		}
+		for i := -1000; i <= 1000; i++ {
+			off := most * float64(i) / 1000
+			var got, unit float64 = 0, d
+			for _, c := range offsetDigits(off / d) {
+				got += float64(c) * unit
+				unit /= 128
+			}
+			if math.Abs(got-off) > most/(1<<21) {
+				t.Fatalf("offset %g of a row reaching %g reads %g from its digits: off by %g", off, most, got, got-off)
+			}
+		}
+	}
+}
+
+// A HALF MADE HERE IS THE HALF GGML MAKES.
+func TestF16BitsIsGGMLsHalf(t *testing.T) {
+	for _, v := range []float32{0, 1, -1, 0.1, -3.14159, 65504, 1e-5, 6e-8, 3e-8, 448 * 6, 1.0009766, 1.0004883, 1.0014648, 5.9e-8, -2.5e-6} {
+		if got, want := f16bits(v), ggmlHalf(v); got != want {
+			t.Errorf("f16bits(%g) = %#04x, ggml gives %#04x", v, got, want)
+		}
+	}
+}
+
+// A RESERVATION LARGER THAN THE DEVICE HOLDS IS CUT TO WHAT IT HOLDS.
+//
+// A request's max_tokens reserves each cache's room. 8 GB free and a cache
+// of 2 KB a token: 16,384 tokens are a 256th of it, so a reservation of
+// 10,000 tokens stands, one of 120,000 is cut to 16,384, and a cache
+// already past that keeps the spare room of one with no reservation.
+func TestAReservationIsCutToWhatTheDeviceHolds(t *testing.T) {
+	const free, perToken = 8 << 30, 2048
+	for _, c := range []struct{ need, reserved, want int }{
+		{1000, 10000, 9000},
+		{1000, 120000, 16384 - 1000},
+		{1000, 0, cacheSpare(1000)},
+		{30000, 120000, cacheSpare(30000)},
+	} {
+		if got := reservedSpare(c.need, c.reserved, perToken, free); got != c.want {
+			t.Errorf("%d tokens, %d reserved: %d spare, want %d", c.need, c.reserved, got, c.want)
+		}
+	}
+	// A device that does not say what it has free keeps the reservation.
+	if got := reservedSpare(1000, 120000, perToken, 0); got != 119000 {
+		t.Errorf("no free figure: %d spare, want 119000", got)
+	}
+}
+
+// A LAYER'S KEYS AND VALUES GET THE SAME ROOM.
+//
+// A reservation cut by the free memory is cut once, by the figure read
+// when it was made: the keys' buffer and the values' buffer of a layer,
+// made one after the other, are the same length, and both are cut.
+func TestALayersKeysAndValuesGetTheSameRoom(t *testing.T) {
+	b := New()
+	defer b.Close()
+	b.ReserveCache(100000)
+	b.reservedFree = 256 * 4096 * 2 * 8 * 64 // a 256th holds 4,096 tokens of 8 heads of 64
+	f16 := func(n int) engine.Tensor {
+		return b.Cast(b.FromFloats(make([]float32, 8*n*64), 1, 8, n, 64), engine.F16)
+	}
+	k := b.Concat(f16(10), f16(1), 2)
+	v := b.AppendValues(f16(10), f16(1))
+	kc, vc := as(k).grp, as(v).grp
+	if kc == nil || vc == nil {
+		t.Fatal("the caches are not buffers with room")
+	}
+	if kc.cap != vc.cap {
+		t.Errorf("keys' room %d, values' %d: want the same", kc.cap, vc.cap)
+	}
+	if kc.cap >= 100000 {
+		t.Errorf("room for %d tokens: the reservation was not cut", kc.cap)
+	}
+}
+
+// A SWEEP'S BATCH HOLDS ONLY THE PINNED RESULTS. 200 results of 1 MiB, every
+// one still held by the caller, the last pinned: Sweep frees the others right
+// after its flush, so the batch lays them out as temporaries, without asking
+// the collector (a collection cost 7 ms with 20 conversations of the 27B in
+// memory, 2026-12-01). Floats in its place gives each held result its own.
+// With engine.MoveRows, as the rows a batch moves are pinned (qwen.Mover).
+func TestASweepsBatchHoldsOnlyThePinnedResults(t *testing.T) {
+	g := New()
+	defer g.Close()
+	x := g.FromFloats(rnd(512*512, 41), 512, 512) // 1 MiB
+	chain := func() []engine.Tensor {
+		ys := []engine.Tensor{x}
+		for i := 0; i < 200; i++ {
+			ys = append(ys, g.SiLU(ys[len(ys)-1]))
+		}
+		return ys
+	}
+	saved := engine.MoveRows
+	engine.MoveRows = true // Pin records the copy into the result's own buffer; the flush is Sweep's
+	defer func() { engine.MoveRows = saved }()
+	first := chain()
+	want := g.Floats(first[len(first)-1])
+	read := g.lastBatch
+	runtime.KeepAlive(first)
+	ys := chain()
+	g.Pin(ys[len(ys)-1])
+	g.Sweep()
+	swept := g.lastBatch
+	got := g.Floats(ys[len(ys)-1])
+	t.Logf("read: %d results, %d held, %.1f MiB; swept: %d results, %d held, %.1f MiB", read.results, read.held, float64(read.bytes)/(1<<20), swept.results, swept.held, float64(swept.bytes)/(1<<20))
+	if read.held < 200 {
+		t.Errorf("a read held %d of the 200 results the caller holds", read.held)
+	}
+	if swept.held > 1 || swept.bytes > 16<<20 {
+		t.Errorf("a sweep held %d results in %.1f MiB: the unpinned ones are freed after it", swept.held, float64(swept.bytes)/(1<<20))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("value %d: %v swept, %v read", i, got[i], want[i])
+		}
+	}
+	runtime.KeepAlive(ys)
+}
+
+// ZEROS ARE ZEROS, MADE WHERE THEY LIVE: the state a conversation's first
+// prompt begins from, [1, 48, 128, 128] as the 27B's, read back and used.
+func TestZerosAreZerosMadeWhereTheyLive(t *testing.T) {
+	g := New()
+	defer g.Close()
+	for i := 0; i < 3; i++ {
+		_ = g.Floats(g.FromFloats(rnd(48*128*128, int64(50+i)), 1, 48, 128, 128)) // memory that held values
+		g.Sweep()
+		z := g.Zeros(engine.F32, 1, 48, 128, 128)
+		if s := z.Shape(); len(s) != 4 || s[1] != 48 || s[3] != 128 {
+			t.Fatalf("shape %v", s)
+		}
+		for j, v := range g.Floats(g.Add(z, z)) {
+			if v != 0 {
+				t.Fatalf("round %d: value %d is %v", i, j, v)
+			}
+		}
+	}
+}
+
+// A FLUSH THAT FINDS NO ROOM AFTER THE RECLAIM IS COMPUTED AFTER SOMETHING
+// IS GIVEN UP FOR IT.
+//
+// A layout that fails before and after the device is given back what
+// nothing holds asks OnNoRoom's function, frees the tensor it gives up, a
+// pinned one, and gives the values a flush with room gives. When the
+// function gives nothing the flush panics as it did.
+func TestAFlushWithNoRoomIsComputedAfterATensorIsGivenUp(t *testing.T) {
+	g := New()
+	defer g.Close()
+	defer func() { failAllocs = 0 }()
+	in := rnd(64, 5)
+	want := g.Floats(g.SiLU(g.FromFloats(in, 8, 8)))
+	held := g.FromFloats(rnd(4096, 6), 4096)
+	g.Pin(held)
+	asked := 0
+	g.OnNoRoom(func() []engine.Tensor {
+		asked++
+		if asked > 1 {
+			return nil
+		}
+		return []engine.Tensor{held}
+	})
+	failAllocs = 1 + reclaimRounds // the first layout and the one after each round
+	got := g.Floats(g.SiLU(g.FromFloats(in, 8, 8)))
+	if asked != 1 || !as(held).freed {
+		t.Fatalf("asked %d times, the tensor given up freed: %v; want once, freed", asked, as(held).freed)
+	}
+	diffOK(t, "SiLU after a tensor was given up", 0, got, want)
+
+	failAllocs = 1 + reclaimRounds // the first layout and the one after each round
+	func() {
+		defer func() {
+			if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "no room on the device") {
+				t.Errorf("with nothing to give up: %v, want the no-room panic", r)
+			}
+		}()
+		g.Floats(g.SiLU(g.FromFloats(in, 8, 8)))
+	}()
+	if asked != 2 {
+		t.Errorf("asked %d times in all, want 2", asked)
+	}
+	failAllocs = 0
+	if v := g.Floats(g.SiLU(g.FromFloats(in, 8, 8))); len(v) != 64 {
+		t.Errorf("after the panic the backend gives %d values", len(v))
+	}
+}
+
+// A TENSOR COPIED TO HOST MEMORY IN THE MIDDLE OF A CALL COMES BACK THE SAME.
+//
+// ToHostNow copies a computed result's bytes without a flush or a lock, for
+// the function a backend out of room asks (OnNoRoom); FromHost makes the
+// tensor again with the same values. A result not computed yet and a view
+// that is not contiguous are refused.
+func TestATensorCopiedToHostMemoryInTheMiddleOfACallComesBackTheSame(t *testing.T) {
+	g := New()
+	defer g.Close()
+	in := rnd(4096, 9)
+	x := g.SiLU(g.FromFloats(in, 64, 64))
+	want := g.Floats(x)
+	g.Pin(x)
+	h := g.ToHostNow(x)
+	if h == nil || h.Size() != 4096*4 {
+		t.Fatalf("a computed result: %v, want 16,384 bytes", h)
+	}
+	g.Free(x)
+	diffOK(t, "the result made again from host memory", 0, g.Floats(g.FromHost(h)), want)
+	if h := g.ToHostNow(g.SiLU(g.FromFloats(in, 64, 64))); h != nil {
+		t.Errorf("a result not computed yet was copied (%d bytes)", h.Size())
+	}
+	y := g.SiLU(g.FromFloats(in, 64, 64))
+	g.Floats(y)
+	if h := g.ToHostNow(g.Slice(y, 1, 0, 32)); h != nil {
+		t.Errorf("a view that is not contiguous was copied (%d bytes)", h.Size())
+	}
+}
+
+// A STRIDED VIEW HELD ACROSS A FLUSH KEEPS ITS VALUES.
+//
+// With MEMDOORLLM_GGML_SLICE_VIEWS=1 a slice of a result along an inner
+// axis is a view with the result's strides. Held while the graph fills and
+// flushes (flushEvery results), it gets memory of its own: it is made
+// contiguous in that graph, and reads the values the slice has. The copy
+// took only the same layout, and a forward of 7 conversations that held
+// one across a flush aborted the server.
+func TestAStridedViewHeldAcrossAFlushKeepsItsValues(t *testing.T) {
+	t.Setenv("MEMDOORLLM_GGML_SLICE_VIEWS", "1")
+	g := New()
+	defer g.Close()
+	in := rnd(2*5*3*4, 9)
+	want := g.Floats(g.Slice(g.SiLU(g.FromFloats(in, 2, 5, 3, 4)), 2, 1, 2))
+	x := g.SiLU(g.FromFloats(in, 2, 5, 3, 4)) // not computed yet: its slice is a view
+	v := g.SliceView(x, 2, 1, 2)
+	if v == nil {
+		t.Skip("the backend makes no strided view")
+	}
+	y := g.FromFloats(rnd(4, 3), 4)
+	for i := 0; i <= flushEvery; i++ {
+		y = g.SiLU(y) // the graph fills and is flushed with the view held
+	}
+	got := g.Floats(v)
+	if len(got) != len(want) {
+		t.Fatalf("the view holds %d values, want %d", len(got), len(want))
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			t.Fatalf("value %d of the view is %g after the flush, want %g", i, got[i], want[i])
+		}
+	}
+}
