@@ -4046,6 +4046,25 @@ func (b *Backend) packed(x, tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	return b.q4_1(tw, ts, tb, groupSize, bits)
 }
 
+// q41Codes writes a Q4_1 block's 16 bytes of codes from its four words,
+// eight 4-bit codes each (element j at bits 4*(j%8) of word j/8): byte i
+// holds element i in its low nibble and element i+16 in its high one. A
+// word's nibbles spread one to a byte by shifts and masks; one code at a
+// time, the repack of Qwen4-35B took 147 s of CPU at its first forward
+// (finding 418).
+func q41Codes(dst []byte, w0, w1, w2, w3 uint32) {
+	binary.LittleEndian.PutUint64(dst, spreadNibbles(w0)|spreadNibbles(w2)<<4)
+	binary.LittleEndian.PutUint64(dst[8:], spreadNibbles(w1)|spreadNibbles(w3)<<4)
+}
+
+// spreadNibbles puts w's nibble k in the low half of byte k.
+func spreadNibbles(w uint32) uint64 {
+	x := uint64(w)
+	x = (x | x<<16) & 0x0000FFFF0000FFFF
+	x = (x | x<<8) & 0x00FF00FF00FF00FF
+	return (x | x<<4) & 0x0F0F0F0F0F0F0F0F
+}
+
 // q8Threshold is the input magnitude past which a weight is kept as Q8_0:
 // half of where the q8_1 block sum overflows, with room for later tokens.
 // MEMDOORLLM_GGML_Q8=1 keeps every dense weight as Q8_0 (for measuring).
@@ -4143,7 +4162,8 @@ func (b *Backend) q4_1(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	G := ts.shape[len(ts.shape)-1]
 	rows := numel(tw.shape) / P
 	const blk = 20 // sizeof(block_q4_1): 2+2+16
-	raw := make([]byte, rows*(in/32)*blk)
+	// Every byte is written below: a kept buffer, not a cleared one.
+	raw := repackBytes(rows * (in / 32) * blk)
 	// Rows are independent: one goroutine per slice of them (the repack of
 	// a whole model is done once, at the first use of each weight).
 	var wg sync.WaitGroup
@@ -4153,24 +4173,17 @@ func (b *Backend) q4_1(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 		go func(w int) {
 			defer wg.Done()
 			for r := w; r < rows; r += workers {
+				var d, m uint16
 				for blkIdx := 0; blkIdx < in/32; blkIdx++ {
 					g := (blkIdx * 32) / groupSize
-					o := (r*(in/32) + blkIdx) * blk
-					binary.LittleEndian.PutUint16(raw[o:], f32tof16(sc[r*G+g]))
-					binary.LittleEndian.PutUint16(raw[o+2:], f32tof16(bi[r*G+g]))
-					// Eight nibbles per word, element j of the block at bits 4*(j%8).
-					for wi := 0; wi < 4; wi++ {
-						word := uint32(words[r*P+blkIdx*4+wi])
-						for k := 0; k < 8; k++ {
-							j := wi*8 + k
-							q := byte((word >> uint(k*4)) & 0xF)
-							if j < 16 {
-								raw[o+4+j] |= q
-							} else {
-								raw[o+4+j-16] |= q << 4
-							}
-						}
+					if blkIdx == 0 || (blkIdx*32)%groupSize == 0 {
+						d, m = f32tof16(sc[r*G+g]), f32tof16(bi[r*G+g])
 					}
+					o := (r*(in/32) + blkIdx) * blk
+					binary.LittleEndian.PutUint16(raw[o:], d)
+					binary.LittleEndian.PutUint16(raw[o+2:], m)
+					ws := words[r*P+blkIdx*4:]
+					q41Codes(raw[o+4:], uint32(ws[0]), uint32(ws[1]), uint32(ws[2]), uint32(ws[3]))
 				}
 			}
 		}(w)
@@ -4217,6 +4230,7 @@ func (b *Backend) q4_1(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	logAlloc("Q4_1 weight", C.ggml_nbytes(t), shape)
 	settle()
 	C.ggml_backend_tensor_set(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
+	repackDone(raw) // the copy to the device has returned
 	q := &tensor{t: t, ctx: ctx, buf: buf, shape: shape, dt: engine.F16, pin: true}
 	tw.q4 = q
 	if !check {
@@ -4224,6 +4238,22 @@ func (b *Backend) q4_1(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	}
 	return q
 }
+
+// repack holds a repack's host buffer for the next weight: a new one is
+// cleared on one core before the repack writes every byte of it, 11 s of
+// Qwen4-35B's first forward (finding 418).
+var repack sync.Pool
+
+// repackBytes is n bytes of a kept buffer, else a new one; not cleared.
+func repackBytes(n int) []byte {
+	if p, ok := repack.Get().(*[]byte); ok && cap(*p) >= n {
+		return (*p)[:n]
+	}
+	return make([]byte, n)
+}
+
+// repackDone gives a buffer repackBytes gave back for the next weight.
+func repackDone(raw []byte) { repack.Put(&raw) }
 
 // q4K is the CPU form of a dense 4-bit weight: Q4_K in the CPU's repack
 // buffer, which ggml lays out once for its tiled int8 kernels (AVX2, ARM
