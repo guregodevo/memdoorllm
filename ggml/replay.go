@@ -1216,6 +1216,15 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 	// The recorded results stay nodes of the step's graph: no later flush
 	// may take them, and the inputs they read stay with the step.
 	s.held = append(append(s.held, extraDeps...), rs.leaves...)
+	if timing && len(rs.segs) > 0 {
+		// MEMDOORLLM_GGML_TIMING over several devices: the step's parts.
+		var parts []string
+		for _, sg := range rs.segs {
+			parts = append(parts, fmt.Sprintf("%d nodes after %d sends", int(C.ggml_graph_n_nodes(sg.g)), len(sg.sends)))
+		}
+		parts = append(parts, fmt.Sprintf("%d nodes after %d sends", int(C.ggml_graph_n_nodes(g)), len(rs.sends)), fmt.Sprintf("%d carry graphs", len(rs.post)))
+		fmt.Fprintf(os.Stderr, "ggml replay: a step over %d devices: %s\n", len(b.devs), strings.Join(parts, "; "))
+	}
 	return s, s.compute()
 }
 
