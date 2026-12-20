@@ -72,6 +72,31 @@ func describedFamily(t string, b engine.Backend) bool {
 	return describedByDefault[t] && ok && c.IsCUDA()
 }
 
+// scoresF32 is whether attention's q·k accumulates in f32: a forward from
+// its description with an attention that leaves q and k unnormed (by its
+// tensors: no q_norm, and no key saying its norms have no weight). A gated
+// attention's are always normed (blocks.Infer refuses one without), which
+// Model.QKNorm, read from plain attention, does not say: Qwen3.5-0.8B with
+// no family took f32 and 4 of 6 greedy replies parted from its family's.
+// A latent attention's (MLA) are not read: f32, as before.
+func scoresF32(onDescription bool, d blocks.Model) bool {
+	if !onDescription {
+		return false
+	}
+	for _, l := range d.Layers {
+		switch l.Mixer.Kind {
+		case blocks.GatedAttention:
+		case blocks.Attention, blocks.FusedAttention:
+			if !d.QKNorm && !d.QKNormPlain {
+				return true
+			}
+		case blocks.MLAttention:
+			return true
+		}
+	}
+	return false
+}
+
 // describe fits cfg to a model with no family from what its checkpoint
 // says, and returns its description: refused, naming why, when a config
 // key or a tensor needs a block the library does not have, or a layer is
@@ -635,7 +660,8 @@ func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer
 var _, vecdotF32Set = envvar.Lookup("MEMDOORLLM_GGML_VECDOT_F32")
 
 // setVecdotF32 turns ggml-cuda's affine block scales multiplied in f32 on
-// for a model with no family and off for a family's, unless set by hand
+// or off (on CUDA measureScales decides it as the model opens), unless set
+// by hand
 // (scripts/ggml-patches/vecdot-subnormal.py, read when a step launches):
 // in half precision Trinity-Mini's small products were subnormal and its
 // replies broke; in f32 Qwen4-35B-A3B lost 6% at 8 streams, and the

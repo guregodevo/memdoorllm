@@ -301,12 +301,13 @@ func Open(modelDir string) (*Engine, error) {
 		// (pooled rows, recorded steps).
 		family = "described"
 	}
-	// Attention's q·k in f32 for a forward from its description: one whose
-	// keys pass f16's range reads NaN otherwise (ggml scores): Qwen2.5-VL
-	// with no family, and Qwen2.5-1.5B from its description with
-	// MEMDOORLLM_DESCRIBED=1, where its family's f16 was kept (RTX 5090).
+	// Attention's q·k in f32 for a forward from its description whose q and
+	// k are not normed: such keys can pass f16's range and read NaN (ggml
+	// scores): Qwen2.5-VL, and Qwen2.5-1.5B with its family's f16 (RTX
+	// 5090). Normed ones (Qwen3, Qwen3.5, Qwen4) keep f16, as their families
+	// did: what the tensors say, not the model's name.
 	if s, ok := b.(interface{ SetScoresF32(bool) }); ok {
-		s.SetScoresF32(onDescription)
+		s.SetScoresF32(scoresF32(onDescription, desc))
 	}
 	// And its FP4 experts' input at 8 bits, its 8-bit weights as f16: each
 	// read gpt-oss-20b several percent off MLX's (ggml SetFP4InputQ8,
@@ -388,6 +389,12 @@ func Open(modelDir string) (*Engine, error) {
 		e.indexParams(pl.Params())
 	}
 	pinAll(e.bk) // protect the weights across requests (no-op on GC backends)
+	if e.tok, err = tokenizer.New(modelDir); err != nil {
+		return nil, err
+	}
+	// Before any step is recorded: a recorded step keeps the kernels it was
+	// launched with.
+	measureScales(b, sm, e.tok)
 	if w, ok := sm.(interface{ Warm() }); ok {
 		w.Warm()
 	}
@@ -398,9 +405,6 @@ func Open(modelDir string) (*Engine, error) {
 	e.utilSession = sm.NewSession()
 	e.decideSession = sm.NewSession()
 
-	if e.tok, err = tokenizer.New(modelDir); err != nil {
-		return nil, err
-	}
 	// Every model is prompted by its checkpoint's own chat template,
 	// rendered in Go, and stops where it ends a turn (Inkling 2 by its
 	// family's chat, which reads pictures). A template the renderer cannot

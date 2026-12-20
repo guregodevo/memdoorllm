@@ -82,9 +82,10 @@ func TestAModelAFamilyRunsRunsTheSameFromItsDescription(t *testing.T) {
 				steps = append(steps, s.Prefill(b, ids[:i+1], nil)...)
 			}
 			pStep := math.Exp(qwen.MeanNLL(steps, ids))
-			// Attention's q·k in f32, as the engine reads a model from its
-			// description: in f16 Qwen2.5's keys, biased, overflow on CUDA.
-			if sf, ok := b.(interface{ SetScoresF32(bool) }); ok && os.Getenv("MEMDOORLLM_GGML_SCORES_F32") != "0" {
+			// Attention's q·k as the engine reads a model from its
+			// description (scoresF32): in f16 Qwen2.5's keys, biased and not
+			// normed, overflow on CUDA.
+			if sf, ok := b.(interface{ SetScoresF32(bool) }); ok && scoresF32(true, d) && os.Getenv("MEMDOORLLM_GGML_SCORES_F32") != "0" {
 				sf.SetScoresF32(true)
 				defer sf.SetScoresF32(false)
 			}
@@ -222,44 +223,4 @@ func TestAWindowedModelsOtherBlocksReadAShortText(t *testing.T) {
 	if ran == 0 {
 		t.Skip("no windowed model installed")
 	}
-}
-
-// nextTokenKL is the mean over positions of KL(p || q), p and q logits of
-// vocab a position laid end to end, and the share of positions whose top
-// token is the same.
-func nextTokenKL(p, q []float32, vocab int) (kl, same float64) {
-	n := min(len(p), len(q)) / vocab
-	for i := 0; i < n; i++ {
-		lp, lq := logSoftmax64(p[i*vocab:(i+1)*vocab]), logSoftmax64(q[i*vocab:(i+1)*vocab])
-		ap, aq := 0, 0
-		for j := range lp {
-			kl += math.Exp(lp[j]) * (lp[j] - lq[j])
-			if lp[j] > lp[ap] {
-				ap = j
-			}
-			if lq[j] > lq[aq] {
-				aq = j
-			}
-		}
-		if ap == aq {
-			same++
-		}
-	}
-	return kl / float64(n), same / float64(n)
-}
-
-func logSoftmax64(x []float32) []float64 {
-	m := float64(x[0])
-	for _, v := range x {
-		m = max(m, float64(v))
-	}
-	s := 0.0
-	for _, v := range x {
-		s += math.Exp(float64(v) - m)
-	}
-	out := make([]float64, len(x))
-	for i, v := range x {
-		out[i] = float64(v) - m - math.Log(s)
-	}
-	return out
 }
