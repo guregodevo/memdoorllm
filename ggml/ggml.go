@@ -3342,7 +3342,7 @@ func (b *Backend) f32Weight(w *tensor) {
 		vals[i] = math.Float32frombits(uint32(h) << 16)
 	}
 	w.f32w = b.newFrom(engine.F32, w.shape, unsafe.Pointer(&vals[0]), n*4)
-	w.f32w.pin = true
+	w.f32w.pin, w.f32w.loaded = true, true // made of a weight, as it is
 }
 
 func (b *Backend) RMSNorm(x, weight engine.Tensor, eps float32) engine.Tensor {
@@ -4804,7 +4804,7 @@ func (b *Backend) deviceF16(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	shape[len(shape)-1] = in
 	q := b.newFrom(engine.F16, shape, unsafe.Pointer(&raw[0]), len(raw))
 	b.relabel(q.buf, heldWeights)
-	q.pin = true
+	q.pin, q.loaded = true, true // made of a weight, as it is
 	tw.q4 = q
 	b.dropPacked(tw, ts, tb)
 	return q
