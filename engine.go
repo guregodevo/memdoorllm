@@ -247,16 +247,9 @@ func Open(modelDir string) (*Engine, error) {
 	described := !hasFamily(cfg.ModelType)
 	setVecdotF32(described)
 	onDescription := described || describedFamily(cfg.ModelType, bk)
-	// A family whose forward is its description's (ownConventions) keeps
-	// its config as its family reads it.
-	fromDescription := onDescription || ownConventions[cfg.ModelType]
 	var desc blocks.Model
-	if fromDescription {
+	if onDescription {
 		c := &cfg
-		if !onDescription {
-			own := cfg
-			c = &own
-		}
 		if desc, err = describe(modelDir, c); err != nil {
 			return nil, err
 		}
@@ -269,9 +262,9 @@ func Open(modelDir string) (*Engine, error) {
 		// fast paths measured on it (AGENTS.md rule 9), not Qwen3.8's.
 		a = arch{hyper: true}
 	}
-	if onDescription && !a.hyper { // on qwen35's stack (below)
-		// A model on streams keeps its own architecture, family or not:
-		// as plain, Qwen4 took another's fast paths and 34 streams, one
+	if onDescription && !a.hyper && !a.deltaNet && !a.relAttn { // on qwen35's stack (below)
+		// A model of a measured architecture keeps it, family or not: as
+		// plain, Qwen4 took another's fast paths and 34 streams, one
 		// stream 91.7 against 169.0 tok/s (finding 411).
 		a.plain, a.tokenBytes, a.stateBytes = true, desc.TokenBytes(), desc.StateBytes()
 	}
@@ -341,15 +334,6 @@ func Open(modelDir string) (*Engine, error) {
 		}
 		sm = m
 		e.experts = m.Experts
-	case "qwen3_5":
-		// Its stack from the description its config and tensors give, as a
-		// model with no family's (ownConventions).
-		m, err := qwen35.LoadDescribed(b, st, cfg, desc)
-		if err != nil {
-			return nil, err
-		}
-		sm = m
-		e.q35 = m
 	case inkling2.TypeLoop:
 		ink.StreamExperts = streamExperts(inkling2.ExpertBytes(st))
 		ink.ExpertCacheBytes = expertCacheBytes()
@@ -436,7 +420,7 @@ func Open(modelDir string) (*Engine, error) {
 		if bp, ok := b.(engine.BatchPeaker); ok {
 			peak = bp.BatchPeak()
 		}
-		if !a.hyper { // its streams are its budget's (resolveHyperBudget)
+		if a.plain { // another's are its architecture's (resolveHyperBudget)
 			recountStreams(b, a, cfg, peak)
 		}
 	}
