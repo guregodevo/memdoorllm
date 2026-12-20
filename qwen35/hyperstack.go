@@ -397,7 +397,7 @@ func (m *Model) hyperJoinLayers() []JoinLayer {
 		case kindLayer:
 			out[at] = JoinLayer{Linear: l.Linear, Attn: l.Attn}
 		case kindIdx:
-			out[at] = JoinLayer{Attn: &Attention{NKVHeads: 1, HeadDim: l.indexed.Idx.Dim}}
+			out[at] = JoinLayer{Attn: &Attention{NKVHeads: 1, HeadDim: l.indexed.Idx.Dim, KeysOnly: true}}
 		case kindTail:
 			out[at] = JoinLayer{Linear: TailLayer((l.ple.Kernel-1)*l.ple.Dilation, l.ple.HC*l.ple.D)}
 		}
