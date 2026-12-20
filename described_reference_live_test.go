@@ -453,9 +453,6 @@ func describedBackend() engine.Backend {
 	if s, ok := b.(interface{ SetScoresF32(bool) }); ok {
 		s.SetScoresF32(true)
 	}
-	if s, ok := b.(interface{ SetFP4InputQ8(bool) }); ok {
-		s.SetFP4InputQ8(true)
-	}
 	if s, ok := b.(interface{ SetAffine8(bool) }); ok {
 		s.SetAffine8(false)
 	}
