@@ -1,6 +1,6 @@
 //go:build ggml
 
-package qwen4
+package qwen35
 
 import (
 	"math"
@@ -27,18 +27,13 @@ func TestLiveTheJITReadsATextAsWellAsGGML(t *testing.T) {
 	if dir == "" {
 		t.Skip("MEMDOORLLM_QWEN4_MODEL not set")
 	}
-	t.Setenv("MEMDOORLLM_MOE_RESIDENT", "1")
-	cfg, err := LoadConfig(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
 	st, err := safetensors.OpenModel(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	b := ggml.New()
 	t.Cleanup(b.Close)
-	m, err := LoadModel(b, st, cfg)
+	m, err := loadQwen4(b, st, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +44,7 @@ func TestLiveTheJITReadsATextAsWellAsGGML(t *testing.T) {
 	}
 	defer tok.Close()
 	ids := tok.Encode(jitText)
-	n, vocab := len(ids), cfg.Base.Vocab
+	n, vocab := len(ids), m.Cfg.Vocab
 	full := b.Floats(m.forwardAllT(b, b.FromInt32(ids, n), n, 0, m.newCaches()))
 	steps := func(on string) []float32 {
 		t.Setenv("MEMDOORLLM_GGML_JIT_DENSE", on)

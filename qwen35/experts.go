@@ -31,6 +31,9 @@ type Experts struct {
 	SelBias         engine.Tensor // [experts] f32, nil for none
 	Scale           float32       // 0 for 1
 	Shared          *qwen.MLP
+	// SharedGate weighs Shared's output by the sigmoid of its first row's
+	// value (blocks.GatedSharedExpert), nil for none.
+	SharedGate *qwen.QuantLinear
 	// Mode is the experts' quantization mode when it has no zero points
 	// ("mxfp4": engine.LoopOps.GatherModeMatmul), "" for affine.
 	Mode string
@@ -254,7 +257,7 @@ func (e *Experts) ForwardFrom(b engine.Backend, x, stream engine.Tensor) engine.
 	if e.RouterNorm != nil {
 		in = e.RouterNorm.Forward(b, stream)
 	}
-	logits := b.Cast(e.Router.Forward(b, in), engine.F32) // [1, L, experts]
+	logits := e.routerLogits(b, in) // [1, L, experts]
 	var idx, weights engine.Tensor
 	switch {
 	case e.Sigmoid || e.SelBias != nil:
@@ -330,10 +333,56 @@ func (e *Experts) ForwardFrom(b engine.Backend, x, stream engine.Tensor) engine.
 	if rr, ok := b.(engine.RawReader); ok {
 		out = b.Cast(out, rr.DTypeOf(x))
 	}
-	if e.Shared != nil {
+	if e.SharedGate != nil {
+		g := b.Slice(e.SharedGate.Forward(b, x), len(x.Shape())-1, 0, 1)
+		out = b.Add(out, b.Mul(b.Sigmoid(g), e.Shared.Forward(b, x)))
+	} else if e.Shared != nil {
 		out = b.Add(out, e.Shared.Forward(b, x))
 	}
 	return out
+}
+
+// routerLogits is the router's logits over in, in f32. A router the
+// checkpoint left out of its quantization multiplies in f32, in and its
+// weight cast: in the weight's own type the logits round to it, and which
+// experts a token takes changes at a near tie (Qwen4-35B-A3B's replies
+// were not the ones its family's f32 router gave, on all six prompts).
+func (e *Experts) routerLogits(b engine.Backend, in engine.Tensor) engine.Tensor {
+	r := e.Router
+	if r.Scales != nil {
+		return b.Cast(r.Forward(b, in), engine.F32)
+	}
+	y := b.MatMul(b.Cast(in, engine.F32), b.Transpose(b.Cast(r.Weight, engine.F32), 1, 0))
+	if r.Bias != nil {
+		y = b.Add(y, b.Cast(r.Bias, engine.F32))
+	}
+	return y
+}
+
+// loadSharedGated loads a gated shared expert at prefix
+// (blocks.GatedSharedExpert): shared_expert and shared_expert_gate.
+func (e *Experts) loadSharedGated(b engine.Backend, st *safetensors.File, prefix string, cfg qwen.Config) error {
+	if e.Shared != nil {
+		return fmt.Errorf("%s: a gated shared expert beside shared experts", prefix)
+	}
+	gs, bits := cfg.QuantFor(prefix + ".shared_expert.gate_proj")
+	var err error
+	if e.Shared, err = qwen.LoadMLP(b, st, prefix+".shared_expert", gs, bits); err != nil {
+		return err
+	}
+	// The gate is one row, loaded twice over. ggml-cuda's quantized matmul
+	// of 2 to 8 columns computes its rows two a block and reads the second
+	// whether the weight has it (mmvq.cu, rows_per_cuda_block: only the
+	// write is guarded): the row past a one-row weight is past its buffer,
+	// an illegal access where the buffer ends a mapping. On Qwen4-35B-A3B
+	// a prompt chunk of 2 to 8 tokens, or a step of as many replies,
+	// stopped the server at layer 17's gate. With the row there twice the
+	// kernels are the ones every other weight takes, and the first row's
+	// value the one row's.
+	gate := prefix + ".shared_expert_gate"
+	gs, bits = cfg.QuantFor(gate)
+	e.SharedGate, _, err = qwen.LoadQuantLinearRows(b, st, []string{gate, gate}, gs, bits)
+	return err
 }
 
 // RouteSeen, when set (by a test), gets each routed block's experts and

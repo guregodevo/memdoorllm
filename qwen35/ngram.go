@@ -1,10 +1,11 @@
-package qwen4
+package qwen35
 
 import (
 	"encoding/binary"
 	"fmt"
 	"strings"
 
+	"github.com/guregodevo/memdoorllm/blocks"
 	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
@@ -158,13 +159,23 @@ func ngramRows(ids, hist []int32, mults, sizes []int64, n, headsPer int, eos int
 	return rows
 }
 
-// HostBytes is the bytes of the n-gram tables in st, which stay on disk and
-// are read by row on the host: the part of the checkpoint the device never
-// holds (11.5 GB of Qwen4-35B-A3B's 31).
-func HostBytes(st *safetensors.File) int64 {
+// HostBytes is the bytes of d's n-gram tables in st, which stay on disk
+// and are read by row on the host: the part of the checkpoint the device
+// never holds (11.5 GB of Qwen4-35B-A3B's 31).
+func HostBytes(st *safetensors.File, d blocks.Model) int64 {
+	var tables []string
+	for _, l := range d.Layers {
+		if l.NGram.Kind != "" {
+			tables = append(tables, d.Prefix+l.NGram.Path+".ple_embedding.")
+		}
+	}
 	var n int64
 	for _, name := range st.Names() {
-		if !strings.Contains(name, ".ple_embedding.ngram_embedding.") {
+		in := false
+		for _, t := range tables {
+			in = in || strings.HasPrefix(name, t)
+		}
+		if !in {
 			continue
 		}
 		dt, shape, err := st.Info(name)

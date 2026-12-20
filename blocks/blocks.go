@@ -123,6 +123,36 @@ const (
 	// stream)) times the layer's input, through per_layer_projection and
 	// post_per_layer_input_norm, added to every stream but the first.
 	PerLayerGate Kind = "per_layer_gate"
+	// HyperConnection reads a model's parallel streams (Model.HC) as one
+	// mix for a block and, in a layer, adds the block's output back to
+	// each (Qwen4's hyper-connections): an RMS norm over each stream
+	// (hc_norm), a low-rank projection of it scaled by 1/streams
+	// (input_mix_weight_down), whose first HCLowRank values through SiLU
+	// and input_mix_weight_up weigh each stream's every value by their
+	// sigmoid, the mean over the streams the mix; a layer's down
+	// projection has the streams' inject weights as its last rows, the
+	// output added to stream i times twice their sigmoid. The model's last
+	// one (Model.HCMixer) only mixes, in the final norm's place.
+	HyperConnection Kind = "hyper_connection"
+	// NGramEmbedding adds a hashed n-gram embedding to the streams before
+	// its layer (Qwen4's ple, Model.NGram): each token's 2..N-grams hashed
+	// to a row of each table (ple_embedding.ngram_embedding.i, read on the
+	// host), the rows through key_proj and value_proj, each stream gated by
+	// the sigmoid of its normed match with the normed key, and a depthwise
+	// convolution of Kernel taps N tokens apart (conv1d, norm_conv) added.
+	// A conversation keeps its tokens on the host and the convolution's
+	// last rows.
+	NGramEmbedding Kind = "ngram_embedding"
+	// Indexer picks the blocks of keys an attention layer's query reads
+	// once the context passes Model.Indexer.Budget (Qwen4's): its own
+	// projection (index_qk_proj: Heads queries and one key, normed by
+	// q_layernorm and k_layernorm, rotated) scores blocks of Ratio keys'
+	// mean. A conversation caches each token's raw key.
+	Indexer Kind = "indexer"
+	// GatedSharedExpert is an MLP every token runs beside routed experts,
+	// its output times the sigmoid of shared_expert_gate's one value
+	// (Qwen's shared_expert, at the experts' path).
+	GatedSharedExpert Kind = "gated_shared_expert"
 )
 
 // Dims are the sizes a block's bytes depend on, from the config.
@@ -136,6 +166,10 @@ type Dims struct {
 	ShortConvDim, ShortConvKernel int
 	// Mamba-2's heads, their width, groups, state and kernel.
 	MambaHeads, MambaHeadDim, MambaGroups, MambaState, MambaKernel int
+	// IndexerDim is an Indexer's key width; NGramTail the rows an
+	// NGramEmbedding's convolution keeps ((kernel-1)·N) and HCWidth the
+	// streams' width (streams × hidden).
+	IndexerDim, NGramTail, HCWidth int
 }
 
 // tensors are the tensors a kind owns under its path: names of a
@@ -156,7 +190,12 @@ var tensors = map[Kind][]string{
 	FusedAttention:  {"qkv_proj.weight", "o_proj.weight"},
 	FusedMLP:        {"gate_up_proj.weight", "down_proj.weight"},
 	PlainMLP:        {"up_proj.weight", "down_proj.weight"},
-	GatedAttention:  {"q_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight"},
+	HyperConnection: {"hc_norm.weight", "input_mix_weight_down.weight", "input_mix_weight_up.weight"},
+	// The tables are Embedding blocks of their own (Model.Blocks).
+	NGramEmbedding:    {"key_proj.weight", "value_proj.weight", "conv1d.weight", "norm_key.weight", "norm_query.weight", "norm_conv.weight"},
+	Indexer:           {"index_qk_proj.weight", "q_layernorm.weight", "k_layernorm.weight"},
+	GatedSharedExpert: {"shared_expert.gate_proj.weight", "shared_expert.up_proj.weight", "shared_expert.down_proj.weight", "shared_expert_gate.weight"},
+	GatedAttention:    {"q_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight"},
 	GatedDeltaNet: {"in_proj_qkv.weight", "in_proj_z.weight", "in_proj_a.weight", "in_proj_b.weight", "out_proj.weight",
 		"conv1d.weight", "dt_bias", "A_log", "norm.weight"},
 	ShortConv:     {"in_proj.weight", "conv.weight", "out_proj.weight"},
@@ -199,6 +238,9 @@ var optional = map[Kind][]string{
 
 // TokenBytes is the bytes the kind caches a token of a conversation.
 func (k Kind) TokenBytes(d Dims) int64 {
+	if k == Indexer { // a raw key, kept as a pool's keys and values
+		return 2 * int64(d.IndexerDim) * int64(d.KVBytes)
+	}
 	if k.Attends() {
 		return 2 * int64(d.KVHeads) * int64(d.HeadDim) * int64(d.KVBytes) // keys and values
 	}
@@ -222,6 +264,9 @@ func (k Kind) StateBytes(d Dims) int64 {
 	if k == Mamba2 { // the tail and the states, f32
 		conv := int64(d.MambaHeads*d.MambaHeadDim + 2*d.MambaGroups*d.MambaState)
 		return (int64(d.MambaKernel-1)*conv + int64(d.MambaHeads*d.MambaHeadDim*d.MambaState)) * 4
+	}
+	if k == NGramEmbedding { // the convolution's last rows, f32
+		return int64(d.NGramTail) * int64(d.HCWidth) * 4
 	}
 	if k == ShortConv { // the tail, and a placeholder state a channel
 		return int64(d.ShortConvKernel) * int64(d.ShortConvDim) * 4
@@ -302,6 +347,12 @@ type Layer struct {
 	// deviation, before its activation (Gemma 3n's
 	// activation_sparsity_pattern); 0 for all of it.
 	ActSparsity float64
+	// MixerHC and FFNHC are the hyper-connections around the mixer and
+	// the feed-forward block (Model.HC), in the norms' place; NGram the
+	// n-gram embedding added before the layer; Indexer the attention's;
+	// Shared a gated shared expert beside routed experts. Kind "" for
+	// none.
+	MixerHC, FFNHC, NGram, Indexer, Shared Block
 }
 
 // PerLayerInputs are a model's per-layer inputs (Gemma 3n's): a token's
@@ -416,6 +467,39 @@ type Model struct {
 	AltUpProj, AltUpUnembed []Block
 	AltUpClip               float64
 	AltUpScale              bool
+	// HC is the parallel streams the layers' hyper-connections read and
+	// write (hc_count), 0 for one stream; HCLowRank their mix's rank
+	// (hc_lowrank). The embedding is copied into each stream; HCMixer
+	// mixes them into the stream the head reads, in Norm's place.
+	HC, HCLowRank int
+	HCMixer       Block
+	// NGram sizes the n-gram embeddings (NGramEmbedding), nil for none.
+	NGram *NGramDims
+	// Indexer sizes the attention's indexers, nil for none.
+	Indexer *IndexerDims
+	// DeltaGate is the gated delta net's output gate: "sigmoid"
+	// (output_gate_type), "" for Qwen3.5's SiLU.
+	DeltaGate string
+}
+
+// NGramDims are the n-gram embeddings' sizes: n-grams of 2..N tokens,
+// PerN tables each, Width values a token in all, a convolution of Kernel
+// taps N tokens apart. Tables are each table's rows, in order. Seed is the
+// hash's (seed, the reference's 1234 when the config has none); layer
+// NGram's i-th embedding hashes with Seed + a prime times i. EOS is the
+// token an n-gram reads before a conversation's first.
+type NGramDims struct {
+	N, PerN, Width, Kernel int
+	Tables                 []int
+	Seed                   int64
+	EOS                    int32
+}
+
+// IndexerDims are an indexer's sizes: Heads queries and one key, Dim
+// wide; Budget tokens a query reads at most past which it picks blocks of
+// Ratio keys.
+type IndexerDims struct {
+	Heads, Dim, Budget, Ratio int
 }
 
 // TokenBytes is the bytes a conversation caches a token: every layer's
@@ -427,7 +511,7 @@ func (m Model) TokenBytes() int64 {
 		if l.HeadDim > 0 {
 			d.HeadDim, d.KVHeads = l.HeadDim, l.KVHeads
 		}
-		n += l.Mixer.Kind.TokenBytes(d) + l.FFN.Kind.TokenBytes(d)
+		n += l.Mixer.Kind.TokenBytes(d) + l.FFN.Kind.TokenBytes(d) + l.Indexer.Kind.TokenBytes(d)
 	}
 	return n
 }
@@ -436,7 +520,7 @@ func (m Model) TokenBytes() int64 {
 func (m Model) StateBytes() int64 {
 	var n int64
 	for _, l := range m.Layers {
-		n += l.Mixer.Kind.StateBytes(m.Dims) + l.FFN.Kind.StateBytes(m.Dims)
+		n += l.Mixer.Kind.StateBytes(m.Dims) + l.FFN.Kind.StateBytes(m.Dims) + l.NGram.Kind.StateBytes(m.Dims)
 	}
 	return n
 }
@@ -455,9 +539,15 @@ func (m Model) Blocks() []Block {
 		if l.PostNorm.Kind != "" {
 			out = append(out, l.PostNorm)
 		}
-		for _, n := range []Block{l.MixerOutNorm, l.FFNOutNorm, l.Side, l.Router, l.SideNorm, l.FFNMidNorm, l.SideOutNorm, l.Laurel, l.AltUp, l.PerLayer} {
+		for _, n := range []Block{l.MixerOutNorm, l.FFNOutNorm, l.Side, l.Router, l.SideNorm, l.FFNMidNorm, l.SideOutNorm, l.Laurel, l.AltUp, l.PerLayer,
+			l.MixerHC, l.FFNHC, l.NGram, l.Indexer, l.Shared} {
 			if n.Kind != "" {
 				out = append(out, n)
+			}
+		}
+		if l.NGram.Kind != "" && m.NGram != nil {
+			for i := range m.NGram.Tables {
+				out = append(out, Block{Kind: Embedding, Path: fmt.Sprintf("%s.ple_embedding.ngram_embedding.%d", l.NGram.Path, i)})
 			}
 		}
 	}
@@ -466,6 +556,9 @@ func (m Model) Blocks() []Block {
 	}
 	out = append(append(out, m.AltUpProj...), m.AltUpUnembed...)
 	out = append(out, m.Norm)
+	if m.HCMixer.Kind != "" {
+		out = append(out, m.HCMixer)
+	}
 	if m.Head != nil {
 		out = append(out, *m.Head)
 	}

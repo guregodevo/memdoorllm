@@ -1,12 +1,12 @@
-package qwen4
+package qwen35
 
 import (
 	"fmt"
 	"sync"
 
+	"github.com/guregodevo/memdoorllm/blocks"
 	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/qwen"
-	"github.com/guregodevo/memdoorllm/qwen35"
 	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
@@ -35,18 +35,21 @@ type PLE struct {
 	Kernel, Dilation             int
 }
 
-func loadPLE(b engine.Backend, st *safetensors.File, prefix string, cfg Config, index int) (*PLE, error) {
+// loadPLE loads the n-gram embedding (blocks.NGramEmbedding) of d at
+// prefix, the index-th of the model's.
+func loadPLE(b engine.Backend, st *safetensors.File, prefix string, d blocks.Model, cfg qwen.Config, index int) (*PLE, error) {
+	ng := d.NGram
 	p := &PLE{
-		st: st, n: cfg.NGram, per: cfg.HeadsPerNGram, eos: cfg.NGramEOS,
-		HC: cfg.HC, D: cfg.Base.Hidden, Dim: cfg.PLEDim,
-		Kernel: cfg.PLEKernel, Dilation: cfg.NGram,
-		mults: ngramMultipliers(cfg.Base.Vocab, cfg.NGram, cfg.Seed+ngPrime1*int64(index)),
+		st: st, n: ng.N, per: ng.PerN, eos: ng.EOS,
+		HC: d.HC, D: cfg.Hidden, Dim: ng.Width,
+		Kernel: ng.Kernel, Dilation: ng.N,
+		mults: ngramMultipliers(cfg.Vocab, ng.N, ng.Seed+ngPrime1*int64(index)),
 	}
 	heads := (p.n - 1) * p.per
 	dim := 0
 	for h := 0; h < heads; h++ {
 		name := fmt.Sprintf("%s.ple_embedding.ngram_embedding.%d", prefix, h)
-		gs, bits := cfg.Base.QuantFor(name)
+		gs, bits := cfg.QuantFor(name)
 		t, err := openNGramTable(st, name, gs, bits)
 		if err != nil {
 			return nil, err
@@ -59,7 +62,7 @@ func loadPLE(b engine.Backend, st *safetensors.File, prefix string, cfg Config, 
 		return nil, fmt.Errorf("%s: the n-gram tables hold %d values a token, ple_embed_dim is %d", prefix, dim, p.Dim)
 	}
 	load := func(name string) (*qwen.QuantLinear, error) {
-		gs, bits := cfg.Base.QuantFor(prefix + "." + name)
+		gs, bits := cfg.QuantFor(prefix + "." + name)
 		return qwen.LoadQuantLinear(b, st, prefix+"."+name, gs, bits, false)
 	}
 	var err error
@@ -70,7 +73,7 @@ func loadPLE(b engine.Backend, st *safetensors.File, prefix string, cfg Config, 
 		return nil, err
 	}
 	norm := func(name string) (*groupNorm, error) {
-		return loadGroupNorm(b, st, prefix+"."+name+".weight", p.HC, p.D, cfg.Base.RMSEps)
+		return loadGroupNorm(b, st, prefix+"."+name+".weight", p.HC, p.D, cfg.RMSEps)
 	}
 	if p.NormKey, err = norm("norm_key"); err != nil {
 		return nil, err
@@ -148,10 +151,10 @@ func (p *PLE) embed(toks []int32, offs []int, rows bool, hists []*histCache) ([]
 // history and convolution tail hists[0] and tails[0]; or one token of each
 // of S conversations, row j at offs[j] with hists[j] and tails[j], held
 // the rows on and off when some are held.
-func (p *PLE) Forward(b engine.Backend, h engine.Tensor, ids []int32, offs []int, rows bool, hists []*histCache, tails []*qwen35.LinearCache, held *qwen35.RowsOn) engine.Tensor {
+func (p *PLE) Forward(b engine.Backend, h engine.Tensor, ids []int32, offs []int, rows bool, hists []*histCache, tails []*LinearCache, held *RowsOn) engine.Tensor {
 	lo, ok := b.(engine.LoopOps)
 	if !ok {
-		panic("qwen4: the backend has no Sqrt, Div and Minimum (engine.LoopOps)")
+		panic("qwen35: the backend has no Sqrt, Div and Minimum (engine.LoopOps)")
 	}
 	S := len(ids)
 	// The rows are read on the host, from the tables on disk: in a recorded
@@ -162,7 +165,7 @@ func (p *PLE) Forward(b engine.Backend, h engine.Tensor, ids []int32, offs []int
 		}
 		vals, err := p.embed(toks, at, rows, hists)
 		if err != nil {
-			panic(fmt.Errorf("qwen4: the n-gram tables: %w", err))
+			panic(fmt.Errorf("qwen35: the n-gram tables: %w", err))
 		}
 		return vals
 	}
@@ -204,7 +207,7 @@ func (p *PLE) Forward(b engine.Backend, h engine.Tensor, ids []int32, offs []int
 	if rows {
 		B, T = S, 1
 	}
-	full := qwen35.TailWindow(b, tails, b.Reshape(x, B, T, C), n, held) // [B, n+T, C]
+	full := TailWindow(b, tails, b.Reshape(x, B, T, C), n, held) // [B, n+T, C]
 	var conv engine.Tensor
 	for j, tap := range p.taps {
 		term := b.Mul(b.Slice(full, 1, j*p.Dilation, j*p.Dilation+T), tap)

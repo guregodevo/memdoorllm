@@ -24,7 +24,6 @@ import (
 	"github.com/guregodevo/memdoorllm/inkling2"
 	"github.com/guregodevo/memdoorllm/qwen"
 	"github.com/guregodevo/memdoorllm/qwen35"
-	"github.com/guregodevo/memdoorllm/qwen4"
 	"github.com/guregodevo/memdoorllm/safetensors"
 	"github.com/guregodevo/memdoorllm/tokenizer"
 )
@@ -142,9 +141,6 @@ type Engine struct {
 	tokTableOnce sync.Once
 	// q35 is the loaded Qwen3.5 text stack (nil for other families).
 	q35 *qwen35.Model
-	// q4 is Qwen4's model: its replies decode together on Qwen3.5's
-	// batched decoder (Engine.deltaRows).
-	q4 *qwen4.Model
 
 	// slots are the sessions BeginChat decodes on together (engine_batch.go),
 	// made on the first BeginChat: slotBusy marks a slot holding a reply,
@@ -239,22 +235,12 @@ func Open(modelDir string) (*Engine, error) {
 	// shared loader refuses it, so it is read first.
 	var cfg qwen.Config
 	var ink inkling2.Config
-	var q4 qwen4.Config
 	var err error
 	if inkling2.Handles(inkling2.ModelType(modelDir)) {
 		if ink, err = inkling2.LoadConfig(modelDir); err != nil {
 			return nil, err
 		}
 		cfg = qwen.Config{ModelType: ink.ModelType, Vocab: ink.UnpaddedVocab, EosTokens: ink.EosTokens}
-	} else if qwen4.Handles(qwen4.ModelType(modelDir)) {
-		// Qwen4's config nests under text_config too. The shared config
-		// keeps its type, vocabulary and stop tokens only: its architecture
-		// is its own (arch.hyper), with the fast paths measured on it
-		// (AGENTS.md rule 9), not Qwen3.8's.
-		if q4, err = qwen4.LoadConfig(modelDir); err != nil {
-			return nil, err
-		}
-		cfg = qwen.Config{ModelType: q4.Base.ModelType, Vocab: q4.Base.Vocab, EosTokens: q4.Base.EosTokens}
 	} else if cfg, err = qwen.LoadConfig(modelDir); err != nil {
 		return nil, err
 	}
@@ -262,26 +248,41 @@ func Open(modelDir string) (*Engine, error) {
 	described := !hasFamily(cfg.ModelType)
 	setVecdotF32(described)
 	onDescription := described || describedFamily(cfg.ModelType, bk)
+	// A family whose forward is its description's (ownConventions) keeps
+	// its config as its family reads it.
+	fromDescription := onDescription || ownConventions[cfg.ModelType]
 	var desc blocks.Model
-	if onDescription {
-		if desc, err = describe(modelDir, &cfg); err != nil {
+	if fromDescription {
+		c := &cfg
+		if !onDescription {
+			own := cfg
+			c = &own
+		}
+		if desc, err = describe(modelDir, c); err != nil {
 			return nil, err
 		}
 	}
 	e := &Engine{bk: bk, mtype: cfg.ModelType, stops: map[int32]bool{}, vocab: cfg.Vocab, modelDir: modelDir, window: ContextLength(modelDir)}
 	b := e.bk
 	a := archOf(cfg, inkling2.Handles(cfg.ModelType))
-	a.hyper = qwen4.Handles(cfg.ModelType)
+	if desc.HC > 0 {
+		// On streams: its architecture is its own (arch.hyper), with the
+		// fast paths measured on it (AGENTS.md rule 9), not Qwen3.8's.
+		a = arch{hyper: true}
+	}
+	if fromDescription {
+		a.tokenBytes = desc.TokenBytes()
+	}
 	if onDescription { // on qwen35's stack (below)
-		a.plain, a.tokenBytes, a.stateBytes = true, desc.TokenBytes(), desc.StateBytes()
+		a.plain, a.stateBytes = true, desc.StateBytes()
 	}
 	st, err := safetensors.OpenModel(modelDir)
 	if err != nil {
 		return nil, err
 	}
 	var hostBytes int64 // the weights the device never holds
-	if a.hyper {
-		hostBytes = qwen4.HostBytes(st)
+	if desc.NGram != nil {
+		hostBytes = qwen35.HostBytes(st, desc)
 	}
 	resolveStreams(b, a, modelDir, hostBytes)
 	resolveTokenBudget(b, a, cfg, modelDir)
@@ -300,10 +301,12 @@ func Open(modelDir string) (*Engine, error) {
 		// (pooled rows, recorded steps).
 		family = "described"
 	}
-	// Attention's q·k in f32 for a model with no family: one whose keys
-	// pass f16's range (Qwen2.5-VL's) reads NaN otherwise (ggml scores).
+	// Attention's q·k in f32 for a forward from its description: one whose
+	// keys pass f16's range reads NaN otherwise (ggml scores): Qwen2.5-VL
+	// with no family, and Qwen2.5-1.5B from its description with
+	// MEMDOORLLM_DESCRIBED=1, where its family's f16 was kept (RTX 5090).
 	if s, ok := b.(interface{ SetScoresF32(bool) }); ok {
-		s.SetScoresF32(described)
+		s.SetScoresF32(onDescription)
 	}
 	// And its FP4 experts' input at 8 bits, its 8-bit weights as f16: each
 	// read gpt-oss-20b several percent off MLX's (ggml SetFP4InputQ8,
@@ -335,31 +338,18 @@ func Open(modelDir string) (*Engine, error) {
 		}
 		sm = m
 		e.experts = m.Experts
-	case "qwen3_5":
+	case "qwen3_5", "qwen4_moe":
 		// Its stack from the description its config and tensors give, as a
-		// model with no family's: layer by layer the one written for it
-		// (TestQwen35sDescriptionIsTheOneItsCheckpointGives).
-		c := cfg
-		d, err := describe(modelDir, &c)
-		if err != nil {
-			return nil, err
+		// model with no family's (ownConventions).
+		if a.hyper {
+			resolveHyperBudget(b, modelDir, desc.TokenBytes(), hostBytes)
 		}
-		m, err := qwen35.LoadDescribed(b, st, cfg, d)
+		m, err := qwen35.LoadDescribed(b, st, cfg, desc)
 		if err != nil {
 			return nil, err
 		}
 		sm = m
 		e.q35 = m
-	case qwen4.TypeMoE:
-		resolveResidentExperts(b, modelDir, hostBytes)
-		resolveHyperBudget(b, modelDir, q4.CacheBytesPerToken(), hostBytes)
-		m, err := qwen4.LoadModel(b, st, q4)
-		if err != nil {
-			return nil, err
-		}
-		sm = m
-		e.q4 = m
-		e.experts = m.Experts
 	case inkling2.TypeLoop:
 		ink.StreamExperts = streamExperts(inkling2.ExpertBytes(st))
 		ink.ExpertCacheBytes = expertCacheBytes()
@@ -440,7 +430,7 @@ func Open(modelDir string) (*Engine, error) {
 		if bp, ok := b.(engine.BatchPeaker); ok {
 			bp.ResetBatchPeak()
 		}
-		if err := fitDescribed(b, describedModel, cfg.ModelType, e.tok, mt.Opening(), mt.ReplyOpening(), embedScales(bc, desc), e.window); err != nil {
+		if err := fitDescribed(b, describedModel, cfg.ModelType, e.tok, mt.Opening(), mt.ReplyOpening(), embedScales(bc, desc), e.window, selfCheckKept(modelDir, cfg.ModelType, desc)); err != nil {
 			return nil, err
 		}
 		pinAll(e.bk) // the norms' weights the self-check made (SetNormOffset)

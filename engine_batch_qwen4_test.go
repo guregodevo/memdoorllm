@@ -6,19 +6,24 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/guregodevo/memdoorllm/blocks"
 	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/qwen"
-	"github.com/guregodevo/memdoorllm/qwen4"
+	"github.com/guregodevo/memdoorllm/qwen35"
 	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
-// qwen4Engine is an Engine on the tiny Qwen4 model of qwen4's tests, on
+// qwen4Engine is an Engine on the tiny Qwen4 model of qwen35's tests, on
 // this build's backend, with no tokenizer: the slots are driven by their
-// sessions.
+// sessions. The model is its description's, as Open loads it.
 func qwen4Engine(t *testing.T) *Engine {
 	t.Helper()
-	dir := filepath.Join("qwen4", "testdata", "tiny-f32")
-	cfg, err := qwen4.LoadConfig(dir)
+	dir := filepath.Join("qwen35", "testdata", "qwen4", "tiny-f32")
+	cfg, err := qwen.LoadConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := blocks.InferDir(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,18 +35,18 @@ func qwen4Engine(t *testing.T) *Engine {
 	if c, ok := b.(interface{ Close() }); ok {
 		t.Cleanup(c.Close)
 	}
-	m, err := qwen4.LoadModel(b, st, cfg)
+	m, err := qwen35.LoadDescribed(b, st, cfg, d)
 	if err != nil {
 		t.Skip(err)
 	}
 	pinAll(b)
-	return &Engine{bk: b, q4: m, session: m.NewSession()}
+	return &Engine{bk: b, q35: m, session: m.NewSession()}
 }
 
 // QWEN4 READS THE PROMPTS WAITING IN ONE FORWARD, AND ASKS FOR ITS ROOM.
 //
 // With MEMDOORLLM_PROMPT_ROWS=1 the prompts BeginChats is given are set
-// aside and read in one forward (qwen4.Model.PrefillRows), each reply's
+// aside and read in one forward (qwen35.Model.PrefillRows), each reply's
 // first token its next step's. Four requests on three slots: three are
 // read together, the fourth finds no slot. The replies are the ones the
 // prompts read one at a time give.
@@ -52,7 +57,6 @@ func qwen4Engine(t *testing.T) *Engine {
 // the replies are the same. With MEMDOORLLM_PREFILL_ALL=2 two begin and the
 // others wait for the next step (startsBeforeStep).
 func TestQwen4ReadsThePromptsWaitingInOneForwardAndAsksForItsRoom(t *testing.T) {
-	t.Setenv("MEMDOORLLM_MOE_RESIDENT", "1")
 	// The runs compared keep one JIT plan: a site tuned between them (its
 	// first run's steps) changes the kernel and the tiny model's near ties
 	// with it (a box with no plans on disk, 2026-12-18).
@@ -129,7 +133,7 @@ func TestQwen4ReadsThePromptsWaitingInOneForwardAndAsksForItsRoom(t *testing.T) 
 	check("read together", got, errs)
 
 	// Room for the working reserve and 13 tokens: any one prompt, no two.
-	stackFree = func(engine.Backend) int64 { return int64(workingBytes) + e.q4.PromptBytes(13) }
+	stackFree = func(engine.Backend) int64 { return int64(workingBytes) + e.q35.PromptBytes(13) }
 	got, errs, n = decode("1")
 	if n != 0 {
 		t.Errorf("with no room for two prompts, %d were read together", n)
@@ -167,7 +171,6 @@ func TestQwen4ReadsThePromptsWaitingInOneForwardAndAsksForItsRoom(t *testing.T) 
 // nothing): read together, the replies of both rounds are the ones read
 // one at a time give, on engines of their own.
 func TestQwen4ReadsTogetherTheTurnsThatGoOn(t *testing.T) {
-	t.Setenv("MEMDOORLLM_MOE_RESIDENT", "1")
 	withParallel(t, 3)
 	oldLate, oldMin := beginLate, qwen.SetMarkMinTokens(4)
 	beginLate = true
@@ -256,7 +259,6 @@ func TestQwen4ReadsTogetherTheTurnsThatGoOn(t *testing.T) {
 // others decode. No row is stacked again, and each reply is the one moving
 // rows give (engine.MoveRows, each joining row copied out and in).
 func TestQwen4OnFixedRowsRepliesJoinAndLeaveInPlace(t *testing.T) {
-	t.Setenv("MEMDOORLLM_MOE_RESIDENT", "1")
 	withParallel(t, 3)
 	oldLate, oldFixed, oldMove := beginLate, fixedRows, engine.MoveRows
 	t.Cleanup(func() { beginLate, fixedRows, engine.MoveRows = oldLate, oldFixed, oldMove })
