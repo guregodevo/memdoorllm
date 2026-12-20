@@ -32,6 +32,7 @@ import (
 	"os"
 	"runtime"
 	"strconv"
+	"unsafe"
 
 	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/envvar"
@@ -311,7 +312,7 @@ type send struct{ src, dst *C.struct_ggml_tensor }
 
 // acrossKey is a tensor read on another device while a step is recorded.
 type acrossKey struct {
-	x *tensor
+	t *C.struct_ggml_tensor
 	d int
 }
 
@@ -449,43 +450,71 @@ func (rs *recording) freeSegments() {
 }
 
 // sendLocked is x on device d for the step being recorded: a tensor there
-// that a send fills before each run of the segment that reads it. Called
-// with b.mu held.
+// that a send fills before each run of the segment that reads it, or that
+// is filled once for a weight. A view of a leaf (an input's prefix, a
+// cache's) is the same view of the leaf sent whole. Called with b.mu held.
 func (b *Backend) sendLocked(rs *recording, x *tensor, d int) *tensor {
-	k := acrossKey{x, d}
+	k := acrossKey{x.t, d}
 	if cp := rs.across[k]; cp != nil {
 		return cp
-	}
-	if x.t.view_src != nil {
-		panic(fmt.Sprintf("ggml: a view of %v read from device %d on device %d", x.shape, b.devOf(x), d))
-	}
-	ctx := newCtx(ctxMem)
-	t := C.ggml_dup_tensor(ctx, x.t)
-	t.nb = x.t.nb
-	buf := b.allocCtx(ctx)
-	if buf == nil {
-		C.ggml_free(ctx)
-		panic(fmt.Sprintf("ggml: no room on device %d for a result of %v from another", d, x.shape))
-	}
-	b.noteBuf(buf, heldLeaves)
-	cp := &tensor{t: t, ctx: ctx, buf: buf, shape: append([]int(nil), x.shape...), dt: x.dt, pin: true, input: true}
-	if x.pin && !x.input && (x.grp == nil || x.grp.base == nil) && x.t.data != nil {
-		// A weight: the same at every run, copied once.
-		settle()
-		C.ggml_backend_synchronize(b.devs[b.devOf(x)].be)
-		C.ggml_backend_tensor_copy(x.t, t)
-		if !b.warnedPinned {
-			b.warnedPinned = true
-			fmt.Fprintf(os.Stderr, "ggml: a weight of %v on device %d is read on device %d: a copy for the recorded step\n", x.shape, b.devOf(x), d)
-		}
-	} else {
-		rs.sends = append(rs.sends, send{src: x.t, dst: t})
 	}
 	if rs.across == nil {
 		rs.across = map[acrossKey]*tensor{}
 	}
+	static := x.pin && !x.input && (x.grp == nil || x.grp.base == nil)
+	ctx := newCtx(ctxMem)
+	var t *C.struct_ggml_tensor
+	if src := x.t.view_src; src != nil {
+		if src.op != C.GGML_OP_NONE {
+			panic(fmt.Sprintf("ggml: a view of a result of %v read from device %d on device %d", x.shape, b.devOf(x), d))
+		}
+		base := b.sendLeaf(rs, src, d, static)
+		t = C.ggml_dup_tensor(ctx, x.t)
+		t.nb = x.t.nb
+		t.data = unsafe.Add(base.data, uintptr(x.t.view_offs))
+		t.buffer = base.buffer
+	} else {
+		t = b.sendLeaf(rs, x.t, d, static)
+	}
+	cp := &tensor{t: t, ctx: ctx, shape: append([]int(nil), x.shape...), dt: x.dt, pin: true, input: true}
+	rs.across[k] = cp
+	rs.crossed = append(rs.crossed, cp)
+	return cp
+}
+
+// sendLeaf is the leaf src on device d for the step being recorded: copied
+// once when static (a weight), else at each run. Called with b.mu held.
+func (b *Backend) sendLeaf(rs *recording, src *C.struct_ggml_tensor, d int, static bool) *C.struct_ggml_tensor {
+	k := acrossKey{src, d}
+	if cp := rs.across[k]; cp != nil {
+		return cp.t
+	}
+	ctx := newCtx(ctxMem)
+	t := C.ggml_dup_tensor(ctx, src)
+	t.nb = src.nb
+	buf := b.allocCtx(ctx)
+	if buf == nil {
+		C.ggml_free(ctx)
+		panic(fmt.Sprintf("ggml: no room on device %d for a tensor read from another", d))
+	}
+	b.noteBuf(buf, heldLeaves)
+	from := b.devOf(&tensor{t: src})
+	if static {
+		settle()
+		if from >= 0 {
+			C.ggml_backend_synchronize(b.devs[from].be)
+		}
+		C.ggml_backend_tensor_copy(src, t)
+		if !b.warnedPinned {
+			b.warnedPinned = true
+			fmt.Fprintf(os.Stderr, "ggml: a weight on device %d is read on device %d: a copy for the recorded step\n", from, d)
+		}
+	} else {
+		rs.sends = append(rs.sends, send{src: src, dst: t})
+	}
+	cp := &tensor{t: t, ctx: ctx, buf: buf, pin: true, input: true}
 	rs.across[k] = cp
 	rs.crossed = append(rs.crossed, cp)
 	b.crossed++
-	return cp
+	return t
 }
