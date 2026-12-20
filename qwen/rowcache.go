@@ -40,7 +40,10 @@ func (c *KVCache) RowHeld(b engine.Backend, n int) {
 // RowSettled views the keys and values at the row's length n.
 func (c *KVCache) RowSettled(rp engine.BatchStepReplayer, n int) {
 	if c.K != nil {
-		c.K, c.V = rp.CacheView(c.K, n), rp.CacheView(c.V, n)
+		c.K = rp.CacheView(c.K, n)
+		if c.V != nil {
+			c.V = rp.CacheView(c.V, n)
+		}
 	}
 }
 

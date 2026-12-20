@@ -328,7 +328,7 @@ func joinPoolInPlace(col []*qwen.KVCache, offsets []int) bool {
 				return false
 			}
 			at[j] = r
-		} else if c.Len() > 0 && (c.K == nil || c.V == nil) {
+		} else if c.Len() > 0 && c.K == nil {
 			return false // parked
 		}
 	}

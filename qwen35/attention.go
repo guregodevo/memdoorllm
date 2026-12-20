@@ -22,6 +22,9 @@ type Attention struct {
 	QKV          *qwen.QuantLinear
 	qkvRows      []int
 	QNorm, KNorm *qwen.RMSNorm // nil: no q and k norms
+	// KeysOnly: the caches hold keys and no values (an indexer's raw keys,
+	// hyperJoinLayers): their pool has none either.
+	KeysOnly bool
 	// QKWhole: the q and k norms run over the whole projections, not a
 	// head at a time (their weights are as wide as the projections).
 	QKWhole                   bool
@@ -574,6 +577,16 @@ func (a *Attention) pooled(kp engine.KVPooler, caches []*qwen.KVCache, offsets [
 // pooledRoomy is pooled, a new pool made with up to rows rows
 // (engine.RoomyRows): as many past the caches' as spareBytes holds.
 func (a *Attention) pooledRoomy(kp engine.KVPooler, caches []*qwen.KVCache, offsets []int, rows int) engine.Pool {
+	dv := a.HeadDim
+	if a.KeysOnly {
+		dv = 0
+	}
+	return poolOf(kp, caches, offsets, rows, a.NKVHeads, a.HeadDim, dv)
+}
+
+// poolOf is pooledRoomy for hk heads of keys d wide and values dv wide; dv
+// 0 is a pool of keys alone (AppendKeys).
+func poolOf(kp engine.KVPooler, caches []*qwen.KVCache, offsets []int, rows, hk, d, dv int) engine.Pool {
 	if pool := sharedPool(caches, offsets); pool != nil && (rows == 0 || !tooRoomy(pool.Rows(), len(caches))) {
 		return pool
 	}
@@ -593,11 +606,11 @@ func (a *Attention) pooledRoomy(kp engine.KVPooler, caches []*qwen.KVCache, offs
 	room = max(room+poolSpare(), told+1)
 	if rows > B {
 		// A row's keys and values, f16.
-		row := 2 * a.NKVHeads * room * 2 * a.HeadDim
+		row := hk * room * 2 * (d + dv)
 		spare := min(rows-B, roomyPoolBytes/row)
 		ks, vs = ks[:B+spare], vs[:B+spare]
 	}
-	pool := kp.PoolKV(ks, vs, a.NKVHeads, a.HeadDim, a.HeadDim, room)
+	pool := kp.PoolKV(ks, vs, hk, d, dv, room)
 	for j, c := range caches {
 		c.Lend(pool, j, offsets[j])
 	}

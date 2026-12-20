@@ -42,7 +42,9 @@ func (b *Backend) PoolKV(ks, vs []engine.Tensor, hk, d, dv, room int) engine.Poo
 	// a pool's values stay f16 under MEMDOORLLM_KV=q8_0, its keys need not.
 	kShape := []int{B, hk, room, d}
 	p.k = b.poolBuffer(kShape, false, b.cacheType(kShape, false))
-	p.v = b.poolBuffer([]int{B, hk, room, dv}, !b.flash, C.GGML_TYPE_F16)
+	if dv > 0 { // none for a pool of keys alone
+		p.v = b.poolBuffer([]int{B, hk, room, dv}, !b.flash, C.GGML_TYPE_F16)
+	}
 	b.mu.Lock()
 	if b.rec0 != nil {
 		// The copies would be nodes of the recorded step, run again at
@@ -57,7 +59,9 @@ func (b *Backend) PoolKV(ks, vs []engine.Tensor, hk, d, dv, room int) engine.Poo
 			continue
 		}
 		b.writeCacheRow(p.k.grp, as(ks[j]), j)
-		b.writeCacheRow(p.v.grp, as(vs[j]), j)
+		if p.v != nil {
+			b.writeCacheRow(p.v.grp, as(vs[j]), j)
+		}
 	}
 	b.mu.Unlock()
 	return p
@@ -94,12 +98,21 @@ func (p *kvPool) Rows() int { return p.rows }
 func (p *kvPool) Room() int { return p.room }
 
 // Tensors are what holds the pool, for pinning.
-func (p *kvPool) Tensors() []engine.Tensor { return []engine.Tensor{p.k, p.v} }
+func (p *kvPool) Tensors() []engine.Tensor {
+	if p.v == nil {
+		return []engine.Tensor{p.k}
+	}
+	return []engine.Tensor{p.k, p.v}
+}
 
 // Append writes k, v [B, Hk, 1, D] at row j's token at[j].
 func (p *kvPool) Append(k, v engine.Tensor, at []int) {
 	b := p.b
-	tk, tv := as(k), as(v)
+	tk := as(k)
+	var tv *tensor
+	if p.v != nil {
+		tv = as(v)
+	}
 	B := len(at) // the pool's first rows, when fewer than it holds (engine.RowPrefix)
 	b.mu.Lock()
 	rs := b.rec0
@@ -124,7 +137,7 @@ func (p *kvPool) Append(k, v engine.Tensor, at []int) {
 	// Dv*Hk values of each row.
 	m := p.dv * p.hk
 	var vIdx *tensor
-	if p.v.grp.vt {
+	if p.v != nil && p.v.grp.vt {
 		if recorded {
 			vIdx = b.replayPoolCols(p.room, m)
 		} else {
@@ -151,6 +164,10 @@ func (p *kvPool) Append(k, v engine.Tensor, at []int) {
 	}
 	b.extra = append(b.extra, C.ggml_set_rows(ctx, firstRows(p.k.grp.base), src, idx))
 	b.extraDeps = append(b.extraDeps, tk, kIdx)
+	if p.v == nil {
+		b.mu.Unlock()
+		return
+	}
 	vs := C.ggml_cont(ctx, f32(ctx, tv)) // ne (Dv, 1, Hk, B)
 	if p.v.grp.vt {
 		base := p.v.grp.base
@@ -295,6 +312,9 @@ func (p *kvPool) Row(j, n int) (engine.Tensor, engine.Tensor) {
 	if n == 0 {
 		return nil, nil
 	}
+	if p.v == nil {
+		return row(p.k, p.d), nil
+	}
 	return row(p.k, p.d), row(p.v, p.dv)
 }
 
@@ -309,7 +329,10 @@ func (p *kvPool) Grow(room int) {
 	oldK, oldV, oldRoom := p.k, p.v, p.room
 	kShape := []int{p.rows, p.hk, room, p.d}
 	nk := b.poolBuffer(kShape, false, b.cacheType(kShape, false))
-	nv := b.poolBuffer([]int{p.rows, p.hk, room, p.dv}, oldV.grp.vt, C.GGML_TYPE_F16)
+	var nv *tensor
+	if oldV != nil {
+		nv = b.poolBuffer([]int{p.rows, p.hk, room, p.dv}, oldV.grp.vt, C.GGML_TYPE_F16)
+	}
 	// A row at a time: the row's copy out of the old buffers is freed as
 	// soon as it is written, not left to the collector (20 rows of 16
 	// layers of the 27B would be 5 GB of copies waiting for it).
@@ -320,16 +343,23 @@ func (p *kvPool) Grow(room int) {
 			b.newRec()
 		}
 		b.writeCacheRow(nk.grp, as(k), j)
-		b.writeCacheRow(nv.grp, as(v), j)
+		if nv != nil {
+			b.writeCacheRow(nv.grp, as(v), j)
+		}
 		b.mu.Unlock()
 		b.flush()
 		as(k).free()
-		as(v).free()
+		if nv != nil {
+			as(v).free()
+		}
 	}
 	p.k, p.v, p.room = nk, nv, room
-	oldK.pin, oldV.pin = false, false
+	oldK.pin = false
 	oldK.free()
-	oldV.free()
+	if oldV != nil {
+		oldV.pin = false
+		oldV.free()
+	}
 }
 
 // SetRow copies k, v [1, Hk, L, D] into row j from its first token, now
@@ -346,7 +376,9 @@ func (p *kvPool) SetRow(j int, k, v engine.Tensor) {
 		b.newRec()
 	}
 	b.writeCacheRow(p.k.grp, as(k), j)
-	b.writeCacheRow(p.v.grp, as(v), j)
+	if p.v != nil {
+		b.writeCacheRow(p.v.grp, as(v), j)
+	}
 	if b.rowsHeld == 0 {
 		b.flushLocked()
 	}
