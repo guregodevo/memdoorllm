@@ -184,7 +184,7 @@ func TestADescribedModelsReadingsAgainstAReference(t *testing.T) {
 	// the self-check sets only where the model has them (values normed
 	// where q and k are).
 	set(reading{scale: 1})
-	if err := fitDescribed(b, m, cfg.ModelType, tok, mt.Opening(), mt.ReplyOpening(), embedScales(bc, d), ContextLength(dir)); err != nil {
+	if err := fitDescribed(b, m, cfg.ModelType, tok, mt.Opening(), mt.ReplyOpening(), embedScales(bc, d), ContextLength(dir), ""); err != nil {
 		t.Fatal(err)
 	}
 	k, a := klNow()
@@ -239,7 +239,7 @@ func TestADescribedModelsReadingsAgainstAReference(t *testing.T) {
 		rk, ra := klNow()
 		rs := short()
 		t.Logf("the layers reading every key not rotating: KL %.4g, top token %.1f%%, the short text after a user's opening, a reply's, none %s; rotating: KL %.4g, top token %.1f%%, %s", gk, 100*ga, gs, rk, 100*ra, rs)
-		fitDescribed(b, m, cfg.ModelType, tok, mt.Opening(), mt.ReplyOpening(), embedScales(bc, d), ContextLength(dir))
+		fitDescribed(b, m, cfg.ModelType, tok, mt.Opening(), mt.ReplyOpening(), embedScales(bc, d), ContextLength(dir), "")
 	}
 	if k > 2*bestKL+1e-3 {
 		t.Errorf("the self-check's reading reads the reference at KL %.4g, the nearest at %.4g", k, bestKL)
@@ -338,7 +338,7 @@ func TestADescribedModelsLayersAgainstAReference(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := fitDescribed(b, m, cfg.ModelType, tok, mt.Opening(), mt.ReplyOpening(), embedScales(bc, d), ContextLength(dir)); err != nil {
+	if err := fitDescribed(b, m, cfg.ModelType, tok, mt.Opening(), mt.ReplyOpening(), embedScales(bc, d), ContextLength(dir), ""); err != nil {
 		t.Fatal(err)
 	}
 	layers := make([]int, len(d.Layers))

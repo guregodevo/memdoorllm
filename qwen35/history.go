@@ -1,4 +1,4 @@
-package qwen4
+package qwen35
 
 import (
 	"github.com/guregodevo/memdoorllm/engine"
@@ -6,11 +6,11 @@ import (
 )
 
 // A conversation's caches are a flat list of the kinds the shared session
-// and the batched decoder already keep (qwen35.BatchDecoder): a
-// qwen35.LinearCache or a qwen.KVCache for each layer, then, past the
+// and the batched decoder already keep (BatchDecoder): a
+// LinearCache or a qwen.KVCache for each layer, then, past the
 // layers, a qwen.KVCache of the indexer's raw keys for each full attention
 // layer, and for the layer that adds the n-gram embedding a
-// qwen35.LinearCache whose tail is the rows its convolution reads again
+// LinearCache whose tail is the rows its convolution reads again
 // and a histCache of the conversation's tokens. Stacking, pooling, marks,
 // moves between rows and recorded steps are then theirs, not written again
 // here.

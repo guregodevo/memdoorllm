@@ -1,6 +1,6 @@
 //go:build ggml
 
-package qwen4
+package qwen35
 
 import (
 	"fmt"
@@ -26,15 +26,11 @@ import (
 // position in ten, or the logits' mean KL from the reference passes 0.05
 // nats and the KL of the same prompt read in chunks, which it logs.
 //
-//	MEMDOORLLM_QWEN4_MODEL=DIR MEMDOORLLM_QWEN4_EXPECTED=FILE go test -tags ggml ./qwen4 -run Live -v
+//	MEMDOORLLM_QWEN4_MODEL=DIR MEMDOORLLM_QWEN4_EXPECTED=FILE go test -tags ggml ./qwen35 -run Live -v
 func TestLiveMatchesTheReference(t *testing.T) {
 	dir, exp := os.Getenv("MEMDOORLLM_QWEN4_MODEL"), os.Getenv("MEMDOORLLM_QWEN4_EXPECTED")
 	if dir == "" || exp == "" {
 		t.Skip("MEMDOORLLM_QWEN4_MODEL and MEMDOORLLM_QWEN4_EXPECTED not set")
-	}
-	cfg, err := LoadConfig(dir)
-	if err != nil {
-		t.Fatal(err)
 	}
 	st, err := safetensors.OpenModel(dir)
 	if err != nil {
@@ -46,13 +42,13 @@ func TestLiveMatchesTheReference(t *testing.T) {
 	}
 	b := ggml.New()
 	t.Cleanup(b.Close)
-	m, err := LoadModel(b, st, cfg)
+	m, err := loadQwen4(b, st, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	b.PinAll()
 	ids := wantInts(t, want, "tokens")
-	S, vocab := len(ids), cfg.Base.Vocab
+	S, vocab := len(ids), m.Cfg.Vocab
 
 	// rel is the root mean square of got-want over want's.
 	rel := func(got, want []float32) float64 {
@@ -65,7 +61,7 @@ func TestLiveMatchesTheReference(t *testing.T) {
 		return math.Sqrt(d / s)
 	}
 	caches := m.newCaches()
-	h := m.streams(b, b.FromInt32(ids, S), S, 0, caches, func(i int, h engine.Tensor) {
+	h := m.hyperStreams(b, b.FromInt32(ids, S), S, 0, caches, func(i int, h engine.Tensor) {
 		name := "embed"
 		if i >= 0 {
 			name = fmt.Sprintf("layer.%02d", i)
@@ -77,7 +73,7 @@ func TestLiveMatchesTheReference(t *testing.T) {
 		}
 		t.Logf("%s: off by %.4f of the reference's values (rms)", name, rel(g, w))
 	})
-	mixed, _ := m.Mixer.Forward(b, h)
+	mixed, _ := m.hc.mixer.Forward(b, h)
 	logits := b.Floats(m.head(b, mixed))
 	ref := wantFloats(t, want, "logits")
 	if len(logits) != len(ref) {
@@ -156,11 +152,6 @@ func liveModel(t *testing.T) (*ggml.Backend, *Model, []int32) {
 	if dir == "" || exp == "" {
 		t.Skip("MEMDOORLLM_QWEN4_MODEL and MEMDOORLLM_QWEN4_EXPECTED not set")
 	}
-	t.Setenv("MEMDOORLLM_MOE_RESIDENT", "1")
-	cfg, err := LoadConfig(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
 	st, err := safetensors.OpenModel(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -171,7 +162,7 @@ func liveModel(t *testing.T) (*ggml.Backend, *Model, []int32) {
 	}
 	b := ggml.New()
 	t.Cleanup(b.Close)
-	m, err := LoadModel(b, st, cfg)
+	m, err := loadQwen4(b, st, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,13 +181,13 @@ func liveModel(t *testing.T) (*ggml.Backend, *Model, []int32) {
 func TestLiveAFewRowsRun(t *testing.T) {
 	b, m, ids := liveModel(t)
 	for _, S := range []int{1, 2, 3, 8, 9} {
-		h := m.streams(b, b.FromInt32(ids[:S], S), S, 0, m.newCaches(), func(i int, h engine.Tensor) {
+		h := m.hyperStreams(b, b.FromInt32(ids[:S], S), S, 0, m.newCaches(), func(i int, h engine.Tensor) {
 			v := b.Floats(h)
-			if i < 2 || i == len(m.Layers)-1 {
+			if i < 2 || i == len(m.Blocks)-1 {
 				t.Logf("%d rows, layer %d: %d values, first %.4f", S, i, len(v), v[0])
 			}
 		})
-		mixed, _ := m.Mixer.Forward(b, h)
+		mixed, _ := m.hc.mixer.Forward(b, h)
 		t.Logf("%d rows: mixed %d values", S, len(b.Floats(mixed)))
 		t.Logf("%d rows: %d logits", S, len(b.Floats(m.head(b, mixed))))
 	}

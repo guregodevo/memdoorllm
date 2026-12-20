@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,7 +24,6 @@ import (
 	"github.com/guregodevo/memdoorllm/inkling2"
 	"github.com/guregodevo/memdoorllm/qwen"
 	"github.com/guregodevo/memdoorllm/qwen35"
-	"github.com/guregodevo/memdoorllm/qwen4"
 	"github.com/guregodevo/memdoorllm/safetensors"
 	"github.com/guregodevo/memdoorllm/tokenizer"
 )
@@ -141,9 +141,6 @@ type Engine struct {
 	tokTableOnce sync.Once
 	// q35 is the loaded Qwen3.5 text stack (nil for other families).
 	q35 *qwen35.Model
-	// q4 is Qwen4's model: its replies decode together on Qwen3.5's
-	// batched decoder (Engine.deltaRows).
-	q4 *qwen4.Model
 
 	// slots are the sessions BeginChat decodes on together (engine_batch.go),
 	// made on the first BeginChat: slotBusy marks a slot holding a reply,
@@ -238,22 +235,12 @@ func Open(modelDir string) (*Engine, error) {
 	// shared loader refuses it, so it is read first.
 	var cfg qwen.Config
 	var ink inkling2.Config
-	var q4 qwen4.Config
 	var err error
 	if inkling2.Handles(inkling2.ModelType(modelDir)) {
 		if ink, err = inkling2.LoadConfig(modelDir); err != nil {
 			return nil, err
 		}
 		cfg = qwen.Config{ModelType: ink.ModelType, Vocab: ink.UnpaddedVocab, EosTokens: ink.EosTokens}
-	} else if qwen4.Handles(qwen4.ModelType(modelDir)) {
-		// Qwen4's config nests under text_config too. The shared config
-		// keeps its type, vocabulary and stop tokens only: its architecture
-		// is its own (arch.hyper), with the fast paths measured on it
-		// (AGENTS.md rule 9), not Qwen3.8's.
-		if q4, err = qwen4.LoadConfig(modelDir); err != nil {
-			return nil, err
-		}
-		cfg = qwen.Config{ModelType: q4.Base.ModelType, Vocab: q4.Base.Vocab, EosTokens: q4.Base.EosTokens}
 	} else if cfg, err = qwen.LoadConfig(modelDir); err != nil {
 		return nil, err
 	}
@@ -261,26 +248,41 @@ func Open(modelDir string) (*Engine, error) {
 	described := !hasFamily(cfg.ModelType)
 	setVecdotF32(described)
 	onDescription := described || describedFamily(cfg.ModelType, bk)
+	// A family whose forward is its description's (ownConventions) keeps
+	// its config as its family reads it.
+	fromDescription := onDescription || ownConventions[cfg.ModelType]
 	var desc blocks.Model
-	if onDescription {
-		if desc, err = describe(modelDir, &cfg); err != nil {
+	if fromDescription {
+		c := &cfg
+		if !onDescription {
+			own := cfg
+			c = &own
+		}
+		if desc, err = describe(modelDir, c); err != nil {
 			return nil, err
 		}
 	}
 	e := &Engine{bk: bk, mtype: cfg.ModelType, stops: map[int32]bool{}, vocab: cfg.Vocab, modelDir: modelDir, window: ContextLength(modelDir)}
 	b := e.bk
 	a := archOf(cfg, inkling2.Handles(cfg.ModelType))
-	a.hyper = qwen4.Handles(cfg.ModelType)
+	if desc.HC > 0 {
+		// On streams: its architecture is its own (arch.hyper), with the
+		// fast paths measured on it (AGENTS.md rule 9), not Qwen3.8's.
+		a = arch{hyper: true}
+	}
+	if fromDescription {
+		a.tokenBytes = desc.TokenBytes()
+	}
 	if onDescription { // on qwen35's stack (below)
-		a.plain, a.tokenBytes, a.stateBytes = true, desc.TokenBytes(), desc.StateBytes()
+		a.plain, a.stateBytes = true, desc.StateBytes()
 	}
 	st, err := safetensors.OpenModel(modelDir)
 	if err != nil {
 		return nil, err
 	}
 	var hostBytes int64 // the weights the device never holds
-	if a.hyper {
-		hostBytes = qwen4.HostBytes(st)
+	if desc.NGram != nil {
+		hostBytes = qwen35.HostBytes(st, desc)
 	}
 	resolveStreams(b, a, modelDir, hostBytes)
 	resolveTokenBudget(b, a, cfg, modelDir)
@@ -337,31 +339,18 @@ func Open(modelDir string) (*Engine, error) {
 		}
 		sm = m
 		e.experts = m.Experts
-	case "qwen3_5":
+	case "qwen3_5", "qwen4_moe":
 		// Its stack from the description its config and tensors give, as a
-		// model with no family's: layer by layer the one written for it
-		// (TestQwen35sDescriptionIsTheOneItsCheckpointGives).
-		c := cfg
-		d, err := describe(modelDir, &c)
-		if err != nil {
-			return nil, err
+		// model with no family's (ownConventions).
+		if a.hyper {
+			resolveHyperBudget(b, modelDir, desc.TokenBytes(), hostBytes)
 		}
-		m, err := qwen35.LoadDescribed(b, st, cfg, d)
+		m, err := qwen35.LoadDescribed(b, st, cfg, desc)
 		if err != nil {
 			return nil, err
 		}
 		sm = m
 		e.q35 = m
-	case qwen4.TypeMoE:
-		resolveResidentExperts(b, modelDir, hostBytes)
-		resolveHyperBudget(b, modelDir, q4.CacheBytesPerToken(), hostBytes)
-		m, err := qwen4.LoadModel(b, st, q4)
-		if err != nil {
-			return nil, err
-		}
-		sm = m
-		e.q4 = m
-		e.experts = m.Experts
 	case inkling2.TypeLoop:
 		ink.StreamExperts = streamExperts(inkling2.ExpertBytes(st))
 		ink.ExpertCacheBytes = expertCacheBytes()
@@ -416,31 +405,36 @@ func Open(modelDir string) (*Engine, error) {
 	e.utilSession = sm.NewSession()
 	e.decideSession = sm.NewSession()
 
-	if describedModel == nil {
-		// A family's chat follows its checkpoint's template where they
-		// differ by model: one with no thinking switch never thinks.
-		if t, err := chat.LoadModelTemplate(modelDir); err == nil && !t.ThinkSwitch {
-			chat.NoThinkSwitch(cfg.ModelType)
+	// Every model is prompted by its checkpoint's own chat template,
+	// rendered in Go, and stops where it ends a turn (Inkling 2 by its
+	// family's chat, which reads pictures). A template the renderer cannot
+	// run would prompt a model with no family in ChatML, another model's
+	// format: refused, as a block is; a family's falls back to the format
+	// written for it.
+	var mt *chat.ModelTemplate
+	if !inkling2.Handles(cfg.ModelType) {
+		t, err := chat.LoadModelTemplate(modelDir)
+		if err == nil {
+			_, err = t.Render([]chat.Message{{Role: "system", Content: "Be brief."}, {Role: "user", Content: "Hello."}}, "")
+		}
+		switch {
+		case err == nil:
+			mt = t
+		case describedModel != nil:
+			return nil, fmt.Errorf("%s: its chat template does not render: %w", cfg.ModelType, err)
+		default:
+			log.Printf("memdoorllm: %s chat template: %v; prompting in the format written for %s", modelDir, err, cfg.ModelType)
 		}
 	}
-	var mt *chat.ModelTemplate // a described model's own template
 	if describedModel != nil {
 		bc, err := blocks.ReadConfig(modelDir)
 		if err != nil {
 			return nil, err
 		}
-		if mt, err = chat.LoadModelTemplate(modelDir); err != nil {
-			return nil, err
-		}
-		// A template the renderer cannot run would prompt every request in
-		// ChatML, another model's format: refused, as a block is.
-		if _, err := mt.Render([]chat.Message{{Role: "system", Content: "Be brief."}, {Role: "user", Content: "Hello."}}, ""); err != nil {
-			return nil, fmt.Errorf("%s: its chat template does not render: %w", cfg.ModelType, err)
-		}
 		if bp, ok := b.(engine.BatchPeaker); ok {
 			bp.ResetBatchPeak()
 		}
-		if err := fitDescribed(b, describedModel, cfg.ModelType, e.tok, mt.Opening(), mt.ReplyOpening(), embedScales(bc, desc), e.window); err != nil {
+		if err := fitDescribed(b, describedModel, cfg.ModelType, e.tok, mt.Opening(), mt.ReplyOpening(), embedScales(bc, desc), e.window, selfCheckKept(modelDir, cfg.ModelType, desc)); err != nil {
 			return nil, err
 		}
 		pinAll(e.bk) // the norms' weights the self-check made (SetNormOffset)
@@ -451,12 +445,13 @@ func Open(modelDir string) (*Engine, error) {
 		recountStreams(b, a, cfg, peak)
 	}
 	markers := append([]string{chat.StopMarker(cfg.ModelType)}, chat.ControlMarkers(cfg.ModelType)...)
-	if describedModel != nil {
-		// Its own template and its own end of turn: the families' markers
-		// are ChatML's, ordinary text in another vocabulary.
+	if mt != nil {
+		// Its own template and its own end of turn, and the token that
+		// opens a user's turn: the families' markers are ChatML's, ordinary
+		// text in another vocabulary.
 		chat.UseModelTemplate(cfg.ModelType, mt)
 		markers = nil
-		for _, end := range []string{mt.EOS, mt.EndOfTurn()} {
+		for _, end := range []string{mt.EOS, mt.EndOfTurn(), mt.TurnOpener()} {
 			if ids := e.tok.Encode(end); end != "" && len(ids) == 1 {
 				e.stops[ids[0]] = true
 			}

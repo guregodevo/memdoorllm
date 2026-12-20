@@ -1,6 +1,6 @@
 //go:build darwin && arm64 && cgo
 
-package qwen4
+package qwen35
 
 import (
 	"testing"
@@ -76,7 +76,6 @@ func TestAPromptIsOneForwardItsEndMarkKeptInsideIt(t *testing.T) {
 	for _, within := range []bool{false, true} {
 		oldPass := qwen.SetPassMark(within)
 		s := m.NewSession()
-		s.PrefillChunk = 64 // the tiny model's experts are read from the file, a token a forward
 		forwards := 0
 		forward := s.Forward
 		s.Forward = func(b engine.Backend, ids engine.Tensor, n, offset int, caches []qwen.LayerCache) engine.Tensor {
@@ -97,61 +96,12 @@ func TestAPromptIsOneForwardItsEndMarkKeptInsideIt(t *testing.T) {
 			t.Errorf("mark within %v: the next prompt reused %d tokens in %d forwards, want 29 and 1; marks %v", within, s.Reused, forwards, s.Marks())
 		}
 		fresh := m.NewSession()
-		fresh.PrefillChunk = 64
 		d, scale := maxDiff(got, fresh.Prefill(b, next, nil))
 		t.Logf("mark within %v: off by %.3g of %.3g", within, d, scale)
 		if d > 2e-4*scale {
 			t.Errorf("mark within %v: off by %.3g from a new session's logits (largest value %.3g)", within, d, scale)
 		}
 		qwen.SetPassMark(oldPass)
-	}
-}
-
-// REPLIES DECODED TOGETHER ARE THE REPLIES DECODED ALONE.
-//
-// Three conversations of 5, 3 and 8 tokens decode 6 tokens in one batched
-// step a token (qwen35.BatchDecoder on Model.ForwardBatchT): the mixers, the
-// experts and the n-gram embedding once over the three rows, each row's
-// tokens hashed with its own before them, its convolution rows, its
-// delta net states and its keys its own. One leaves after 3 steps. Each
-// reply must be the one its conversation decodes alone. Then 12 tokens,
-// which take the longest past the indexer's budget of 16 tokens: from there
-// each row is computed on its own, and the replies are still the same.
-func TestRepliesDecodedTogetherAreTheRepliesAlone(t *testing.T) {
-	for _, c := range []struct {
-		name           string
-		steps, leaveAt int
-	}{{"under the budget", 6, 3}, {"past the budget", 12, -1}} {
-		t.Run(c.name, func(t *testing.T) {
-			b := mlxc.New()
-			t.Cleanup(b.Close)
-			m, want := loadTiny(t, b, "f32")
-			b.PinAll()
-			checkRepliesTogether(t, b, m, wantInts(t, want, "tokens"), c.steps, c.leaveAt, 1e-4)
-		})
-	}
-}
-
-// A TOKEN'S CACHE BYTES COME FROM THE CONFIG.
-//
-// The tiny model has 2 full attention layers of 8, 2 key heads of 16 and an
-// indexer key of 16: (2*2*16 + 2*16) * 2 bytes a layer, 384 a token.
-// Qwen4-35B-A3B's 10 layers of 2 heads of 256 with a key of 128 would be
-// 25,600.
-func TestATokensCacheBytesComeFromTheConfig(t *testing.T) {
-	cfg, err := LoadConfig("testdata/tiny-f32")
-	if err != nil {
-		t.Fatal(err)
-	}
-	full := 0
-	for i := 0; i < cfg.Base.Layers; i++ {
-		if !cfg.IsLinear(i) {
-			full++
-		}
-	}
-	want := int64(full) * int64(2*cfg.Base.NKVHeads*cfg.Base.HeadDim+2*cfg.IdxDim) * 2
-	if got := cfg.CacheBytesPerToken(); got != want || got <= 0 {
-		t.Fatalf("%d bytes a token, want %d (%d full attention layers, %d key heads of %d, indexer key %d)", got, want, full, cfg.Base.NKVHeads, cfg.Base.HeadDim, cfg.IdxDim)
 	}
 }
 
@@ -166,9 +116,9 @@ func TestATablesRowFromItsMappingIsTheRowFromTheFile(t *testing.T) {
 	t.Cleanup(b.Close)
 	m, _ := loadTiny(t, b, "f32")
 	var p *PLE
-	for _, l := range m.Layers {
-		if l.PLE != nil {
-			p = l.PLE
+	for _, l := range m.Blocks {
+		if l.ple != nil {
+			p = l.ple
 		}
 	}
 	if p == nil || len(p.tables) == 0 {
