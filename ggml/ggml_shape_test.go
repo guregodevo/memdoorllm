@@ -483,8 +483,8 @@ func TestAn8BitWeightStays8Bits(t *testing.T) {
 		typ  int
 		tol  float64
 	}{{"Q8_0 and offsets", true, 8, 1.5e-2}, {"f16", false, 1, 1e-2}} {
-		was := affine8On
-		affine8On = tc.on
+		was, always := affine8On, affine8Always
+		affine8On, affine8Always = tc.on, tc.on
 		g, c := New(), cpu.New()
 		gW, cW := g.FromRaw(engine.U32, raw, out, P), c.FromRaw(engine.U32, raw, out, P)
 		gS, gB := g.Cast(g.FromFloats(sc, out, G), engine.F16), g.Cast(g.FromFloats(bi, out, G), engine.F16)
@@ -516,7 +516,48 @@ func TestAn8BitWeightStays8Bits(t *testing.T) {
 			t.Errorf("%s: %d offset columns, on: %v", tc.name, q.offCols, tc.on)
 		}
 		g.Close()
-		affine8On = was
+		affine8On, affine8Always = was, always
+	}
+}
+
+// An 8-bit weight is kept as affine8 by the input it first multiplies: on
+// an input of like magnitudes its product is within affine8Bound of the
+// exact one; an outlier among the inputs, on a channel the weight reads
+// little, makes the 8-bit rounding of the others in its block coarse, and
+// the weight is kept as f16.
+func TestAn8BitWeightsFormIsItsFirstInputs(t *testing.T) {
+	const out, in, gs, bits = 256, 4096, 64, 8
+	P, G := in*bits/32, in/gs
+	sc := rnd(out*G, 2)
+	for i := range sc {
+		sc[i] = 0.01 + 0.002*sc[i]
+	}
+	bi := make([]float32, out*G)
+	for i := range bi {
+		bi[i] = -128 * sc[i] // centred groups
+	}
+	const spike = 7
+	raw := rndPackedU32(out*P, 1)
+	for r := 0; r < out; r++ {
+		raw[(r*P+spike/4)*4+spike%4] = 128 // the channel reads nothing
+	}
+	smooth := rnd(2*in, 5)
+	spiky := append([]float32(nil), smooth...)
+	spiky[spike], spiky[in+spike] = 400, 400
+	for _, tc := range []struct {
+		name   string
+		x      []float32
+		affine bool
+	}{{"an input of like magnitudes", smooth, true}, {"an outlier", spiky, false}} {
+		g := New()
+		w := g.FromRaw(engine.U32, raw, out, P)
+		s, b := g.Cast(g.FromFloats(sc, out, G), engine.F16), g.Cast(g.FromFloats(bi, out, G), engine.F16)
+		g.Pin(w)
+		g.Floats(g.QuantMatmul(g.FromFloats(tc.x, 1, 2, in), w, s, b, true, gs, bits))
+		if got := as(w).q4.offCols > 0; got != tc.affine {
+			t.Errorf("%s: affine8 %v, want %v (%s)", tc.name, got, tc.affine, g.Affine8Summary())
+		}
+		g.Close()
 	}
 }
 

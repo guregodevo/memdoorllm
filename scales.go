@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"github.com/guregodevo/memdoorllm/tokenizer"
 )
 
@@ -37,31 +38,82 @@ func measureScales(b engine.Backend, sm sessionMaker, tok *tokenizer.Tokenizer) 
 	if c, ok := b.(interface{ IsCUDA() bool }); !ok || !c.IsCUDA() {
 		return
 	}
-	ids := tok.Encode(selfCheckText)
-	from := max(1, len(ids)-scalesSteps)
-	read := func(f32 bool) []float32 {
-		setVecdotF32(f32)
-		s := sm.NewSession()
-		s.Prefill(b, ids[:from], nil) // many rows: MMQ, f32 either way
-		var out []float32
-		for i := from; i < len(ids); i++ {
-			out = append(out, s.Prefill(b, ids[:i+1], nil)...)
-		}
-		return out
-	}
 	t0 := time.Now()
-	half, full := read(false), read(true)
-	if len(half) == 0 || len(half) != len(full) {
+	kl, same, steps, n, ok := stepsKL(b, sm, tok, setVecdotF32)
+	if !ok {
 		return
 	}
-	kl, same := nextTokenKL(full, half, len(half)/(len(ids)-from))
 	on := kl > scalesKL || math.IsNaN(kl)
 	setVecdotF32(on)
 	says := "half precision"
 	if on {
 		says = "f32"
 	}
-	fmt.Fprintf(os.Stderr, "memdoorllm: a step's affine block scales in %s: the last %d tokens of %d read a step at a time, KL %.5f between half and f32 (top token the same %.1f%%, f32 past %g; %.1f s; MEMDOORLLM_GGML_VECDOT_F32=0 or 1 sets it)\n", says, len(ids)-from, len(ids), kl, 100*same, scalesKL, time.Since(t0).Seconds())
+	fmt.Fprintf(os.Stderr, "memdoorllm: a step's affine block scales in %s: the last %d tokens of %d read a step at a time, KL %.5f between half and f32 (top token the same %.1f%%, f32 past %g; %.1f s; MEMDOORLLM_GGML_VECDOT_F32=0 or 1 sets it)\n", says, steps, n, kl, 100*same, scalesKL, time.Since(t0).Seconds())
+}
+
+// fp4KL bounds the next token's KL between the self-check's steps read with
+// the FP4 experts' input at 4 bits and at 8 (ggml-cuda's W4A4 MMQ on
+// Blackwell): past it, 8 bits. It is scalesKL's bound: a reading that moves
+// the next token's distribution this much reads another text.
+const fp4KL = scalesKL
+
+// fp4Q8Set is whether MEMDOORLLM_GGML_FP4_Q8 was set: the backend keeps it.
+var _, fp4Q8Set = envvar.Lookup("MEMDOORLLM_GGML_FP4_Q8")
+
+// measureFP4Input decides the FP4 experts' input precision (ggml
+// SetFP4InputQ8) for a model with FP4 experts on CUDA by what its steps
+// read, not by its name: the self-check's text read a token a step with
+// the input at 4 bits and at 8; 8 bits only where the two part by more than
+// fp4KL. Where ggml-cuda takes 8 bits anyway (before Blackwell) the two read
+// the same: 4 bits, which is ggml's default.
+func measureFP4Input(b engine.Backend, sm sessionMaker, tok *tokenizer.Tokenizer) {
+	s, ok := b.(interface {
+		SetFP4InputQ8(bool)
+		HasFP4() bool
+		IsCUDA() bool
+	})
+	if !ok || fp4Q8Set || !s.HasFP4() || !s.IsCUDA() {
+		return
+	}
+	t0 := time.Now()
+	kl, same, steps, n, ok := stepsKL(b, sm, tok, s.SetFP4InputQ8)
+	if !ok {
+		return
+	}
+	on := kl > fp4KL || math.IsNaN(kl)
+	s.SetFP4InputQ8(on)
+	says := "4 bits"
+	if on {
+		says = "8 bits"
+	}
+	fmt.Fprintf(os.Stderr, "memdoorllm: the FP4 experts' input at %s: the last %d tokens of %d read a step at a time, KL %.5f between 4 and 8 bits (top token the same %.1f%%, 8 bits past %g; %.1f s; MEMDOORLLM_GGML_FP4_Q8=0 or 1 sets it)\n", says, steps, n, kl, 100*same, fp4KL, time.Since(t0).Seconds())
+}
+
+// stepsKL reads the self-check's last scalesSteps tokens a step at a time,
+// the text before them in one pass, with set(false) and then set(true),
+// and gives the next token's KL of the first from the second (the reading
+// set(true) gives is the reference), the share of steps with the same top
+// token, the steps and the text's tokens.
+func stepsKL(b engine.Backend, sm sessionMaker, tok *tokenizer.Tokenizer, set func(bool)) (kl, same float64, steps, n int, ok bool) {
+	ids := tok.Encode(selfCheckText)
+	from := max(1, len(ids)-scalesSteps)
+	read := func(on bool) []float32 {
+		set(on)
+		s := sm.NewSession()
+		s.Prefill(b, ids[:from], nil)
+		var out []float32
+		for i := from; i < len(ids); i++ {
+			out = append(out, s.Prefill(b, ids[:i+1], nil)...)
+		}
+		return out
+	}
+	off, on := read(false), read(true)
+	if len(off) == 0 || len(off) != len(on) {
+		return 0, 0, 0, 0, false
+	}
+	kl, same = nextTokenKL(on, off, len(off)/(len(ids)-from))
+	return kl, same, len(ids) - from, len(ids), true
 }
 
 // nextTokenKL is the mean over positions of KL(p || q), p and q logits of

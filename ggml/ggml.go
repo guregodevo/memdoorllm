@@ -176,6 +176,11 @@ type Backend struct {
 	// (SetFP4InputQ8); keepAffine8: an 8-bit affine weight kept as 8 bits
 	// (SetAffine8).
 	fp4Q8, keepAffine8 bool
+	// aff8 counts the 8-bit weights kept as affine8 and as f16, each by
+	// the input it first multiplies (affine8Reads).
+	aff8 affine8Tally
+	// fp4Made: an FP4 expert weight (MXFP4, NVFP4) was made (HasFP4).
+	fp4Made bool
 	// softcap caps the attention's scores, c·tanh(s/c) (SetAttnSoftcap).
 	softcap float32
 	// sinks is a sink logit a query head, f32 [H], for the attention ops
@@ -4412,18 +4417,17 @@ func unpackQ4K(raw []byte, n int) []float32 {
 	return out
 }
 
-// affine8On keeps an 8-bit weight as 8 bits on the device (affine8), the
-// default until SetAffine8. MEMDOORLLM_GGML_AFFINE8=0 keeps it as f16, as
-// before; =1 or 0 holds for every model.
+// affine8On lets an 8-bit weight be kept as 8 bits on the device
+// (affine8), each as the input it first multiplies decides
+// (affine8Reads). MEMDOORLLM_GGML_AFFINE8=0 keeps every one as f16, =1
+// every one as affine8 (affine8Always).
 var affine8On = envvar.Getenv("MEMDOORLLM_GGML_AFFINE8") != "0"
 
-// SetAffine8 sets whether an 8-bit affine weight loaded after it is kept as
-// 8 bits (affine8), else as f16: off for a model with no family, as the
-// engine opens one. ggml quantizes the input of the offsets' columns to 8
-// bits, so a group's offset multiplies its input's sum to within 1/254 of
-// the largest sum: gpt-oss-20b's attention, whose groups are far from
-// centred, read q 2.9% off MLX's on the same input, v 3.7% (f16: 0.14%,
-// 0.07%). MEMDOORLLM_GGML_AFFINE8 set holds for every model instead.
+var affine8Always = envvar.Getenv("MEMDOORLLM_GGML_AFFINE8") == "1"
+
+// SetAffine8 sets whether an 8-bit affine weight made after it may be kept
+// as 8 bits (affine8), else f16: a reference test takes f16.
+// MEMDOORLLM_GGML_AFFINE8 set holds instead.
 func (b *Backend) SetAffine8(on bool) {
 	switch envvar.Getenv("MEMDOORLLM_GGML_AFFINE8") {
 	case "1":
@@ -4435,13 +4439,12 @@ func (b *Backend) SetAffine8(on bool) {
 }
 
 // SetFP4InputQ8 sets whether the FP4 experts' matmuls (MXFP4, NVFP4) take
-// their input at 8 bits: on for a model with no family, as the engine opens
-// one. On Blackwell ggml-cuda defaults to 4-bit inputs (its W4A4 MMQ):
-// gpt-oss-20b's experts read 10.8% off MLX's on the same input, at 8 bits
-// 0.9% (ggml's CPU 0.6%), and its next-token KL against MLX 0.26 -> 0.029
-// with SetAffine8 off. The families keep ggml's default (Inkling 2's NVFP4
-// speeds were measured with it). MEMDOORLLM_GGML_FP4_Q8=1 or 0 sets it for
-// every model instead.
+// their input at 8 bits. On Blackwell ggml-cuda defaults to 4-bit inputs
+// (its W4A4 MMQ): gpt-oss-20b's experts read 10.8% off MLX's on the same
+// input, at 8 bits 0.9% (ggml's CPU 0.6%), and its next-token KL against
+// MLX 0.26 -> 0.029 with SetAffine8 off. The engine measures it as a model
+// opens (measureFP4Input), not by its name. MEMDOORLLM_GGML_FP4_Q8=1 or 0
+// sets it for every model instead.
 func (b *Backend) SetFP4InputQ8(on bool) {
 	switch envvar.Getenv("MEMDOORLLM_GGML_FP4_Q8") {
 	case "1":
@@ -4451,6 +4454,10 @@ func (b *Backend) SetFP4InputQ8(on bool) {
 	}
 	b.fp4Q8 = on
 }
+
+// HasFP4 is whether an FP4 expert weight (MXFP4, NVFP4) was made: the
+// models whose reading SetFP4InputQ8 changes.
+func (b *Backend) HasFP4() bool { return b.fp4Made }
 
 // affine8 is the device form of an 8-bit affine weight [out, in]: one ggml
 // Q8_0 matrix (blocks of 32: f16 scale d, 32 int8) of its codes and, after
@@ -4471,7 +4478,8 @@ const affine8Digits = 3
 // affine8Cols is the offset columns of a weight of G groups: whole blocks.
 func affine8Cols(G int) int { return (affine8Digits*G + 31) / 32 * 32 }
 
-func (b *Backend) affine8(tw, ts, tb *tensor, groupSize int) *tensor {
+// Nil where the weight's first input x says f16 (affine8Reads).
+func (b *Backend) affine8(x, tw, ts, tb *tensor, groupSize int) *tensor {
 	if tw.q4 != nil {
 		return tw.q4
 	}
@@ -4482,6 +4490,9 @@ func (b *Backend) affine8(tw, ts, tb *tensor, groupSize int) *tensor {
 	in := P * valsPerWord
 	G := ts.shape[len(ts.shape)-1]
 	rows := numel(tw.shape) / P
+	if !affine8Always && !b.affine8Reads(x, words, sc, bi, rows, in, groupSize) {
+		return nil
+	}
 	extra := affine8Cols(G)
 	cols := in + extra
 	raw := make([]byte, rows*(cols/32)*blk)
@@ -4646,11 +4657,12 @@ func (b *Backend) QuantMatmul(x, w, scales, biases engine.Tensor, transpose bool
 	if !transpose {
 		return b.MatMul(x, b.Dequantize(w, scales, biases, groupSize, bits))
 	}
-	tx := as(x)
+	tx, tw := as(x), as(w)
 	var q *tensor
-	if tw := as(w); b.keepAffine8 && bits == 8 && groupSize%32 == 0 && len(tw.shape) == 2 {
-		q = b.affine8(tw, as(scales), as(biases), groupSize)
-	} else {
+	if b.keepAffine8 && bits == 8 && groupSize%32 == 0 && len(tw.shape) == 2 && (tw.q4 == nil || tw.q4.offCols > 0) {
+		q = b.affine8(tx, tw, as(scales), as(biases), groupSize)
+	}
+	if q == nil {
 		q = b.packed(tx, tw, as(scales), as(biases), groupSize, bits)
 	}
 	if r := b.jitDense(tx, q, w, scales, biases, groupSize, bits); r != nil {
