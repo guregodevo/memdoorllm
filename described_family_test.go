@@ -2,6 +2,7 @@ package llm
 
 import (
 	"math"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -81,12 +82,26 @@ func TestAModelAFamilyRunsRunsTheSameFromItsDescription(t *testing.T) {
 				steps = append(steps, s.Prefill(b, ids[:i+1], nil)...)
 			}
 			pStep := math.Exp(qwen.MeanNLL(steps, ids))
+			// Attention's q·k in f32, as the engine reads a model from its
+			// description: in f16 Qwen2.5's keys, biased, overflow on CUDA.
+			if sf, ok := b.(interface{ SetScoresF32(bool) }); ok && os.Getenv("MEMDOORLLM_GGML_SCORES_F32") != "0" {
+				sf.SetScoresF32(true)
+				defer sf.SetScoresF32(false)
+			}
 			desc, err := qwen35.LoadDescribed(b, st, cfg, d)
 			if err != nil {
 				t.Fatal(err)
 			}
 			pinAll(b)
 			got := b.Floats(desc.Logits(b, ids)) // the last token's
+			all := b.Floats(desc.LogitsAll(b, ids))
+			// The next token's KL from the family's one pass over the whole
+			// text (AGENTS.md rule 9's figure): the description's, and the
+			// family's own a token at a time (its floor).
+			klDesc, topDesc := nextTokenKL(want, all, cfg.Vocab)
+			klStep, topStep := nextTokenKL(want, steps, cfg.Vocab)
+			t.Logf("%s: next token's KL from the family's one pass: described %.5f (top token the same %.1f%%), the family a token at a time %.5f (%.1f%%)",
+				name, klDesc, 100*topDesc, klStep, 100*topStep)
 			pw, pg := math.Exp(qwen.MeanNLL(want, ids)), math.Exp(desc.NLL(b, ids, 1))
 			want = want[len(want)-len(got):]
 			steps = steps[len(steps)-len(got):]
@@ -98,6 +113,9 @@ func TestAModelAFamilyRunsRunsTheSameFromItsDescription(t *testing.T) {
 			}
 			t.Logf("%s (%s, RoPE scaling %q): %d tokens, last token's max |diff| %.3g of %.3g (the family's floor %.3g); perplexity family %.4f (a token at a time %.4f), described %.4f",
 				name, cfg.ModelType, cfg.RopeScaling, len(ids), worst, scale, floor, pw, pStep, pg)
+			if math.IsNaN(klDesc) || math.IsNaN(worst) || math.IsNaN(pg) {
+				t.Fatalf("the described forward reads NaN")
+			}
 			if worst > max(scale/128, 2*floor) {
 				t.Errorf("the described forward is %.3g off the family's (largest logit %.3g, the family's floor %.3g)", worst, scale, floor)
 			}
@@ -204,4 +222,44 @@ func TestAWindowedModelsOtherBlocksReadAShortText(t *testing.T) {
 	if ran == 0 {
 		t.Skip("no windowed model installed")
 	}
+}
+
+// nextTokenKL is the mean over positions of KL(p || q), p and q logits of
+// vocab a position laid end to end, and the share of positions whose top
+// token is the same.
+func nextTokenKL(p, q []float32, vocab int) (kl, same float64) {
+	n := min(len(p), len(q)) / vocab
+	for i := 0; i < n; i++ {
+		lp, lq := logSoftmax64(p[i*vocab:(i+1)*vocab]), logSoftmax64(q[i*vocab:(i+1)*vocab])
+		ap, aq := 0, 0
+		for j := range lp {
+			kl += math.Exp(lp[j]) * (lp[j] - lq[j])
+			if lp[j] > lp[ap] {
+				ap = j
+			}
+			if lq[j] > lq[aq] {
+				aq = j
+			}
+		}
+		if ap == aq {
+			same++
+		}
+	}
+	return kl / float64(n), same / float64(n)
+}
+
+func logSoftmax64(x []float32) []float64 {
+	m := float64(x[0])
+	for _, v := range x {
+		m = max(m, float64(v))
+	}
+	s := 0.0
+	for _, v := range x {
+		s += math.Exp(float64(v) - m)
+	}
+	out := make([]float64, len(x))
+	for i, v := range x {
+		out[i] = float64(v) - m - math.Log(s)
+	}
+	return out
 }
