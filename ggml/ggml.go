@@ -3538,7 +3538,7 @@ func (b *Backend) rope(tx *tensor, dims int, traditional bool, base, scale float
 	b.mu.Lock()
 	if rs := b.rec0; rs != nil {
 		if L == 1 && offset == rs.offset {
-			tpos = rs.pos
+			tpos = b.here(rs.pos)
 		} else {
 			rs.spoil(fmt.Sprintf("RoPE of %d at %d", L, offset))
 		}
@@ -3573,7 +3573,7 @@ func (b *Backend) ropePositions(x engine.Tensor, dims int, traditional bool, bas
 	b.mu.Unlock()
 	if rs != nil {
 		if rs.offs != nil && len(pos) == len(rs.offs) {
-			return b.ropeAt(as(x), dims, traditional, base, scale, rs.posB, freqs)
+			return b.ropeAt(as(x), dims, traditional, base, scale, b.here(rs.posB), freqs)
 		}
 		rs.spoil("RoPE at several positions")
 	}
@@ -3603,7 +3603,7 @@ func (b *Backend) ropeRows(x engine.Tensor, dims int, traditional bool, base, sc
 	var tpos *tensor
 	if rs != nil {
 		if rs.offs != nil && len(pos) == len(rs.offs) {
-			tpos = rs.posB
+			tpos = b.here(rs.posB)
 		} else {
 			rs.spoil("RoPE at several positions")
 		}
@@ -3961,7 +3961,7 @@ func (b *Backend) sdpaRows(q engine.Tensor, ks, vs []engine.Tensor, scale float3
 		} else {
 			for j := range ks {
 				if tk, tv := as(ks[j]), as(vs[j]); tk.replay && tv.replay {
-					masks[j] = b.replayMaskRow(j, tk.shape[2], w)
+					masks[j] = b.here(b.replayMaskRow(j, tk.shape[2], w))
 					inputs = append(inputs, masks[j])
 				}
 			}

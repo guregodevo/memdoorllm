@@ -139,7 +139,7 @@ func (p *kvPool) Append(k, v engine.Tensor, at []int) {
 	// Keys: one row a conversation, at its token.
 	var kIdx *tensor
 	if recorded {
-		kIdx = rs.posB
+		kIdx = b.here(rs.posB)
 	} else {
 		pos := make([]int32, B)
 		for j, a := range at {
@@ -154,7 +154,7 @@ func (p *kvPool) Append(k, v engine.Tensor, at []int) {
 	var vIdx *tensor
 	if p.v != nil && p.v.grp.vt {
 		if recorded {
-			vIdx = b.replayPoolCols(p.room, m)
+			vIdx = b.here(b.replayPoolCols(p.room, m))
 		} else {
 			vIdx = as(b.FromInt32(poolColsAt(at, p.room, m), B*m))
 		}
@@ -247,7 +247,7 @@ func (p *kvPool) attend(q engine.Tensor, lens []int, scale float32, w int) engin
 			rs.limits[j] = min(rs.limits[j], L)
 			rs.soft[j] = min(rs.soft[j], soft)
 		}
-		mask = b.replayPoolMask(L, w)
+		mask = b.here(b.replayPoolMask(L, w))
 	} else {
 		if rs != nil {
 			rs.spoil("pool attention outside a batched step")

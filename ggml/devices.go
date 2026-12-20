@@ -171,7 +171,7 @@ type crossing struct {
 func (b *Backend) placeLocked(inputs []*tensor) []crossing {
 	target := -1
 	for _, in := range inputs {
-		if in != nil && in.pin {
+		if in != nil && in.pin && !in.input { // a step's input is read by every device
 			target = max(target, b.devOf(in))
 		}
 	}
@@ -517,4 +517,19 @@ func (b *Backend) sendLeaf(rs *recording, src *C.struct_ggml_tensor, d int, stat
 	rs.crossed = append(rs.crossed, cp)
 	b.crossed++
 	return t
+}
+
+// here is a step's input t on the current device, while a step is recorded
+// over several: itself, or a copy that a send fills at each run, for the
+// graph builders that read an input as it is (a RoPE's positions, a cache
+// write's row). Called with b.mu held or not: it takes nothing.
+func (b *Backend) here(t *tensor) *tensor {
+	rs := b.rec0
+	if len(b.devs) < 2 || rs == nil || !rs.ok || t == nil {
+		return t
+	}
+	if d := b.devOf(t); d < 0 || d == b.cur {
+		return t
+	}
+	return b.sendLocked(rs, t, b.cur)
 }

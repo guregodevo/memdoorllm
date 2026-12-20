@@ -950,6 +950,9 @@ func (b *Backend) recordAppend(grp *batch, tb *tensor, shape []int, axis int) (*
 	if tb.shape[axis] != 1 || n+grp.off != rs.at() || bucket <= n || (rs.offs != nil && grp.off != 0) {
 		return nil, false
 	}
+	if d := b.devOf(&tensor{grp: grp}); len(b.devs) > 1 && d >= 0 && d != b.cur {
+		return nil, false // a cache on another device than the step's part (#448)
+	}
 	if rs.offs != nil {
 		rs.limits[rs.cur] = min(rs.limits[rs.cur], bucket)
 		rs.soft[rs.cur] = min(rs.soft[rs.cur], bucket)
@@ -977,14 +980,14 @@ func (b *Backend) recordAppend(grp *batch, tb *tensor, shape []int, axis int) (*
 		dst = C.ggml_view_2d(b.rec, base, 1, C.int64_t(numel(shapeOf(base))), base.nb[0], 0)
 		C.ggml_backend_view_init(dst)
 		src = C.ggml_reshape_2d(b.rec, contig(b.rec, src), 1, C.int64_t(m))
-		idx = b.replayCols(grp.cap, m, grp.off).t
+		idx = b.here(b.replayCols(grp.cap, m, grp.off)).t
 	} else {
 		dst = base
-		idx = b.replayRow(grp.off).t
+		idx = b.here(b.replayRow(grp.off)).t
 		if rs.offs != nil {
 			// The row's token goes to its position's row: one value of posB,
 			// not an input of its own written each run.
-			idx = C.ggml_view_1d(b.rec, rs.posB.t, 1, C.size_t(4*rs.cur))
+			idx = C.ggml_view_1d(b.rec, b.here(rs.posB).t, 1, C.size_t(4*rs.cur))
 			C.ggml_backend_view_init(idx)
 		}
 	}
