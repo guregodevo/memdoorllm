@@ -587,6 +587,9 @@ func (b *Backend) replicable(inputs []*tensor) bool {
 			continue
 		}
 		if !isWeight(in) || !in.loaded || in.t.view_src != nil {
+			if timing && b.rec0 != nil {
+				fmt.Fprintf(os.Stderr, "ggml: not copied: %v %v weight %v loaded %v view %v replay %v grp %v data %v contiguous %v where %q\n", in.shape, in.dt, isWeight(in), in.loaded, in.t.view_src != nil, in.replay, in.grp != nil, in.t.data != nil, bool(C.ggml_is_contiguous(in.t)), in.where)
+			}
 			return false
 		}
 		if in.across == nil || in.acrossDev != b.cur {
