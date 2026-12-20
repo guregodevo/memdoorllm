@@ -472,6 +472,18 @@ func libDir() string {
 
 func (b *Backend) Version() string { return "ggml-" + b.name }
 
+// jitDevice is the first GPU's backend, while one is open: JIT modules
+// load into its context (jitBuild).
+var jitDevice atomic.Pointer[C.struct_ggml_backend]
+
+// jitDeviceCurrent makes the first GPU current on the calling thread, the
+// thread locked by the caller.
+func jitDeviceCurrent() {
+	if be := jitDevice.Load(); be != nil {
+		C.ggml_backend_synchronize(C.ggml_backend_t(be))
+	}
+}
+
 func (b *Backend) Close() {
 	first := b.be
 	if len(b.devs) > 0 {
