@@ -5,6 +5,7 @@ package ggml
 /*
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 
 // memdoorllm_gpu_init is the i-th GPU the loaded libraries know, started;
 // NULL past the last.
