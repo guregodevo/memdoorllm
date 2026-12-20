@@ -3,7 +3,9 @@ package qwen35
 import (
 	"encoding/binary"
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
+	"strconv"
 
 	"github.com/guregodevo/memdoorllm/blocks"
 	"github.com/guregodevo/memdoorllm/engine"
@@ -441,6 +443,9 @@ func (bl *Block) ForwardBatch(b engine.Backend, x engine.Tensor, caches []qwen.L
 // Model is the Qwen3.5 text stack: embedding, hybrid decoder blocks, final
 // norm, and an untied quantized lm_head.
 type Model struct {
+	// place is the device of each layer on a backend that holds several
+	// (layerDevices), nil on one.
+	place  []int
 	Embed  *qwen.QuantEmbedding
 	Blocks []*Block
 	Norm   *qwen.RMSNorm
@@ -490,6 +495,8 @@ func LoadDescribed(b engine.Backend, st *safetensors.File, cfg qwen.Config, d bl
 	if d.RopeTheta > 0 { // NTK-alpha's base
 		cfg.RopeBase = float32(d.RopeTheta)
 	}
+	place := layerDevices(b, len(d.Layers))
+	placeOn(b, place, 0)
 	embGS, embBits := cfg.QuantFor(prefix + d.Embed.Path)
 	emb, err := qwen.LoadQuantEmbedding(b, st, prefix+d.Embed.Path, embGS, embBits)
 	if err != nil {
@@ -497,10 +504,12 @@ func LoadDescribed(b engine.Backend, st *safetensors.File, cfg qwen.Config, d bl
 	}
 	layers := make([]*Block, len(d.Layers))
 	for i, l := range d.Layers {
+		placeOn(b, place, i)
 		if layers[i], err = loadLayer(b, st, prefix, d, l, cfg); err != nil {
 			return nil, err
 		}
 	}
+	placeOn(b, place, len(layers))
 	var norm *qwen.RMSNorm
 	if d.Norm.Kind != "" { // none where the streams' mixer is last
 		if norm, err = loadNorm(b, st, prefix, d.Norm, cfg.RMSEps); err != nil {
@@ -515,11 +524,11 @@ func LoadDescribed(b engine.Backend, st *safetensors.File, cfg qwen.Config, d bl
 			}
 		}
 	}
-	m := &Model{Embed: emb, Blocks: layers, Norm: norm, Cfg: cfg, Desc: d, EmbedScale: float32(d.EmbedScale)}
+	m := &Model{Embed: emb, Blocks: layers, Norm: norm, Cfg: cfg, Desc: d, EmbedScale: float32(d.EmbedScale), place: place}
 	if m.streams, err = loadStreams(b, st, prefix, cfg, d); err != nil {
 		return nil, err
 	}
-	if m.hc, err = loadHyperStack(b, st, prefix, cfg, d, layers); err != nil {
+	if m.hc, err = loadHyperStack(b, st, prefix, cfg, d, layers, place); err != nil {
 		return nil, err
 	}
 	if d.Head != nil {
@@ -952,3 +961,38 @@ func (m *Model) SetNormOffset(b engine.Backend, on bool) {
 
 // KeepNormOffset drops the weights SetNormOffset does not use now.
 func (m *Model) KeepNormOffset() { m.normRaw, m.normPlus = nil, nil }
+
+// layerDevices is the device of each of n layers on a backend that holds
+// several (engine.DevicePlacer): whole layers in order, as many on each
+// device, or the first MEMDOORLLM_GGML_SPLIT on the first of two. The
+// embedding is with the first layer; the final norm, the streams' mixer
+// and the head with the last. Nil on one device.
+func layerDevices(b engine.Backend, n int) []int {
+	p, ok := b.(engine.DevicePlacer)
+	if !ok || p.Devices() < 2 || n == 0 {
+		return nil
+	}
+	devs := p.Devices()
+	place := make([]int, n)
+	for i := range place {
+		place[i] = i * devs / n
+	}
+	if k, err := strconv.Atoi(envvar.Getenv("MEMDOORLLM_GGML_SPLIT")); err == nil && k > 0 && k < n {
+		for i := range place {
+			place[i] = 0
+			if i >= k {
+				place[i] = 1
+			}
+		}
+	}
+	return place
+}
+
+// placeOn makes layer i's device the backend's current one; i past the
+// layers is the last one's.
+func placeOn(b engine.Backend, place []int, i int) {
+	if place == nil {
+		return
+	}
+	b.(engine.DevicePlacer).PlaceOn(place[min(max(i, 0), len(place)-1)])
+}

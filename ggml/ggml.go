@@ -167,8 +167,17 @@ type Backend struct {
 	recGen uint64
 	// spreads are affine8's spread matrices, by the number of groups.
 	spreads map[int]*tensor
-	be      C.ggml_backend_t
-	buft    C.ggml_backend_buffer_type_t
+	// devs are the devices of a backend that holds several, cur the one
+	// recorded on, whose be, buft and constants the fields here are
+	// (devices.go); nil with one device. crossed counts the results copied
+	// between them; threads is the CPU's.
+	devs         []device
+	cur          int
+	crossed      int
+	warnedPinned bool
+	threads      int
+	be           C.ggml_backend_t
+	buft         C.ggml_backend_buffer_type_t
 	// repack is the CPU's weight-repacking buffer type, nil on a device:
 	// where a dense 4-bit weight goes as Q4_K (see q4K).
 	repack C.ggml_backend_buffer_type_t
@@ -386,6 +395,7 @@ func New() *Backend {
 			threads = n
 		}
 		C.ggml_backend_cpu_set_n_threads(b.be, C.int(threads))
+		b.threads = threads
 		if envvar.Getenv("MEMDOORLLM_GGML_REPACK") != "0" {
 			b.repack = C.memdoorllm_repack_buft(b.be)
 		}
@@ -396,6 +406,9 @@ func New() *Backend {
 	b.positions = map[[2]int]*tensor{}
 	b.masks = map[[4]int]*tensor{}
 	b.seqIDs = map[int]*tensor{}
+	if n := deviceCount(); n > 1 {
+		b.addDevices(n)
+	}
 	return b
 }
 
@@ -471,6 +484,13 @@ func (b *Backend) Close() {
 	memMu.Lock()
 	drainOwned(b.buft)
 	memMu.Unlock()
+	for i := range b.devs {
+		if i != b.cur {
+			drainOwned(b.devs[i].buft)
+			C.ggml_backend_free(b.devs[i].be)
+		}
+	}
+	b.devs = nil
 	if b.be != nil {
 		C.ggml_backend_free(b.be)
 		b.be = nil
@@ -518,6 +538,9 @@ type tensor struct {
 	// (reshapedWeight); transposeOf: a 2D weight's transpose as a view,
 	// which MatMul reads as the weight (Transpose).
 	aliasOf, transposeOf *tensor
+	// across is this result's copy on device acrossDev (acrossLocked).
+	across    *tensor
+	acrossDev int
 	// made holds what was made of a weight once and is kept with it, by
 	// what it is for: its transpose for a matmul, a convolution's taps.
 	// Each lives as long as it is held: by the weight or by a node that
@@ -1172,14 +1195,22 @@ func (b *Backend) op(dt engine.DType, shape []int, inputs []*tensor, fn func(ctx
 		}
 		fmt.Fprintf(os.Stderr, "ggml op %s:%d %s -> %v\n", file[strings.LastIndex(file, "/")+1:], line, strings.Join(ins, " "), shape)
 	}
+	var moved []crossing
+	if len(b.devs) > 1 {
+		moved = b.placeLocked(inputs)
+	}
 	if b.rec == nil {
 		b.newRec()
 	}
 	node := fn(b.rec)
+	restore(moved)
 	if ctxCheck {
 		noteNodeSite(node, stackNames(4))
 	}
 	out := &tensor{t: node, shape: append([]int(nil), shape...), dt: dt}
+	for _, m := range moved {
+		out.deps = append(out.deps, m.cp) // the copy the node reads, until it is computed
+	}
 	if check {
 		_, file, line, _ := runtime.Caller(1)
 		out.where = fmt.Sprintf("%s:%d", file[strings.LastIndex(file, "/")+1:], line)
@@ -1224,6 +1255,9 @@ func (b *Backend) op(dt engine.DType, shape []int, inputs []*tensor, fn func(ctx
 	}
 	b.mu.Unlock()
 	b.track(out)
+	for _, m := range moved {
+		b.track(m.cp)
+	}
 	return out
 }
 
@@ -1371,7 +1405,7 @@ func (b *Backend) flushLocked() {
 	}
 	t2 := time.Now()
 	var st C.enum_ggml_status
-	if asyncFlush && !prof && !check {
+	if asyncFlush && !prof && !check && len(b.devs) < 2 {
 		settle()
 		st = C.ggml_backend_graph_compute_async(b.be, g)
 		inflight.Lock()
@@ -1968,6 +2002,10 @@ func (b *Backend) FlushOwned() { b.flush() }
 func (b *Backend) ownLocked(x *tensor) {
 	if x.grp == nil || x.t == nil || x.grp.base != nil {
 		return // a leaf, or a cache view: both already own their memory
+	}
+	if d := b.devOf(x); len(b.devs) > 1 && d >= 0 && d != b.cur {
+		b.onDeviceOf(x, func() { b.ownLocked(x) })
+		return
 	}
 	ctx := newCtx(ctxMem)
 	n := ne(x.shape)

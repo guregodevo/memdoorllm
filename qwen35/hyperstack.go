@@ -42,7 +42,7 @@ type hyperStack struct {
 // loadHyperStack loads the streams' mixer and the layers' n-gram
 // embeddings, and lays out a conversation's caches; nil when d has one
 // stream.
-func loadHyperStack(b engine.Backend, st *safetensors.File, prefix string, cfg qwen.Config, d blocks.Model, layers []*Block) (*hyperStack, error) {
+func loadHyperStack(b engine.Backend, st *safetensors.File, prefix string, cfg qwen.Config, d blocks.Model, layers []*Block, place []int) (*hyperStack, error) {
 	if d.HC == 0 {
 		return nil, nil
 	}
@@ -62,11 +62,13 @@ func loadHyperStack(b engine.Backend, st *safetensors.File, prefix string, cfg q
 		if l.NGram.Kind == "" {
 			continue
 		}
+		placeOn(b, place, i)
 		if layers[i].ple, err = loadPLE(b, st, prefix+l.NGram.Path, d, cfg, index); err != nil {
 			return nil, err
 		}
 		index++
 	}
+	placeOn(b, place, len(layers))
 	h.layout(layers)
 	return h, nil
 }
@@ -141,12 +143,14 @@ func (m *Model) hyperStreams(b engine.Backend, idsT engine.Tensor, S, offset int
 			break
 		}
 	}
+	placeOn(b, m.place, 0)
 	x := b.Reshape(m.embed(b, idsT), 1, S, m.Cfg.Hidden)
 	if each != nil {
 		each(-1, x)
 	}
 	h := tile(b, x, m.hc.n)
 	for i, l := range m.Blocks {
+		placeOn(b, m.place, i)
 		if l.ple != nil {
 			h = l.ple.Forward(b, h, ids, []int{offset}, false,
 				[]*histCache{caches[m.hc.histAt[i]].(*histCache)}, []*LinearCache{caches[m.hc.tailAt[i]].(*LinearCache)}, nil)
@@ -212,9 +216,11 @@ func (m *Model) hyperBatch(b engine.Backend, idsT engine.Tensor, offsets []int, 
 		}
 		return col
 	}
+	placeOn(b, m.place, 0)
 	x := b.Reshape(m.embed(b, idsT), 1, B, m.Cfg.Hidden)
 	h := tile(b, x, m.hc.n)
 	for i, l := range m.Blocks {
+		placeOn(b, m.place, i)
 		if l.ple != nil {
 			hists := make([]*histCache, B)
 			for j := range caches {
@@ -293,9 +299,11 @@ func (m *Model) PrefillRows(b engine.Backend, caches [][]qwen.LayerCache, prompt
 		}
 		return out
 	}
+	placeOn(b, m.place, 0)
 	x := b.Reshape(m.embed(b, b.FromInt32(ids, T)), 1, T, m.Cfg.Hidden)
 	h := tile(b, x, m.hc.n)
 	for i, l := range m.Blocks {
+		placeOn(b, m.place, i)
 		if l.ple != nil {
 			h = each(h, func(j int, rows engine.Tensor) engine.Tensor {
 				return l.ple.Forward(b, rows, prompts[j], []int{offs[j]}, false,

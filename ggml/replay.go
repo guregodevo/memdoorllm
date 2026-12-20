@@ -545,8 +545,8 @@ func setFloat32(t *tensor, v []float32) {
 
 // BeginStep starts recording a decode step at offset (engine.StepReplayer).
 func (b *Backend) BeginStep(offset int, carry []engine.Tensor) []engine.Tensor {
-	if !(b.replayOn() || replayTest) || (b.cpu && !replayOnCPUNow()) {
-		return nil
+	if !(b.replayOn() || replayTest) || (b.cpu && !replayOnCPUNow()) || len(b.devs) > 1 {
+		return nil // across devices a step is computed as it comes (#448)
 	}
 	b.flush()
 	b.gdnInPlace() // before the recording: its check flushes
@@ -693,7 +693,7 @@ func (b *Backend) replayMaskRow(j, n, w int) *tensor {
 // BeginBatchStep starts recording a decode step of len(offsets)
 // conversations (engine.BatchStepReplayer).
 func (b *Backend) BeginBatchStep(offsets []int, carry []engine.Tensor) []engine.Tensor {
-	if !(b.replayOn() || replayTest) || (b.cpu && !replayOnCPUNow()) {
+	if !(b.replayOn() || replayTest) || (b.cpu && !replayOnCPUNow()) || len(b.devs) > 1 {
 		return nil
 	}
 	b.flush()
