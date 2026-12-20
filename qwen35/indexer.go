@@ -67,7 +67,7 @@ func (x *Indexer) blocks(b engine.Backend, raw engine.Tensor, nb int, like engin
 }
 
 // Select adds x's L rows at offset to the cache st (the raw keys, kept as a
-// KV cache keeps keys: a step writes its own in place) and returns the mask
+// KV cache keeps keys, with no values: a step writes its own in place) and returns the mask
 // of the keys each reads, [L, offset+L] of 0 and -Inf, or nil when every
 // key fits the budget and plain causal attention is the answer. A step
 // being recorded holds until the budget (engine.StepLimiter): past it the
@@ -77,7 +77,7 @@ func (x *Indexer) Select(b engine.Backend, h engine.Tensor, st *qwen.KVCache, of
 	qk := x.QK.Forward(b, h)
 	split := x.Heads * x.Dim
 	raw := b.Reshape(b.Slice(qk, 2, split, split+x.Dim), 1, 1, L, x.Dim)
-	all, _ := st.Update(b, raw, raw)
+	all := st.UpdateKeys(b, raw)
 	T := offset + L
 	if T <= x.Budget {
 		if sl, ok := b.(engine.StepLimiter); ok {

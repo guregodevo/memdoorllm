@@ -15,7 +15,7 @@ import (
 // a delta net but every full_attention_interval-th, the indexers in the
 // attention layers, the n-gram embedding before the layers ple_layer_ids
 // names, and the bytes a token what its family counted (rule 7): each
-// attention layer's f16 keys and values and its indexer's key, twice.
+// attention layer's f16 keys and values and its indexer's key, once.
 func TestQwen4IsItsDescription(t *testing.T) {
 	dirs := []string{filepath.Join("..", "qwen35", "testdata", "qwen4", "tiny-f32")}
 	installed, _ := filepath.Glob(filepath.Join(hostfit.CacheDir(), "models--mlx-community--Qwen4-*", "snapshots", "*"))
@@ -66,7 +66,7 @@ func TestQwen4IsItsDescription(t *testing.T) {
 		if x := d.Indexer; x == nil || x.Heads != c.Int("indexer_n_heads") || x.Dim != c.Int("indexer_head_dim") || x.Budget != c.Int("indexer_budget") || x.Ratio != c.Int("indexer_compress_ratio") {
 			t.Errorf("%s: indexer %+v", dir, x)
 		}
-		want := int64(full) * (2*int64(c.Int("num_key_value_heads"))*int64(c.Int("head_dim"))*2 + 2*int64(c.Int("indexer_head_dim"))*2)
+		want := int64(full) * (2*int64(c.Int("num_key_value_heads"))*int64(c.Int("head_dim"))*2 + int64(c.Int("indexer_head_dim"))*2)
 		if got := d.TokenBytes(); got != want {
 			t.Errorf("%s: %d bytes a token, want %d", dir, got, want)
 		}

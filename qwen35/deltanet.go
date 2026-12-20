@@ -862,9 +862,8 @@ func AppendKeys(b engine.Backend, caches []*qwen.KVCache, k engine.Tensor, offse
 		pools = false
 	}
 	if pools {
-		a := &Attention{NKVHeads: 1, HeadDim: d}
 		rows := b.Reshape(k, B, 1, 1, d)
-		a.pooled(kp, caches, offsets).Append(rows, rows, offsets)
+		poolOf(kp, caches, offsets, 0, 1, d, 0).Append(rows, nil, offsets)
 		for j, c := range caches {
 			c.Grow(offsets[j] + 1)
 		}
@@ -876,7 +875,7 @@ func AppendKeys(b engine.Backend, caches []*qwen.KVCache, k engine.Tensor, offse
 			ra.AppendRow(j)
 		}
 		row := b.Reshape(b.Slice(k, 1, j, j+1), 1, 1, 1, d)
-		c.Update(b, row, row)
+		c.UpdateKeys(b, row)
 	}
 }
 

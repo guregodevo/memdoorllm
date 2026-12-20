@@ -238,8 +238,8 @@ var optional = map[Kind][]string{
 
 // TokenBytes is the bytes the kind caches a token of a conversation.
 func (k Kind) TokenBytes(d Dims) int64 {
-	if k == Indexer { // a raw key, kept as a pool's keys and values
-		return 2 * int64(d.IndexerDim) * int64(d.KVBytes)
+	if k == Indexer { // a raw key, kept once (qwen.KVCache.UpdateKeys)
+		return int64(d.IndexerDim) * int64(d.KVBytes)
 	}
 	if k.Attends() {
 		return 2 * int64(d.KVHeads) * int64(d.HeadDim) * int64(d.KVBytes) // keys and values

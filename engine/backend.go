@@ -224,6 +224,7 @@ type StepReplayer interface {
 type KVPooler interface {
 	// PoolKV copies conversation j's keys ks[j] and values vs[j]
 	// [1, hk, Lj, d|dv] (nil: none yet) into a pool of room tokens a row.
+	// dv 0 is a pool of keys alone: its values are nil in every call.
 	PoolKV(ks, vs []Tensor, hk, d, dv, room int) Pool
 }
 

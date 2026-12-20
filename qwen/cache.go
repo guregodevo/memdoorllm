@@ -42,7 +42,9 @@ type PassMarker interface {
 }
 
 // KVCache holds the accumulated key/value tensors for one attention layer,
-// shaped [B, n_kv_heads, T, head_dim] and growing along axis 2 (time).
+// shaped [B, n_kv_heads, T, head_dim] and growing along axis 2 (time). One
+// that holds keys alone (UpdateKeys: an indexer's raw keys) has no V, here
+// and in a pool.
 type KVCache struct {
 	K, V engine.Tensor
 
@@ -105,7 +107,11 @@ func (c *KVCache) Fork(b engine.Backend, n int) (LayerCache, bool) {
 	case c.K == nil:
 		return nil, false
 	}
-	return &KVCache{K: b.Slice(c.K, 2, 0, n), V: b.Slice(c.V, 2, 0, n)}, true
+	f := &KVCache{K: b.Slice(c.K, 2, 0, n)}
+	if c.V != nil {
+		f.V = b.Slice(c.V, 2, 0, n)
+	}
+	return f, true
 }
 
 // Park moves the keys and values to host memory (Parker).
@@ -116,8 +122,12 @@ func (c *KVCache) Park(keep func(engine.Tensor) engine.HostCopy) ([]engine.Tenso
 	if c.K == nil || c.hk != nil {
 		return nil, true
 	}
-	hk, hv := keep(c.K), keep(c.V)
-	if hk == nil || hv == nil {
+	hk := keep(c.K)
+	var hv engine.HostCopy
+	if c.V != nil {
+		hv = keep(c.V)
+	}
+	if hk == nil || (hv == nil && c.V != nil) {
 		return nil, false
 	}
 	freed := c.Tensors()
@@ -133,7 +143,10 @@ func (c *KVCache) Unpark(b engine.Backend) {
 		return
 	}
 	h := b.(engine.HostKeeper)
-	c.K, c.V = h.FromHost(c.hk), h.FromHost(c.hv)
+	c.K = h.FromHost(c.hk)
+	if c.hv != nil {
+		c.V = h.FromHost(c.hv)
+	}
 	c.hk, c.hv, c.parkedN = nil, nil, 0
 }
 
@@ -141,6 +154,9 @@ func (c *KVCache) Unpark(b engine.Backend) {
 func (c *KVCache) ParkedBytes() int {
 	if c.hk == nil {
 		return 0
+	}
+	if c.hv == nil {
+		return c.hk.Size()
 	}
 	return c.hk.Size() + c.hv.Size()
 }
@@ -213,7 +229,9 @@ func (c *KVCache) Truncate(b engine.Backend, n int) {
 		return
 	}
 	c.K = b.Slice(c.K, 2, 0, n)
-	c.V = b.Slice(c.V, 2, 0, n)
+	if c.V != nil {
+		c.V = b.Slice(c.V, 2, 0, n)
+	}
 }
 
 // Tensors returns the live K/V tensors (none while empty).
@@ -224,10 +242,30 @@ func (c *KVCache) Tensors() []engine.Tensor {
 	if c.K == nil {
 		return nil
 	}
-	if c.kBuf != nil {
-		return []engine.Tensor{c.K, c.V, c.kBuf, c.vBuf}
+	ts := make([]engine.Tensor, 0, 4)
+	for _, t := range []engine.Tensor{c.K, c.V, c.kBuf, c.vBuf} {
+		if t != nil {
+			ts = append(ts, t)
+		}
 	}
-	return []engine.Tensor{c.K, c.V}
+	return ts
+}
+
+// UpdateKeys appends this step's keys to a cache of keys alone and returns
+// them all: Update's keys, with no values kept beside them (#482).
+func (c *KVCache) UpdateKeys(b engine.Backend, kNew engine.Tensor) engine.Tensor {
+	c.Own()
+	if rr, ok := b.(engine.RawReader); ok && rr.DTypeOf(kNew) == engine.F32 {
+		kNew = b.Cast(kNew, engine.F16)
+	}
+	if ap, ok := b.(engine.KVAppender); ok {
+		c.kBuf, c.K = ap.AppendKV(c.kBuf, c.K, c.Len(), kNew)
+	} else if c.K == nil {
+		c.K = kNew
+	} else {
+		c.K = b.Concat(c.K, kNew, 2)
+	}
+	return c.K
 }
 
 // Update appends the new step's k/v and returns the full cached k/v.
