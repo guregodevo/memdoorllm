@@ -1642,14 +1642,43 @@ func (b *Backend) moreRoom() bool {
 	return true
 }
 
-// allocCtx allocates ctx's tensors on the device, again after each thing
-// OnNoRoom's function gives up; nil when there is still no room.
+// allocCtx allocates ctx's tensors on the device, again after the buffers
+// kept for reuse are freed, then after each thing OnNoRoom's function gives
+// up; nil when there is still no room.
 func (b *Backend) allocCtx(ctx *C.struct_ggml_context) C.ggml_backend_buffer_t {
-	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
+	try := func() C.ggml_backend_buffer_t {
+		if failCtxAllocs > 0 {
+			failCtxAllocs--
+			return nil
+		}
+		return C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
+	}
+	buf := try()
+	if buf == nil && b.drainKept() {
+		buf = try()
+	}
 	for buf == nil && b.moreRoom() {
-		buf = C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
+		buf = try()
 	}
 	return buf
+}
+
+// failCtxAllocs is how many of allocCtx's allocations fail as on a full
+// device: for tests.
+var failCtxAllocs int
+
+// drainKept frees the buffers kept for reuse on b's device (ownPool), the
+// first room an allocation takes (rule 19), as askRoom does: they hold
+// nothing. moreRoom freed them only after a waiting conversation was given
+// up, and with none waiting the cache pool's kept 4 GiB stayed: at 40
+// streams of Qwen4 the key and value pool found no room, a panic (finding
+// 392). True when there were any.
+func (b *Backend) drainKept() bool {
+	memMu.Lock()
+	defer memMu.Unlock()
+	before := ownPool.bytes
+	drainOwned(b.buft)
+	return ownPool.bytes < before
 }
 
 // failAllocs is how many graph layouts fail as on a full device: for tests.
@@ -2661,6 +2690,9 @@ func (b *Backend) takeCacheBuffer(base *C.struct_ggml_tensor) C.ggml_backend_buf
 		return b.takeOwned(b.buft, size)
 	}
 	buf := take()
+	if buf == nil && b.drainKept() {
+		buf = take()
+	}
 	for buf == nil && b.moreRoom() {
 		buf = take()
 	}

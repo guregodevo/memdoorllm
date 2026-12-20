@@ -130,3 +130,38 @@ func TestAFreedCacheBufferIsTakenAgainWithTheCachePool(t *testing.T) {
 		release(own)
 	}
 }
+
+// AN ALLOCATION WITH NO ROOM TAKES THE KEPT BUFFERS FIRST.
+//
+// The buffers kept for reuse are freed when an allocation finds no room,
+// before anything is given up, and with nothing to give up: the cache
+// pool's kept 4 GiB left a key and value pool no room at 40 streams of
+// Qwen4, a panic (finding 392).
+func TestAnAllocationWithNoRoomTakesTheKeptBuffersFirst(t *testing.T) {
+	b := New()
+	defer b.Close()
+	t.Setenv("MEMDOORLLM_GGML_CACHE_POOL", "1")
+	b.mu.Lock()
+	g := b.newCacheBuffer([]int{1, 2, 40, 64}, 2, false, 0)
+	b.mu.Unlock()
+	memMu.Lock()
+	drainOwned(b.buft)
+	g.refs = 1
+	g.release() // its buffer is kept
+	kept := ownPool.bytes
+	memMu.Unlock()
+	if kept == 0 {
+		t.Fatal("no buffer kept")
+	}
+	k := b.Zeros(engine.F32, 1, 2, 8, 64)
+	defer func() { failCtxAllocs = 0 }()
+	failCtxAllocs = 1 // the device is full until the kept buffer goes
+	if p := b.PoolKV([]engine.Tensor{k}, []engine.Tensor{k}, 2, 64, 64, 64); p == nil {
+		t.Fatal("no pool")
+	}
+	memMu.Lock()
+	defer memMu.Unlock()
+	if ownPool.bytes != 0 {
+		t.Errorf("%d bytes still kept", ownPool.bytes)
+	}
+}
