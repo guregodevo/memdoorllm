@@ -66,10 +66,28 @@ func describedFamily(t string, b engine.Backend) bool {
 }
 
 // scoresF32 is whether attention's q·k accumulates in f32: a forward from
-// its description whose attention leaves q and k unnormed (by its tensors:
-// no q_norm, and no key saying its norms have no weight).
+// its description with an attention that leaves q and k unnormed (by its
+// tensors: no q_norm, and no key saying its norms have no weight). A gated
+// attention's are always normed (blocks.Infer refuses one without), which
+// Model.QKNorm, read from plain attention, does not say: Qwen3.5-0.8B with
+// no family took f32 and 4 of 6 greedy replies parted from its family's.
+// A latent attention's (MLA) are not read: f32, as before.
 func scoresF32(onDescription bool, d blocks.Model) bool {
-	return onDescription && !d.QKNorm && !d.QKNormPlain
+	if !onDescription {
+		return false
+	}
+	for _, l := range d.Layers {
+		switch l.Mixer.Kind {
+		case blocks.GatedAttention:
+		case blocks.Attention, blocks.FusedAttention:
+			if !d.QKNorm && !d.QKNormPlain {
+				return true
+			}
+		case blocks.MLAttention:
+			return true
+		}
+	}
+	return false
 }
 
 // describe fits cfg to a model with no family from what its checkpoint
