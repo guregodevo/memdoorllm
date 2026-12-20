@@ -172,6 +172,8 @@ type Backend struct {
 	repack C.ggml_backend_buffer_type_t
 	// scoresF32: attention's q·k in f32 (SetScoresF32).
 	scoresF32 bool
+	// leafPool: the leaves take kept buffers (leafBuffer), set by PinAll.
+	leafPool bool
 	// fp4Q8: the FP4 experts' input quantized to 8 bits, not 4
 	// (fp4InputQ8); keepAffine8: an 8-bit affine weight kept as 8 bits
 	// (SetAffine8).
@@ -869,18 +871,20 @@ func (b *Backend) newFrom(dt engine.DType, shape []int, raw unsafe.Pointer, size
 	ctx := newCtx(ctxMem)
 	n := ne(shape)
 	t := C.memdoorllm_new(ctx, ggmlType(dt), n[0], n[1], n[2], n[3])
-	buf := b.allocCtx(ctx)
+	buf, pooled := b.leafBuffer(t)
 	if buf == nil {
-		C.ggml_free(ctx)
-		panic(fmt.Sprintf("ggml: no room on the device for a leaf of %v", shape))
+		if buf = b.allocCtx(ctx); buf == nil {
+			C.ggml_free(ctx)
+			panic(fmt.Sprintf("ggml: no room on the device for a leaf of %v", shape))
+		}
+		b.noteBuf(buf, heldLeaves)
 	}
-	b.noteBuf(buf, heldLeaves)
 	logAlloc("leaf", C.ggml_nbytes(t), shape)
 	if size > 0 {
 		settle()
 		C.ggml_backend_tensor_set(t, raw, 0, C.size_t(size))
 	}
-	out := &tensor{t: t, ctx: ctx, buf: buf, shape: append([]int(nil), shape...), dt: dt}
+	out := &tensor{t: t, ctx: ctx, buf: buf, pooled: pooled, shape: append([]int(nil), shape...), dt: dt}
 	b.track(out)
 	b.mu.Lock()
 	if b.rec0 != nil {
@@ -888,6 +892,60 @@ func (b *Backend) newFrom(dt engine.DType, shape []int, raw unsafe.Pointer, size
 	}
 	b.mu.Unlock()
 	return out
+}
+
+// leafBuffer is a kept buffer (ownPool) for leaf t, laid out at its start,
+// once the model's weights are made (PinAll): nil when the leaves are not
+// pooled, t is past leafPoolMax, or no buffer is kept or can be made, and
+// the leaf then takes a buffer of its own. The buffers' sizes are rounded
+// up (leafBucket) so that the next prompt's leaves, of another length, take
+// them. A burst of 40 prompts on Qwen4-35B-A3B made 5,300 leaves, each a
+// cudaMalloc and a cudaFree the device waited for (finding 420). A buffer
+// kept is taken again only after the host waited for the flush that read
+// it: a leaf's data is written after settle.
+func (b *Backend) leafBuffer(t *C.struct_ggml_tensor) (C.ggml_backend_buffer_t, bool) {
+	if !b.leafPool {
+		return nil, false
+	}
+	size := leafBucket(int(C.ggml_backend_buft_get_alloc_size(b.buft, t)))
+	if size == 0 {
+		return nil, false
+	}
+	memMu.Lock()
+	buf := b.takeOwned(b.buft, C.size_t(size))
+	memMu.Unlock()
+	if buf == nil {
+		return nil, false
+	}
+	if C.ggml_backend_tensor_alloc(buf, t, C.ggml_backend_buffer_get_base(buf)) != C.GGML_STATUS_SUCCESS {
+		memMu.Lock()
+		giveOwned(buf)
+		memMu.Unlock()
+		return nil, false
+	}
+	b.relabel(buf, heldLeaves)
+	return buf, true
+}
+
+// leafPoolMax is the largest leaf a kept buffer holds.
+const leafPoolMax = 64 << 20
+
+// leafPoolOn: MEMDOORLLM_GGML_LEAF_POOL=0 gives each leaf a buffer of its
+// own, as before.
+var leafPoolOn = envvar.Getenv("MEMDOORLLM_GGML_LEAF_POOL") != "0"
+
+// leafBucket is size rounded up to a multiple of the largest power of two
+// a 16th of it or less (at most 1/16 more), from 4 KiB; 0 past leafPoolMax.
+func leafBucket(size int) int {
+	if size <= 0 || size > leafPoolMax {
+		return 0
+	}
+	size = max(size, 4<<10)
+	step := 1
+	for step<<4 <= size {
+		step <<= 1
+	}
+	return (size + step - 1) / step * step
 }
 
 // Zeros is a tensor of zeros made on the device: a memset, no host copy
@@ -931,9 +989,15 @@ func (b *Backend) dropPacked(tw *tensor, rest ...*tensor) {
 		if t == nil || t.buf == nil || t.gathered || t.grp != nil {
 			continue
 		}
-		freeBuf(t.buf)
+		if t.pooled {
+			memMu.Lock()
+			giveOwned(t.buf)
+			memMu.Unlock()
+		} else {
+			freeBuf(t.buf)
+		}
 		freeCtx(t.ctx, fmt.Sprintf("a packed weight's source %v", t.shape))
-		t.buf, t.ctx, t.t, t.dropped = nil, nil, nil, true
+		t.buf, t.pooled, t.ctx, t.t, t.dropped = nil, false, nil, nil, true
 		if w := t.f32w; w != nil {
 			t.f32w = nil
 			w.free()
@@ -1858,6 +1922,8 @@ func (b *Backend) PinAll() {
 	b.flush()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	// The weights are made: the leaves after them take kept buffers.
+	b.leafPool = leafPoolOn
 	for wp := range b.tracked {
 		if t := wp.Value(); t != nil {
 			t.pin = true
