@@ -269,8 +269,11 @@ func Open(modelDir string) (*Engine, error) {
 		// fast paths measured on it (AGENTS.md rule 9), not Qwen3.8's.
 		a = arch{hyper: true}
 	}
+	if fromDescription {
+		a.tokenBytes = desc.TokenBytes()
+	}
 	if onDescription { // on qwen35's stack (below)
-		a.plain, a.tokenBytes, a.stateBytes = true, desc.TokenBytes(), desc.StateBytes()
+		a.plain, a.stateBytes = true, desc.StateBytes()
 	}
 	st, err := safetensors.OpenModel(modelDir)
 	if err != nil {
