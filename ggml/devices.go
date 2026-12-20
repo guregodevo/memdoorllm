@@ -213,6 +213,9 @@ func restore(moved []crossing) {
 // x while x is a result (nothing writes one again). Called with b.mu held.
 func (b *Backend) acrossLocked(x *tensor, d int) *tensor {
 	st := isWeight(x) && x.t.view_src == nil
+	if st && timing && b.rec0 != nil {
+		fmt.Fprintf(os.Stderr, "ggml: weight %v %v from %s copied to device %d while recording (cached %v)\n", x.shape, x.dt, x.where, d, x.across != nil && x.acrossDev == d)
+	}
 	if rs := b.rec0; rs != nil && rs.ok && !st {
 		return b.sendLocked(rs, x, d)
 	}
@@ -571,7 +574,6 @@ func (b *Backend) postGraph(d int, pairs [][2]*tensor) segment {
 // a weight every layer reads (Qwen4's hyper-connection mixer) moved each
 // layer on the second device back to the first, 2 parts a layer.
 const replicaMax = 64 << 20
-
 
 // replicable reports whether the op of these inputs can stay on the
 // current device: every pinned input elsewhere a weight (isWeight: not a
