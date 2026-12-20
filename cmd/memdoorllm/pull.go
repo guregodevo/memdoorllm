@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -201,6 +202,12 @@ func repoFiles(client *http.Client, repo string) (repoMeta, error) {
 	if m.SHA == "" || len(m.Files) == 0 {
 		return repoMeta{}, fmt.Errorf("the Hub lists no files")
 	}
+	// The small files first (config, tokenizer, index), the weights last: a
+	// pull that stops leaves weights not yet whole, which hostfit does not
+	// list as installed. In the Hub's order the tokenizer came after the
+	// shards, and gpt-oss-20b's stopped pull, its shards finished by hand,
+	// listed as installed and failed to open (no tokenizer.json, 2026-12-20).
+	sort.SliceStable(m.Files, func(i, j int) bool { return m.Files[i].Size < m.Files[j].Size })
 	return m, nil
 }
 

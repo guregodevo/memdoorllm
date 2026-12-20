@@ -220,3 +220,34 @@ func TestAPullStoppedMidFileGoesOnFromWhereItStopped(t *testing.T) {
 		t.Fatalf("the whole partial file: %q", b)
 	}
 }
+
+// The weights come last, the small files first: a pull that stops never
+// leaves whole weights without their tokenizer.
+func TestPullFetchesTheSmallFilesBeforeTheWeights(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("HF_TOKEN", "")
+	var order []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/models/mlx-community/Tiny-1B-4bit":
+			_, _ = w.Write([]byte(`{"sha":"abc123","siblings":[{"rfilename":"config.json","size":2},{"rfilename":"model.safetensors","size":5},{"rfilename":"tokenizer.json","size":3}]}`))
+		case strings.HasPrefix(r.URL.Path, "/mlx-community/Tiny-1B-4bit/resolve/abc123/"):
+			f := strings.TrimPrefix(r.URL.Path, "/mlx-community/Tiny-1B-4bit/resolve/abc123/")
+			order = append(order, f)
+			_, _ = w.Write([]byte(map[string]string{"config.json": "{}", "model.safetensors": "12345", "tokenizer.json": "abc"}[f]))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	saved := hubBase
+	hubBase = srv.URL
+	defer func() { hubBase = saved }()
+
+	if err := pull([]string{"mlx-community/Tiny-1B-4bit"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(order) != 3 || order[2] != "model.safetensors" {
+		t.Fatalf("fetched %v, want the weights last", order)
+	}
+}
