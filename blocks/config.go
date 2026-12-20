@@ -186,10 +186,20 @@ var configKeys = map[string]func(any) bool{
 	"bias":               nil, "qkv_bias": nil,
 	// Apertus's: no norm after the blocks; q and k norms as its tensors say.
 	"post_norm": func(v any) bool { return v == false }, "qk_norm": nil,
-	// Qwen3-Coder-30B-A3B's: no shared expert.
-	"shared_expert_intermediate_size": func(v any) bool { return v == 0.0 },
-	"use_sliding_window":              func(v any) bool { return v == false },
-	"max_window_layers":               nil, // read only with use_sliding_window
+	// The shared expert's width: its tensors' (GatedSharedExpert), none
+	// in Qwen3-Coder-30B-A3B.
+	"shared_expert_intermediate_size": nil,
+	// Qwen4's streams, n-gram embeddings and indexers (Model.hyper). The
+	// n-gram tables' rows are their tensors' (ngram_vocab_size_base and
+	// the multiple they were rounded to); split_ngram_parts is how
+	// training split the tables, nothing in the forward; mtp sizes the
+	// multi-token head, which the text stack does not read.
+	"hc_count": nil, "hc_lowrank": nil,
+	"ngram_size": nil, "heads_per_ngram": nil, "ple_embed_dim": nil, "ple_layer_ids": nil, "ple_conv_kernel_size": nil, "seed": nil,
+	"ngram_vocab_size_base": nil, "make_ngram_vocab_size_divisible_by": nil, "split_ngram_parts": nil, "mtp": nil,
+	"indexer_n_heads": nil, "indexer_kv_heads": nil, "indexer_head_dim": nil, "indexer_budget": nil, "indexer_compress_ratio": nil,
+	"use_sliding_window": func(v any) bool { return v == false },
+	"max_window_layers":  nil, // read only with use_sliding_window
 	// Gemma 2's caps on the attention's scores and the logits.
 	"attn_logit_softcapping": nil, "final_logit_softcapping": nil,
 	// Muse Glimmer's (its MLX conversion's names): q and k normed by their
@@ -244,7 +254,7 @@ var configKeys = map[string]func(any) bool{
 	// normed under a SiLU gate.
 	"linear_num_key_heads": nil, "linear_num_value_heads": nil, "linear_key_head_dim": nil,
 	"linear_value_head_dim": nil, "linear_conv_kernel_dim": nil, "mamba_ssm_dtype": nil,
-	"output_gate_type": func(v any) bool { return v == "swish" || v == "silu" },
+	"output_gate_type": func(v any) bool { return v == "swish" || v == "silu" || v == "sigmoid" },
 	// Which layers attend: layer_types says it a layer, which Infer checks
 	// against the tensors; the attention's sigmoid gate is a GatedAttention
 	// when q_proj gives twice the heads.

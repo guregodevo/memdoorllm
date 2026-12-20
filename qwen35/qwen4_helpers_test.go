@@ -1,4 +1,4 @@
-package qwen4
+package qwen35
 
 import (
 	"encoding/binary"
@@ -7,26 +7,37 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/guregodevo/memdoorllm/blocks"
 	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/qwen"
-	"github.com/guregodevo/memdoorllm/qwen35"
 	"github.com/guregodevo/memdoorllm/safetensors"
 )
+
+// loadQwen4 loads a Qwen4 checkpoint in dir as the engine does: its
+// config as its family reads it, its stack the description its config and
+// tensors give.
+func loadQwen4(b engine.Backend, st *safetensors.File, dir string) (*Model, error) {
+	cfg, err := qwen.LoadConfig(dir)
+	if err != nil {
+		return nil, err
+	}
+	d, err := blocks.InferDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	return LoadDescribed(b, st, cfg, d)
+}
 
 // loadTiny loads one of the models testdata/gen_fixture.py made with the
 // reference implementation on b, and what the reference computed on it.
 func loadTiny(t *testing.T, b engine.Backend, name string) (*Model, *safetensors.File) {
 	t.Helper()
-	dir := filepath.Join("testdata", "tiny-"+name)
-	cfg, err := LoadConfig(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	dir := filepath.Join("testdata", "qwen4", "tiny-"+name)
 	st, err := safetensors.OpenModel(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := LoadModel(b, st, cfg)
+	m, err := loadQwen4(b, st, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +139,7 @@ func checkRepliesTogether(t *testing.T, b engine.Backend, m *Model, ids []int32,
 			d.Settle()
 			for _, c := range caches[1] { // conversation 1 leaves: its caches back as its own
 				switch c := c.(type) {
-				case *qwen35.LinearCache:
+				case *LinearCache:
 					c.Carry()
 				case *qwen.KVCache:
 					c.Own()

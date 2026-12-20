@@ -246,7 +246,10 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 		return Model{}, fmt.Errorf("no %s.weight", prefix+embed)
 	}
 	m.Embed = Block{Kind: Embedding, Path: embed}
-	if !has(base + "norm.weight") {
+	// The streams' last hyper-connection mixes them in the final norm's
+	// place (Qwen4's).
+	mixer := base + "hyper_connection_mixer"
+	if !has(base+"norm.weight") && !has(mixer+".hc_norm.weight") {
 		return Model{}, fmt.Errorf("no %snorm.weight", root)
 	}
 	// A norm is a LayerNorm when it has a bias, or the config names only
@@ -275,7 +278,9 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 		}
 		m.RotaryFraction = f
 	}
-	m.Norm = norm(base + "norm")
+	if has(base + "norm.weight") {
+		m.Norm = norm(base + "norm")
+	}
 	if has("lm_head.weight") {
 		m.Head = &Block{Kind: Linear, Path: "lm_head"}
 	} else {
@@ -382,6 +387,15 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 				l.Laurel = Block{Kind: Laurel, Path: p}
 			case at(AltUp, p):
 				l.AltUp = Block{Kind: AltUp, Path: p}
+			// Qwen4's: the hyper-connections around the mixer and the
+			// feed-forward block, in the norms' place, and the n-gram
+			// embedding before the layer.
+			case s == "attn_hyper_connection" && at(HyperConnection, p):
+				l.MixerHC = Block{Kind: HyperConnection, Path: p}
+			case s == "mlp_hyper_connection" && at(HyperConnection, p):
+				l.FFNHC = Block{Kind: HyperConnection, Path: p}
+			case s == "ple" && at(NGramEmbedding, p):
+				l.NGram = Block{Kind: NGramEmbedding, Path: p}
 			case s == "per_layer_input_gate" && at(PerLayerGate, lp):
 				l.PerLayer = Block{Kind: PerLayerGate, Path: lp}
 			case (s == "per_layer_projection" || s == "post_per_layer_input_norm") && at(PerLayerGate, lp):
@@ -411,6 +425,12 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 				if at(Router, p) && l.Mixer.Path != p && l.FFN.Path != p {
 					l.Router = Block{Kind: Router, Path: p}
 				}
+				if at(Indexer, p+".indexer") && l.Mixer.Path == p {
+					l.Indexer = Block{Kind: Indexer, Path: p + ".indexer"}
+				}
+				if at(GatedSharedExpert, p) && l.FFN.Path == p && l.FFN.Kind == RoutedExperts {
+					l.Shared = Block{Kind: GatedSharedExpert, Path: p}
+				}
 			}
 		}
 		if (l.Side.Kind == "") != (l.Router.Kind == "") || l.Side.Kind != "" && (l.SideNorm.Kind == "" || l.FFN.Kind == "" || l.FFN.Kind == RoutedExperts) {
@@ -432,7 +452,15 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 		single := l.InputNorm.Kind != "" && l.PostNorm.Kind == "" && l.MixerOutNorm.Kind == "" && l.FFNOutNorm.Kind == "" && (l.Mixer.Kind == "") != (l.FFN.Kind == "")
 		// A post-norm layer: each block's output normed, neither input.
 		post := postOnly && l.MixerOutNorm.Kind != "" && l.FFNOutNorm.Kind != "" && l.Mixer.Kind != "" && l.FFN.Kind != ""
-		if !single && !post && (l.InputNorm.Kind == "" || l.Mixer.Kind == "" || l.PostNorm.Kind == "" && !l.Parallel || l.FFN.Kind == "") {
+		// A layer between hyper-connections has them in its norms' place.
+		hyper := l.MixerHC.Kind != "" && l.FFNHC.Kind != "" && l.InputNorm.Kind == "" && l.PostNorm.Kind == ""
+		if (l.MixerHC.Kind != "") != (l.FFNHC.Kind != "") || (l.MixerHC.Kind != "" && !hyper) {
+			return Model{}, fmt.Errorf("%s (paths %v): a hyper-connection around one block only, or beside a norm", prefix+lp, names)
+		}
+		if hyper && (l.Mixer.Kind == "" || l.FFN.Kind == "") {
+			return Model{}, fmt.Errorf("%s (paths %v): no block of the library is its %s", prefix+lp, names, map[bool]string{true: "mixer (attention or recurrence)", false: "feed-forward block"}[l.Mixer.Kind == ""])
+		}
+		if !single && !post && !hyper && (l.InputNorm.Kind == "" || l.Mixer.Kind == "" || l.PostNorm.Kind == "" && !l.Parallel || l.FFN.Kind == "") {
 			return Model{}, fmt.Errorf("%s (paths %v): no block of the library is its %s", prefix+lp, names, missingSlot(l))
 		}
 		if p, ok := cfg["hybrid_override_pattern"].(string); ok {
@@ -602,6 +630,9 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 		return Model{}, err
 	}
 	if err := m.streams(cfg, shapes, base); err != nil {
+		return Model{}, err
+	}
+	if err := m.hyper(cfg, shapes, base); err != nil {
 		return Model{}, err
 	}
 	// Every tensor in the stack must belong to a block; the head is beside it.
