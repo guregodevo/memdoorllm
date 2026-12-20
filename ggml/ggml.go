@@ -4317,6 +4317,7 @@ func (b *Backend) q8_0(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	C.ggml_backend_tensor_set(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
 	q := &tensor{t: t, ctx: ctx, buf: buf, shape: shape, dt: engine.F16, pin: true}
 	tw.q4 = q
+	q.loaded = q.loaded || tw.loaded || tw.ofLoaded // made of the weight, as it is
 	b.dropPacked(tw, ts, tb)
 	return q
 }
@@ -4414,6 +4415,7 @@ func (b *Backend) q4_1(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	repackDone(raw) // the copy to the device has returned
 	q := &tensor{t: t, ctx: ctx, buf: buf, shape: shape, dt: engine.F16, pin: true}
 	tw.q4 = q
+	q.loaded = q.loaded || tw.loaded || tw.ofLoaded // made of the weight, as it is
 	if !check {
 		b.dropPacked(tw, ts, tb) // one copy of the weight, not two
 	}
@@ -4501,6 +4503,7 @@ func (b *Backend) q4K(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	C.ggml_backend_tensor_set(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
 	q := &tensor{t: t, ctx: ctx, buf: buf, shape: shape, dt: engine.F16, pin: true}
 	tw.q4 = q
+	q.loaded = q.loaded || tw.loaded || tw.ofLoaded // made of the weight, as it is
 	b.dropPacked(tw, ts, tb)
 	return q
 }
@@ -4722,6 +4725,7 @@ func (b *Backend) affine8(x, tw, ts, tb *tensor, groupSize int) *tensor {
 	C.ggml_backend_tensor_set(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
 	q := &tensor{t: t, ctx: ctx, buf: buf, shape: shape, dt: engine.F16, pin: true, offCols: extra}
 	tw.q4 = q
+	q.loaded = q.loaded || tw.loaded || tw.ofLoaded // made of the weight, as it is
 	b.dropPacked(tw, ts, tb)
 	return q
 }
@@ -4813,6 +4817,7 @@ func (b *Backend) deviceF16(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	b.relabel(q.buf, heldWeights)
 	q.pin, q.loaded = true, true // made of a weight, as it is
 	tw.q4 = q
+	q.loaded = q.loaded || tw.loaded || tw.ofLoaded // made of the weight, as it is
 	b.dropPacked(tw, ts, tb)
 	return q
 }
