@@ -224,7 +224,12 @@ func selfCheckLongText() string {
 const maxSelfCheckPerplexity = 1000
 
 // replyRetryPerplexity is the perplexity past which the self-check reads
-// the text again as the model's reply, and keeps the lower.
+// the text again as the model's reply, and keeps the lower. Under it the
+// text is read as the reply too, and kept where it reads under the user's
+// turn by attnMargin: Qwen4-35B-A3B read it at 33.37 in a user's turn
+// with norms by weight + 1 and adjacent pairs, which its replies are not
+// (its family's conventions 41-44 there), and as its reply at 6.15 with
+// them against 6.68.
 const replyRetryPerplexity = 100
 
 // fitDescribed measures the perplexity of a described model on the
@@ -524,6 +529,12 @@ func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer
 		r, p, l, t := search(replyOpening, opening)
 		tried = append(append(tried, "as a reply:"), t...)
 		if p < bestPPL || math.IsNaN(bestPPL) {
+			best, bestPPL, layout = r, p, l+", the text read as its reply"
+		}
+	} else if replyOpening != "" && replyOpening != opening {
+		r, p, l, t := search(replyOpening, opening)
+		tried = append(append(tried, "as a reply:"), t...)
+		if p < bestPPL/attnMargin {
 			best, bestPPL, layout = r, p, l+", the text read as its reply"
 		}
 	}
