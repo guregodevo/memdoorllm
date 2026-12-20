@@ -269,7 +269,10 @@ func Open(modelDir string) (*Engine, error) {
 		// fast paths measured on it (AGENTS.md rule 9), not Qwen3.8's.
 		a = arch{hyper: true}
 	}
-	if onDescription { // on qwen35's stack (below)
+	if onDescription && !a.hyper { // on qwen35's stack (below)
+		// A model on streams keeps its own architecture, family or not:
+		// as plain, Qwen4 took another's fast paths and 34 streams, one
+		// stream 91.7 against 169.0 tok/s (finding 411).
 		a.plain, a.tokenBytes, a.stateBytes = true, desc.TokenBytes(), desc.StateBytes()
 	}
 	st, err := safetensors.OpenModel(modelDir)
@@ -433,7 +436,9 @@ func Open(modelDir string) (*Engine, error) {
 		if bp, ok := b.(engine.BatchPeaker); ok {
 			peak = bp.BatchPeak()
 		}
-		recountStreams(b, a, cfg, peak)
+		if !a.hyper { // its streams are its budget's (resolveHyperBudget)
+			recountStreams(b, a, cfg, peak)
+		}
 	}
 	markers := append([]string{chat.StopMarker(cfg.ModelType)}, chat.ControlMarkers(cfg.ModelType)...)
 	if describedModel != nil {
