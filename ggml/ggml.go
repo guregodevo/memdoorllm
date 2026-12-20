@@ -461,6 +461,7 @@ func (b *Backend) Close() {
 		}
 	}
 	b.tracked = map[weak.Pointer[tensor]]struct{}{}
+	jitForgetFreed()
 	memMu.Lock()
 	drainOwned(b.buft)
 	memMu.Unlock()
