@@ -504,6 +504,8 @@ type tensor struct {
 	f32w   *tensor // a small bf16 weight's f32 copy (f32Weight)
 	// made holds what was made of a weight once and is kept with it, by
 	// what it is for: its transpose for a matmul, a convolution's taps.
+	// Each lives as long as it is held: by the weight or by a node that
+	// reads it.
 	made map[string]*tensor
 	// pairRows: a stack of experts whose repack takes the even output rows
 	// first, then the odd ones (PairRows).
@@ -795,12 +797,13 @@ func (t *tensor) free() {
 		memMu.Lock()
 	}
 	t.sums = nil
-	for k, w := range t.made {
-		delete(t.made, k)
-		memMu.Unlock()
-		w.free()
-		memMu.Lock()
-	}
+	// What was made of a weight is let go, not freed: an op takes it as an
+	// input of its own (the gate mix's stacked halves), and a graph still
+	// read it when its weight was collected. Its finalizer frees it once
+	// nothing holds it. Freeing it here was a use after free under a
+	// compute on 4 CPU threads (AddressSanitizer): the gate mix test failed
+	// 36 runs of 200 (finding 414).
+	t.made = nil
 	if t.f32w != nil {
 		w := t.f32w
 		t.f32w = nil
