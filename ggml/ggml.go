@@ -176,6 +176,8 @@ type Backend struct {
 	// (SetFP4InputQ8); keepAffine8: an 8-bit affine weight kept as 8 bits
 	// (SetAffine8).
 	fp4Q8, keepAffine8 bool
+	// fp4Made: an FP4 expert weight (MXFP4, NVFP4) was made (HasFP4).
+	fp4Made bool
 	// softcap caps the attention's scores, c·tanh(s/c) (SetAttnSoftcap).
 	softcap float32
 	// sinks is a sink logit a query head, f32 [H], for the attention ops
@@ -4435,13 +4437,12 @@ func (b *Backend) SetAffine8(on bool) {
 }
 
 // SetFP4InputQ8 sets whether the FP4 experts' matmuls (MXFP4, NVFP4) take
-// their input at 8 bits: on for a model with no family, as the engine opens
-// one. On Blackwell ggml-cuda defaults to 4-bit inputs (its W4A4 MMQ):
-// gpt-oss-20b's experts read 10.8% off MLX's on the same input, at 8 bits
-// 0.9% (ggml's CPU 0.6%), and its next-token KL against MLX 0.26 -> 0.029
-// with SetAffine8 off. The families keep ggml's default (Inkling 2's NVFP4
-// speeds were measured with it). MEMDOORLLM_GGML_FP4_Q8=1 or 0 sets it for
-// every model instead.
+// their input at 8 bits. On Blackwell ggml-cuda defaults to 4-bit inputs
+// (its W4A4 MMQ): gpt-oss-20b's experts read 10.8% off MLX's on the same
+// input, at 8 bits 0.9% (ggml's CPU 0.6%), and its next-token KL against
+// MLX 0.26 -> 0.029 with SetAffine8 off. The engine measures it as a model
+// opens (measureFP4Input), not by its name. MEMDOORLLM_GGML_FP4_Q8=1 or 0
+// sets it for every model instead.
 func (b *Backend) SetFP4InputQ8(on bool) {
 	switch envvar.Getenv("MEMDOORLLM_GGML_FP4_Q8") {
 	case "1":
@@ -4451,6 +4452,10 @@ func (b *Backend) SetFP4InputQ8(on bool) {
 	}
 	b.fp4Q8 = on
 }
+
+// HasFP4 is whether an FP4 expert weight (MXFP4, NVFP4) was made: the
+// models whose reading SetFP4InputQ8 changes.
+func (b *Backend) HasFP4() bool { return b.fp4Made }
 
 // affine8 is the device form of an 8-bit affine weight [out, in]: one ggml
 // Q8_0 matrix (blocks of 32: f16 scale d, 32 int8) of its codes and, after

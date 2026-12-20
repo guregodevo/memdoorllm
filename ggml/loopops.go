@@ -179,6 +179,7 @@ func (b *Backend) modeStack(tw, ts *tensor, groupSize, bits int, mode string) *t
 	var row func(r int)
 	if mode == "nvfp4" && in%64 == 0 && envvar.Getenv("MEMDOORLLM_GGML_DENSE_EXPERTS") != "1" {
 		typ = C.GGML_TYPE_NVFP4
+		b.fp4Made = true
 		raw = make([]byte, rows*(in/64)*36)
 		row = func(r int) {
 			wr, sr := words[from(r)*P*4:], scales[from(r)*G:]
@@ -201,6 +202,7 @@ func (b *Backend) modeStack(tw, ts *tensor, groupSize, bits int, mode string) *t
 		// its high nibble (MLX packs value i in byte i/2, the low nibble
 		// first). ggml's codes are twice e2m1's and its scale half.
 		typ = C.GGML_TYPE_MXFP4
+		b.fp4Made = true
 		const blk = 17
 		raw = make([]byte, rows*G*blk)
 		row = func(r int) {

@@ -305,12 +305,9 @@ func Open(modelDir string) (*Engine, error) {
 	if s, ok := b.(interface{ SetScoresF32(bool) }); ok {
 		s.SetScoresF32(scoresF32(onDescription, desc))
 	}
-	// And its FP4 experts' input at 8 bits, its 8-bit weights as f16: each
-	// read gpt-oss-20b several percent off MLX's (ggml SetFP4InputQ8,
-	// SetAffine8).
-	if s, ok := b.(interface{ SetFP4InputQ8(bool) }); ok {
-		s.SetFP4InputQ8(described)
-	}
+	// And its 8-bit weights as f16: they read gpt-oss-20b's attention
+	// several percent off MLX's (ggml SetAffine8). Its FP4 experts' input
+	// precision is measured once the weights are in (measureFP4Input).
 	if s, ok := b.(interface{ SetAffine8(bool) }); ok {
 		s.SetAffine8(!described)
 	}
@@ -382,6 +379,7 @@ func Open(modelDir string) (*Engine, error) {
 	// Before any step is recorded: a recorded step keeps the kernels it was
 	// launched with.
 	measureScales(b, sm, e.tok)
+	measureFP4Input(b, sm, e.tok)
 	if w, ok := sm.(interface{ Warm() }); ok {
 		w.Warm()
 	}
