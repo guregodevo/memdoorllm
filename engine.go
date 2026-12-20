@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 	"sync"
@@ -400,26 +401,31 @@ func Open(modelDir string) (*Engine, error) {
 	if e.tok, err = tokenizer.New(modelDir); err != nil {
 		return nil, err
 	}
-	if describedModel == nil {
-		// A family's chat follows its checkpoint's template where they
-		// differ by model: one with no thinking switch never thinks.
-		if t, err := chat.LoadModelTemplate(modelDir); err == nil && !t.ThinkSwitch {
-			chat.NoThinkSwitch(cfg.ModelType)
+	// Every model is prompted by its checkpoint's own chat template,
+	// rendered in Go, and stops where it ends a turn (Inkling 2 by its
+	// family's chat, which reads pictures). A template the renderer cannot
+	// run would prompt a model with no family in ChatML, another model's
+	// format: refused, as a block is; a family's falls back to the format
+	// written for it.
+	var mt *chat.ModelTemplate
+	if !inkling2.Handles(cfg.ModelType) {
+		t, err := chat.LoadModelTemplate(modelDir)
+		if err == nil {
+			_, err = t.Render([]chat.Message{{Role: "system", Content: "Be brief."}, {Role: "user", Content: "Hello."}}, "")
+		}
+		switch {
+		case err == nil:
+			mt = t
+		case describedModel != nil:
+			return nil, fmt.Errorf("%s: its chat template does not render: %w", cfg.ModelType, err)
+		default:
+			log.Printf("memdoorllm: %s chat template: %v; prompting in the format written for %s", modelDir, err, cfg.ModelType)
 		}
 	}
-	var mt *chat.ModelTemplate // a described model's own template
 	if describedModel != nil {
 		bc, err := blocks.ReadConfig(modelDir)
 		if err != nil {
 			return nil, err
-		}
-		if mt, err = chat.LoadModelTemplate(modelDir); err != nil {
-			return nil, err
-		}
-		// A template the renderer cannot run would prompt every request in
-		// ChatML, another model's format: refused, as a block is.
-		if _, err := mt.Render([]chat.Message{{Role: "system", Content: "Be brief."}, {Role: "user", Content: "Hello."}}, ""); err != nil {
-			return nil, fmt.Errorf("%s: its chat template does not render: %w", cfg.ModelType, err)
 		}
 		if bp, ok := b.(engine.BatchPeaker); ok {
 			bp.ResetBatchPeak()
@@ -435,12 +441,13 @@ func Open(modelDir string) (*Engine, error) {
 		recountStreams(b, a, cfg, peak)
 	}
 	markers := append([]string{chat.StopMarker(cfg.ModelType)}, chat.ControlMarkers(cfg.ModelType)...)
-	if describedModel != nil {
-		// Its own template and its own end of turn: the families' markers
-		// are ChatML's, ordinary text in another vocabulary.
+	if mt != nil {
+		// Its own template and its own end of turn, and the token that
+		// opens a user's turn: the families' markers are ChatML's, ordinary
+		// text in another vocabulary.
 		chat.UseModelTemplate(cfg.ModelType, mt)
 		markers = nil
-		for _, end := range []string{mt.EOS, mt.EndOfTurn()} {
+		for _, end := range []string{mt.EOS, mt.EndOfTurn(), mt.TurnOpener()} {
 			if ids := e.tok.Encode(end); end != "" && len(ids) == 1 {
 				e.stops[ids[0]] = true
 			}

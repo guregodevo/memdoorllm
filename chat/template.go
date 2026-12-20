@@ -28,6 +28,12 @@ type ModelTemplate struct {
 	// false writes the empty think block a family primes a reply with.
 	// Qwen3-30B-A3B-Instruct-2507's has none: it never thinks.
 	ThinkSwitch bool
+	// levels: the template reads reasoning_effort (Qwen4's: xhigh, high,
+	// low, off).
+	levels bool
+	// openings are opening's results by effort.
+	openingsMu sync.Mutex
+	openings   map[string][3]string
 }
 
 // LoadModelTemplate reads dir's chat_template.jinja, else the
@@ -84,6 +90,7 @@ func LoadModelTemplate(dir string) (*ModelTemplate, error) {
 	}
 	mt.Thinks = strings.Contains(src, "</think>")
 	mt.ThinkSwitch = strings.Contains(src, "enable_thinking")
+	mt.levels = strings.Contains(src, "reasoning_effort")
 	var err error
 	if mt.tpl, err = jinja.Parse(src); err != nil {
 		return nil, fmt.Errorf("%s: chat template: %w", dir, err)
@@ -111,23 +118,63 @@ func tokenText(raw json.RawMessage) string {
 }
 
 // Render is the prompt for msgs with the assistant's turn opened. Thinking
-// is off unless effort asks for it (as ApplyTemplateEffort does for the
-// families): enable_thinking false, which templates without it ignore. A
-// template that refuses a system message (Mistral's: "Only user and
-// assistant roles are supported!") gets it at the head of the first user
-// message, as such models were trained.
+// is off unless effort asks for it, or MLX_ENABLE_THINKING with no effort:
+// enable_thinking false, which templates without it ignore. A template
+// that reads reasoning_effort gets the effort, else the nearest one it
+// takes, the higher first (efforts), else none: Qwen4's takes xhigh, high,
+// low and off. A template that refuses a system message (Mistral's: "Only
+// user and assistant roles are supported!") gets it at the head of the
+// first user message, as such models were trained.
 func (mt *ModelTemplate) Render(msgs []Message, effort string) (string, error) {
-	out, err := mt.render(msgs, effort)
+	var out string
+	var err error
+	for _, level := range mt.levelsFor(effort) {
+		if out, err = mt.renderFolding(msgs, effort, level); err == nil || !refusedBy(err) {
+			break
+		}
+	}
+	return out, err
+}
+
+// efforts are the OpenAI reasoning efforts, least first.
+var efforts = []string{"minimal", "low", "medium", "high", "xhigh", "max"}
+
+// levelsFor is the reasoning_effort values to try for effort, in order,
+// "" for none.
+func (mt *ModelTemplate) levelsFor(effort string) []string {
+	k := -1
+	for i, e := range efforts {
+		if e == effort {
+			k = i
+		}
+	}
+	if !mt.levels || !qwenThinks(effort) || k < 0 {
+		return []string{""}
+	}
+	var out []string
+	out = append(out, efforts[k:]...)
+	for i := k - 1; i >= 0; i-- {
+		out = append(out, efforts[i])
+	}
+	return append(out, "")
+}
+
+func refusedBy(err error) bool {
 	var refused *jinja.Exception
-	if err != nil && errors.As(err, &refused) && hasSystem(msgs) {
-		if out2, err2 := mt.render(foldSystemIntoUser(msgs), effort); err2 == nil {
+	return errors.As(err, &refused)
+}
+
+func (mt *ModelTemplate) renderFolding(msgs []Message, effort, level string) (string, error) {
+	out, err := mt.render(msgs, effort, level)
+	if err != nil && refusedBy(err) && hasSystem(msgs) {
+		if out2, err2 := mt.render(foldSystemIntoUser(msgs), effort, level); err2 == nil {
 			return out2, nil
 		}
 	}
 	return out, err
 }
 
-func (mt *ModelTemplate) render(msgs []Message, effort string) (string, error) {
+func (mt *ModelTemplate) render(msgs []Message, effort, level string) (string, error) {
 	list := make([]jinja.Value, len(msgs))
 	for i, m := range msgs {
 		d := jinja.NewDict()
@@ -138,17 +185,149 @@ func (mt *ModelTemplate) render(msgs []Message, effort string) (string, error) {
 		}
 		list[i] = d
 	}
-	return mt.tpl.Render(map[string]jinja.Value{
+	vars := map[string]jinja.Value{
 		"messages":              list,
 		"add_generation_prompt": true,
 		"bos_token":             mt.BOS,
 		"eos_token":             mt.EOS,
-		"enable_thinking":       effort != "" && effort != "none",
+		"enable_thinking":       qwenThinks(effort),
 		// None, as transformers passes them when a request has none: a
 		// template may ask "tools is none" (OLMo 3's), false of undefined.
 		"tools":     nil,
 		"documents": nil,
-	})
+	}
+	if level != "" {
+		vars["reasoning_effort"] = level
+	}
+	return mt.tpl.Render(vars)
+}
+
+// Opening is how the template opens a reply for effort, past the end of
+// the user's turn: header before a past reply (Qwen3's
+// "<|im_end|>\n<|im_start|>assistant\n"), and prompt before the reply asked
+// for, which may go on with a think block (Qwen3's empty one with thinking
+// off, Qwen3.5's opened "<think>\n" with it on). ok false when the template
+// cannot render a turn.
+func (mt *ModelTemplate) opening(effort string) (header, prompt string, ok bool) {
+	mt.openingsMu.Lock()
+	defer mt.openingsMu.Unlock()
+	if o, seen := mt.openings[effort]; seen {
+		return o[0], o[1], o[2] != ""
+	}
+	header, prompt, ok = mt.openingOf(effort)
+	if mt.openings == nil {
+		mt.openings = map[string][3]string{}
+	}
+	o := [3]string{header, prompt, ""}
+	if ok {
+		o[2] = "ok"
+	}
+	mt.openings[effort] = o
+	return header, prompt, ok
+}
+
+func (mt *ModelTemplate) openingOf(effort string) (header, prompt string, ok bool) {
+	const q1, q2, r = "\x00q1\x00", "\x00q2\x00", "\x00r\x00"
+	past, err1 := mt.Render([]Message{{Role: "user", Content: q1}, {Role: "assistant", Content: r}, {Role: "user", Content: q2}}, effort)
+	one, err2 := mt.Render([]Message{{Role: "user", Content: q1}}, effort)
+	i, j, k := strings.Index(past, q1), strings.Index(past, r), strings.Index(one, q1)
+	if err1 != nil || err2 != nil || i < 0 || j < i || k < 0 {
+		return "", "", false
+	}
+	return past[i+len(q1) : j], one[k+len(q1):], true
+}
+
+// opensThink reports whether s ends inside a think block.
+func opensThink(s string) bool {
+	return strings.LastIndex(s, "<think>") > strings.LastIndex(s, "</think>")
+}
+
+// OpensThinking reports whether the template's prompt for effort ends
+// inside a think block (Qwen3.5's and Qwen4's with thinking on): the reply
+// starts in it.
+func (mt *ModelTemplate) OpensThinking(effort string) bool {
+	_, prompt, ok := mt.opening(effort)
+	return ok && opensThink(prompt)
+}
+
+// Closing is what closes the think block a prompt for effort opened when
+// the reply must not think (a forced tool call): the rest of the template's
+// empty block, as it writes it with thinking off (Qwen3.5's "\n</think>\n\n",
+// Qwen4's "</think>"). "" when it opens none or writes no such block.
+func (mt *ModelTemplate) Closing(effort string) string {
+	_, on, ok1 := mt.opening(effort)
+	_, off, ok2 := mt.opening("none")
+	if !ok1 || !ok2 || !opensThink(on) || !strings.HasPrefix(off, on) || opensThink(off) {
+		return ""
+	}
+	return off[len(on):]
+}
+
+// priming is what the template writes after a reply's header in a prompt
+// and not before a past reply, when it is a whole block (Qwen3's empty
+// think block with thinking off), and the header's own turn from its turn
+// opener on (ChatML's "<|im_start|>assistant\n"). "" otherwise.
+func (mt *ModelTemplate) priming(effort string) (p, header string) {
+	header, prompt, ok := mt.opening(effort)
+	if !ok || !strings.HasPrefix(prompt, header) || opensThink(prompt) {
+		return "", ""
+	}
+	p = prompt[len(header):]
+	if o := mt.TurnOpener(); o != "" {
+		if k := strings.LastIndex(header, o); k >= 0 {
+			header = header[k:]
+		}
+	}
+	return p, header
+}
+
+// Prompt is Render with the past replies the template writes right after
+// their header written as they were prompted: after the block the template
+// primes a reply with (priming), as the model read it then, so a prompt
+// extends the tokens of the one before and its reply, and a conversation's
+// cache is read on. Qwen3's template leaves the empty block out of a past
+// reply. A reply whose thinking the template writes keeps it. Where the
+// template changes a reply's text (Qwen4's trims it), the replies are as
+// it writes them.
+func (mt *ModelTemplate) Prompt(msgs []Message, effort string) (string, error) {
+	out, err := mt.Render(msgs, effort)
+	if err != nil {
+		return out, err
+	}
+	p, header := mt.priming(effort)
+	if p == "" {
+		return out, nil
+	}
+	marked := append([]Message(nil), msgs...)
+	var marks []int
+	for i, m := range marked {
+		if m.Role == "assistant" {
+			marked[i].Content = fmt.Sprintf("\x00reply%d\x00", i)
+			marks = append(marks, i)
+		}
+	}
+	with, err := mt.Render(marked, effort)
+	if err != nil || len(marks) == 0 {
+		return out, nil
+	}
+	plain, primed := with, with
+	for _, i := range marks {
+		mark := fmt.Sprintf("\x00reply%d\x00", i)
+		k := strings.Index(primed, mark)
+		if k < 0 || strings.Count(primed, mark) != 1 {
+			return out, nil
+		}
+		plain = strings.Replace(plain, mark, msgs[i].Content, 1)
+		if !strings.HasSuffix(primed[:k], header) {
+			primed = strings.Replace(primed, mark, msgs[i].Content, 1)
+		} else {
+			primed = strings.Replace(primed, mark, p+msgs[i].Content, 1)
+		}
+	}
+	if plain != out {
+		return out, nil
+	}
+	return primed, nil
 }
 
 // Opening is what the template writes before a user's first message's
@@ -179,6 +358,26 @@ func (mt *ModelTemplate) ReplyOpening() string {
 		return ""
 	}
 	return out
+}
+
+// TurnOpener is the special token the template writes to open a user's
+// turn (ChatML's <|im_start|>, Llama 3's <|start_header_id|>, Gemma's
+// <start_of_turn>): never the model's to write, so it stops a reply.
+// Qwen3-Coder drew one under sampling in place of a one-word answer and
+// opened a new turn. "" when the template writes none.
+func (mt *ModelTemplate) TurnOpener() string {
+	o := mt.Opening()
+	k := strings.LastIndex(o, "user")
+	if k < 0 {
+		return ""
+	}
+	best := ""
+	for _, s := range mt.specials {
+		if strings.HasSuffix(o[:k], s) && len(s) > len(best) {
+			best = s
+		}
+	}
+	return best
 }
 
 // EndOfTurn is the special token the template writes right after an
@@ -242,6 +441,10 @@ var (
 func UseModelTemplate(modelType string, mt *ModelTemplate) {
 	modelTemplatesMu.Lock()
 	defer modelTemplatesMu.Unlock()
+	if mt == nil {
+		delete(modelTemplates, modelType)
+		return
+	}
 	modelTemplates[modelType] = mt
 }
 
@@ -257,7 +460,7 @@ func renderModel(modelType string, msgs []Message, effort string) (string, bool)
 	if mt == nil {
 		return "", false
 	}
-	out, err := mt.Render(msgs, effort)
+	out, err := mt.Prompt(msgs, effort)
 	if err != nil {
 		// ApplyTemplate returns no error: the reply is prompted as the
 		// families' default (ChatML), and the log says why.
