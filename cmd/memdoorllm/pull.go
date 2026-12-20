@@ -126,8 +126,8 @@ func snapshotDir(name, sha string) string {
 }
 
 // missingBytes is the disk a pull of meta into dir still takes: the files it
-// has to fetch, less the partial ones (.part) it starts over, whose room
-// comes back when it does.
+// has to fetch, less what their partial ones (.part) already hold, which
+// the pull goes on from.
 func missingBytes(meta repoMeta, dir string) int64 {
 	var n int64
 	for _, f := range meta.Files {
@@ -232,23 +232,41 @@ func download(client *http.Client, url, dst string, size int64) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
+	tmp := dst + ".part"
+	// A pull stopped mid-file goes on from where it stopped: the Hub answers
+	// a range (206). gpt-oss-20b's second shard stopped at 5.06 of 5.28 GB on
+	// a box fetching at ~2 MiB/s, and started over: 40 minutes again.
+	var have int64
+	if st, err := os.Stat(tmp); err == nil && (size <= 0 || st.Size() <= size) {
+		have = st.Size()
+	}
 	req, _ := http.NewRequest(http.MethodGet, url, nil)
 	hfAuth(req)
+	if have > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", have))
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	var out *os.File
+	switch {
+	case have > 0 && resp.StatusCode == http.StatusPartialContent:
+		out, err = os.OpenFile(tmp, os.O_WRONLY|os.O_APPEND, 0o644)
+	case have > 0 && resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && have == size:
+		return os.Rename(tmp, dst) // the whole file was there
+	case resp.StatusCode == http.StatusOK:
+		have = 0 // no range: from the start
+		out, err = os.Create(tmp)
+	default:
 		return fmt.Errorf("the Hub answered %s", resp.Status)
 	}
-	tmp := dst + ".part"
-	out, err := os.Create(tmp)
 	if err != nil {
 		return err
 	}
 	name := filepath.Base(dst)
-	var done int64
+	done := have
 	last := time.Now()
 	buf := make([]byte, 1<<20)
 	for {

@@ -183,12 +183,41 @@ func ListInstalled() ([]InstalledModel, error) {
 	return out, nil
 }
 
-// hasWeights reports whether a snapshot holds a safetensors file: a download
-// that stopped at the config leaves a directory that lists but cannot load.
+// hasWeights reports whether a snapshot holds its weights whole: a
+// download that stopped at the config, or between two shards, leaves a
+// directory that lists but cannot load. A file still being fetched (.part)
+// or a shard missing from its "-of-N" set means not yet: gpt-oss-20b's pull
+// stopped in its second of three shards and was listed as installed
+// (2026-12-20).
 func hasWeights(dir string) bool {
 	w, _ := filepath.Glob(filepath.Join(dir, "*.safetensors"))
-	return len(w) > 0
+	if len(w) == 0 {
+		return false
+	}
+	if p, _ := filepath.Glob(filepath.Join(dir, "*.part")); len(p) > 0 {
+		return false
+	}
+	have := map[string]bool{}
+	for _, f := range w {
+		have[filepath.Base(f)] = true
+	}
+	for _, f := range w {
+		m := shardName.FindStringSubmatch(filepath.Base(f))
+		if m == nil {
+			continue
+		}
+		n, _ := strconv.Atoi(m[3])
+		for k := 1; k <= n; k++ {
+			if !have[fmt.Sprintf("%s%0*d-of-%s.safetensors", m[1], len(m[2]), k, m[3])] {
+				return false
+			}
+		}
+	}
+	return true
 }
+
+// shardName matches a shard of a set: prefix, its number, the count.
+var shardName = regexp.MustCompile(`^(.*?)(\d+)-of-(\d+)\.safetensors$`)
 
 // IsEmbeddingModel reports whether a cached model is an embedder rather than a
 // chat model. They share the cache directory, so a naive listing offers them as
