@@ -305,12 +305,9 @@ func Open(modelDir string) (*Engine, error) {
 	if s, ok := b.(interface{ SetScoresF32(bool) }); ok {
 		s.SetScoresF32(scoresF32(onDescription, desc))
 	}
-	// And its 8-bit weights as f16: they read gpt-oss-20b's attention
-	// several percent off MLX's (ggml SetAffine8). Its FP4 experts' input
-	// precision is measured once the weights are in (measureFP4Input).
-	if s, ok := b.(interface{ SetAffine8(bool) }); ok {
-		s.SetAffine8(!described)
-	}
+	// Its FP4 experts' input precision is measured once the weights are in
+	// (measureFP4Input), and each 8-bit weight's form by the input it first
+	// multiplies (ggml affine8Reads).
 	// No cap on the scores but a described model's own (LoadDescribed).
 	if s, ok := b.(interface{ SetAttnSoftcap(float32) }); ok {
 		s.SetAttnSoftcap(0)
@@ -380,6 +377,11 @@ func Open(modelDir string) (*Engine, error) {
 	// launched with.
 	measureScales(b, sm, e.tok)
 	measureFP4Input(b, sm, e.tok)
+	if s, ok := b.(interface{ Affine8Summary() string }); ok {
+		if m := s.Affine8Summary(); m != "" {
+			log.Printf("memdoorllm: %s (MEMDOORLLM_GGML_AFFINE8=0 or 1 sets every one)", m)
+		}
+	}
 	if w, ok := sm.(interface{ Warm() }); ok {
 		w.Warm()
 	}
