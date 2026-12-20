@@ -30,6 +30,7 @@ import "C"
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"strconv"
 
 	"github.com/guregodevo/memdoorllm/engine"
@@ -100,8 +101,7 @@ func (b *Backend) PlaceOn(d int) {
 	}
 	b.mu.Lock()
 	if d != b.cur {
-		b.flushHeld()
-		b.use(d)
+		b.switchLocked(d)
 	}
 	b.mu.Unlock()
 }
@@ -178,8 +178,7 @@ func (b *Backend) placeLocked(inputs []*tensor) []crossing {
 		target = b.cur
 	}
 	if target != b.cur {
-		b.flushHeld()
-		b.use(target)
+		b.switchLocked(target)
 	}
 	var moved []crossing
 	for _, in := range inputs {
@@ -212,6 +211,9 @@ func restore(moved []crossing) {
 // acrossLocked is x's values on device d, the current one: a copy, kept on
 // x while x is a result (nothing writes one again). Called with b.mu held.
 func (b *Backend) acrossLocked(x *tensor, d int) *tensor {
+	if rs := b.rec0; rs != nil && rs.ok {
+		return b.sendLocked(rs, x, d)
+	}
 	if x.across != nil && x.acrossDev == d && x.across.t != nil {
 		return x.across
 	}
@@ -253,8 +255,7 @@ func (b *Backend) toDeviceLocked(d int) {
 	if len(b.devs) < 2 || d < 0 || d == b.cur {
 		return
 	}
-	b.flushHeld()
-	b.use(d)
+	b.switchLocked(d)
 }
 
 // toDeviceOf is toDeviceLocked for the device x lies on.
@@ -284,4 +285,207 @@ func (b *Backend) sourceOn(x *tensor, d int) *tensor {
 		return b.acrossLocked(x, d)
 	}
 	return x
+}
+
+// A step recorded over several devices is a graph a device, run one after
+// the other (#448). A switch to another device while a step is recorded
+// seals what was recorded on the one before as a segment: its graph, laid
+// out on its device, its results that the model still holds made leaves
+// over its memory, the way a flush makes them. A result one device reads
+// from another is a copy (a send) run before the segment that reads it, at
+// each run: the step's inputs, written before a run, are sent as well.
+
+// segment is a recorded step's graph on one device, the sends it waits for
+// run before it.
+type segment struct {
+	be    C.ggml_backend_t
+	g     *C.struct_ggml_cgraph
+	grp   *batch // its context and layout, held by the step and by each result kept
+	sends []send
+	held  []*tensor // what its cache writes read
+}
+
+// send copies a tensor computed or written on one device into a tensor
+// on another.
+type send struct{ src, dst *C.struct_ggml_tensor }
+
+// acrossKey is a tensor read on another device while a step is recorded.
+type acrossKey struct {
+	x *tensor
+	d int
+}
+
+func runSends(ss []send) {
+	for _, s := range ss {
+		C.ggml_backend_tensor_copy(s.src, s.dst)
+	}
+}
+
+// switchLocked makes device d the current one: what was recorded on the
+// device before is sealed as a segment while a step is recorded, computed
+// there otherwise. Called with b.mu held; a panic (no room) unlocks it, as
+// flushHeld does.
+func (b *Backend) switchLocked(d int) {
+	if rs := b.rec0; rs != nil && rs.ok {
+		defer func() {
+			if r := recover(); r != nil {
+				b.mu.Unlock()
+				panic(r)
+			}
+		}()
+		b.sealLocked(rs)
+	} else {
+		b.flushHeld()
+	}
+	b.use(d)
+}
+
+// sealLocked ends the current device's segment of the step being
+// recorded. Called with b.mu held.
+func (b *Backend) sealLocked(rs *recording) {
+	if b.rec == nil || (len(b.pending) == 0 && len(b.extra) == 0) {
+		return // nothing here: the sends wait for the next segment
+	}
+	ctx, pending, extra, extraDeps, nodes := b.rec, b.pending, b.extra, b.extraDeps, b.recCap
+	b.rec, b.pending, b.extra, b.extraDeps = nil, nil, nil, nil
+	rs.grps = append(rs.grps, b.takeGrps()...)
+	runtime.GC() // what the model dropped is not an output (EndStep)
+	var live []*tensor
+	for _, p := range pending {
+		t := p.strong
+		if t == nil {
+			t = p.wp.Value()
+		}
+		if t != nil {
+			live = append(live, t)
+		}
+	}
+	g := C.ggml_new_graph_custom(ctx, C.size_t(nodes), false)
+	for _, e := range extra {
+		C.ggml_build_forward_expand(g, e)
+	}
+	for _, t := range live {
+		keep(t.t)
+		C.ggml_build_forward_expand(g, t.t)
+	}
+	noteGraph(g)
+	galloc := C.ggml_gallocr_new(b.buft)
+	if !C.ggml_gallocr_alloc_graph(galloc, g) {
+		C.ggml_gallocr_free(galloc)
+		C.ggml_free(ctx)
+		panic(fmt.Sprintf("ggml: no room on device %d for a recorded step's segment", b.cur))
+	}
+	b.noteGalloc(galloc, heldSteps)
+	grp := &batch{ctx: ctx, galloc: galloc, refs: len(live) + 1}
+	for _, t := range live {
+		// A leaf over the result's memory: what reads it later is not part
+		// of this segment's graph.
+		actx := newCtx(ctxMem)
+		a := C.ggml_dup_tensor(actx, t.t)
+		a.nb = t.t.nb
+		a.data, a.buffer = t.t.data, t.t.buffer
+		if t.t.view_src != nil {
+			a.buffer = t.t.view_src.buffer
+		}
+		t.t, t.view, t.grp, t.ctx = a, nil, grp, actx
+	}
+	rs.segs = append(rs.segs, segment{be: b.be, g: g, grp: grp, sends: rs.sends, held: extraDeps})
+	rs.sends = nil
+}
+
+// runSealed computes the segments of a step whose recording was given up,
+// once, and the sends of the part not sealed: the step is computed as it
+// comes from there.
+func (b *Backend) runSealed(rs *recording) {
+	if rs == nil || rs.ran {
+		return
+	}
+	rs.ran = true
+	settle()
+	for _, sg := range rs.segs {
+		runSends(sg.sends)
+		if st := C.ggml_backend_graph_compute(sg.be, sg.g); st != C.GGML_STATUS_SUCCESS {
+			panic("ggml: a recorded step's segment failed")
+		}
+	}
+	runSends(rs.sends)
+	rs.sends = nil
+}
+
+// inputOn is a step's input like x, made on the device x lies on: a carry
+// is read and written by its layer's device.
+func (b *Backend) inputOn(x *tensor) *tensor {
+	d := b.devOf(x)
+	if len(b.devs) < 2 || d < 0 || d == b.cur {
+		return b.replayInput(x.dt, x.shape...)
+	}
+	b.mu.Lock()
+	old := b.cur
+	b.use(d)
+	b.mu.Unlock()
+	t := b.replayInput(x.dt, x.shape...)
+	b.mu.Lock()
+	b.use(old)
+	b.mu.Unlock()
+	return t
+}
+
+// freeSegments lets the segments go: their memory stays while a result of
+// theirs is held.
+func (rs *recording) freeSegments() {
+	memMu.Lock()
+	for _, sg := range rs.segs {
+		sg.grp.release()
+	}
+	memMu.Unlock()
+	rs.segs = nil
+	releaseGrps(rs.grps)
+	rs.grps = nil
+	for _, cp := range rs.crossed {
+		cp.pin, cp.input = false, false
+		cp.free()
+	}
+	rs.crossed, rs.across = nil, nil
+}
+
+// sendLocked is x on device d for the step being recorded: a tensor there
+// that a send fills before each run of the segment that reads it. Called
+// with b.mu held.
+func (b *Backend) sendLocked(rs *recording, x *tensor, d int) *tensor {
+	k := acrossKey{x, d}
+	if cp := rs.across[k]; cp != nil {
+		return cp
+	}
+	if x.t.view_src != nil {
+		panic(fmt.Sprintf("ggml: a view of %v read from device %d on device %d", x.shape, b.devOf(x), d))
+	}
+	ctx := newCtx(ctxMem)
+	t := C.ggml_dup_tensor(ctx, x.t)
+	t.nb = x.t.nb
+	buf := b.allocCtx(ctx)
+	if buf == nil {
+		C.ggml_free(ctx)
+		panic(fmt.Sprintf("ggml: no room on device %d for a result of %v from another", d, x.shape))
+	}
+	b.noteBuf(buf, heldLeaves)
+	cp := &tensor{t: t, ctx: ctx, buf: buf, shape: append([]int(nil), x.shape...), dt: x.dt, pin: true, input: true}
+	if x.pin && !x.input && (x.grp == nil || x.grp.base == nil) && x.t.data != nil {
+		// A weight: the same at every run, copied once.
+		settle()
+		C.ggml_backend_synchronize(b.devs[b.devOf(x)].be)
+		C.ggml_backend_tensor_copy(x.t, t)
+		if !b.warnedPinned {
+			b.warnedPinned = true
+			fmt.Fprintf(os.Stderr, "ggml: a weight of %v on device %d is read on device %d: a copy for the recorded step\n", x.shape, b.devOf(x), d)
+		}
+	} else {
+		rs.sends = append(rs.sends, send{src: x.t, dst: t})
+	}
+	if rs.across == nil {
+		rs.across = map[acrossKey]*tensor{}
+	}
+	rs.across[k] = cp
+	rs.crossed = append(rs.crossed, cp)
+	b.crossed++
+	return cp
 }

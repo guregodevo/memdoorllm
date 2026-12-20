@@ -1273,6 +1273,7 @@ func (b *Backend) flushLocked() {
 	}
 	if b.rec0 != nil {
 		b.rec0.spoil("a flush mid-step, from " + callers()) // a readback: the step is computed as it comes
+		b.runSealed(b.rec0)                                 // what other devices recorded before it
 	}
 	ctx, pending := b.rec, b.pending
 	b.rec, b.pending = nil, nil

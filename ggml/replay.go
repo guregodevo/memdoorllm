@@ -257,6 +257,19 @@ type recording struct {
 	// tokIns are the model's own inputs made of the step's tokens
 	// (StepTokenFloats), filled again at each run.
 	tokIns []tokFloats
+
+	// Over several devices (#448): the segments sealed before the last
+	// device's graph, the sends the last one waits for, the carries it
+	// copies on other devices after it (post), the cache holds of the
+	// segments' writes, the copies made for reads across devices, and
+	// whether the segments were computed once for a recording given up.
+	segs    []segment
+	sends   []send
+	post    []send
+	grps    []*batch
+	across  map[acrossKey]*tensor
+	crossed []*tensor
+	ran     bool
 }
 
 // tokFloats is an input a step fills with f of the tokens it runs on and
@@ -545,8 +558,8 @@ func setFloat32(t *tensor, v []float32) {
 
 // BeginStep starts recording a decode step at offset (engine.StepReplayer).
 func (b *Backend) BeginStep(offset int, carry []engine.Tensor) []engine.Tensor {
-	if !(b.replayOn() || replayTest) || (b.cpu && !replayOnCPUNow()) || len(b.devs) > 1 {
-		return nil // across devices a step is computed as it comes (#448)
+	if !(b.replayOn() || replayTest) || (b.cpu && !replayOnCPUNow()) {
+		return nil
 	}
 	b.flush()
 	b.gdnInPlace() // before the recording: its check flushes
@@ -556,7 +569,7 @@ func (b *Backend) BeginStep(offset int, carry []engine.Tensor) []engine.Tensor {
 	moved := make([]engine.Tensor, len(carry))
 	for i, c := range carry {
 		x := as(c)
-		t := b.replayInput(x.dt, x.shape...)
+		t := b.inputOn(x)
 		settle()
 		C.ggml_backend_tensor_copy(x.t, t.t)
 		rs.carry = append(rs.carry, t)
@@ -693,7 +706,7 @@ func (b *Backend) replayMaskRow(j, n, w int) *tensor {
 // BeginBatchStep starts recording a decode step of len(offsets)
 // conversations (engine.BatchStepReplayer).
 func (b *Backend) BeginBatchStep(offsets []int, carry []engine.Tensor) []engine.Tensor {
-	if !(b.replayOn() || replayTest) || (b.cpu && !replayOnCPUNow()) || len(b.devs) > 1 {
+	if !(b.replayOn() || replayTest) || (b.cpu && !replayOnCPUNow()) {
 		return nil
 	}
 	b.flush()
@@ -721,7 +734,7 @@ func (b *Backend) BeginBatchStep(offsets []int, carry []engine.Tensor) []engine.
 			moved[i] = c
 			continue
 		}
-		t := b.replayInput(x.dt, x.shape...)
+		t := b.inputOn(x)
 		settle()
 		C.ggml_backend_tensor_copy(x.t, t.t)
 		rs.carry = append(rs.carry, t)
@@ -997,6 +1010,7 @@ func shapeOf(t *C.struct_ggml_tensor) []int {
 // step is a recorded decode step (engine.Step).
 type step struct {
 	b      *Backend
+	be     C.ggml_backend_t // the device of the last graph (the step's only one, on one device)
 	rs     *recording
 	ctx    *C.struct_ggml_context
 	g      *C.struct_ggml_cgraph
@@ -1069,6 +1083,7 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 	b.rec0 = nil
 	if rs == nil || !rs.ok || len(next) != len(rs.carry) || b.rec == nil {
 		b.mu.Unlock()
+		b.runSealed(rs)            // what other devices recorded before
 		floats := b.Floats(logits) // computed as recorded, reading the inputs
 		if rs != nil {
 			rs.free()
@@ -1143,6 +1158,15 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 		if x == rs.carry[i] {
 			continue // written in place by the step (gdnInPlace)
 		}
+		if len(b.devs) > 1 && b.devOf(rs.carry[i]) != b.cur {
+			// A carry on another device: its layer's result, copied after
+			// the last graph.
+			if x.dt != rs.carry[i].dt || b.devOf(x) != b.devOf(rs.carry[i]) {
+				panic(fmt.Sprintf("ggml: a carried state of %v computed on device %d for device %d", x.shape, b.devOf(x), b.devOf(rs.carry[i])))
+			}
+			rs.post = append(rs.post, send{src: x.t, dst: rs.carry[i].t})
+			continue
+		}
 		src := x.t
 		if x.dt != rs.carry[i].dt {
 			src = C.ggml_cast(ctx, src, ggmlType(rs.carry[i].dt))
@@ -1162,7 +1186,12 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 		panic("ggml: no room on the device for a recorded decode step")
 	}
 	b.noteGalloc(galloc, heldSteps)
-	s := &step{b: b, rs: rs, ctx: ctx, g: g, galloc: galloc, ids: as(ids), logits: tl, vocab: numel(tl.shape)}
+	s := &step{b: b, be: b.be, rs: rs, ctx: ctx, g: g, galloc: galloc, ids: as(ids), logits: tl, vocab: numel(tl.shape)}
+	releaseGrps(rs.grps)
+	rs.grps = nil
+	for _, sg := range rs.segs {
+		s.held = append(s.held, sg.held...)
+	}
 	s.uid = b.staticGraph(g)
 	if candIdx != nil {
 		s.candIdx, s.candVal, s.candN = candIdx, candVal, candN
@@ -1177,7 +1206,7 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 	}
 	// The recorded results stay nodes of the step's graph: no later flush
 	// may take them, and the inputs they read stay with the step.
-	s.held = append(extraDeps, rs.leaves...)
+	s.held = append(append(s.held, extraDeps...), rs.leaves...)
 	return s, s.compute()
 }
 
@@ -1188,9 +1217,17 @@ func (s *step) computeInto(out []float32) []float32 {
 	t0 := time.Now()
 	replayT.t0 = t0
 	settle()
-	if st := C.ggml_backend_graph_compute(s.b.be, s.g); st != C.GGML_STATUS_SUCCESS {
+	for _, sg := range s.rs.segs {
+		runSends(sg.sends)
+		if st := C.ggml_backend_graph_compute(sg.be, sg.g); st != C.GGML_STATUS_SUCCESS {
+			panic("ggml: a recorded decode step failed")
+		}
+	}
+	runSends(s.rs.sends)
+	if st := C.ggml_backend_graph_compute(s.be, s.g); st != C.GGML_STATUS_SUCCESS {
 		panic("ggml: a recorded decode step failed")
 	}
+	runSends(s.rs.post)
 	t1 := time.Now()
 	s.b.stats.addGraph(int(C.ggml_graph_n_nodes(s.g)), 0, 0, int64(C.ggml_gallocr_get_buffer_size(s.galloc, 0)), 0, t1.Sub(t0))
 	ageOwned()
@@ -1421,7 +1458,7 @@ func (s *step) RunRowsSampled(toks []int32, offs []int, set, ring []int32) ([]in
 // draws its tokens on the device, reads its embeddings there, and its
 // device has pinned memory and events.
 func (s *step) Piped() bool {
-	if s.sampled == nil || len(s.rs.embeds) > 0 || len(s.rs.tokIns) > 0 {
+	if s.sampled == nil || len(s.rs.segs) > 0 || len(s.rs.embeds) > 0 || len(s.rs.tokIns) > 0 {
 		return false
 	}
 	if s.rs.pipe == nil {
@@ -1464,11 +1501,11 @@ func (s *step) LaunchRows(offs []int, toks, set, ring []int32) bool {
 		fmt.Fprintf(os.Stderr, "pipe: ggml launch, %d rows, %d bytes staged, %d writes not staged, %d in flight before\n", rows, p.used-p.head, p.fallbacks, len(p.queue))
 	}
 	p.fallbacks = 0
-	if st := C.ggml_backend_graph_compute_async(s.b.be, s.g); st != C.GGML_STATUS_SUCCESS {
+	if st := C.ggml_backend_graph_compute_async(s.be, s.g); st != C.GGML_STATUS_SUCCESS {
 		panic("ggml: a recorded decode step failed")
 	}
-	C.ggml_backend_tensor_get_async(s.b.be, s.sampled, p.base[p.slot], 0, C.size_t(4*rows))
-	C.ggml_backend_event_record(p.ev[p.slot], s.b.be)
+	C.ggml_backend_tensor_get_async(s.be, s.sampled, p.base[p.slot], 0, C.size_t(4*rows))
+	C.ggml_backend_event_record(p.ev[p.slot], s.be)
 	p.queue = append(p.queue, p.slot)
 	p.slot ^= 1
 	sampledSteps++
@@ -1645,6 +1682,7 @@ func (s *step) Close() {
 
 // free releases the inputs; the carried states stay with their caches.
 func (rs *recording) free() {
+	rs.freeSegments()
 	rs.pos.free()
 	rs.row.free()
 	for _, t := range rs.cols {
