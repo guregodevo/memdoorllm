@@ -163,6 +163,8 @@ import (
 // Backend is one ggml backend (CPU, or the device MEMDOORLLM_GGML_DEVICE names)
 // behind the engine's interface. One generation at a time, as the others.
 type Backend struct {
+	// recGen counts the recording contexts: a tensor's view is of one.
+	recGen uint64
 	// spreads are affine8's spread matrices, by the number of groups.
 	spreads map[int]*tensor
 	be      C.ggml_backend_t
@@ -351,6 +353,7 @@ func (b *Backend) newRec() {
 	}
 	b.rec = newCtx(C.size_t(C.ggml_tensor_overhead())*C.size_t(n) + C.ggml_graph_overhead_custom(C.size_t(n), false))
 	b.recCap = n
+	b.recGen++
 }
 
 // New opens a GPU backend when a device library is found and a device
@@ -505,6 +508,12 @@ type tensor struct {
 	sums   *tensor
 	sumsGS int
 	f32w   *tensor // a small bf16 weight's f32 copy (f32Weight)
+	// view is the strided view of a result this tensor is the copy of (a
+	// cut of its last axis, lazySlices), in the recording viewGen: a reader
+	// whose kernel takes strides reads it where it lies (inPlace), and a
+	// copy nobody reads is not computed.
+	view    *C.struct_ggml_tensor
+	viewGen uint64
 	// aliasOf: a weight read in another shape over its own memory
 	// (reshapedWeight); transposeOf: a 2D weight's transpose as a view,
 	// which MatMul reads as the weight (Transpose).
@@ -2183,8 +2192,16 @@ func (b *Backend) unary(x engine.Tensor, fn func(ctx *C.struct_ggml_context, t *
 	return b.op(engine.F32, tx.shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor { return fn(ctx, f32(ctx, tx)) })
 }
 
+// unaryInPlace is unary for the ops whose kernels take a strided input
+// (ggml-cuda's unary template, ggml-cpu's rows): a cut's view is read where
+// it lies.
+func (b *Backend) unaryInPlace(x engine.Tensor, fn func(ctx *C.struct_ggml_context, t *C.struct_ggml_tensor) *C.struct_ggml_tensor) engine.Tensor {
+	tx := as(x)
+	return b.op(engine.F32, tx.shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor { return fn(ctx, b.f32InPlace(ctx, tx)) })
+}
+
 func (b *Backend) SiLU(x engine.Tensor) engine.Tensor {
-	return b.unary(x, func(c *C.struct_ggml_context, t *C.struct_ggml_tensor) *C.struct_ggml_tensor {
+	return b.unaryInPlace(x, func(c *C.struct_ggml_context, t *C.struct_ggml_tensor) *C.struct_ggml_tensor {
 		return C.ggml_silu(c, t)
 	})
 }
@@ -2231,7 +2248,7 @@ func (b *Backend) Exp(x engine.Tensor) engine.Tensor {
 	return b.unary(x, func(c *C.struct_ggml_context, t *C.struct_ggml_tensor) *C.struct_ggml_tensor { return C.ggml_exp(c, t) })
 }
 func (b *Backend) Sigmoid(x engine.Tensor) engine.Tensor {
-	return b.unary(x, func(c *C.struct_ggml_context, t *C.struct_ggml_tensor) *C.struct_ggml_tensor {
+	return b.unaryInPlace(x, func(c *C.struct_ggml_context, t *C.struct_ggml_tensor) *C.struct_ggml_tensor {
 		return C.ggml_sigmoid(c, t)
 	})
 }
@@ -2276,7 +2293,7 @@ func (b *Backend) Cast(x engine.Tensor, dt engine.DType) engine.Tensor {
 		return b.FromInt32(out, tx.shape...)
 	}
 	return b.op(dt, tx.shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
-		return C.ggml_cast(ctx, f32(ctx, tx), ggmlType(dt))
+		return C.ggml_cast(ctx, b.f32InPlace(ctx, tx), ggmlType(dt))
 	})
 }
 
@@ -2308,9 +2325,70 @@ func (b *Backend) Reshape(x engine.Tensor, shape ...int) engine.Tensor {
 			return C.ggml_reshape_4d(ctx, contQ8(ctx, tx.t), m[0], m[1], m[2], m[3])
 		})
 	}
-	return b.op(tx.dt, shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+	var view *C.struct_ggml_tensor
+	var gen uint64
+	out := b.op(tx.dt, shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		if v := b.inPlace(tx); v != tx.t {
+			// A cut's view read in a shape its strides allow: a view too.
+			view, gen = reshapedView(ctx, v, shape), b.recGen
+		}
 		return reshaped(ctx, tx.t, shape)
 	})
+	out.view, out.viewGen = view, gen
+	return out
+}
+
+// lazySlices (MEMDOORLLM_GGML_LAZY_SLICES=0 off): a cut of a result's last
+// axis keeps its strided view beside its copy, and the readers whose
+// kernels take strides read the view (finding 425).
+var lazySlices = envvar.Getenv("MEMDOORLLM_GGML_LAZY_SLICES") != "0"
+
+// inPlace is x as a reader that takes strides reads it: the view x was cut
+// as where this recording made it, else x. The caller holds b.mu (an op's
+// node function does).
+func (b *Backend) inPlace(x *tensor) *C.struct_ggml_tensor {
+	if x.view != nil && x.viewGen == b.recGen {
+		return x.view
+	}
+	return x.t
+}
+
+// f32InPlace is f32 of inPlace(x): the cast of a view reads its strides.
+func (b *Backend) f32InPlace(ctx *C.struct_ggml_context, x *tensor) *C.struct_ggml_tensor {
+	v := b.inPlace(x)
+	if v == x.t {
+		return f32(ctx, x)
+	}
+	if x.dt == engine.F32 {
+		return v
+	}
+	return C.ggml_cast(ctx, v, C.GGML_TYPE_F32)
+}
+
+// lazyView is v when it is a view a stride-taking reader can read: not
+// contiguous (else there is no copy to spare) and its rows whole with the
+// axes above them packed (ggml_is_contiguous_1: what ggml-cuda's fused
+// unary and ggml-cpu's unary ask).
+func lazyView(v *C.struct_ggml_tensor) *C.struct_ggml_tensor {
+	if !lazySlices || v == nil || bool(C.ggml_is_contiguous(v)) || !bool(C.ggml_is_contiguous_1(v)) {
+		return nil
+	}
+	return v
+}
+
+// reshapedView is the strided view v read in shape, where its strides allow
+// it (viewStrides) and the result is still a lazyView; nil else.
+func reshapedView(ctx *C.struct_ggml_context, v *C.struct_ggml_tensor, shape []int) *C.struct_ggml_tensor {
+	m := ne(shape)
+	var oldNe, oldNb [4]int64
+	for i := 0; i < 4; i++ {
+		oldNe[i], oldNb[i] = int64(v.ne[i]), int64(v.nb[i])
+	}
+	nb, ok := viewStrides(oldNe, oldNb, [4]int64{int64(m[0]), int64(m[1]), int64(m[2]), int64(m[3])}, int64(C.ggml_type_size(v._type)))
+	if !ok {
+		return nil
+	}
+	return lazyView(C.ggml_view_4d(ctx, v, m[0], m[1], m[2], m[3], C.size_t(nb[1]), C.size_t(nb[2]), C.size_t(nb[3]), 0))
 }
 
 // reshaped is t read in shape. Of what this graph computes it is a view: the
@@ -3030,6 +3108,8 @@ func (b *Backend) Slice(x engine.Tensor, axis, start, end int) engine.Tensor {
 	shape := append([]int(nil), tx.shape...)
 	shape[axis] = end - start
 	g := nd - 1 - axis
+	var view *C.struct_ggml_tensor
+	var gen uint64
 	fn := func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		m := ne(shape)
 		t := tx.t
@@ -3038,6 +3118,15 @@ func (b *Backend) Slice(x engine.Tensor, axis, start, end int) engine.Tensor {
 		}
 		offset := C.size_t(start) * C.size_t(t.nb[g])
 		v := C.ggml_view_4d(ctx, t, m[0], m[1], m[2], m[3], t.nb[1], t.nb[2], t.nb[3], offset)
+		if !tx.kv8() && nd <= 4 {
+			if sv := b.inPlace(tx); sv != tx.t {
+				// A cut of a cut: a view of the first one's view.
+				view = lazyView(C.ggml_view_4d(ctx, sv, m[0], m[1], m[2], m[3], sv.nb[1], sv.nb[2], sv.nb[3], C.size_t(start)*C.size_t(sv.nb[g])))
+			} else if t.op != C.GGML_OP_NONE {
+				view = lazyView(v)
+			}
+			gen = b.recGen
+		}
 		// A slice of what this graph computes stays a view when its values
 		// lie together (q, k and v cut from one projection). A slice of a
 		// leaf is copied: a cache is written in place later in the step.
@@ -3058,6 +3147,7 @@ func (b *Backend) Slice(x engine.Tensor, axis, start, end int) engine.Tensor {
 	} else {
 		out = b.op(tx.dt, shape, []*tensor{tx}, fn)
 	}
+	out.view, out.viewGen = view, gen
 	if first := tx.firstPos(); nd == 4 && axis == 2 && first > 0 {
 		// The tokens of a cache cut at its front (TrimFront) keep their
 		// positions: a slice of one starts start tokens past its first.
@@ -3205,7 +3295,7 @@ func (b *Backend) f32Weight(w *tensor) {
 func (b *Backend) RMSNorm(x, weight engine.Tensor, eps float32) engine.Tensor {
 	tx, tw := as(x), as(weight)
 	return b.op(engine.F32, tx.shape, []*tensor{tx, tw}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
-		return C.ggml_mul(ctx, C.ggml_rms_norm(ctx, f32(ctx, tx), C.float(eps)), f32(ctx, tw))
+		return C.ggml_mul(ctx, C.ggml_rms_norm(ctx, b.f32InPlace(ctx, tx), C.float(eps)), f32(ctx, tw))
 	})
 }
 
