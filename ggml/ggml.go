@@ -2192,9 +2192,9 @@ func (b *Backend) unary(x engine.Tensor, fn func(ctx *C.struct_ggml_context, t *
 	return b.op(engine.F32, tx.shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor { return fn(ctx, f32(ctx, tx)) })
 }
 
-// unaryInPlace is unary for the ops whose kernels take a strided input
-// (ggml-cuda's unary template, ggml-cpu's rows): a cut's view is read where
-// it lies.
+// unaryInPlace is unary for the ops whose kernels take a strided input and
+// give the bits they give its copy (ggml-cuda's unary template, an element
+// at a time; ggml-cpu's rows): a cut's view is read where it lies.
 func (b *Backend) unaryInPlace(x engine.Tensor, fn func(ctx *C.struct_ggml_context, t *C.struct_ggml_tensor) *C.struct_ggml_tensor) engine.Tensor {
 	tx := as(x)
 	return b.op(engine.F32, tx.shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor { return fn(ctx, b.f32InPlace(ctx, tx)) })
@@ -2338,10 +2338,13 @@ func (b *Backend) Reshape(x engine.Tensor, shape ...int) engine.Tensor {
 	return out
 }
 
-// lazySlices (MEMDOORLLM_GGML_LAZY_SLICES=0 off): a cut of a result's last
-// axis keeps its strided view beside its copy, and the readers whose
-// kernels take strides read the view (finding 425).
-var lazySlices = envvar.Getenv("MEMDOORLLM_GGML_LAZY_SLICES") != "0"
+// lazySlices (MEMDOORLLM_GGML_LAZY_SLICES=1, a default for Qwen4's
+// architecture on CUDA): a cut of a result's last axis keeps its strided
+// view beside its copy, and the readers whose kernels take strides with the
+// same bits (SiLU, Sigmoid, a cast, a cut of it, a reshape its strides
+// allow) read the view. A copy nobody else reads is not computed: 130 of a
+// Qwen4-35B-A3B prompt graph's copies (finding 425).
+var lazySlices = envvar.Getenv("MEMDOORLLM_GGML_LAZY_SLICES") == "1"
 
 // inPlace is x as a reader that takes strides reads it: the view x was cut
 // as where this recording made it, else x. The caller holds b.mu (an op's
@@ -3295,7 +3298,9 @@ func (b *Backend) f32Weight(w *tensor) {
 func (b *Backend) RMSNorm(x, weight engine.Tensor, eps float32) engine.Tensor {
 	tx, tw := as(x), as(weight)
 	return b.op(engine.F32, tx.shape, []*tensor{tx, tw}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
-		return C.ggml_mul(ctx, C.ggml_rms_norm(ctx, b.f32InPlace(ctx, tx), C.float(eps)), f32(ctx, tw))
+		// The copy of a cut, not its view (inPlace): ggml-cuda's rms_norm
+		// reads strided rows, but with other bits (finding 425).
+		return C.ggml_mul(ctx, C.ggml_rms_norm(ctx, f32(ctx, tx), C.float(eps)), f32(ctx, tw))
 	})
 }
 
