@@ -597,6 +597,9 @@ type batch struct {
 	buf    C.ggml_backend_buffer_t // a cache's or a pool's buffer
 	pooled bool                    // buf is given back to ownPool, not freed (cachePool)
 	galloc C.ggml_gallocr_t        // the graph allocator that laid the batch out, owning its buffer
+	// leaves: the leaves over its results, of a recorded step's segment on
+	// one of several devices (sealLocked): later graphs read them.
+	leaves *C.struct_ggml_context
 	refs   int
 	// A cache buffer: base is the f16 tensor holding the whole capacity,
 	// every cache tensor a view of a prefix of it; Pin leaves it in place.
@@ -745,7 +748,10 @@ func (g *batch) release() {
 	if g.ctx != nil {
 		freeCtx(g.ctx, "a batch's context")
 	}
-	g.buf, g.galloc, g.ctx = nil, nil, nil
+	if g.leaves != nil {
+		freeCtx(g.leaves, "a segment's leaves")
+	}
+	g.buf, g.galloc, g.ctx, g.leaves = nil, nil, nil, nil
 }
 
 // pendingRef is a recorded, not yet computed result: its node in the

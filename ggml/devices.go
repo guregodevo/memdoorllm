@@ -377,18 +377,21 @@ func (b *Backend) sealLocked(rs *recording) {
 		panic(fmt.Sprintf("ggml: no room on device %d for a recorded step's segment", b.cur))
 	}
 	b.noteGalloc(galloc, heldSteps)
-	grp := &batch{ctx: ctx, galloc: galloc, refs: len(live) + 1}
+	// The leaves over the results, in a context the segment's memory
+	// holds: a later graph or send reads them whether or not the model
+	// still holds the result.
+	actx := newCtx(C.size_t(C.ggml_tensor_overhead())*C.size_t(len(live)+1) + 1024)
+	grp := &batch{ctx: ctx, galloc: galloc, leaves: actx, refs: len(live) + 1}
 	for _, t := range live {
 		// A leaf over the result's memory: what reads it later is not part
 		// of this segment's graph.
-		actx := newCtx(ctxMem)
 		a := C.ggml_dup_tensor(actx, t.t)
 		a.nb = t.t.nb
 		a.data, a.buffer = t.t.data, t.t.buffer
 		if t.t.view_src != nil {
 			a.buffer = t.t.view_src.buffer
 		}
-		t.t, t.view, t.grp, t.ctx = a, nil, grp, actx
+		t.t, t.view, t.grp = a, nil, grp
 	}
 	rs.segs = append(rs.segs, segment{be: b.be, g: g, grp: grp, sends: rs.sends, held: extraDeps})
 	rs.sends = nil
