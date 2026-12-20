@@ -21,38 +21,65 @@ var templateCases = map[string][]Message{
 }
 
 // A checkpoint's own chat template, rendered in Go, is the prompt the
-// family wrote by hand for it, for every installed Qwen3 and Qwen3.5, but
-// one deliberate difference: the family writes past assistant turns with
-// the empty think block their reply was prompted with, so the next prompt
-// extends the cached tokens (chatml's noThink); the template leaves it out.
+// family wrote by hand for it, the past replies primed as the family
+// primes them (ModelTemplate.Prompt) and the think block opened or closed
+// as the engine composes a turn (OpensThinking, ThinkOpenFor,
+// ThinkSkipped), with no effort, none and high and a forced tool call:
+// for every installed Qwen3, Qwen3.5 and Qwen4. Qwen2's and Llama 3's
+// templates write a system turn their family's prompt left out (Qwen2.5's
+// "You are Qwen", Llama 3.2's dates): the differences are logged.
 func TestTheModelsOwnTemplateIsTheFamilysPrompt(t *testing.T) {
-	for typ, pat := range map[string]string{"qwen3": "models--mlx-community--Qwen3-*", "qwen3_5": "models--mlx-community--Qwen3.5-*"} {
-		dirs, _ := filepath.Glob(filepath.Join(hostfit.CacheDir(), pat, "snapshots/*"))
-		for _, dir := range dirs {
-			// Only the family's own type: Qwen3-VL's name matches too.
-			var c struct {
-				ModelType string `json:"model_type"`
-			}
-			if raw, err := os.ReadFile(filepath.Join(dir, "config.json")); err != nil || json.Unmarshal(raw, &c) != nil || c.ModelType != typ && c.ModelType != typ+"_text" {
-				continue
-			}
-			mt, err := LoadModelTemplate(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for name, msgs := range templateCases {
-				got, err := mt.Render(msgs, "")
-				if err != nil {
-					t.Errorf("%s, %s: %v", dir, name, err)
-					continue
-				}
-				want := ApplyTemplateEffort(typ, msgs, "")
-				primed := "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-				if k := strings.LastIndex(want, primed); k >= 0 {
-					want = strings.ReplaceAll(want[:k], primed, "<|im_start|>assistant\n") + want[k:]
-				}
-				if got != want {
-					t.Errorf("%s, %s:\ntemplate %q\nfamily   %q", filepath.Base(filepath.Dir(filepath.Dir(dir))), name, got, want)
+	same := map[string]bool{"qwen3": true, "qwen3_moe": true, "qwen3_5": true, Qwen4: true}
+	types := map[string]bool{"qwen2": true, "llama": true}
+	for typ := range same {
+		types[typ] = true
+	}
+	dirs, _ := filepath.Glob(filepath.Join(hostfit.CacheDir(), "models--*", "snapshots/*"))
+	for _, dir := range dirs {
+		var c struct {
+			ModelType string `json:"model_type"`
+		}
+		if raw, err := os.ReadFile(filepath.Join(dir, "config.json")); err != nil || json.Unmarshal(raw, &c) != nil {
+			continue
+		}
+		typ := strings.TrimSuffix(c.ModelType, "_text")
+		if !types[typ] {
+			continue
+		}
+		mt, err := LoadModelTemplate(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		name := filepath.Base(filepath.Dir(filepath.Dir(dir)))
+		for _, effort := range []string{"", "none", "high"} {
+			for _, forced := range []bool{false, true} {
+				for cname, msgs := range templateCases {
+					turn := func(own bool) string {
+						if own {
+							UseModelTemplate(typ, mt)
+						} else {
+							UseModelTemplate(typ, nil)
+						}
+						defer UseModelTemplate(typ, nil)
+						s := ApplyTemplateEffort(typ, msgs, effort)
+						if !forced && OpensThinking(typ, effort) {
+							return s + ThinkOpenFor(typ)
+						}
+						return s + ThinkSkipped(typ, effort)
+					}
+					got, want := turn(true), turn(false)
+					if got == want {
+						continue
+					}
+					k := 0
+					for k < len(got) && k < len(want) && got[k] == want[k] {
+						k++
+					}
+					f := t.Logf
+					if same[typ] {
+						f = t.Errorf
+					}
+					f("%s, effort %q, forced %v, %s: from byte %d\ntemplate %q\nfamily   %q", name, effort, forced, cname, k, got[k:], want[k:])
 				}
 			}
 		}

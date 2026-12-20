@@ -60,6 +60,9 @@ const ThinkOpen = "<think>\n"
 // Left to the model, the 4B skipped the block in about half its replies.
 // MEMDOORLLM_OPEN_THINK=0 leaves it to the model.
 func OpensThinking(modelType, effort string) bool {
+	if mt := modelTemplate(modelType); mt != nil {
+		return mt.OpensThinking(effort)
+	}
 	if modelType == Qwen4 {
 		return qwenThinks(effort) // its template always opens the block
 	}
