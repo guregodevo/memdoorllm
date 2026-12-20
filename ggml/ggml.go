@@ -3170,7 +3170,7 @@ func (b *Backend) Mean(x engine.Tensor, axis int) engine.Tensor {
 	shape := append([]int(nil), tx.shape[:nd-1]...)
 	return b.op(engine.F32, shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		m := ne(shape)
-		return C.ggml_cont(ctx, C.ggml_reshape_4d(ctx, C.ggml_mean(ctx, f32(ctx, tx)), m[0], m[1], m[2], m[3]))
+		return C.ggml_reshape_4d(ctx, C.ggml_mean(ctx, f32(ctx, tx)), m[0], m[1], m[2], m[3])
 	})
 }
 
@@ -3302,7 +3302,7 @@ func (b *Backend) Argmax(x engine.Tensor, axis int) engine.Tensor {
 	shape := append([]int(nil), tx.shape[:nd-1]...)
 	return b.op(engine.I32, shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		m := ne(shape)
-		return C.ggml_cont(ctx, C.ggml_reshape_4d(ctx, C.ggml_argmax(ctx, f32(ctx, tx)), m[0], m[1], m[2], m[3]))
+		return C.ggml_reshape_4d(ctx, C.ggml_argmax(ctx, f32(ctx, tx)), m[0], m[1], m[2], m[3])
 	})
 }
 
@@ -4721,7 +4721,10 @@ func (b *Backend) GatherQuantMatmul(x, w, scales, biases, rhsIndices engine.Tens
 		ids := C.ggml_reshape_2d(ctx, ti.t, C.int64_t(K), C.int64_t(nTok))
 		m := ne(shape)
 		r := C.ggml_mul_mat_id(ctx, q.t, xb, ids) // ne (out, K, nTok)
-		return C.ggml_cont(ctx, C.ggml_reshape_4d(ctx, r, m[0], m[1], m[2], m[3]))
+		// The product read in shape is a view: a copy of it was 120 of a
+		// Qwen4-35B-A3B graph's ~600 copies, prompt and decode step alike
+		// (finding 424).
+		return C.ggml_reshape_4d(ctx, r, m[0], m[1], m[2], m[3])
 	})
 }
 
