@@ -133,7 +133,12 @@ func jitOff() bool { return envvar.Getenv("MEMDOORLLM_GGML_JIT") == "0" }
 
 // JITAvailable reports whether this backend can compile and run JIT
 // kernels: a device, jit.py in its library, NVRTC on the machine.
-func (b *Backend) JITAvailable() bool { return !b.cpu && !jitOff() && jitSyms() != nil }
+func (b *Backend) JITAvailable() bool {
+	// A compiled kernel is loaded for one device: across several it is
+	// launched on the wrong one (invalid resource handle, #448), so ggml's
+	// kernels run there until a module is loaded a device.
+	return !b.cpu && !jitOff() && len(b.devs) < 2 && jitSyms() != nil
+}
 
 // JITSource is a kernel: its body (after jitPrelude), the name of its
 // extern "C" __global__ function, and its compile key's constants, each a
