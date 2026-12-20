@@ -4162,7 +4162,8 @@ func (b *Backend) q4_1(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	G := ts.shape[len(ts.shape)-1]
 	rows := numel(tw.shape) / P
 	const blk = 20 // sizeof(block_q4_1): 2+2+16
-	raw := make([]byte, rows*(in/32)*blk)
+	// Every byte is written below: a kept buffer, not a cleared one.
+	raw := repackBytes(rows * (in / 32) * blk)
 	// Rows are independent: one goroutine per slice of them (the repack of
 	// a whole model is done once, at the first use of each weight).
 	var wg sync.WaitGroup
@@ -4229,6 +4230,7 @@ func (b *Backend) q4_1(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	logAlloc("Q4_1 weight", C.ggml_nbytes(t), shape)
 	settle()
 	C.ggml_backend_tensor_set(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
+	repackDone(raw) // the copy to the device has returned
 	q := &tensor{t: t, ctx: ctx, buf: buf, shape: shape, dt: engine.F16, pin: true}
 	tw.q4 = q
 	if !check {
@@ -4236,6 +4238,22 @@ func (b *Backend) q4_1(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	}
 	return q
 }
+
+// repack holds a repack's host buffer for the next weight: a new one is
+// cleared on one core before the repack writes every byte of it, 11 s of
+// Qwen4-35B's first forward (finding 418).
+var repack sync.Pool
+
+// repackBytes is n bytes of a kept buffer, else a new one; not cleared.
+func repackBytes(n int) []byte {
+	if p, ok := repack.Get().(*[]byte); ok && cap(*p) >= n {
+		return (*p)[:n]
+	}
+	return make([]byte, n)
+}
+
+// repackDone gives a buffer repackBytes gave back for the next weight.
+func repackDone(raw []byte) { repack.Put(&raw) }
 
 // q4K is the CPU form of a dense 4-bit weight: Q4_K in the CPU's repack
 // buffer, which ggml lays out once for its tiled int8 kernels (AVX2, ARM
