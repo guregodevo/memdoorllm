@@ -438,8 +438,11 @@ func (rs *recording) freeSegments() {
 	for _, sg := range rs.segs {
 		sg.grp.release()
 	}
+	for _, sg := range rs.post {
+		sg.grp.release()
+	}
 	memMu.Unlock()
-	rs.segs = nil
+	rs.segs, rs.post = nil, nil
 	releaseGrps(rs.grps)
 	rs.grps = nil
 	for _, cp := range rs.crossed {
@@ -532,4 +535,28 @@ func (b *Backend) here(t *tensor) *tensor {
 		return t
 	}
 	return b.sendLocked(rs, t, b.cur)
+}
+
+// postGraph copies each pair's result into its carry, both on device d: a
+// graph run there after the step's last one, cast and laid out as a copy
+// node does.
+func (b *Backend) postGraph(d int, pairs [][2]*tensor) segment {
+	n := 4*len(pairs) + 8
+	ctx := newCtx(C.size_t(C.ggml_tensor_overhead())*C.size_t(n) + C.ggml_graph_overhead_custom(C.size_t(n), false))
+	g := C.ggml_new_graph_custom(ctx, C.size_t(n), false)
+	for _, p := range pairs {
+		src := p[0].t
+		if p[0].dt != p[1].dt {
+			src = C.ggml_cast(ctx, src, ggmlType(p[1].dt))
+		}
+		C.ggml_build_forward_expand(g, C.ggml_cpy(ctx, src, p[1].t))
+	}
+	galloc := C.ggml_gallocr_new(b.devs[d].buft)
+	if !C.ggml_gallocr_alloc_graph(galloc, g) {
+		C.ggml_gallocr_free(galloc)
+		C.ggml_free(ctx)
+		panic(fmt.Sprintf("ggml: no room on device %d for a recorded step's carries", d))
+	}
+	b.noteGalloc(galloc, heldSteps)
+	return segment{be: b.devs[d].be, g: g, grp: &batch{ctx: ctx, galloc: galloc, refs: 1}}
 }

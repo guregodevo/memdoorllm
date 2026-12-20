@@ -265,7 +265,7 @@ type recording struct {
 	// whether the segments were computed once for a recording given up.
 	segs    []segment
 	sends   []send
-	post    []send
+	post    []segment
 	grps    []*batch
 	across  map[acrossKey]*tensor
 	crossed []*tensor
@@ -1156,18 +1156,19 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 		C.ggml_build_forward_expand(g, sampled)
 		C.ggml_build_forward_expand(g, C.ggml_cpy(ctx, sampled, as(ids).t))
 	}
+	posts := map[int][][2]*tensor{}
 	for i, nx := range next {
 		x := as(nx)
 		if x == rs.carry[i] {
 			continue // written in place by the step (gdnInPlace)
 		}
-		if len(b.devs) > 1 && b.devOf(rs.carry[i]) != b.cur {
-			// A carry on another device: its layer's result, copied after
-			// the last graph.
-			if x.dt != rs.carry[i].dt || b.devOf(x) != b.devOf(rs.carry[i]) {
-				panic(fmt.Sprintf("ggml: a carried state of %v computed on device %d for device %d", x.shape, b.devOf(x), b.devOf(rs.carry[i])))
+		if d := b.devOf(rs.carry[i]); len(b.devs) > 1 && d != b.cur {
+			// A carry on another device: its layer's result, copied there
+			// after the last graph.
+			if b.devOf(x) != d {
+				panic(fmt.Sprintf("ggml: a carried state of %v computed on device %d for device %d", x.shape, b.devOf(x), d))
 			}
-			rs.post = append(rs.post, send{src: x.t, dst: rs.carry[i].t})
+			posts[d] = append(posts[d], [2]*tensor{x, rs.carry[i]})
 			continue
 		}
 		src := x.t
@@ -1175,6 +1176,11 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 			src = C.ggml_cast(ctx, src, ggmlType(rs.carry[i].dt))
 		}
 		C.ggml_build_forward_expand(g, C.ggml_cpy(ctx, src, rs.carry[i].t))
+	}
+	for d := range len(b.devs) {
+		if len(posts[d]) > 0 {
+			rs.post = append(rs.post, b.postGraph(d, posts[d]))
+		}
 	}
 	b.jitFuse(g)
 	noteGraph(g)
@@ -1230,7 +1236,11 @@ func (s *step) computeInto(out []float32) []float32 {
 	if st := C.ggml_backend_graph_compute(s.be, s.g); st != C.GGML_STATUS_SUCCESS {
 		panic("ggml: a recorded decode step failed")
 	}
-	runSends(s.rs.post)
+	for _, sg := range s.rs.post {
+		if st := C.ggml_backend_graph_compute(sg.be, sg.g); st != C.GGML_STATUS_SUCCESS {
+			panic("ggml: a recorded decode step failed")
+		}
+	}
 	t1 := time.Now()
 	s.b.stats.addGraph(int(C.ggml_graph_n_nodes(s.g)), 0, 0, int64(C.ggml_gallocr_get_buffer_size(s.galloc, 0)), 0, t1.Sub(t0))
 	ageOwned()
