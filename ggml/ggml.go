@@ -409,6 +409,9 @@ func New() *Backend {
 	if n := deviceCount(); n > 1 {
 		b.addDevices(n)
 	}
+	if !b.cpu {
+		jitDevice.Store((*C.struct_ggml_backend)(b.be))
+	}
 	return b
 }
 
@@ -470,6 +473,11 @@ func libDir() string {
 func (b *Backend) Version() string { return "ggml-" + b.name }
 
 func (b *Backend) Close() {
+	first := b.be
+	if len(b.devs) > 0 {
+		first = b.devs[0].be // b.be is the current device's
+	}
+	jitDevice.CompareAndSwap((*C.struct_ggml_backend)(first), nil)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.flushLocked()

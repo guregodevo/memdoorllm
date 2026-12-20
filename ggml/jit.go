@@ -52,6 +52,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/guregodevo/memdoorllm/engine"
@@ -319,6 +320,10 @@ func jitSaveImage(path string, image []byte) {
 	}
 }
 
+// jitDevice is the first GPU's backend, while one is open: JIT modules
+// load into its context (jitBuild).
+var jitDevice atomic.Pointer[C.struct_ggml_backend]
+
 func jitBuild(api *jitAPI, key, name, src string, opts []string) (*JITKernel, error) {
 	jitAheadMu.Lock()
 	image := jitAheadImgs[key]
@@ -340,6 +345,15 @@ func jitBuild(api *jitAPI, key, name, src string, opts []string) (*JITKernel, er
 	}
 	cname := C.CString(name)
 	defer C.free(unsafe.Pointer(cname))
+	// A module loads into the context of the thread's current device, and
+	// the kernels run on the first GPU: a thread that ran another device's
+	// work (#448) has that one current. A synchronize of the first makes
+	// it current on this thread.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if be := jitDevice.Load(); be != nil {
+		C.ggml_backend_synchronize(C.ggml_backend_t(be))
+	}
 	id := C.memdoorllm_jit_call_load(api.load, unsafe.Pointer(&image[0]), C.size_t(len(image)), cname)
 	if id < 0 {
 		return nil, fmt.Errorf("ggml: JIT kernel %s did not load (CUDA error %d)", name, -id)
