@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/guregodevo/memdoorllm/blocks"
 	"github.com/guregodevo/memdoorllm/hostfit"
 	"github.com/guregodevo/memdoorllm/mlxc"
 	"github.com/guregodevo/memdoorllm/qwen"
@@ -35,7 +36,11 @@ func smallModel(t *testing.T) (*mlxc.Backend, *Model) {
 	}
 	b := mlxc.New()
 	t.Cleanup(b.Close)
-	m, err := LoadModel(b, st, cfg)
+	d, err := blocks.InferDir(dirs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := LoadDescribed(b, st, cfg, d)
 	if err != nil {
 		t.Fatal(err)
 	}

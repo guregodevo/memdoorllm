@@ -18,6 +18,10 @@ import (
 // experts; its rows pooled and fixed, their marks in host memory and the
 // rows sampled in parallel from 2 streams. Nothing on Metal, on the CPU, or
 // for another family.
+// q27Token is the 27B's cache bytes a token as its description counts
+// them: 16 attention layers' f16 keys and values, 4 heads of 256.
+const q27Token = 16 * 2 * 4 * 256 * 2
+
 func TestTheFastPathsAreOnByDefaultOnlyWhereTheyWereMeasuredBetter(t *testing.T) {
 	base := map[string]string{
 		"MEMDOORLLM_PARALLEL_SAMPLE": "1", "MEMDOORLLM_GGML_GQA_ROWS": "1", "MEMDOORLLM_FUSE_PROJ": "1", "MEMDOORLLM_GGML_GDN_INPLACE": "1",
@@ -34,7 +38,7 @@ func TestTheFastPathsAreOnByDefaultOnlyWhereTheyWereMeasuredBetter(t *testing.T)
 		}
 		return m
 	}
-	deltaNet, inkling, dense := arch{deltaNet: true}, arch{relAttn: true}, arch{}
+	deltaNet, inkling, dense := arch{deltaNet: true, tokenBytes: q27Token}, arch{relAttn: true}, arch{}
 	for _, c := range []struct {
 		cuda     bool
 		model    arch
@@ -131,7 +135,7 @@ func TestAPlainModelsWorkingReserveIsItsSelfChecksBatchTwice(t *testing.T) {
 		t.Errorf("streams with the measured reserve %d, with workingBytes %d", b, a)
 	}
 	q27 := qwen.Config{Layers: 64, NKVHeads: 4, HeadDim: 256, FullAttnInterval: 4, LinearVHeads: 48}
-	dn := arch{deltaNet: true}
+	dn := arch{deltaNet: true, tokenBytes: q27Token}
 	dnMeasured := dn
 	dnMeasured.working = 1e9
 	if a, b := defaultTokenBudget(dn, q27, 33.7e9, 16054541349), defaultTokenBudget(dnMeasured, q27, 33.7e9, 16054541349); a != b {
@@ -144,7 +148,7 @@ func TestAPlainModelsWorkingReserveIsItsSelfChecksBatchTwice(t *testing.T) {
 func TestAnEnvVarSetDecidesItsFastPath(t *testing.T) {
 	env := map[string]string{"MEMDOORLLM_GGML_TOPK": "0", "MEMDOORLLM_PREFILL_ALL": "2"}
 	lookup := func(k string) (string, bool) { v, ok := env[k]; return v, ok }
-	got := unsetFastPaths(defaultFastPaths(true, arch{deltaNet: true}, 20), lookup)
+	got := unsetFastPaths(defaultFastPaths(true, arch{deltaNet: true, tokenBytes: q27Token}, 20), lookup)
 	for k := range env {
 		if _, ok := got[k]; ok {
 			t.Errorf("%s is set, its default was applied", k)
@@ -183,7 +187,7 @@ func TestTheArchitectureIsReadFromTheConfig(t *testing.T) {
 // the 20 it was measured at and Inkling 2 Mini its 40; a 48 GB card more, a
 // 24 GB card fewer, the CPU and a dense model one.
 func TestTheStreamsFollowTheMemoryLeftBesideTheWeights(t *testing.T) {
-	deltaNet, inkling := arch{deltaNet: true}, arch{relAttn: true}
+	deltaNet, inkling := arch{deltaNet: true, tokenBytes: q27Token}, arch{relAttn: true}
 	for _, rtx5090 := range []int64{33.65e9, 33.7e9, 33.75e9} {
 		if got := defaultStreams(deltaNet, rtx5090, 16054541349); got != 20 {
 			t.Errorf("the 27B on an RTX 5090 of %d bytes: %d streams, want 20", rtx5090, got)
@@ -219,7 +223,7 @@ func TestTheStreamsFollowTheMemoryLeftBesideTheWeights(t *testing.T) {
 // budget is in bytes), or with no room left.
 func TestTheTokenBudgetIsTheDevicesRoomForKeysAndValues(t *testing.T) {
 	q27 := qwen.Config{Layers: 64, FullAttnInterval: 4, NKVHeads: 4, HeadDim: 256}
-	if got := defaultTokenBudget(arch{deltaNet: true}, q27, 33.7e9, 16054541349); got < 67000 || got > 72000 {
+	if got := defaultTokenBudget(arch{deltaNet: true, tokenBytes: q27Token}, q27, 33.7e9, 16054541349); got < 67000 || got > 72000 {
 		t.Errorf("the 27B on an RTX 5090: %d tokens, want ~69k", got)
 	}
 	// EVERY MODEL HAS ONE: a dense model's layers all hold keys and values.
@@ -232,7 +236,7 @@ func TestTheTokenBudgetIsTheDevicesRoomForKeysAndValues(t *testing.T) {
 		name            string
 		a               arch
 		device, weights int64
-	}{{"the CPU", arch{deltaNet: true}, -1, 16e9}, {"Inkling 2, budgeted in bytes", arch{relAttn: true}, 33.7e9, 8e9}, {"no room left", arch{deltaNet: true}, 18e9, 16e9}} {
+	}{{"the CPU", arch{deltaNet: true, tokenBytes: q27Token}, -1, 16e9}, {"Inkling 2, budgeted in bytes", arch{relAttn: true}, 33.7e9, 8e9}, {"no room left", arch{deltaNet: true, tokenBytes: q27Token}, 18e9, 16e9}} {
 		if got := defaultTokenBudget(c.a, q27, c.device, c.weights); got != 0 {
 			t.Errorf("%s: %d tokens, want no budget", c.name, got)
 		}

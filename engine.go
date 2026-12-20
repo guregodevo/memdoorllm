@@ -263,11 +263,14 @@ func Open(modelDir string) (*Engine, error) {
 		// fast paths measured on it (AGENTS.md rule 9), not Qwen3.8's.
 		a = arch{hyper: true}
 	}
+	if onDescription {
+		a.tokenBytes = desc.TokenBytes()
+	}
 	if onDescription && !a.hyper && !a.deltaNet && !a.relAttn { // on qwen35's stack (below)
 		// A model of a measured architecture keeps it, family or not: as
 		// plain, Qwen4 took another's fast paths and 34 streams, one
 		// stream 91.7 against 169.0 tok/s (finding 411).
-		a.plain, a.tokenBytes, a.stateBytes = true, desc.TokenBytes(), desc.StateBytes()
+		a.plain, a.stateBytes = true, desc.StateBytes()
 	}
 	st, err := safetensors.OpenModel(modelDir)
 	if err != nil {

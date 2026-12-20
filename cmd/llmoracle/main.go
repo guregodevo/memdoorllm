@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/guregodevo/memdoorllm/blocks"
 	"github.com/guregodevo/memdoorllm/hostfit"
 	"github.com/guregodevo/memdoorllm/qwen"
 	"github.com/guregodevo/memdoorllm/qwen35"
@@ -58,7 +59,11 @@ func main() {
 	}
 	b := mlxc.New()
 	defer b.Close()
-	m, err := qwen35.LoadModel(b, st, cfg)
+	d, err := blocks.InferDir(dirs[0])
+	if err != nil {
+		panic(err)
+	}
+	m, err := qwen35.LoadDescribed(b, st, cfg, d)
 	if err != nil {
 		panic(err)
 	}
