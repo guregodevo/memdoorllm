@@ -942,7 +942,7 @@ func leafBucket(size int) int {
 	}
 	size = max(size, 4<<10)
 	step := 1
-	for step<<4 <= size {
+	for step<<5 <= size {
 		step <<= 1
 	}
 	return (size + step - 1) / step * step
