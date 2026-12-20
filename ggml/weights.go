@@ -9,10 +9,12 @@ package ggml
 import "C"
 
 import (
+	"fmt"
 	"math"
 	"unsafe"
 
 	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/envvar"
 )
 
 // isWeight reports whether t holds values that stay: pinned and computed,
@@ -79,6 +81,68 @@ func (b *Backend) madeOf(w *tensor, key string, build func(vals []float32) ([]fl
 	w.made[key] = t
 	b.mu.Unlock()
 	return t
+}
+
+// weightsOnce (MEMDOORLLM_GGML_WEIGHTS_ONCE=0 turns it off): what a forward
+// made of a weight each time is made once or read in place. A prompt's
+// graph of Qwen4-35B-A3B (40 layers) ran 332 kernels of ~2,900 on its
+// weights alone: each layer's router weight cast to f32 twice, copied to
+// its transpose and back for the matmul, and four small weights of the
+// hyper-connections copied in a new shape and cast (finding 423).
+var weightsOnce = envvar.Getenv("MEMDOORLLM_GGML_WEIGHTS_ONCE") != "0"
+
+// castWeightMax is the most values of a weight whose f32 copy castWeight
+// keeps: 4 MB (a router of 256 experts by 2,048 is 524,288).
+const castWeightMax = 1 << 20
+
+// reshapedWeight is float weight w read in shape: a tensor over w's own
+// memory, made once and kept with it, where Reshape copied a leaf every
+// forward. Nil where it does not apply.
+func (b *Backend) reshapedWeight(w *tensor, shape []int) *tensor {
+	if !weightsOnce || len(shape) > 4 || numel(shape) != numel(w.shape) || !isWeight(w) || w.t.op != C.GGML_OP_NONE ||
+		w.t.view_src != nil || w.t.buffer == nil || w.dropped || (w.dt != engine.F32 && w.dt != engine.F16 && w.dt != engine.BF16) {
+		return nil
+	}
+	key := fmt.Sprint("reshape", shape)
+	b.mu.Lock()
+	t := w.made[key]
+	b.mu.Unlock()
+	if t != nil {
+		return t
+	}
+	ctx := newCtx(ctxMem)
+	m := ne(shape)
+	a := C.ggml_new_tensor_4d(ctx, w.t._type, C.int64_t(m[0]), C.int64_t(m[1]), C.int64_t(m[2]), C.int64_t(m[3]))
+	if C.ggml_nbytes(a) != C.ggml_nbytes(w.t) || C.ggml_backend_tensor_alloc(w.t.buffer, a, w.t.data) != C.GGML_STATUS_SUCCESS {
+		C.ggml_free(ctx)
+		return nil
+	}
+	t = &tensor{t: a, ctx: ctx, shape: append([]int(nil), shape...), dt: w.dt, pin: true, aliasOf: w}
+	b.mu.Lock()
+	if w.made == nil {
+		w.made = map[string]*tensor{}
+	}
+	w.made[key] = t
+	b.mu.Unlock()
+	b.track(t)
+	return t
+}
+
+// castWeight is weight w cast to dt: its f32 copy, made once and kept with
+// it (f32Weight's, or madeOf's), where Cast copied it every forward. Nil
+// where it does not apply.
+func (b *Backend) castWeight(w *tensor, dt engine.DType) *tensor {
+	if !weightsOnce || dt != engine.F32 || (w.dt != engine.BF16 && w.dt != engine.F16) || !isWeight(w) {
+		return nil
+	}
+	if w.f32w != nil {
+		return w.f32w
+	}
+	if numel(w.shape) > castWeightMax {
+		return nil
+	}
+	shape := append([]int(nil), w.shape...)
+	return b.madeOf(w, "f32", func(v []float32) ([]float32, []int) { return v, shape })
 }
 
 // transposedWeight is a matrix weight [K, N] as [N, K] in float32, the

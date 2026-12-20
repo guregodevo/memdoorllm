@@ -505,6 +505,10 @@ type tensor struct {
 	sums   *tensor
 	sumsGS int
 	f32w   *tensor // a small bf16 weight's f32 copy (f32Weight)
+	// aliasOf: a weight read in another shape over its own memory
+	// (reshapedWeight); transposeOf: a 2D weight's transpose as a view,
+	// which MatMul reads as the weight (Transpose).
+	aliasOf, transposeOf *tensor
 	// made holds what was made of a weight once and is kept with it, by
 	// what it is for: its transpose for a matmul, a convolution's taps.
 	// Each lives as long as it is held: by the weight or by a node that
@@ -2260,6 +2264,9 @@ func (b *Backend) Cast(x engine.Tensor, dt engine.DType) engine.Tensor {
 	if tx.dt == dt {
 		return x
 	}
+	if w := b.castWeight(tx, dt); w != nil {
+		return w
+	}
 	if dt == engine.I32 || dt == engine.U32 {
 		v := b.Floats(x)
 		out := make([]int32, len(v))
@@ -2288,6 +2295,9 @@ func (b *Backend) Reshape(x engine.Tensor, shape ...int) engine.Tensor {
 			}
 			shape[i] = n / known
 		}
+	}
+	if r := b.reshapedWeight(tx, shape); r != nil {
+		return r
 	}
 	if tx.kv8() {
 		return b.kv8Op(tx, shape, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
@@ -2492,6 +2502,15 @@ func (b *Backend) Transpose(x engine.Tensor, axes ...int) engine.Tensor {
 			}
 		}
 		return b.Reshape(b.Transpose(b.Reshape(x, dims...), order...), shape...)
+	}
+	if nd == 2 && axes[0] == 1 && axes[1] == 0 && weightsOnce && isWeight(tx) {
+		// A weight stays: its transpose is a view of it, no copy, and
+		// MatMul reads the weight itself (transposeOf).
+		out := b.op(tx.dt, shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+			return C.ggml_transpose(ctx, tx.t)
+		})
+		out.transposeOf = tx
+		return out
 	}
 	// ggml axis of memdoorllm axis i is nd-1-i. Source ggml axis s = nd-1-axes[j]
 	// goes to destination ggml axis nd-1-j.
@@ -3168,7 +3187,7 @@ func meanPool() bool { return envvar.Getenv("MEMDOORLLM_GGML_MEAN_POOL") == "1" 
 // a checkpoint's weights are, and no state or cache is, so what is copied
 // never changes.
 func (b *Backend) f32Weight(w *tensor) {
-	if w.dt != engine.BF16 || w.f32w != nil || w.buf == nil || w.t == nil || numel(w.shape) > 1<<16 {
+	if w.dt != engine.BF16 || w.f32w != nil || w.buf == nil && w.aliasOf == nil || w.t == nil || numel(w.shape) > 1<<16 {
 		return
 	}
 	n := numel(w.shape)
@@ -3296,6 +3315,13 @@ func (b *Backend) MatMul(a, bb engine.Tensor) engine.Tensor {
 	na, nb := len(ta.shape), len(tb.shape)
 	shape := append([]int(nil), broadcastShape(ta.shape[:na-2], tb.shape[:nb-2])...)
 	shape = append(shape, ta.shape[na-2], tb.shape[nb-1])
+	if w := tb.transposeOf; w != nil && nb == 2 {
+		// x times a weight's transpose: ggml_mul_mat takes the weight as it
+		// lies, where the general path below copied it back from the view.
+		return b.op(engine.F32, shape, []*tensor{ta, tb, w}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+			return thinMul(ctx, f32(ctx, w), f32(ctx, ta))
+		})
+	}
 	if wT := b.transposedWeight(tb); wT != nil {
 		// A weight: its transpose was made once, not copied every step.
 		return b.op(engine.F32, shape, []*tensor{ta, tb, wT}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
