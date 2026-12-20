@@ -1220,6 +1220,10 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 		// MEMDOORLLM_GGML_TIMING over several devices: the step's parts.
 		var parts []string
 		for _, sg := range rs.segs {
+			if n := int(C.ggml_graph_n_nodes(sg.g)); n < 40 && len(parts) < 4 {
+				parts = append(parts, fmt.Sprintf("%d nodes after %d sends (%s)", n, len(sg.sends), opHist(sg.g)))
+				continue
+			}
 			parts = append(parts, fmt.Sprintf("%d nodes after %d sends", int(C.ggml_graph_n_nodes(sg.g)), len(sg.sends)))
 		}
 		parts = append(parts, fmt.Sprintf("%d nodes after %d sends", int(C.ggml_graph_n_nodes(g)), len(rs.sends)), fmt.Sprintf("%d carry graphs", len(rs.post)))
