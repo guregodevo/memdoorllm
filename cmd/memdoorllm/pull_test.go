@@ -2,12 +2,14 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/guregodevo/memdoorllm/hostfit"
 )
@@ -121,8 +123,8 @@ func TestPickModelStepsDownToWhatTheDiskHolds(t *testing.T) {
 	}
 }
 
-// A partial file from a stopped pull is started over, so its room counts as
-// free: the disk needs only the rest.
+// A partial file from a stopped pull is gone on from, so the disk needs
+// only the rest.
 func TestMissingBytesCountsAPartialFileAsFree(t *testing.T) {
 	dir := t.TempDir()
 	meta := repoMeta{SHA: "abc", Files: []struct {
@@ -175,5 +177,46 @@ func TestEachFileEndsOnOneLineAt100Percent(t *testing.T) {
 		if !strings.Contains(last, f.name) || !strings.Contains(last, "100.0%") {
 			t.Fatalf("%s: the last draw: %q", f.name, last)
 		}
+	}
+}
+
+// A pull stopped mid-file asks the Hub for the rest and appends it, rather
+// than fetching the file again.
+func TestAPullStoppedMidFileGoesOnFromWhereItStopped(t *testing.T) {
+	body := "0123456789"
+	var ranges []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ranges = append(ranges, r.Header.Get("Range"))
+		http.ServeContent(w, r, "model.safetensors", time.Time{}, strings.NewReader(body))
+	}))
+	defer srv.Close()
+	saved := progressOut
+	progressOut = io.Discard
+	defer func() { progressOut = saved }()
+
+	dst := filepath.Join(t.TempDir(), "model.safetensors")
+	if err := os.WriteFile(dst+".part", []byte(body[:4]), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := download(srv.Client(), srv.URL, dst, int64(len(body))); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(dst); err != nil || string(b) != body {
+		t.Fatalf("the file: %q %v, want %q", b, err, body)
+	}
+	if len(ranges) != 1 || ranges[0] != "bytes=4-" {
+		t.Fatalf("asked the Hub for %q, want the rest from byte 4", ranges)
+	}
+
+	// A partial file that is whole already is only renamed.
+	ranges = nil
+	if err := os.WriteFile(dst+".part", []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := download(srv.Client(), srv.URL, dst, int64(len(body))); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(dst); string(b) != body {
+		t.Fatalf("the whole partial file: %q", b)
 	}
 }
