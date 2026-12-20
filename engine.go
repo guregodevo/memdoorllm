@@ -248,16 +248,9 @@ func Open(modelDir string) (*Engine, error) {
 	described := !hasFamily(cfg.ModelType)
 	setVecdotF32(described)
 	onDescription := described || describedFamily(cfg.ModelType, bk)
-	// A family whose forward is its description's (ownConventions) keeps
-	// its config as its family reads it.
-	fromDescription := onDescription || ownConventions[cfg.ModelType]
 	var desc blocks.Model
-	if fromDescription {
+	if onDescription {
 		c := &cfg
-		if !onDescription {
-			own := cfg
-			c = &own
-		}
 		if desc, err = describe(modelDir, c); err != nil {
 			return nil, err
 		}
@@ -270,10 +263,13 @@ func Open(modelDir string) (*Engine, error) {
 		// fast paths measured on it (AGENTS.md rule 9), not Qwen3.8's.
 		a = arch{hyper: true}
 	}
-	if fromDescription {
+	if onDescription {
 		a.tokenBytes = desc.TokenBytes()
 	}
-	if onDescription { // on qwen35's stack (below)
+	if onDescription && !a.hyper && !a.deltaNet && !a.relAttn { // on qwen35's stack (below)
+		// A model of a measured architecture keeps it, family or not: as
+		// plain, Qwen4 took another's fast paths and 34 streams, one
+		// stream 91.7 against 169.0 tok/s (finding 411).
 		a.plain, a.stateBytes = true, desc.StateBytes()
 	}
 	st, err := safetensors.OpenModel(modelDir)
@@ -324,6 +320,9 @@ func Open(modelDir string) (*Engine, error) {
 	}
 	switch family {
 	case "described":
+		if a.hyper {
+			resolveHyperBudget(b, modelDir, desc.TokenBytes(), hostBytes)
+		}
 		m, err := qwen35.LoadDescribed(b, st, cfg, desc)
 		if err != nil {
 			return nil, err
@@ -339,18 +338,6 @@ func Open(modelDir string) (*Engine, error) {
 		}
 		sm = m
 		e.experts = m.Experts
-	case "qwen3_5", "qwen4_moe":
-		// Its stack from the description its config and tensors give, as a
-		// model with no family's (ownConventions).
-		if a.hyper {
-			resolveHyperBudget(b, modelDir, desc.TokenBytes(), hostBytes)
-		}
-		m, err := qwen35.LoadDescribed(b, st, cfg, desc)
-		if err != nil {
-			return nil, err
-		}
-		sm = m
-		e.q35 = m
 	case inkling2.TypeLoop:
 		ink.StreamExperts = streamExperts(inkling2.ExpertBytes(st))
 		ink.ExpertCacheBytes = expertCacheBytes()
@@ -442,7 +429,9 @@ func Open(modelDir string) (*Engine, error) {
 		if bp, ok := b.(engine.BatchPeaker); ok {
 			peak = bp.BatchPeak()
 		}
-		recountStreams(b, a, cfg, peak)
+		if a.plain { // another's are its architecture's (resolveHyperBudget)
+			recountStreams(b, a, cfg, peak)
+		}
 	}
 	markers := append([]string{chat.StopMarker(cfg.ModelType)}, chat.ControlMarkers(cfg.ModelType)...)
 	if mt != nil {

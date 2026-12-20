@@ -75,8 +75,13 @@ func TestTheModelsOwnTemplateIsTheFamilysPrompt(t *testing.T) {
 					for k < len(got) && k < len(want) && got[k] == want[k] {
 						k++
 					}
+					// Qwen3.5's template closes the think block for a tool
+					// call forced while it thinks (effort high), so the reply
+					// opens on the call; its family wrote nothing there (only
+					// Qwen4's closed it), and the model could think first.
+					closes := typ == "qwen3_5" && forced && qwenThinks(effort) && got[k:] == "<think>\n\n</think>\n\n" && want[k:] == ""
 					f := t.Logf
-					if same[typ] {
+					if same[typ] && !closes {
 						f = t.Errorf
 					}
 					f("%s, effort %q, forced %v, %s: from byte %d\ntemplate %q\nfamily   %q", name, effort, forced, cname, k, got[k:], want[k:])
