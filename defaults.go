@@ -15,6 +15,7 @@ import (
 	"github.com/guregodevo/memdoorllm/inkling2"
 	"github.com/guregodevo/memdoorllm/qwen"
 	"github.com/guregodevo/memdoorllm/qwen35"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // topKDefault is the fewest candidates a recorded step keeps a row
@@ -636,6 +637,71 @@ func unsetFastPaths(d map[string]string, lookup func(string) (string, bool)) map
 		}
 	}
 	return out
+}
+
+// affine8Share is the share of the device's room past the weights that the
+// 8-bit weights may take more as f16 and still be kept as f16.
+const affine8Share = 0.10
+
+// affine8Values is the values of the checkpoint's 8-bit affine weights a
+// backend may keep at 8.5 bits (ggml's affine8): matrices of 8-bit words
+// with scales beside them, as the config's quantization names them.
+func affine8Values(st *safetensors.File, cfg qwen.Config) int64 {
+	var n int64
+	for _, name := range st.Names() {
+		base, ok := strings.CutSuffix(name, ".scales")
+		if !ok || cfg.QuantModeFor(base) != "" {
+			continue
+		}
+		if gs, bits := cfg.QuantFor(base); bits != 8 || gs%32 != 0 {
+			continue
+		}
+		if dt, shape, err := st.Info(base + ".weight"); err == nil && dt == "U32" && len(shape) == 2 {
+			n += int64(shape[0]) * int64(shape[1]) * 4 // four 8-bit values a word
+		}
+	}
+	return n
+}
+
+// affine8AsF16 is whether the 8-bit weights, values of them, are kept as
+// f16: when the bytes f16 takes more than 8.5 bits are under affine8Share
+// of the device's room past the weights. The f16 product is one multiply
+// where affine8's is a row sum, a multiply and a concat more, 0.8 ms of a
+// 40-row step of gpt-oss-20b on an RTX 5090 (15.1 -> 15.9 ms), and 5% of
+// one stream and 10% of a burst of 40 on Qwen3.5-0.8B-8bit; 8.5 bits are
+// what lets Qwen3.8-27B-8bit fit (54 GB as f16). Finding 427, #466.
+func affine8AsF16(values, device, weights int64) (more int64, f16 bool) {
+	more = values * (16*2 - 17) / 16 // 2 bytes a value against 8.5 bits
+	return more, values > 0 && device > weights && float64(more) <= affine8Share*float64(device-weights)
+}
+
+// resolveAffine8 keeps the model's 8-bit weights as f16 where the device
+// has the room (affine8AsF16), before the model loads, on CUDA, when
+// MEMDOORLLM_GGML_AFFINE8 is not set; elsewhere each weight is decided by
+// the input it first multiplies (ggml's affine8Reads). It prints the choice.
+func resolveAffine8(b engine.Backend, st *safetensors.File, cfg qwen.Config, modelDir string, hostBytes int64) {
+	if _, set := envvar.Lookup("MEMDOORLLM_GGML_AFFINE8"); set {
+		return
+	}
+	c, cuda := b.(interface{ IsCUDA() bool })
+	d, sized := b.(interface{ DeviceTotal() int64 })
+	s, sets := b.(interface{ SetAffine8(bool) })
+	if !cuda || !c.IsCUDA() || !sized || !sets {
+		return
+	}
+	device, weights := d.DeviceTotal(), weightBytes(modelDir)-hostBytes
+	more, f16 := affine8AsF16(affine8Values(st, cfg), device, weights)
+	if more == 0 {
+		return
+	}
+	if f16 {
+		s.SetAffine8(false)
+		fmt.Fprintf(os.Stderr, "memdoorllm: the 8-bit weights are kept as f16: %.1f GB more than 8.5 bits, under %.0f%% of the device's %.1f GB past the weights (MEMDOORLLM_GGML_AFFINE8=1 keeps 8.5 bits)\n",
+			float64(more)/1e9, 100*affine8Share, float64(device-weights)/1e9)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "memdoorllm: the 8-bit weights are kept at 8.5 bits where their first input allows: f16 would take %.1f GB more, past %.0f%% of the device's %.1f GB past the weights (MEMDOORLLM_GGML_AFFINE8=0 keeps f16)\n",
+		float64(more)/1e9, 100*affine8Share, float64(device-weights)/1e9)
 }
 
 // resolveFastPaths turns on, before the model loads, the fast paths

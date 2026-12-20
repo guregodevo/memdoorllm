@@ -283,6 +283,7 @@ func Open(modelDir string) (*Engine, error) {
 	resolveStreams(b, a, modelDir, hostBytes)
 	resolveTokenBudget(b, a, cfg, modelDir)
 	resolveFastPaths(b, a, cfg.ModelType)
+	resolveAffine8(b, st, cfg, modelDir, hostBytes)
 	if qwen35.HostMarks() || (a.relAttn && inkling2.HostMarks()) {
 		if p, ok := b.(interface{ PrepareHostCopies() }); ok {
 			p.PrepareHostCopies() // pinned memory for the marks' copies, before any request (finding 117)

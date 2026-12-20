@@ -315,3 +315,30 @@ func TestTheDrawSetsTheCandidatesItNeeds(t *testing.T) {
 		}
 	}
 }
+
+// THE 8-BIT WEIGHTS ARE F16 WHERE THE DEVICE HAS THE ROOM.
+//
+// f16 takes 15/16 of a byte a value more than 8.5 bits. gpt-oss-20b's 1.7
+// billion 8-bit values on a 32 GB card (12.1 GB of weights) are under a
+// tenth of the room past the weights: f16, the faster product at 40 rows
+// (finding 427). On a 24 GB card they are not, and Qwen3.8-27B-8bit's 27
+// billion fit no card as f16: 8.5 bits.
+func TestThe8BitWeightsAreF16WhereTheDeviceHasTheRoom(t *testing.T) {
+	const gb = 1_000_000_000
+	for _, c := range []struct {
+		name                    string
+		values, device, weights int64
+		want                    bool
+	}{
+		{"gpt-oss-20b on 32 GB", 1_700_000_000, 33_700_000_000, 12_100_000_000, true},
+		{"gpt-oss-20b on 24 GB", 1_700_000_000, 24 * gb, 12_100_000_000, false},
+		{"Qwen3.5-0.8B-8bit on 32 GB", 750_000_000, 33_700_000_000, 1 * gb, true},
+		{"Qwen3.8-27B-8bit on 32 GB", 27 * gb, 33_700_000_000, 29 * gb, false},
+		{"no 8-bit weights", 0, 33_700_000_000, 12 * gb, false},
+		{"weights past the device", 1 * gb, 24 * gb, 30 * gb, false},
+	} {
+		if _, got := affine8AsF16(c.values, c.device, c.weights); got != c.want {
+			t.Errorf("%s: f16 %v, want %v", c.name, got, c.want)
+		}
+	}
+}
