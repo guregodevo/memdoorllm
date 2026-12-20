@@ -4,9 +4,11 @@ import (
 	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
 	"math/rand"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
+	"sync"
 
 	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/safetensors"
@@ -870,20 +872,40 @@ func topProbs[T float32 | float64](probs []T, k int, allow func(int) bool) []int
 // before frame the text (a BOS, a turn's opening).
 func MeanNLLFrom(logits []float32, ids []int32, from int) float64 {
 	v := len(logits) / len(ids)
+	first := max(from, 1) - 1
+	n := len(ids) - 1 - first
+	if n <= 0 {
+		return math.NaN()
+	}
+	// Each token's term on its own core, added in order: the same sum.
+	// One core took 99 s of a 142 s open of Qwen4-35B (248,320 logits a
+	// token, ~42 readings of the self-check, finding 417).
+	terms := make([]float64, n)
+	var wg sync.WaitGroup
+	workers := min(runtime.NumCPU(), n)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := w; i < n; i += workers {
+				t := first + i
+				row := logits[t*v : (t+1)*v]
+				mx := float64(row[0])
+				for _, x := range row {
+					mx = max(mx, float64(x))
+				}
+				var s float64
+				for _, x := range row {
+					s += math.Exp(float64(x) - mx)
+				}
+				terms[i] = mx + math.Log(s) - float64(row[ids[t+1]])
+			}
+		}(w)
+	}
+	wg.Wait()
 	var sum float64
-	n := 0
-	for t := max(from, 1) - 1; t+1 < len(ids); t++ {
-		row := logits[t*v : (t+1)*v]
-		mx := float64(row[0])
-		for _, x := range row {
-			mx = max(mx, float64(x))
-		}
-		var s float64
-		for _, x := range row {
-			s += math.Exp(float64(x) - mx)
-		}
-		sum += mx + math.Log(s) - float64(row[ids[t+1]])
-		n++
+	for _, x := range terms {
+		sum += x
 	}
 	return sum / float64(n)
 }
