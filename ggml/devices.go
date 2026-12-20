@@ -212,7 +212,7 @@ func restore(moved []crossing) {
 // acrossLocked is x's values on device d, the current one: a copy, kept on
 // x while x is a result (nothing writes one again). Called with b.mu held.
 func (b *Backend) acrossLocked(x *tensor, d int) *tensor {
-	st := isStaticWeight(x) && x.t.view_src == nil
+	st := isWeight(x) && x.t.view_src == nil
 	if rs := b.rec0; rs != nil && rs.ok && !st {
 		return b.sendLocked(rs, x, d)
 	}
@@ -572,14 +572,10 @@ func (b *Backend) postGraph(d int, pairs [][2]*tensor) segment {
 // layer on the second device back to the first, 2 parts a layer.
 const replicaMax = 64 << 20
 
-// isStaticWeight reports whether x is a weight: pinned, not a step's input, not
-// a cache, the same at every read.
-func isStaticWeight(x *tensor) bool {
-	return x != nil && x.pin && !x.input && (x.grp == nil || x.grp.base == nil) && x.t != nil
-}
 
 // replicable reports whether the op of these inputs can stay on the
-// current device: every pinned input elsewhere a weight, under replicaMax
+// current device: every pinned input elsewhere a weight (isWeight: not a
+// carried state, which a step writes), under replicaMax
 // together, each then copied here once (acrossLocked keeps the copy).
 func (b *Backend) replicable(inputs []*tensor) bool {
 	var bytes C.size_t
@@ -591,7 +587,7 @@ func (b *Backend) replicable(inputs []*tensor) bool {
 		if d < 0 || d == b.cur {
 			continue
 		}
-		if !isStaticWeight(in) || in.t.view_src != nil {
+		if !isWeight(in) || in.t.view_src != nil {
 			return false
 		}
 		if in.across == nil || in.acrossDev != b.cur {
