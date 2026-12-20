@@ -36,6 +36,12 @@ type kvPool struct {
 // row (engine.KVPooler).
 func (b *Backend) PoolKV(ks, vs []engine.Tensor, hk, d, dv, room int) engine.Pool {
 	B := len(ks)
+	if len(b.devs) > 1 {
+		// The pool lies with the caches it is made of (a layer's device).
+		b.mu.Lock()
+		b.toDeviceLocked(b.firstDevice(ks))
+		b.mu.Unlock()
+	}
 	room = (room + kvPad - 1) / kvPad * kvPad
 	p := &kvPool{b: b, rows: B, room: room, hk: hk, d: d, dv: dv}
 	// Attend reads the values with v·scores, which takes them transposed:
@@ -74,6 +80,14 @@ func (b *Backend) writeCacheRow(grp *batch, x *tensor, j int) { b.writeCacheRowA
 // writeCacheRowAt is writeCacheRow at token off of the row. Called with
 // b.mu held.
 func (b *Backend) writeCacheRowAt(grp *batch, x *tensor, j, off int) {
+	if len(b.devs) > 1 {
+		d := b.devOf(&tensor{grp: grp})
+		b.toDeviceLocked(d)
+		if b.rec == nil {
+			b.newRec()
+		}
+		x = b.sourceOn(x, d)
+	}
 	b.holdGrp(grp)
 	m := ne(x.shape)
 	base := grp.base
@@ -115,6 +129,7 @@ func (p *kvPool) Append(k, v engine.Tensor, at []int) {
 	}
 	B := len(at) // the pool's first rows, when fewer than it holds (engine.RowPrefix)
 	b.mu.Lock()
+	b.toDeviceOf(p.k)
 	rs := b.rec0
 	b.mu.Unlock()
 	recorded := rs != nil && rs.offs != nil && len(rs.offs) == B
@@ -325,6 +340,11 @@ func (p *kvPool) Grow(room int) {
 	room = (room + kvPad - 1) / kvPad * kvPad
 	if room <= p.room {
 		return
+	}
+	if len(b.devs) > 1 {
+		b.mu.Lock()
+		b.toDeviceOf(p.k)
+		b.mu.Unlock()
 	}
 	oldK, oldV, oldRoom := p.k, p.v, p.room
 	kShape := []int{p.rows, p.hk, room, p.d}

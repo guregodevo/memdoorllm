@@ -32,6 +32,7 @@ import (
 	"os"
 	"strconv"
 
+	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/envvar"
 )
 
@@ -244,3 +245,43 @@ func (b *Backend) acrossLocked(x *tensor, d int) *tensor {
 
 // Crossed is how many results were copied from one device to another.
 func (b *Backend) Crossed() int { return b.crossed }
+
+// toDeviceLocked makes device d the current one, what was recorded on the
+// device before computed there first; d < 0 changes nothing. A write into
+// a cache or a pool runs on the device that holds it. Called with b.mu held.
+func (b *Backend) toDeviceLocked(d int) {
+	if len(b.devs) < 2 || d < 0 || d == b.cur {
+		return
+	}
+	b.flushHeld()
+	b.use(d)
+}
+
+// toDeviceOf is toDeviceLocked for the device x lies on.
+func (b *Backend) toDeviceOf(x *tensor) { b.toDeviceLocked(b.devOf(x)) }
+
+// firstDevice is the device of the first tensor of ts that lies on one, -1
+// for none.
+func (b *Backend) firstDevice(ts []engine.Tensor) int {
+	for _, t := range ts {
+		if t != nil {
+			if d := b.devOf(as(t)); d >= 0 {
+				return d
+			}
+		}
+	}
+	return -1
+}
+
+// sourceOn is x on device d, for a write there that reads it: a cache row
+// on another device copied across (acrossLocked) when it can be. Called
+// with b.mu held.
+func (b *Backend) sourceOn(x *tensor, d int) *tensor {
+	if len(b.devs) < 2 || d < 0 {
+		return x
+	}
+	if s := b.devOf(x); s >= 0 && s != d && x.t != nil && x.t.view_src == nil && bool(C.ggml_is_contiguous(x.t)) {
+		return b.acrossLocked(x, d)
+	}
+	return x
+}
