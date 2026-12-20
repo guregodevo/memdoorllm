@@ -32,6 +32,7 @@ import (
 	"os"
 	"runtime"
 	"strconv"
+	"strings"
 	"unsafe"
 
 	"github.com/guregodevo/memdoorllm/engine"
@@ -591,10 +592,14 @@ func (b *Backend) replicable(inputs []*tensor) bool {
 			if timing && b.rec0 != nil {
 				fmt.Fprintf(os.Stderr, "ggml: an op moves to device %d for %v %v (a cache or a view)\n", d, in.shape, in.dt)
 			}
+
 			return false
 		}
 		if in.across == nil || in.acrossDev != b.cur {
 			bytes += C.ggml_nbytes(in.t)
+		}
+		if timing && b.rec0 != nil && !in.loaded {
+			fmt.Fprintf(os.Stderr, "ggml: device %d reads %v %v on device %d, pinned at %s\n", b.cur, in.shape, in.dt, d, in.where)
 		}
 	}
 	return bytes <= replicaMax
@@ -614,4 +619,23 @@ func ofLoaded(inputs []*tensor) bool {
 		n++
 	}
 	return n > 0
+}
+
+// pinSite is where the model pinned a tensor (MEMDOORLLM_GGML_TIMING over
+// several devices): the first callers outside the backend.
+func pinSite() string {
+	pc := make([]uintptr, 12)
+	n := runtime.Callers(3, pc)
+	fs := runtime.CallersFrames(pc[:n])
+	var out []string
+	for {
+		f, more := fs.Next()
+		if !strings.Contains(f.File, "/ggml/") {
+			out = append(out, fmt.Sprintf("%s:%d", f.File[strings.LastIndex(f.File, "/")+1:], f.Line))
+		}
+		if !more || len(out) == 4 {
+			break
+		}
+	}
+	return strings.Join(out, " < ")
 }
