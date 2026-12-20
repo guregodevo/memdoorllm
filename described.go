@@ -1,9 +1,12 @@
 package llm
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/guregodevo/memdoorllm/blocks"
@@ -216,8 +219,22 @@ func selfCheckLongText() string {
 // checkpoint): a user's text it was not trained to predict.
 const maxSelfCheckPerplexity = 1000
 
+// ropeMargin is how much better adjacent pairs must read the text than
+// the halves to replace them: where the layout is the model's, the other
+// reads it far worse (ERNIE's pairs 23.41 against 77.57, Mistral's halves
+// 6.88 against 146.75, Qwen4's 6.15 against 6.68); where a quarter of the
+// head rotates in 6 layers of 24 (Qwen3.5-0.8B) the two read it 2% apart,
+// pairs as its reply and halves in a user's turn, and pairs changed 5 of 6
+// greedy replies from its family's.
+const ropeMargin = 0.05
+
 // replyRetryPerplexity is the perplexity past which the self-check reads
-// the text again as the model's reply, and keeps the lower.
+// the text again as the model's reply, and keeps the lower. Under it the
+// text is read as the reply too, and kept where it reads under the user's
+// turn by attnMargin: Qwen4-35B-A3B read it at 33.37 in a user's turn
+// with norms by weight + 1 and adjacent pairs, which its replies are not
+// (its family's conventions 41-44 there), and as its reply at 6.15 with
+// them against 6.68.
 const replyRetryPerplexity = 100
 
 // fitDescribed measures the perplexity of a described model on the
@@ -243,7 +260,49 @@ func attnSays(vNorm, unscaled bool) string {
 	return s
 }
 
-func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer.Tokenizer, opening, replyOpening string, embedScales []float32, window int) error {
+// keptReading is a self-check's verdict kept on disk (kept, fitDescribed):
+// the reading, the opening it read the text after, and its perplexity.
+type keptReading struct {
+	Offset                           bool
+	Scale                            float32
+	Pairs, ZeroTail, NormLate        bool
+	GlobalNoRope, NoRope, MambaWhole bool
+	VNorm, Unscaled, AsReply         bool
+	Perplexity                       float64
+	Says                             string
+}
+
+// keptMargin is how far a kept verdict's perplexity may read from the one
+// it was kept with: past it the self-check searches again.
+const keptMargin = 0.02
+
+// selfCheckKept is the file a checkpoint's self-check verdict is kept in,
+// beside the JIT's plans: by its directory, its description and the text,
+// so that another checkpoint, a description read otherwise or another text
+// searches again. "" when there is no cache directory.
+func selfCheckKept(modelDir, modelType string, desc blocks.Model) string {
+	d := envvar.Getenv("MEMDOORLLM_JIT_CACHE")
+	if d == "" {
+		u, err := os.UserCacheDir()
+		if err != nil {
+			return ""
+		}
+		d = filepath.Join(u, "memdoorllm", "jit")
+	}
+	abs, _ := filepath.Abs(modelDir)
+	dj, err := json.Marshal(desc) // its pointers followed, not printed
+	if err != nil {
+		return ""
+	}
+	h := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s", abs, modelType, dj, selfCheckText)))
+	return filepath.Join(d, fmt.Sprintf("selfcheck-%x.json", h[:8]))
+}
+
+// fitDescribed measures the conventions no key or tensor gives; kept is
+// where its verdict is kept (selfCheckKept), "" for nowhere. A kept verdict
+// is read once and taken when it reads within keptMargin of its perplexity
+// then: Qwen4-35B-A3B's search held its first reply 145 s against 33.
+func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer.Tokenizer, opening, replyOpening string, embedScales []float32, window int, kept string) error {
 	// What the model asks, before a reading changes it.
 	rotates, mambaGroups, stateRope, qkNormed, partial := m.Rotates(), m.MambaGroups(), m.StateBesideRope(), m.NormsHeads(), m.TypePartial()
 	type reading struct {
@@ -276,6 +335,27 @@ func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer
 		}
 		if qkNormed {
 			m.SetNormedValues(b, r.vNorm, r.unscaled)
+		}
+	}
+	// A kept verdict, read once.
+	if raw, err := os.ReadFile(kept); kept != "" && err == nil {
+		var k keptReading
+		if json.Unmarshal(raw, &k) == nil && k.Perplexity > 0 {
+			r := reading{offset: k.Offset, scale: k.Scale, pairs: k.Pairs, zeroTail: k.ZeroTail, normLate: k.NormLate,
+				globalNoRope: k.GlobalNoRope, noRope: k.NoRope, mambaWhole: k.MambaWhole, vNorm: k.VNorm, unscaled: k.Unscaled}
+			o := opening
+			if k.AsReply {
+				o = replyOpening
+			}
+			set(r)
+			ids := tok.Encode(o + selfCheckText)
+			p := math.Exp(m.NLL(b, ids, len(tok.Encode(o))))
+			if math.Abs(p-k.Perplexity) <= keptMargin*k.Perplexity {
+				m.KeepNormOffset()
+				fmt.Fprintf(os.Stderr, "memdoorllm: %s, described from its checkpoint: %s (perplexity %.2f, %.2f when kept in %s)\n", modelType, k.Says, p, k.Perplexity, kept)
+				return nil
+			}
+			fmt.Fprintf(os.Stderr, "memdoorllm: %s: the self-check's kept verdict reads %.2f against %.2f; searching again\n", modelType, p, k.Perplexity)
 		}
 	}
 	// search reads the text after opening under each reading: the best,
@@ -361,9 +441,14 @@ func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer
 		}
 		layout := "no layer rotates by RoPE"
 		if rotates {
+			// Adjacent pairs replace the halves only past ropeMargin.
 			r := best
 			r.pairs = true
-			try(r)
+			p := ppl(r)
+			tried = append(tried, fmt.Sprintf("pairs %.2f", p))
+			if p < bestPPL*(1-ropeMargin) {
+				best, bestPPL = r, p
+			}
 			layout = "RoPE rotates halves"
 			if best.pairs {
 				layout = "RoPE rotates adjacent pairs"
@@ -519,9 +604,24 @@ func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer
 		if p < bestPPL || math.IsNaN(bestPPL) {
 			best, bestPPL, layout = r, p, l+", the text read as its reply"
 		}
+	} else if replyOpening != "" && replyOpening != opening {
+		r, p, l, t := search(replyOpening, opening)
+		tried = append(append(tried, "as a reply:"), t...)
+		if p < bestPPL/attnMargin {
+			best, bestPPL, layout = r, p, l+", the text read as its reply"
+		}
 	}
 	set(best)
 	m.KeepNormOffset()
+	if kept != "" && bestPPL <= maxSelfCheckPerplexity {
+		k := keptReading{Offset: best.offset, Scale: best.scale, Pairs: best.pairs, ZeroTail: best.zeroTail, NormLate: best.normLate,
+			GlobalNoRope: best.globalNoRope, NoRope: best.noRope, MambaWhole: best.mambaWhole, VNorm: best.vNorm, Unscaled: best.unscaled,
+			AsReply: strings.HasSuffix(layout, ", the text read as its reply"), Perplexity: bestPPL}
+		k.Says = fmt.Sprintf("norms by weight%s, embedding x %g, %s", map[bool]string{true: " + 1", false: ""}[best.offset], best.scale, layout)
+		if raw, err := json.Marshal(k); err == nil && os.MkdirAll(filepath.Dir(kept), 0o755) == nil {
+			_ = os.WriteFile(kept, raw, 0o644)
+		}
+	}
 	fmt.Fprintf(os.Stderr, "memdoorllm: %s, described from its checkpoint: norms by weight%s, embedding x %g, %s (perplexity %.2f on %d tokens; the readings tried: %v)\n",
 		modelType, map[bool]string{true: " + 1", false: ""}[best.offset], best.scale, layout, bestPPL, len(tok.Encode(selfCheckText)), tried)
 	if bestPPL > maxSelfCheckPerplexity || math.IsNaN(bestPPL) {

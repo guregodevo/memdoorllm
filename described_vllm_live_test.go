@@ -81,7 +81,7 @@ func TestADescribedModelReadsTextsAsVLLM(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := fitDescribed(b, m, cfg.ModelType, tok, mt.Opening(), mt.ReplyOpening(), embedScales(bc, d), ContextLength(dir)); err != nil {
+	if err := fitDescribed(b, m, cfg.ModelType, tok, mt.Opening(), mt.ReplyOpening(), embedScales(bc, d), ContextLength(dir), ""); err != nil {
 		t.Fatal(err)
 	}
 	for _, x := range texts {
