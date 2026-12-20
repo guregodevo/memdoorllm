@@ -1,6 +1,6 @@
 //go:build ggml
 
-package qwen4
+package qwen35
 
 import (
 	"fmt"
@@ -40,7 +40,7 @@ func TestGGMLMatchesTheReference(t *testing.T) {
 			t.Errorf("%s: off by %.3g (largest value %.3g)", name, d, s)
 		}
 	}
-	h := m.streams(b, b.FromInt32(ids, len(ids)), len(ids), 0, m.newCaches(), func(i int, h engine.Tensor) {
+	h := m.hyperStreams(b, b.FromInt32(ids, len(ids)), len(ids), 0, m.newCaches(), func(i int, h engine.Tensor) {
 		if i < 0 {
 			check("embed", h)
 			return
@@ -49,7 +49,7 @@ func TestGGMLMatchesTheReference(t *testing.T) {
 			check(fmt.Sprintf("layer.%02d", i), h)
 		}
 	})
-	mixed, _ := m.Mixer.Forward(b, h)
+	mixed, _ := m.hc.mixer.Forward(b, h)
 	for _, v := range b.Floats(m.head(b, mixed)) {
 		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
 			t.Fatalf("a logit is %v", v)
@@ -83,7 +83,7 @@ func TestGGMLStepsGiveTheLogitsOfOnePass(t *testing.T) {
 	m, want := loadTiny(t, b, "f32")
 	b.PinAll()
 	ids := wantInts(t, want, "tokens")
-	vocab := m.Cfg.Base.Vocab
+	vocab := m.Cfg.Vocab
 	full := b.Floats(m.forwardAllT(b, b.FromInt32(ids, len(ids)), len(ids), 0, m.newCaches()))
 	_, scale := maxDiff(full, full)
 
@@ -147,7 +147,6 @@ func TestGGMLTheGatesSignedRootHoldsForALargeMatch(t *testing.T) {
 // it; it must be the tokens of a session that records nothing
 // (MEMDOORLLM_GGML_REPLAY=0). The counts say steps were replayed.
 func TestGGMLARecordedReplyIsTheReplyDecodedPlainly(t *testing.T) {
-	t.Setenv("MEMDOORLLM_MOE_RESIDENT", "1")
 	// A plain step reads its caches padded and masked, as the recorded one
 	// does: the same sums in the same order on a GPU too (where an exact
 	// read rounds otherwise, and the tiny model's near ties part).
@@ -184,7 +183,6 @@ func TestGGMLARecordedReplyIsTheReplyDecodedPlainly(t *testing.T) {
 // so the sums are the same ones; a batch of rows may take another matmul
 // kernel than one row, so the logits are held to 2e-3.
 func TestGGMLRepliesDecodedTogetherAreTheRepliesAlone(t *testing.T) {
-	t.Setenv("MEMDOORLLM_MOE_RESIDENT", "1")
 	t.Setenv("MEMDOORLLM_GGML_PADDECODE", "1")
 	for _, c := range []struct {
 		name, replay   string
@@ -210,7 +208,6 @@ func TestGGMLRepliesDecodedTogetherAreTheRepliesAlone(t *testing.T) {
 // 35 rows of the projections take another matmul kernel than a prompt's
 // 5 to 14 (AGENTS.md rule 15), so the logits are held to 2e-3.
 func TestGGMLPromptsReadTogetherAreThePromptsReadAlone(t *testing.T) {
-	t.Setenv("MEMDOORLLM_MOE_RESIDENT", "1")
 	for _, fast := range []bool{false, true} {
 		t.Run(fmt.Sprintf("fast paths %v", fast), func(t *testing.T) {
 			if fast {

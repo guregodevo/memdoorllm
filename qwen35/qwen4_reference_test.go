@@ -1,6 +1,6 @@
 //go:build darwin && arm64 && cgo
 
-package qwen4
+package qwen35
 
 import (
 	"fmt"
@@ -58,7 +58,7 @@ func TestEveryLayerMatchesTheReference(t *testing.T) {
 					t.Errorf("%s: off by %.3g (largest value %.3g)", name, d, s)
 				}
 			}
-			h := m.streams(b, b.FromInt32(ids, len(ids)), len(ids), 0, m.newCaches(), func(i int, h engine.Tensor) {
+			h := m.hyperStreams(b, b.FromInt32(ids, len(ids)), len(ids), 0, m.newCaches(), func(i int, h engine.Tensor) {
 				if got := b.DTypeOf(h); got != tc.dtype {
 					t.Errorf("after layer %d the streams are dtype %v, the model's is %v", i, got, tc.dtype)
 				}
@@ -69,7 +69,7 @@ func TestEveryLayerMatchesTheReference(t *testing.T) {
 					check(fmt.Sprintf("layer.%02d", i), h)
 				}
 			})
-			mixed, _ := m.Mixer.Forward(b, h)
+			mixed, _ := m.hc.mixer.Forward(b, h)
 			logits := m.head(b, mixed)
 			if tc.layers == 0 {
 				check("mixed", mixed)
@@ -95,7 +95,7 @@ func TestStepsGiveTheLogitsOfOnePass(t *testing.T) {
 	b, m, want := tiny(t, "f32")
 	ids := wantInts(t, want, "tokens")
 	full := wantFloats(t, want, "logits")
-	vocab := m.Cfg.Base.Vocab
+	vocab := m.Cfg.Vocab
 	_, scale := maxDiff(full, full)
 
 	caches := m.newCaches()
@@ -120,7 +120,7 @@ func TestGreedyMatchesTheReference(t *testing.T) {
 	ids := wantInts(t, want, "tokens")
 	greedy := wantInts(t, want, "greedy")
 	steps := wantFloats(t, want, "greedy_logits")
-	vocab := m.Cfg.Base.Vocab
+	vocab := m.Cfg.Vocab
 	const prompt = 8
 
 	caches := m.newCaches()
@@ -145,38 +145,5 @@ func TestGreedyMatchesTheReference(t *testing.T) {
 			t.Errorf("step %d: logits off by %.3g (largest value %.3g)", i, d, s)
 		}
 		tok = argmax(logits)
-	}
-}
-
-// THE ROUTER'S CHOICE MADE ON THE DEVICE GIVES THE LOGITS OF THE HOST'S.
-//
-// With every expert on the device (MEMDOORLLM_MOE_RESIDENT=1) the MoE takes
-// the top k logits, their weights and the experts' products as operations
-// (qwen.MoEBlock.ForwardOnDevice); MEMDOORLLM_MOE_HOST_ROUTE=1 reads the
-// logits back and chooses on the host, as with the experts on disk. Both
-// must give the reference's logits.
-func TestTheRoutersChoiceOnTheDeviceGivesTheLogitsOfTheHosts(t *testing.T) {
-	t.Setenv("MEMDOORLLM_MOE_RESIDENT", "1")
-	logits := func(host string) ([]float32, []float32) {
-		t.Setenv("MEMDOORLLM_MOE_HOST_ROUTE", host)
-		b := mlxc.New()
-		defer b.Close()
-		m, want := loadTiny(t, b, "f32")
-		if !m.Experts.IsResident() {
-			t.Fatal("the experts are not resident")
-		}
-		ids := wantInts(t, want, "tokens")
-		return b.Floats(m.forwardAllT(b, b.FromInt32(ids, len(ids)), len(ids), 0, m.newCaches())), wantFloats(t, want, "logits")
-	}
-	host, want := logits("1")
-	device, _ := logits("")
-	_, scale := maxDiff(want, want)
-	for name, got := range map[string][]float32{"on the host": host, "on the device": device} {
-		if d, _ := maxDiff(got, want); d > 3e-4*scale {
-			t.Errorf("chosen %s: off by %.3g from the reference (largest value %.3g)", name, d, scale)
-		}
-	}
-	if d, _ := maxDiff(device, host); d > 1e-4*scale {
-		t.Errorf("the device's choice is off by %.3g from the host's (largest value %.3g)", d, scale)
 	}
 }

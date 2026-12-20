@@ -836,8 +836,7 @@ func stackRows(b engine.Backend, caches []*LinearCache, part func(c *LinearCache
 // (engine.RowHolder): a held row's recurrent state stays as it was.
 type rowsOn struct{ on, off engine.Tensor }
 
-// RowsOn is a batched step's rows on and off, for a model of another
-// package made of this one's layers (BatchForward).
+// RowsOn is a batched step's rows on and off (BatchForward).
 type RowsOn = rowsOn
 
 // On is 1 for each row on and 0 for each held.

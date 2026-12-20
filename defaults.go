@@ -37,17 +37,17 @@ type arch struct {
 	// relAttn: Inkling 2's relative attention over sliding windows and its
 	// depth visits, with routed experts.
 	relAttn bool
-	// hyper: Qwen4's delta net and indexed attention layers read through
+	// hyper: delta net and indexed attention layers read through
 	// hyper-connection streams, with an n-gram embedding read on the host
-	// and routed experts (qwen4). Its fast paths are its own list: those
-	// measured on it, one stream; it has no batched decoder yet.
+	// and routed experts (Qwen4's, blocks.Model.HC). Its fast paths are its
+	// own list: those measured on it.
 	hyper bool
 	// plain: attention and MLP layers only, on the delta net
 	// architecture's batched stack (qwen35.LoadDescribed): a model with no
 	// family, described from its checkpoint. Its cache a token is its
 	// config's (blocks.Model.TokenBytes).
 	plain bool
-	// tokenBytes is a plain model's cache bytes a token; stateBytes what
+	// tokenBytes is a described model's cache bytes a token; stateBytes what
 	// a conversation of it holds whatever its length (a Mamba-2 or
 	// convolution layer's state and tail: blocks.Model.StateBytes).
 	tokenBytes, stateBytes int64
@@ -476,6 +476,12 @@ var streamBytes = map[arch]int64{
 	{hyper: true}: perStream(33.7e9, 19.76e9, 40.5),
 }
 
+// kind is the architecture alone, as streamBytes is keyed: what a model
+// holds and has measured (tokenBytes, stateBytes, working) left out.
+func (a arch) kind() arch {
+	return arch{deltaNet: a.deltaNet, relAttn: a.relAttn, hyper: a.hyper, plain: a.plain, routed: a.routed}
+}
+
 // perStream is a stream's share of the memory left beside the weights.
 func perStream(device, weights, streams float64) int64 { return int64((device - weights) / streams) }
 
@@ -490,7 +496,7 @@ func defaultStreams(a arch, device, weights int64) int {
 	if a.plain {
 		return plainStreams(a.tokenBytes, a.stateBytes, device, weights, a.reserve())
 	}
-	per, ok := streamBytes[a]
+	per, ok := streamBytes[a.kind()]
 	if !ok || device <= 0 || device <= weights {
 		return 1
 	}
@@ -761,6 +767,9 @@ const workingBytes = 4e9
 // (the factor of three is the 27B's, not measured there). 0 for Inkling 2,
 // whose budget is in bytes (resolvePoolBudget), and on the CPU.
 func defaultTokenBudget(a arch, cfg qwen.Config, device, weights int64) int {
+	if a.hyper {
+		return 0 // its own (resolveHyperBudget)
+	}
 	if a.plain {
 		// The streams' states first: the tokens share what is left.
 		return tokenBudgetFor(a.tokenBytes, device, weights+int64(max(parallel, 1))*heldState(a.stateBytes), a.reserve())
@@ -770,10 +779,10 @@ func defaultTokenBudget(a arch, cfg qwen.Config, device, weights int64) int {
 	}
 	perToken := int64(cfg.Layers) * 2 * int64(cfg.NKVHeads) * int64(cfg.HeadDim) * 2 // f16 keys and values
 	if a.deltaNet {
-		if cfg.FullAttnInterval <= 0 {
+		if a.tokenBytes <= 0 {
 			return 0
 		}
-		perToken = qwen35.Describe(cfg).TokenBytes() // the blocks' own (rule 7)
+		perToken = a.tokenBytes // its description's (rule 7)
 	}
 	return tokenBudgetFor(perToken, device, weights, int64(workingBytes))
 }
@@ -789,9 +798,9 @@ func tokenBudgetFor(perToken, device, weights, reserve int64) int {
 	return int(left / (3 * perToken))
 }
 
-// resolveHyperBudget sets tokenBudget for Qwen4 when it opens, as
-// resolveTokenBudget does for the others: its cache bytes a token are its
-// config's (qwen4.Config.CacheBytesPerToken), and the weights the device
+// resolveHyperBudget sets tokenBudget for a model on streams (Qwen4's) when
+// it opens, as resolveTokenBudget does for the others: its cache bytes a
+// token are its description's (blocks.Model.TokenBytes), and the weights the device
 // holds are the checkpoint less hostBytes, the n-gram tables read from
 // disk.
 func resolveHyperBudget(b engine.Backend, modelDir string, perToken, hostBytes int64) {
@@ -807,44 +816,6 @@ func resolveHyperBudget(b engine.Backend, modelDir string, perToken, hostBytes i
 		tokenBudget = n
 		fmt.Fprintf(os.Stderr, "memdoorllm: the replies decoding together hold up to %d tokens, a prompt and its reply's room each (%d bytes of caches a token; MEMDOORLLM_TOKEN_BUDGET=N sets it, 0 turns it off)\n", n, perToken)
 	}
-}
-
-// resolveResidentExperts keeps a routed model's experts on the device when
-// the device has room for them: its weights there (the checkpoint less
-// hostBytes, what the model reads from disk on the host), workingBytes, and
-// as much again for the caches. On the device the router's choice is an
-// operation of the step, which is then recorded and replayed: Qwen4-35B-A3B
-// on an RTX 5090, one stream, 26.4 tok/s with the choice read on the host,
-// 40.5 with it on the device, 122 recorded (2026-12-16). 19.6 GB of weights
-// there: 21.8 GB used after a reply. MEMDOORLLM_MOE_RESIDENT=1 or
-// MEMDOORLLM_MOE_STREAM=1 decides it whatever the device.
-func resolveResidentExperts(b engine.Backend, modelDir string, hostBytes int64) {
-	if _, set := envvar.Lookup("MEMDOORLLM_MOE_RESIDENT"); set {
-		return
-	}
-	if envvar.Getenv("MEMDOORLLM_MOE_STREAM") == "1" {
-		return
-	}
-	c, ok := b.(interface{ IsCUDA() bool })
-	d, ok2 := b.(interface{ DeviceTotal() int64 })
-	if !ok || !ok2 || !c.IsCUDA() {
-		return
-	}
-	device, weights := d.DeviceTotal(), weightBytes(modelDir)-hostBytes
-	if !residentFits(device, weights) {
-		fmt.Fprintf(os.Stderr, "memdoorllm: the experts stay on disk: %.1f GB of weights and %.1f GB of working memory and caches against %.1f GB of device memory (MEMDOORLLM_MOE_RESIDENT=1 keeps them on the device)\n",
-			float64(weights)/1e9, 2*workingBytes/1e9, float64(device)/1e9)
-		return
-	}
-	os.Setenv("MEMDOORLLM_MOE_RESIDENT", "1")
-	fmt.Fprintf(os.Stderr, "memdoorllm: the experts are kept on the device: %.1f GB of weights, %.1f GB of device memory (MEMDOORLLM_MOE_STREAM=1 keeps them on disk)\n",
-		float64(weights)/1e9, float64(device)/1e9)
-}
-
-// residentFits is whether a device of device bytes holds weights bytes of
-// a model with its experts, workingBytes, and as much again for caches.
-func residentFits(device, weights int64) bool {
-	return device > 0 && weights > 0 && weights+2*int64(workingBytes) <= device
 }
 
 // deviceRoom reports whether the device has need bytes free beside

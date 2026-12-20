@@ -393,6 +393,41 @@ var (
 	jitSiteCompiles = map[jitSite]chan struct{}{}
 )
 
+// jitForgetFreed drops the sites waiting or being tuned whose weights were
+// freed, their backend closed: the tuner is the process's, and another
+// backend's tick timed such a site on a freed tensor and aborted (main's
+// TestQwen4ReadsTogetherTheTurnsThatGoOn, after a test closed its backend
+// with tuning off). Close calls it; such a site is noted again by the next
+// call that has no plan for it.
+func jitForgetFreed() {
+	jitPendingMu.Lock()
+	defer jitPendingMu.Unlock()
+	freed := func(dw jitSiteWeight) bool {
+		memMu.Lock()
+		defer memMu.Unlock()
+		for _, x := range []engine.Tensor{dw.w, dw.sc, dw.bi} {
+			if t, ok := x.(*tensor); ok && t.freed {
+				return true
+			}
+		}
+		return false
+	}
+	for site, dw := range jitPending {
+		if freed(dw) {
+			delete(jitPending, site)
+		}
+	}
+	kept := jitQueue[:0]
+	for _, q := range jitQueue {
+		if freed(q.dw) {
+			delete(jitQueued, q.site)
+			continue
+		}
+		kept = append(kept, q)
+	}
+	jitQueue = kept
+}
+
 // jitTuneTrace (MEMDOORLLM_GGML_JIT_TUNE_TRACE=1) names each timing before
 // it runs, and waits for it: a fault is the last one named.
 var jitTuneTrace = envvar.Getenv("MEMDOORLLM_GGML_JIT_TUNE_TRACE") == "1"

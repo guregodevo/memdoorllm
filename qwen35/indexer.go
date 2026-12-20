@@ -1,12 +1,12 @@
-package qwen4
+package qwen35
 
 import (
 	"math"
 	"sort"
 
+	"github.com/guregodevo/memdoorllm/blocks"
 	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/qwen"
-	"github.com/guregodevo/memdoorllm/qwen35"
 	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
@@ -24,22 +24,26 @@ type Indexer struct {
 	RopeBase      float32
 }
 
-func loadIndexer(b engine.Backend, st *safetensors.File, prefix string, cfg Config) (*Indexer, error) {
+func loadIndexer(b engine.Backend, st *safetensors.File, prefix string, d *blocks.IndexerDims, cfg qwen.Config) (*Indexer, error) {
+	rot := cfg.PartialRotary
+	if rot == 0 {
+		rot = 1
+	}
 	x := &Indexer{
-		Heads: cfg.IdxHeads, Dim: cfg.IdxDim, Budget: cfg.IdxBudget, Ratio: cfg.IdxRatio,
+		Heads: d.Heads, Dim: d.Dim, Budget: d.Budget, Ratio: d.Ratio,
 		// The rotated dimensions are the attention head's, as the reference's.
-		RopeDims: int(float32(cfg.Base.HeadDim) * cfg.Base.PartialRotary),
-		RopeBase: cfg.Base.RopeBase,
+		RopeDims: int(float32(cfg.HeadDim) * rot),
+		RopeBase: cfg.RopeBase,
 	}
 	var err error
-	gs, bits := cfg.Base.QuantFor(prefix + ".index_qk_proj")
+	gs, bits := cfg.QuantFor(prefix + ".index_qk_proj")
 	if x.QK, err = qwen.LoadQuantLinear(b, st, prefix+".index_qk_proj", gs, bits, false); err != nil {
 		return nil, err
 	}
-	if x.QNorm, err = qwen.LoadRMSNorm(b, st, prefix+".q_layernorm", cfg.Base.RMSEps); err != nil {
+	if x.QNorm, err = qwen.LoadRMSNorm(b, st, prefix+".q_layernorm", cfg.RMSEps); err != nil {
 		return nil, err
 	}
-	if x.KNorm, err = qwen.LoadRMSNorm(b, st, prefix+".k_layernorm", cfg.Base.RMSEps); err != nil {
+	if x.KNorm, err = qwen.LoadRMSNorm(b, st, prefix+".k_layernorm", cfg.RMSEps); err != nil {
 		return nil, err
 	}
 	return x, nil
@@ -83,7 +87,7 @@ func (x *Indexer) Select(b engine.Backend, h engine.Tensor, st *qwen.KVCache, of
 	}
 	lo, ok := b.(engine.LoopOps)
 	if !ok {
-		panic("qwen4: the backend has no Minimum (engine.LoopOps)")
+		panic("qwen35: the backend has no Minimum (engine.LoopOps)")
 	}
 	nb := T / r
 	blocks := x.blocks(b, all, nb, qk)
@@ -128,27 +132,16 @@ func (x *Indexer) Select(b engine.Backend, h engine.Tensor, st *qwen.KVCache, of
 	return b.FromFloats(mask, L, T)
 }
 
-// Attention is Qwen3.5's gated attention with the indexer's choice of keys.
-type Attention struct {
-	Base *qwen35.Attention
+// IndexedAttention is an attention with an indexer's choice of keys
+// (blocks.Indexer).
+type IndexedAttention struct {
+	Base *Attention
 	Idx  *Indexer
-}
-
-func loadAttention(b engine.Backend, st *safetensors.File, prefix string, cfg Config) (*Attention, error) {
-	base, err := qwen35.LoadAttention(b, st, prefix, cfg.Base)
-	if err != nil {
-		return nil, err
-	}
-	idx, err := loadIndexer(b, st, prefix+".indexer", cfg)
-	if err != nil {
-		return nil, err
-	}
-	return &Attention{Base: base, Idx: idx}, nil
 }
 
 // Forward runs the layer on x [1, L, hidden] at offset with its keys and
 // values kv and the indexer's keys idx.
-func (a *Attention) Forward(b engine.Backend, x engine.Tensor, kv, idx *qwen.KVCache, offset int) engine.Tensor {
+func (a *IndexedAttention) Forward(b engine.Backend, x engine.Tensor, kv, idx *qwen.KVCache, offset int) engine.Tensor {
 	L := x.Shape()[1]
 	mask := a.Idx.Select(b, x, idx, offset, L)
 	if mask == nil {
@@ -160,11 +153,11 @@ func (a *Attention) Forward(b engine.Backend, x engine.Tensor, kv, idx *qwen.KVC
 // ForwardBatch runs B conversations' next tokens x [1, B, hidden], row j
 // at offsets[j], every one under the indexer's budget: each reads all of
 // its keys, and its indexer key is written beside the others' in one pool
-// (qwen35.AppendKeys). The step holds until a row reaches the budget.
-func (a *Attention) ForwardBatch(b engine.Backend, x engine.Tensor, kvs, idxs []*qwen.KVCache, offsets []int) engine.Tensor {
+// (AppendKeys). The step holds until a row reaches the budget.
+func (a *IndexedAttention) ForwardBatch(b engine.Backend, x engine.Tensor, kvs, idxs []*qwen.KVCache, offsets []int) engine.Tensor {
 	split := a.Idx.Heads * a.Idx.Dim
 	raw := b.Slice(a.Idx.QK.Forward(b, x), 2, split, split+a.Idx.Dim) // [1, B, Dim]
-	qwen35.AppendKeys(b, idxs, raw, offsets, a.Idx.Dim)
+	AppendKeys(b, idxs, raw, offsets, a.Idx.Dim)
 	if sl, ok := b.(engine.StepLimiter); ok {
 		sl.StepLimit(a.Idx.Budget)
 	}
