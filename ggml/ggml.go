@@ -410,7 +410,7 @@ func New() *Backend {
 		b.addDevices(n)
 	}
 	if !b.cpu {
-		jitDevice.Store((*C.struct_ggml_backend)(b.be))
+		jitDevice.Store(uintptr(unsafe.Pointer(b.be)))
 	}
 	return b
 }
@@ -474,13 +474,13 @@ func (b *Backend) Version() string { return "ggml-" + b.name }
 
 // jitDevice is the first GPU's backend, while one is open: JIT modules
 // load into its context (jitBuild).
-var jitDevice atomic.Pointer[C.struct_ggml_backend]
+var jitDevice atomic.Uintptr
 
 // jitDeviceCurrent makes the first GPU current on the calling thread, the
 // thread locked by the caller.
 func jitDeviceCurrent() {
-	if be := jitDevice.Load(); be != nil {
-		C.ggml_backend_synchronize(C.ggml_backend_t(be))
+	if be := jitDevice.Load(); be != 0 {
+		C.ggml_backend_synchronize(C.ggml_backend_t(unsafe.Pointer(be)))
 	}
 }
 
@@ -489,7 +489,7 @@ func (b *Backend) Close() {
 	if len(b.devs) > 0 {
 		first = b.devs[0].be // b.be is the current device's
 	}
-	jitDevice.CompareAndSwap((*C.struct_ggml_backend)(first), nil)
+	jitDevice.CompareAndSwap(uintptr(unsafe.Pointer(first)), 0)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.flushLocked()
