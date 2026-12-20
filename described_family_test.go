@@ -168,7 +168,7 @@ func TestAWindowedModelsOtherBlocksReadAShortText(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := fitDescribed(b, m, cfg.ModelType, tok, mt.Opening(), mt.ReplyOpening(), embedScales(bc, d), ContextLength(dir)); err != nil {
+			if err := fitDescribed(b, m, cfg.ModelType, tok, mt.Opening(), mt.ReplyOpening(), embedScales(bc, d), ContextLength(dir), ""); err != nil {
 				t.Fatal(err)
 			}
 			t.Logf("%s: act %s, attention scale %.4g, embedding x %g", name, d.Act, d.AttnScale, m.EmbedScale)
