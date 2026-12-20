@@ -1256,7 +1256,9 @@ func (b *Backend) op(dt engine.DType, shape []int, inputs []*tensor, fn func(ctx
 	b.mu.Unlock()
 	b.track(out)
 	for _, m := range moved {
-		b.track(m.cp)
+		if m.fresh {
+			b.track(m.cp)
+		}
 	}
 	return out
 }

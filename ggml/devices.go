@@ -157,6 +157,8 @@ type crossing struct {
 	t    *C.struct_ggml_tensor
 	view *C.struct_ggml_tensor
 	cp   *tensor
+	// fresh: the copy was made for this op, and is not tracked yet.
+	fresh bool
 }
 
 // placeLocked puts the recording on the device an op of these inputs runs
@@ -191,8 +193,9 @@ func (b *Backend) placeLocked(inputs []*tensor) []crossing {
 		if seen {
 			continue
 		}
+		had := b.crossed
 		cp := b.acrossLocked(in, target)
-		moved = append(moved, crossing{in: in, t: in.t, view: in.view, cp: cp})
+		moved = append(moved, crossing{in: in, t: in.t, view: in.view, cp: cp, fresh: b.crossed > had})
 		in.t, in.view = cp.t, nil
 	}
 	return moved
