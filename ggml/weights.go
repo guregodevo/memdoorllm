@@ -112,7 +112,7 @@ func (b *Backend) reshapedWeight(w *tensor, shape []int) *tensor {
 	}
 	ctx := newCtx(ctxMem)
 	m := ne(shape)
-	a := C.memdoorllm_new(ctx, w.t._type, m[0], m[1], m[2], m[3])
+	a := C.ggml_new_tensor_4d(ctx, w.t._type, C.int64_t(m[0]), C.int64_t(m[1]), C.int64_t(m[2]), C.int64_t(m[3]))
 	if C.ggml_nbytes(a) != C.ggml_nbytes(w.t) || C.ggml_backend_tensor_alloc(w.t.buffer, a, w.t.data) != C.GGML_STATUS_SUCCESS {
 		C.ggml_free(ctx)
 		return nil
