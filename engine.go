@@ -428,7 +428,7 @@ func Open(modelDir string) (*Engine, error) {
 		if bp, ok := b.(engine.BatchPeaker); ok {
 			bp.ResetBatchPeak()
 		}
-		if err := fitDescribed(b, describedModel, cfg.ModelType, e.tok, mt.Opening(), mt.ReplyOpening(), embedScales(bc, desc), e.window); err != nil {
+		if err := fitDescribed(b, describedModel, cfg.ModelType, e.tok, mt.Opening(), mt.ReplyOpening(), embedScales(bc, desc), e.window, selfCheckKept(modelDir, cfg.ModelType, desc)); err != nil {
 			return nil, err
 		}
 		pinAll(e.bk) // the norms' weights the self-check made (SetNormOffset)
