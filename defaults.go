@@ -210,6 +210,11 @@ var fastPaths = func() []fastPath {
 	// graph without them gives 0.032 and 0.049 to 0.069: within what the
 	// rows of a pass change.
 	out = append(out, fastPath{"MEMDOORLLM_GGML_HC_OPS", "1", hyper})
+	// A cut of a result read where it lies by SiLU, Sigmoid and casts
+	// (ggml.lazySlices): Qwen4-35B-A3B on an RTX 5090 (2026-12-20, finding
+	// 425), a prompt graph 5,430 -> 5,300 nodes, the same greedy replies,
+	// no load lower.
+	out = append(out, fastPath{"MEMDOORLLM_GGML_LAZY_SLICES", "1", hyper})
 	for _, k := range []string{"MEMDOORLLM_GGML_GQA_ROWS", "MEMDOORLLM_FUSE_PROJ", "MEMDOORLLM_GGML_GDN_INPLACE", "MEMDOORLLM_GGML_FEWER_COPIES",
 		"MEMDOORLLM_GGML_CONV_UPDATE", "MEMDOORLLM_GGML_GDN_FUSE", "MEMDOORLLM_GGML_GDN_PROMPT", "MEMDOORLLM_GGML_FLASH_PROMPT", "MEMDOORLLM_GGML_GDN_MMA",
 		"MEMDOORLLM_PASS_MARK", "MEMDOORLLM_ONE_END_MARK", "MEMDOORLLM_GGML_EMBED_ROWS", "MEMDOORLLM_MMQ_FEW", "MEMDOORLLM_GGML_GPU_SAMPLE", "MEMDOORLLM_GPU_PIPE"} {

@@ -64,12 +64,12 @@ func TestTheFastPathsAreOnByDefaultOnlyWhereTheyWereMeasuredBetter(t *testing.T)
 		{true, dense, 20, map[string]string{}},
 		// Qwen4: the delta net layers' paths of one stream and the router's
 		// warp top-k, measured on it as a set; nothing off CUDA.
-		{true, arch{hyper: true}, 1, with(map[string]string{"MEMDOORLLM_GGML_TOPK_WARP": "1", "MEMDOORLLM_GGML_MEAN_POOL": "1", "MEMDOORLLM_MMQ_FEW_ROWS": "40", "MEMDOORLLM_GGML_HC_OPS": "1"})},
+		{true, arch{hyper: true}, 1, with(map[string]string{"MEMDOORLLM_GGML_TOPK_WARP": "1", "MEMDOORLLM_GGML_MEAN_POOL": "1", "MEMDOORLLM_MMQ_FEW_ROWS": "40", "MEMDOORLLM_GGML_HC_OPS": "1", "MEMDOORLLM_GGML_LAZY_SLICES": "1"})},
 		{false, arch{hyper: true}, 1, map[string]string{}},
 		// Several replies: rows moved and the waiting requests begun
 		// together; not the Qwen3.5 family's fixed rows, which lost on it.
-		{true, arch{hyper: true}, 2, with(map[string]string{"MEMDOORLLM_GGML_TOPK_WARP": "1", "MEMDOORLLM_GGML_MEAN_POOL": "1", "MEMDOORLLM_MMQ_FEW_ROWS": "40", "MEMDOORLLM_GGML_HC_OPS": "1", "MEMDOORLLM_MOVE_ROWS": "1"})},
-		{true, arch{hyper: true}, 40, with(map[string]string{"MEMDOORLLM_GGML_TOPK_WARP": "1", "MEMDOORLLM_GGML_MEAN_POOL": "1", "MEMDOORLLM_MMQ_FEW_ROWS": "40", "MEMDOORLLM_GGML_HC_OPS": "1", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_PREFILL_ALL": "20"})},
+		{true, arch{hyper: true}, 2, with(map[string]string{"MEMDOORLLM_GGML_TOPK_WARP": "1", "MEMDOORLLM_GGML_MEAN_POOL": "1", "MEMDOORLLM_MMQ_FEW_ROWS": "40", "MEMDOORLLM_GGML_HC_OPS": "1", "MEMDOORLLM_GGML_LAZY_SLICES": "1", "MEMDOORLLM_MOVE_ROWS": "1"})},
+		{true, arch{hyper: true}, 40, with(map[string]string{"MEMDOORLLM_GGML_TOPK_WARP": "1", "MEMDOORLLM_GGML_MEAN_POOL": "1", "MEMDOORLLM_MMQ_FEW_ROWS": "40", "MEMDOORLLM_GGML_HC_OPS": "1", "MEMDOORLLM_GGML_LAZY_SLICES": "1", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_PREFILL_ALL": "20"})},
 	} {
 		if got := defaultFastPaths(c.cuda, c.model, c.parallel); !reflect.DeepEqual(got, c.want) {
 			t.Errorf("cuda %v, %+v, %d streams: %v; want %v", c.cuda, c.model, c.parallel, got, c.want)
