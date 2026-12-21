@@ -108,6 +108,18 @@ func (b *Backend) PlaceOn(d int) {
 	b.mu.Unlock()
 }
 
+// PlaceWith makes the device holding t the current one
+// (engine.DeviceFollower).
+func (b *Backend) PlaceWith(t engine.Tensor) {
+	if len(b.devs) < 2 {
+		return
+	}
+	b.mu.Lock()
+	d := b.devOf(as(t))
+	b.mu.Unlock()
+	b.PlaceOn(d)
+}
+
 // use swaps the current device, with nothing recorded. Called with b.mu held.
 func (b *Backend) use(d int) {
 	c := &b.devs[b.cur]

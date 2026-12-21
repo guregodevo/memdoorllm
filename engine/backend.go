@@ -461,6 +461,21 @@ type DevicePlacer interface {
 	PlaceOn(device int)
 }
 
+// DeviceFollower is a DevicePlacer that names a device by a tensor it
+// holds: what is made next with no input to place it (zeros, a stack its
+// rows are written into) goes to the device of the rows it will hold.
+type DeviceFollower interface {
+	PlaceWith(t Tensor)
+}
+
+// PlaceWith makes the device holding t the current one, where b holds
+// several (DeviceFollower); nothing otherwise.
+func PlaceWith(b Backend, t Tensor) {
+	if f, ok := b.(DeviceFollower); ok && t != nil {
+		f.PlaceWith(t)
+	}
+}
+
 // StepLimiter is a backend whose step being recorded can be told the
 // offset it holds below: past it the model's forward is another graph.
 type StepLimiter interface {
