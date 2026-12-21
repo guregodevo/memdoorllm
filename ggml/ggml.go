@@ -3461,7 +3461,11 @@ func (b *Backend) RMSNorm(x, weight engine.Tensor, eps float32) engine.Tensor {
 	return b.op(engine.F32, tx.shape, []*tensor{tx, tw}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		// The copy of a cut, not its view (inPlace): ggml-cuda's rms_norm
 		// reads strided rows, but with other bits (finding 425).
-		return C.ggml_mul(ctx, C.ggml_rms_norm(ctx, f32(ctx, tx), C.float(eps)), f32(ctx, tw))
+		n, w := C.ggml_rms_norm(ctx, f32(ctx, tx), C.float(eps)), f32(ctx, tw)
+		if !bool(C.ggml_can_repeat(w, n)) {
+			panic(fmt.Sprintf("ggml: RMSNorm of %v (ne %v) by a weight of %v (ne %v)", tx.shape, n.ne, tw.shape, w.ne))
+		}
+		return C.ggml_mul(ctx, n, w)
 	})
 }
 
