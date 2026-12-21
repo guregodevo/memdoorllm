@@ -66,7 +66,11 @@ func TestTheIndexMaskIsTheHostsPick(t *testing.T) {
 			}
 		}
 		k := min(c.k, nb)
-		got := g.Floats(g.IndexMask(g.FromFloats(s, c.L, nb), c.offset, c.T, c.r, k))
+		pos := make([]int, c.L)
+		for l := range pos {
+			pos[l] = c.offset + l
+		}
+		got := g.Floats(g.IndexMask(g.FromFloats(s, c.L, nb), pos, c.T, c.r, k))
 		want := indexMaskRef(s, c.L, nb, c.offset, c.T, c.r, k)
 		bad := 0
 		for i := range want {

@@ -244,6 +244,13 @@ type Pool interface {
 	Row(j, n int) (k, v Tensor)
 }
 
+// MaskedPool is a Pool whose attention takes a mask of its own beside the
+// rows' lengths: extra [B, n] is added to row j's mask over its first keys,
+// n at least the keys read (an indexer's pick).
+type MaskedPool interface {
+	AttendMasked(q Tensor, lens []int, scale float32, extra Tensor) Tensor
+}
+
 // BatchStepReplayer records a decode step of B conversations, one token
 // each, once, and runs the same graph again while the conversations and
 // their order stay: StepReplayer's contract with a row per conversation.
@@ -694,12 +701,12 @@ type ExpertSummer interface {
 // MLX's nvfp4 and mxfp8 formats. MLX has them; a model that needs them
 // refuses to load on a backend that does not.
 // IndexMasker makes an indexer's mask of keys on the device: from L
-// queries' block scores s [L, nb], query l at position offset+l reads the
+// queries' block scores s [L, nb], query l at positions[l] reads the
 // k highest of the blocks of r tokens wholly in its past, ties to the
 // lower index, and its own unfinished block up to itself -> [L, T] of 0
 // and -Inf. No score is read back to the host.
 type IndexMasker interface {
-	IndexMask(s Tensor, offset, T, r, k int) Tensor
+	IndexMask(s Tensor, positions []int, T, r, k int) Tensor
 }
 
 type LoopOps interface {

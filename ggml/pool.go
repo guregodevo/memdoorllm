@@ -222,7 +222,18 @@ func (p *kvPool) AttendWindow(q engine.Tensor, lens []int, w int, scale float32)
 	return p.attend(q, lens, scale, w)
 }
 
+// AttendMasked is Attend with extra [B, n] added to row j's mask over its
+// first keys, n at least the keys read (engine.MaskedPool): an indexer's
+// pick of the keys each row reads. Never recorded.
+func (p *kvPool) AttendMasked(q engine.Tensor, lens []int, scale float32, extra engine.Tensor) engine.Tensor {
+	return p.attendExtra(q, lens, scale, 0, as(extra))
+}
+
 func (p *kvPool) attend(q engine.Tensor, lens []int, scale float32, w int) engine.Tensor {
+	return p.attendExtra(q, lens, scale, w, nil)
+}
+
+func (p *kvPool) attendExtra(q engine.Tensor, lens []int, scale float32, w int, extra *tensor) engine.Tensor {
 	b := p.b
 	tq := as(q)
 	B, H := tq.shape[0], tq.shape[1]
@@ -233,7 +244,7 @@ func (p *kvPool) attend(q engine.Tensor, lens []int, scale float32, w int) engin
 	b.mu.Lock()
 	rs := b.rec0
 	b.mu.Unlock()
-	recorded := rs != nil && rs.offs != nil && len(rs.offs) == B
+	recorded := rs != nil && rs.offs != nil && len(rs.offs) == B && extra == nil
 	var L int
 	var mask *tensor
 	if recorded {
@@ -258,6 +269,14 @@ func (p *kvPool) attend(q engine.Tensor, lens []int, scale float32, w int) engin
 			L = min(p.room, (longest-1+replayBucket)/replayBucket*replayBucket)
 		}
 		mask = as(b.FromFloats(poolMaskAt(lens, L, w), B, 1, 1, L))
+	}
+	if extra != nil {
+		lm := mask
+		mask = as(b.op(engine.F32, []int{B, 1, 1, L}, []*tensor{lm, extra}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+			e := C.ggml_view_2d(ctx, extra.t, C.int64_t(L), C.int64_t(B), extra.t.nb[1], 0)
+			e = C.ggml_reshape_4d(ctx, C.ggml_cont(ctx, e), C.int64_t(L), 1, 1, C.int64_t(B))
+			return C.ggml_add(ctx, lm.t, e)
+		}))
 	}
 	kShape, vShape := []int{B, p.hk, L, p.d}, []int{B, p.hk, L, p.dv}
 	sk := b.sinks

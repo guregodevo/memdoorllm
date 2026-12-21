@@ -195,11 +195,12 @@ func (m *Model) RecordsAt(offsets []int) bool {
 // conversations' next tokens idsT [B], row j at offsets[j] on caches[j]:
 // the mixers, the projections, the experts and the n-gram embedding once
 // over the B rows, the recurrent states in stacks and the keys in pools.
-// With a row past the indexers' budget each row is computed on its own.
+// With a row past the indexers' budget each row is computed on its own,
+// unless the backend picks each row's keys on the device (RowsPastBudget).
 func (m *Model) hyperBatch(b engine.Backend, idsT engine.Tensor, offsets []int, caches [][]qwen.LayerCache, held *RowsOn) engine.Tensor {
 	B := len(offsets)
 	ids := b.Ints(idsT)
-	if !m.RecordsAt(offsets) {
+	if !m.RecordsAt(offsets) && !RowsPastBudget(b) {
 		return m.hyperRowsAlone(b, ids, offsets, caches, held)
 	}
 	linear := func(at int) []*LinearCache {

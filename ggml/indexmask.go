@@ -13,28 +13,28 @@ import (
 
 // IndexMask is an indexer's mask of the keys L queries read, [L, T] of 0
 // and -Inf, made on the device from their block scores s [L, nb]: query l,
-// at position offset+l, reads the k highest of its blocks wholly in its
+// at positions[l], reads the k highest of its blocks wholly in its
 // past (done = (offset+l+1)/r of them), ties to the lower index, and its
 // own unfinished block up to itself (engine.IndexMasker). The set is the
 // host's (qwen35's topBlocks), so the mask is the same bits: the k-th
 // highest score is the threshold, the blocks above it are read, and of
 // those equal to it the first in index order until k are (a cumulative
 // sum). Everything stays 0 or 1 until the log at the end.
-func (b *Backend) IndexMask(s engine.Tensor, offset, T, r, k int) engine.Tensor {
+func (b *Backend) IndexMask(s engine.Tensor, positions []int, T, r, k int) engine.Tensor {
 	ts := as(s)
 	L, nb := ts.shape[0], ts.shape[1]
 	done := make([]float32, L)
 	doneR := make([]float32, L)
 	past := make([]float32, L)
 	for l := range done {
-		p := offset + l
+		p := positions[l]
 		done[l] = float32((p + 1) / r)
 		doneR[l] = float32((p + 1) / r * r)
 		past[l] = float32(p + 1)
 	}
 	td, tdr, tp := as(b.FromFloats(done, L, 1)), as(b.FromFloats(doneR, L, 1)), as(b.FromFloats(past, L, 1))
 	return b.op(engine.F32, []int{L, T}, []*tensor{ts, td, tdr, tp}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
-		sv := contig(ctx, f32(ctx, ts))                    // ne (nb, L)
+		sv := contig(ctx, f32(ctx, ts)) // ne (nb, L)
 		grid := func(t *C.struct_ggml_tensor, like *C.struct_ggml_tensor) *C.struct_ggml_tensor {
 			return C.ggml_repeat(ctx, t, like)
 		}

@@ -323,6 +323,17 @@ func (a *Attention) ForwardBatch(b engine.Backend, x engine.Tensor, caches []*qw
 	return a.output(b, out, gate, B)
 }
 
+// ForwardBatchMasked is ForwardBatch over the rows' pool with extra [B, n]
+// added to row j's mask over its first keys (an indexer's pick), on a
+// backend that pools (engine.KVPooler, engine.MaskedPool).
+func (a *Attention) ForwardBatchMasked(b engine.Backend, x engine.Tensor, caches []*qwen.KVCache, offsets []int, extra engine.Tensor) engine.Tensor {
+	defer a.sinks(b)()
+	B := x.Shape()[1]
+	q, gate, k, v := a.project(b, x, B)
+	ra, kp := b.(engine.RowAttention), b.(engine.KVPooler)
+	return a.output(b, a.attendPooledMasked(b, ra, kp, q, k, v, caches, offsets, extra), gate, B)
+}
+
 // sinks gives the backend the layer's sinks for the attention ops built
 // until the returned func runs, which takes them back.
 func (a *Attention) sinks(b engine.Backend) func() {
@@ -529,6 +540,12 @@ func poolSpare() int {
 // made, the caches copied in, when the conversations are not in one in
 // this order or it has no room. q, k, v [1, B, heads, hd] -> [1, B, H*hd].
 func (a *Attention) attendPooled(b engine.Backend, ra engine.RowAttention, kp engine.KVPooler, q, k, v engine.Tensor, caches []*qwen.KVCache, offsets []int) engine.Tensor {
+	return a.attendPooledMasked(b, ra, kp, q, k, v, caches, offsets, nil)
+}
+
+// attendPooledMasked is attendPooled with extra added to each row's mask
+// (ForwardBatchMasked); nil for none.
+func (a *Attention) attendPooledMasked(b engine.Backend, ra engine.RowAttention, kp engine.KVPooler, q, k, v engine.Tensor, caches []*qwen.KVCache, offsets []int, extra engine.Tensor) engine.Tensor {
 	B := len(caches)
 	pool := a.pooled(kp, caches, offsets)
 	// [1, B, heads, hd] -> [1, heads, B, hd]: the rows as the tokens RoPE
@@ -543,11 +560,11 @@ func (a *Attention) attendPooled(b engine.Backend, ra engine.RowAttention, kp en
 		// RoPE where they lie, then reshapes.
 		q, k = a.afterRope(b, a.ropeRows(rr, q, offsets), a.ropeRows(rr, k, offsets))
 		pool.Append(b.Reshape(k, B, a.NKVHeads, 1, a.HeadDim), b.Reshape(v, B, a.NKVHeads, 1, a.HeadDim), offsets)
-		out = a.poolAttend(pool, b.Reshape(q, B, a.NHeads, 1, a.HeadDim), lens) // [B, H, 1, hd]
+		out = a.poolAttend(pool, b.Reshape(q, B, a.NHeads, 1, a.HeadDim), lens, extra) // [B, H, 1, hd]
 	} else {
 		q, k = a.afterRope(b, a.ropePositions(ra, b.Transpose(q, 0, 2, 1, 3), offsets), a.ropePositions(ra, b.Transpose(k, 0, 2, 1, 3), offsets))
 		pool.Append(b.Transpose(k, 2, 1, 0, 3), b.Transpose(b.Transpose(v, 0, 2, 1, 3), 2, 1, 0, 3), offsets)
-		out = a.poolAttend(pool, b.Transpose(q, 2, 1, 0, 3), lens) // [B, H, 1, hd]
+		out = a.poolAttend(pool, b.Transpose(q, 2, 1, 0, 3), lens, extra) // [B, H, 1, hd]
 	}
 	for j, c := range caches {
 		c.Grow(lens[j])
@@ -556,8 +573,15 @@ func (a *Attention) attendPooled(b engine.Backend, ra engine.RowAttention, kp en
 }
 
 // poolAttend is the pool's attention for q, over each row's window when
-// the layer has one (engine.WindowPool).
-func (a *Attention) poolAttend(pool engine.Pool, q engine.Tensor, lens []int) engine.Tensor {
+// the layer has one (engine.WindowPool), with extra added to each row's
+// mask when it is not nil (engine.MaskedPool).
+func (a *Attention) poolAttend(pool engine.Pool, q engine.Tensor, lens []int, extra engine.Tensor) engine.Tensor {
+	if extra != nil {
+		if a.Window > 0 {
+			panic("qwen35: an indexer's mask on a sliding window")
+		}
+		return pool.(engine.MaskedPool).AttendMasked(q, lens, a.Scale, extra)
+	}
 	if a.Window > 0 {
 		if wp, ok := pool.(engine.WindowPool); ok {
 			return wp.AttendWindow(q, lens, a.Window, a.Scale)
