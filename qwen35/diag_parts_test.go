@@ -248,3 +248,59 @@ func TestDiagWhichPartOfLayerOnePartsAlone(t *testing.T) {
 		t.Logf("%-6s alone off by %.3g of %.3g", name, d, sc)
 	}
 }
+
+// TestDiagWhichOpOfThePLEParts: the PLE's steps, as its Forward takes
+// them, on layer 0's output for a pass of n and of 2n.
+func TestDiagWhichOpOfThePLEParts(t *testing.T) {
+	b := ggml.New()
+	t.Cleanup(b.Close)
+	m, want := loadTiny(t, b, "f32")
+	b.PinAll()
+	ids := wantInts(t, want, "tokens")
+	S := len(ids)
+	n := S / 2
+	p := m.Blocks[1].ple
+	lo := engine.Backend(b).(engine.LoopOps)
+	run := func(k int) map[string][]float32 {
+		var h engine.Tensor
+		m.hyperStreams(b, b.FromInt32(ids[:k], k), k, 0, m.newCaches(), func(i int, x engine.Tensor) {
+			if i == 0 {
+				h = b.FromFloats(b.Floats(x), x.Shape()...)
+			}
+		})
+		caches := m.newCaches()
+		vals, err := p.embed(ids[:k], []int{0}, false, []*histCache{caches[m.hc.histAt[1]].(*histCache)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		emb := b.FromFloats(vals, 1, k, p.Dim)
+		out := map[string][]float32{}
+		keep := func(name string, x engine.Tensor) {
+			out[name] = b.Floats(b.Slice(x, 1, 0, n))
+		}
+		keep("emb", emb)
+		kp := p.KeyProj.Forward(b, emb)
+		keep("keyproj", kp)
+		key := b.Reshape(p.NormKey.Forward(b, kp), 1, k, p.HC, p.D)
+		keep("key", key)
+		value := p.ValueProj.Forward(b, emb)
+		keep("value", value)
+		query := b.Reshape(p.NormQuery.Forward(b, h), 1, k, p.HC, p.D)
+		keep("query", query)
+		g := b.ScalarMul(b.Mean(b.Cast(b.Mul(key, query), engine.F32), 3), sqrt32(float64(p.D)))
+		keep("g", g)
+		gate := b.Sigmoid(signedRoot(b, lo, g))
+		keep("gate", gate)
+		return out
+	}
+	a, q := run(n), run(S)
+	for _, name := range []string{"emb", "keyproj", "key", "value", "query", "g", "gate"} {
+		d, sc := 0.0, 0.0
+		for j := range a[name] {
+			d = math.Max(d, math.Abs(float64(a[name][j]-q[name][j])))
+			sc = math.Max(sc, math.Abs(float64(q[name][j])))
+		}
+		t.Logf("%-8s off by %.3g of %.3g", name, d, sc)
+	}
+	t.Logf("emb %d, keyproj weight %v", p.Dim, p.KeyProj)
+}
