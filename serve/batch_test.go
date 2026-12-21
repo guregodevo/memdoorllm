@@ -25,7 +25,11 @@ type fakeBatcher struct {
 	first   int // the first step's batch
 
 	kvUsed, kvTotal int // a paged key/value store's blocks; 0, 0: none
+
+	paths, why map[string]int64 // the steps by path and those not recorded by why, as llm.Engine counts them
 }
+
+func (f *fakeBatcher) StepPaths() (map[string]int64, map[string]int64) { return f.paths, f.why }
 
 func (f *fakeBatcher) KVBlocks() (int, int) { return f.kvUsed, f.kvTotal }
 

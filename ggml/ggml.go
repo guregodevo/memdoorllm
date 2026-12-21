@@ -1322,8 +1322,8 @@ func (b *Backend) flushLocked() {
 		return
 	}
 	if b.rec0 != nil {
-		b.rec0.spoil("a flush mid-step, from " + callers()) // a readback: the step is computed as it comes
-		b.runSealed(b.rec0)                                 // what other devices recorded before it
+		b.rec0.spoilAt("a flush mid-step", ", from "+callers()) // a readback: the step is computed as it comes
+		b.runSealed(b.rec0)                                     // what other devices recorded before it
 	}
 	ctx, pending := b.rec, b.pending
 	b.rec, b.pending = nil, nil
@@ -2865,7 +2865,7 @@ func (b *Backend) appendCache(ta, tb *tensor, axis int, vt bool) engine.Tensor {
 				return out
 			}
 		}
-		b.rec0.spoil(fmt.Sprintf("a cache append of %d at %d with no room (cap %v)", tb.shape[axis], n, grp != nil && grp.cap >= need))
+		b.rec0.spoilAt("a cache append with no room", fmt.Sprintf(": %d at %d (cap %v)", tb.shape[axis], n, grp != nil && grp.cap >= need))
 	}
 	if grp == nil || grp.base == nil || ta.cacheLen != n || grp.cap < need || grp.vt != vt {
 		// A new buffer with room: the old cache is copied in by the flush.
@@ -3660,7 +3660,7 @@ func (b *Backend) rope(tx *tensor, dims int, traditional bool, base, scale float
 		if L == 1 && offset == rs.offset {
 			tpos = b.here(rs.pos)
 		} else {
-			rs.spoil(fmt.Sprintf("RoPE of %d at %d", L, offset))
+			rs.spoilAt("RoPE away from the step's position", fmt.Sprintf(": %d at %d", L, offset))
 		}
 	}
 	b.mu.Unlock()

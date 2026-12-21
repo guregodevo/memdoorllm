@@ -338,6 +338,17 @@ func (s *File) StackedRow(name string, row int) (dtype string, rowShape []int, r
 }
 
 // Close releases every backing shard, returning the first close error.
+// Size is the bytes tensor name takes in its file, 0 when the checkpoint
+// has none of that name: what a plan made from the headers counts
+// (llm.Explain), with nothing read.
+func (s *File) Size(name string) int64 {
+	e, ok := s.index[name]
+	if !ok {
+		return 0
+	}
+	return e.DataOffsets[1] - e.DataOffsets[0]
+}
+
 func (s *File) Close() error {
 	var firstErr error
 	s.mapMu.Lock()

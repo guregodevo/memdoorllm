@@ -2,7 +2,10 @@
 """cellmetrics.py PORT BILLED_DOLLARS_PER_HOUR LABEL -- COMMAND...: runs COMMAND (a load) and
 reports the cell from the server's own /metrics, read before and after it (AGENTS.md
 rule 20): the box's tok/s, one stream's, time to first token and a request's end-to-end
-time at the median and p90, the longest gap, prompt and reply tokens a request, $/M.
+time at the median and p90, the longest gap, prompt and reply tokens a request, $/M,
+and the decode steps by how they ran (replay, record, plain) with why those not recorded
+were not: a load whose steps ran plain gives the same tokens many times slower and no
+failure (finding 434), and this is the line that says so.
 
 The quantiles are read from the histograms' buckets as Prometheus's histogram_quantile
 reads them, linear within a bucket. The dollars are at the box's billed $/h, not its
@@ -50,6 +53,34 @@ def quantile(buckets, n, q):
     return f">{lo:g}"
 
 
+def labelled(before, after, name):
+    """name's counts by label between the two scrapes, the largest first."""
+    out = []
+    for k, v in after.items():
+        if k.startswith(name + "{"):
+            n = v - before.get(k, 0)
+            if n > 0:
+                out.append((n, k.split('="', 1)[1].rstrip('"}')))
+    return sorted(out, reverse=True)
+
+
+def steps_line(before, after):
+    """The steps by path and those not recorded by why; "" from a server that does not
+    count them."""
+    paths = dict((p, n) for n, p in labelled(before, after, "memdoorllm_decode_steps_by_path_total"))
+    total = sum(paths.values())
+    if total <= 0:
+        return ""
+    line = "; steps " + ", ".join(f"{p} {int(paths.get(p, 0))}" for p in ("replay", "record", "plain"))
+    plain = paths.get("plain", 0)
+    if plain:
+        line += f" ({plain / total * 100:.0f}% plain)"
+    why = labelled(before, after, "memdoorllm_steps_not_recorded_total")
+    if why:
+        line += "; not recorded: " + ", ".join(f"{int(n)}x {r}" for n, r in why)
+    return line
+
+
 def main():
     if "--" not in sys.argv or len(sys.argv) < 6:
         sys.exit(__doc__)
@@ -76,7 +107,7 @@ def main():
           f"request p50 {quantile(rq, nr, .5)} s p90 {quantile(rq, nr, .9)} s; "
           f"longest gap p90 {quantile(gp, ng, .9)} s; "
           f"prompt {prompt / max(nr, 1):.0f} tokens ({hit / max(prompt, 1) * 100:.0f}% cached), reply {gen / max(nr, 1):.0f}; "
-          f"${per_m:.3f}/M at ${dph}/h", flush=True)
+          f"${per_m:.3f}/M at ${dph}/h{steps_line(a, b)}", flush=True)
 
 
 if __name__ == "__main__":

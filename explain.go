@@ -1,0 +1,688 @@
+package llm
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/guregodevo/memdoorllm/blocks"
+	"github.com/guregodevo/memdoorllm/inkling2"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/qwen35"
+	"github.com/guregodevo/memdoorllm/safetensors"
+)
+
+// Target is the machine a plan is made for: Devices NVIDIA GPUs of
+// DeviceBytes each (0 devices: one), Streams replies decoded together (0:
+// the default), conversations of Context tokens (0: plainStreamTokens), and
+// over two GPUs the first Split layers on the first (0: as many on each,
+// MEMDOORLLM_GGML_SPLIT).
+type Target struct {
+	DeviceBytes      int64
+	Devices, Streams int
+	Context, Split   int
+	// Bandwidth is the bytes a second a device reads its memory at (an RTX
+	// 5090: 1,792e9), 0 for no estimate: a plan's cost is counted from it.
+	Bandwidth int64
+	Limits
+}
+
+// Limits are what a run must give, a query's WHERE (#500): a plan that
+// cannot hold one is refused before anything loads, with why.
+type Limits struct {
+	// Recorded: every decode step of a conversation of Context tokens is
+	// recorded and replayed. A step computed as it comes gives the same
+	// tokens many times slower and fails nothing (finding 434).
+	Recorded bool
+	// Fits: the streams' conversations of Context tokens fit, by the
+	// plan's own counts: the token budget, the room beside the weights,
+	// each device of several.
+	Fits bool
+}
+
+// Plan is what memdoorllm decides for a model on a machine before it loads
+// it, and what each decision was counted from: a database's EXPLAIN for a
+// model on a card. It is made by the functions a model's opening calls
+// (archFor, defaultStreams, tokenBudgetAt, fastPathsOver, affine8AsF16,
+// qwen35.LayerSplit, qwen35.RecordsUnder), from the checkpoint's config and
+// headers alone: no device, no weights read. What an opening learns only on
+// the device (a described model's self-check, the memory in use after it)
+// is named in Notes, not guessed.
+type Plan struct {
+	ModelType string
+	// Arch names the architecture the defaults are keyed by; Described is
+	// whether the forward comes from the checkpoint's description; Batched
+	// whether conversations decode in one step.
+	Arch               string
+	Described, Batched bool
+
+	// Devices is the GPUs the model is split over and DeviceEach one's
+	// memory; Device is their sum, which the streams are counted from.
+	// Checkpoint is the safetensors files' bytes; HostBytes the part of
+	// them the device never holds; Reserve the working memory left beside
+	// the weights and the caches.
+	Devices                        int
+	DeviceEach, Device             int64
+	Checkpoint, HostBytes, Reserve int64
+
+	// TokenBytes and StateBytes are the description's cache a token and
+	// state a conversation (a delta net's, a convolution's tail), 0 where
+	// the model has none or has no description.
+	TokenBytes, StateBytes int64
+
+	// Streams is the replies decoded together and StreamsSet whether the
+	// caller gave them; Share is the device memory a stream was counted
+	// at, and ByConfig whether that came from the model's config (true) or
+	// from a share measured on another model of the architecture.
+	Streams    int
+	StreamsSet bool
+	Share      int64
+	ByConfig   bool
+
+	// Context is the tokens a conversation is taken to hold; Cache is its
+	// cache at that length with its state, by the config (0: not known).
+	Context int
+	Cache   int64
+
+	// TokenBudget is the tokens the replies decoding together may hold, 0
+	// for none; PoolBytes Inkling 2's budget in bytes, as the weights alone
+	// leave it.
+	TokenBudget int
+	PoolBytes   int64
+
+	// RecordBudget is the tokens of a conversation up to which its decode
+	// step is recorded and replayed, 0 for any length (the indexers'
+	// budget, qwen35.RecordsUnder).
+	RecordBudget int
+
+	// Experts is the experts a layer routes among, Routed those a token
+	// takes, ExpertBytes their weights; 0 for a model with none (or
+	// ExpertBytes for one with no description).
+	Experts, Routed int
+	ExpertBytes     int64
+
+	// OtherBytes is the weights outside the text stack (a vision tower),
+	// which no layer owns: over several devices they are counted with the
+	// last one's.
+	OtherBytes int64
+
+	// Layout is what each device holds, over several; BestSplit the layers
+	// on the first of two that even out what the two hold (BestHeld), 0
+	// when the plan's split is it or the devices are not two.
+	Layout    []DevicePlan
+	BestSplit int
+	BestHeld  [2]int64
+
+	// FastPaths are the fast paths on by default, name=value, sorted.
+	FastPaths []string
+
+	// Affine8More is what the 8-bit weights take more as f16, 0 with none;
+	// Affine8F16 whether they are kept so.
+	Affine8More int64
+	Affine8F16  bool
+
+	// Notes are what the plan cannot say before the device, and where two
+	// of its own counts disagree.
+	Notes []string
+
+	// StepBytes is the bytes a decode step of the plan's streams reads at
+	// the least: the weights, of the experts only those the rows can route
+	// to, and each conversation's cache. Ceiling is the tokens a second a
+	// device of Target.Bandwidth then gives at the most, 0 with none given:
+	// the plan's cost as a planner estimates one, to set a run against
+	// (AGENTS.md rule 5).
+	StepBytes int64
+	Ceiling   float64
+
+	// Refused is each limit asked for that the plan cannot hold, with why;
+	// none: the plan passes. Passing is the most streams that pass every
+	// limit when these do not, 0 when none do.
+	Refused []string
+	Passing int
+}
+
+// DevicePlan is what one device of several holds: the layers First to Last,
+// their weights (the embedding with the first layer; the final norm, the
+// head and what no layer owns with the last), and their part of a
+// conversation's cache a token and of its state.
+type DevicePlan struct {
+	First, Last            int
+	Weights                int64
+	TokenBytes, StateBytes int64
+}
+
+// conversation is the bytes of a conversation of context tokens the device
+// holds; held its weights and streams such conversations.
+func (d DevicePlan) conversation(context int) int64 {
+	return d.TokenBytes*int64(context) + d.StateBytes
+}
+
+func (d DevicePlan) held(streams, context int) int64 {
+	return d.Weights + int64(streams)*d.conversation(context)
+}
+
+// Weights is the bytes of the checkpoint the devices hold.
+func (p Plan) Weights() int64 { return p.Checkpoint - p.HostBytes }
+
+// Room is the device memory left beside the weights and the reserve.
+func (p Plan) Room() int64 { return p.Device - p.Weights() - p.Reserve }
+
+// layerWeights is a described model's weights by where a split puts them:
+// the embedding's, each layer's, and the tail's (the final norm, the head,
+// what no layer owns), with the experts' among them; the tables read on the
+// host left out. A tensor is its layer's when it lies under one of the
+// layer's blocks, or under the layer's own prefix.
+type layerWeights struct {
+	embed, tail, experts int64
+	layers               []int64
+	// other is the part of tail outside the text stack (a vision tower).
+	other int64
+}
+
+func weightsByLayer(d blocks.Model, st *safetensors.File) layerWeights {
+	type owner struct {
+		prefix string
+		layer  int // -1: the embedding
+		expert bool
+	}
+	owners := []owner{{d.Prefix + d.Embed.Path, -1, false}}
+	for i := range d.Layers {
+		bs := d.LayerBlocks(i)
+		for _, b := range bs {
+			owners = append(owners, owner{d.Prefix + b.Path, i, b.Kind == blocks.RoutedExperts})
+		}
+		if root := layerRoot(bs); root != "" {
+			owners = append(owners, owner{d.Prefix + root, i, false})
+		}
+	}
+	// The longest prefix first: a block's before its layer's.
+	sort.SliceStable(owners, func(i, j int) bool { return len(owners[i].prefix) > len(owners[j].prefix) })
+	host := qwen35.HostTables(d)
+	w := layerWeights{layers: make([]int64, len(d.Layers))}
+names:
+	for _, name := range st.Names() {
+		for _, h := range host {
+			if strings.HasPrefix(name, h) {
+				continue names
+			}
+		}
+		n := st.Size(name)
+		for _, o := range owners {
+			if name != o.prefix && !strings.HasPrefix(name, o.prefix+".") {
+				continue
+			}
+			if o.expert {
+				w.experts += n
+			}
+			if o.layer < 0 {
+				w.embed += n
+			} else {
+				w.layers[o.layer] += n
+			}
+			continue names
+		}
+		w.tail += n
+		if !strings.HasPrefix(name, d.Prefix) {
+			w.other += n
+		}
+	}
+	return w
+}
+
+// layerRoot is the prefix a layer's blocks share when it ends in the
+// layer's number ("model.layers.7"), "" otherwise: a layer whose blocks
+// come from two of the checkpoint's (Nemotron-H's) has none.
+func layerRoot(bs []blocks.Block) string {
+	if len(bs) == 0 {
+		return ""
+	}
+	root := bs[0].Path
+	for _, b := range bs[1:] {
+		for !strings.HasPrefix(b.Path+".", root+".") {
+			i := strings.LastIndex(root, ".")
+			if i < 0 {
+				return ""
+			}
+			root = root[:i]
+		}
+	}
+	last := root[strings.LastIndex(root, ".")+1:]
+	if last == "" || strings.Trim(last, "0123456789") != "" {
+		return ""
+	}
+	return root
+}
+
+// over is the layers' weights and caches as place puts them on devs devices.
+func (w layerWeights) over(d blocks.Model, place []int, devs int) []DevicePlan {
+	out := make([]DevicePlan, devs)
+	for i := range out {
+		out[i].First, out[i].Last = -1, -1
+	}
+	for i, dev := range place {
+		o := &out[dev]
+		if o.First < 0 {
+			o.First = i
+		}
+		o.Last = i
+		o.Weights += w.layers[i]
+		o.TokenBytes += d.LayerTokenBytes(i)
+		o.StateBytes += d.LayerStateBytes(i)
+	}
+	out[0].Weights += w.embed
+	out[devs-1].Weights += w.tail
+	return out
+}
+
+// bestSplit is the layers on the first of two devices that leave the less
+// on the fuller one, of their weights and streams conversations of context
+// tokens, and what the two then hold.
+func (w layerWeights) bestSplit(d blocks.Model, streams, context int) (int, [2]int64) {
+	best, held := 0, [2]int64{}
+	for k := 1; k < len(w.layers); k++ {
+		lay := w.over(d, qwen35.LayerSplit(len(w.layers), 2, k), 2)
+		h := [2]int64{lay[0].held(streams, context), lay[1].held(streams, context)}
+		if best == 0 || max(h[0], h[1]) < max(held[0], held[1]) {
+			best, held = k, h
+		}
+	}
+	return best, held
+}
+
+// Explain is the plan for the model in modelDir on t, with nothing set in
+// the environment.
+func Explain(modelDir string, t Target) (Plan, error) {
+	var cfg qwen.Config
+	var err error
+	if inkling2.Handles(inkling2.ModelType(modelDir)) {
+		ink, err := inkling2.LoadConfig(modelDir)
+		if err != nil {
+			return Plan{}, err
+		}
+		cfg = qwen.Config{ModelType: ink.ModelType, Vocab: ink.UnpaddedVocab, EosTokens: ink.EosTokens, NumExperts: ink.Experts, TopK: ink.TopK}
+	} else if cfg, err = qwen.LoadConfig(modelDir); err != nil {
+		return Plan{}, err
+	}
+	onDescription := !hasFamily(cfg.ModelType) || describedOn(cfg.ModelType, true)
+	var desc blocks.Model
+	if onDescription {
+		if desc, err = describe(modelDir, &cfg); err != nil {
+			return Plan{}, err
+		}
+	}
+	st, err := safetensors.OpenModel(modelDir)
+	if err != nil {
+		return Plan{}, err
+	}
+	defer st.Close()
+	in := planIn{Target: t, checkpoint: weightBytes(modelDir), described: onDescription}
+	if onDescription {
+		in.desc = &desc
+		in.state = desc.StateBytes()
+		w := weightsByLayer(desc, st)
+		in.weights = &w
+		if desc.NGram != nil {
+			in.hostBytes = qwen35.HostBytes(st, desc)
+		}
+		if desc.Indexer != nil {
+			in.recordBudget = desc.Indexer.Budget
+		}
+	}
+	p := planWithin(archFor(cfg, desc, onDescription), cfg, in)
+	p.Affine8More, p.Affine8F16 = affine8AsF16(affine8Values(st, cfg), p.Device, p.Weights())
+	return p, nil
+}
+
+// planIn is what planFor reads beside the architecture and the config: the
+// target, the checkpoint's bytes and those of it the device never holds,
+// the bytes a conversation holds whatever its length, the indexers' budget,
+// and for a described model its description and its weights by layer.
+type planIn struct {
+	Target
+	checkpoint, hostBytes, state int64
+	recordBudget                 int
+	described                    bool
+	desc                         *blocks.Model
+	weights                      *layerWeights
+}
+
+// planFor is the plan of a model of architecture a and config cfg: Explain
+// without its files.
+func planFor(a arch, cfg qwen.Config, in planIn) Plan {
+	context := in.Context
+	if context <= 0 {
+		context = plainStreamTokens
+	}
+	p := Plan{
+		ModelType: cfg.ModelType, Arch: a.name(), Described: in.described,
+		Batched:    a.hyper || a.deltaNet || a.relAttn || a.plain,
+		DeviceEach: in.DeviceBytes, Devices: max(in.Devices, 1),
+		Checkpoint: in.checkpoint, HostBytes: in.hostBytes,
+		Reserve: a.reserve(), TokenBytes: a.tokenBytes, StateBytes: max(in.state, a.stateBytes), Context: context,
+		RecordBudget: in.recordBudget, Experts: cfg.NumExperts, Routed: cfg.TopK,
+	}
+	var notes []string
+	// Only a model on its description is split by layers (qwen35.LoadDescribed).
+	if p.Devices > 1 && (in.desc == nil || in.weights == nil || a.relAttn) {
+		notes = append(notes, fmt.Sprintf("%d devices asked: this model's forward is not split over devices (a described model's is, by layers): the plan is for one", p.Devices))
+		p.Devices = 1
+	}
+	p.Device = int64(p.Devices) * p.DeviceEach
+	weights := p.Weights()
+
+	// The streams, as resolveStreams counts them.
+	p.Streams, p.StreamsSet = in.Streams, in.Streams > 0
+	if !p.StreamsSet {
+		p.Streams = max(1, defaultStreams(a, p.Device, weights))
+	}
+	switch {
+	case a.plain:
+		p.Share, p.ByConfig = a.tokenBytes*plainStreamTokens+heldState(a.stateBytes), true
+	default:
+		p.Share = streamBytes[a.kind()]
+	}
+
+	// A conversation's cache by the config, where the config says it.
+	if a.tokenBytes > 0 {
+		p.Cache = a.tokenBytes*int64(context) + p.StateBytes
+	}
+
+	// The budget, as resolveTokenBudget, resolveHyperBudget and
+	// resolvePoolBudget count it.
+	switch {
+	case a.hyper:
+		p.TokenBudget = tokenBudgetFor(a.tokenBytes, p.Device, weights, int64(workingBytes))
+	case a.relAttn:
+		p.PoolBytes = max(0, p.Device-weights-int64(workingBytes))
+	default:
+		p.TokenBudget = tokenBudgetAt(a, cfg, p.Device, in.checkpoint, p.Streams)
+	}
+
+	if in.weights != nil {
+		p.ExpertBytes, p.OtherBytes = in.weights.experts, in.weights.other
+	}
+	if p.Devices > 1 {
+		n := len(in.weights.layers)
+		p.Layout = in.weights.over(*in.desc, qwen35.LayerSplit(n, p.Devices, in.Split), p.Devices)
+		if p.Devices == 2 && n > 1 {
+			k, held := in.weights.bestSplit(*in.desc, p.Streams, context)
+			now := max(p.Layout[0].held(p.Streams, context), p.Layout[1].held(p.Streams, context))
+			// A layer or two's worth is not a reason to set a flag.
+			if k != p.Layout[0].Last+1 && float64(max(held[0], held[1])) < 0.95*float64(now) {
+				p.BestSplit, p.BestHeld = k, held
+			}
+		}
+	}
+
+	for k, v := range fastPathsOver(true, a, p.Streams, p.Devices) {
+		p.FastPaths = append(p.FastPaths, k+"="+v)
+	}
+	sort.Strings(p.FastPaths)
+
+	// A text step reads nothing outside the text stack (a vision tower).
+	p.StepBytes = p.Weights() - p.OtherBytes + int64(p.Streams)*p.Cache
+	if p.Experts > 0 && p.Routed > 0 {
+		p.StepBytes -= p.ExpertBytes - p.ExpertBytes*int64(p.expertsRead())/int64(p.Experts)
+	}
+	if in.Bandwidth > 0 && p.StepBytes > 0 {
+		// Over several devices the layers run one device after another.
+		p.Ceiling = float64(p.Streams) * float64(in.Bandwidth) / float64(p.StepBytes)
+	}
+
+	p.Notes = append(notes, p.notes(a)...)
+	return p
+}
+
+// name is the architecture in words.
+func (a arch) name() string {
+	switch {
+	case a.hyper:
+		return "delta net and indexed attention on streams, routed experts"
+	case a.relAttn:
+		return "relative attention over sliding windows, routed experts"
+	case a.deltaNet:
+		return "gated delta net and full attention"
+	case a.plain && a.stateBytes > 0:
+		return "plain (attention and recurrent layers, from its description)"
+	case a.plain:
+		return "plain (attention and MLP, from its description)"
+	}
+	return "a family's own forward, one conversation at a time"
+}
+
+// Recorded is whether the decode step of conversations of Context tokens is
+// recorded and replayed, by the model's own rule.
+func (p Plan) Recorded() bool {
+	return p.Batched && qwen35.RecordsUnder(p.RecordBudget, []int{p.Context - 1})
+}
+
+// expertsRead is the experts of a layer a step of the plan's streams reads
+// at most: one for each route, and no more than there are.
+func (p Plan) expertsRead() int { return min(p.Experts, p.Streams*p.Routed) }
+
+// unfit is each of the plan's counts its streams' conversations pass.
+func (p Plan) unfit() []string {
+	var n []string
+	if !p.ByConfig && p.Share > 0 && p.Cache > p.Share {
+		// The share is a stream's part of a measured peak: caches, their
+		// copies while rows stack, results. A cache alone past it cannot fit.
+		n = append(n, fmt.Sprintf("a stream is counted at %s, a share measured on another model of this architecture; this model's conversation of %d tokens holds %s by its config, more than the share: %d streams of that length do not fit", gb(p.Share), p.Context, gb(p.Cache), p.Streams))
+	}
+	if p.TokenBudget > 0 {
+		if want := p.Streams * p.Context; want > p.TokenBudget {
+			n = append(n, fmt.Sprintf("%d streams of %d tokens are %d tokens, past the budget of %d: %d conversations of that length decode together, the others wait for a reply to end", p.Streams, p.Context, want, p.TokenBudget, p.TokenBudget/p.Context))
+		}
+	}
+	if p.Cache > 0 {
+		if all := int64(p.Streams) * p.Cache; all > p.Room() {
+			n = append(n, fmt.Sprintf("%d conversations of %d tokens hold %s of caches, past the %s left beside the weights and the reserve", p.Streams, p.Context, gb(all), gb(p.Room())))
+		}
+	}
+	for i, d := range p.Layout {
+		// The streams are counted from the devices' sum; a layer's caches
+		// lie with the layer.
+		if h := d.held(p.Streams, p.Context); h > p.DeviceEach {
+			n = append(n, fmt.Sprintf("device %d holds %s of weights and %s of %d conversations' caches, past its %s: the streams are counted from the devices' sum, not from each", i, gb(d.Weights), gb(h-d.Weights), p.Streams, gb(p.DeviceEach)))
+		}
+	}
+	return n
+}
+
+// refusals is each of the limits the plan cannot hold, with why.
+func (p Plan) refusals(l Limits) []string {
+	var r []string
+	if p.Device <= p.Weights() {
+		return []string{fmt.Sprintf("the weights (%s) do not fit the device (%s)", gb(p.Weights()), gb(p.Device))}
+	}
+	if l.Recorded && !p.Recorded() {
+		if p.Batched {
+			r = append(r, fmt.Sprintf("recorded: a conversation of %d tokens is past the indexers' budget of %d, its decode step is computed as it comes", p.Context, p.RecordBudget))
+		} else {
+			r = append(r, "recorded: this model decodes one conversation at a time, with no batched step to record")
+		}
+	}
+	if l.Fits {
+		for _, u := range p.unfit() {
+			r = append(r, "fits: "+u)
+		}
+	}
+	return r
+}
+
+// planWithin is planFor held to the target's limits: the plan, what it
+// refuses, and the most streams that pass. With no streams asked for, the
+// plan is the one of the most streams that pass, when the default's do not.
+func planWithin(a arch, cfg qwen.Config, in planIn) Plan {
+	p := planFor(a, cfg, in)
+	if p.Refused = p.refusals(in.Limits); len(p.Refused) == 0 {
+		return p
+	}
+	try := in
+	for try.Streams = p.Streams - 1; try.Streams >= 1; try.Streams-- {
+		q := planFor(a, cfg, try)
+		if len(q.refusals(in.Limits)) > 0 {
+			continue
+		}
+		if p.StreamsSet {
+			p.Passing = q.Streams
+			return p
+		}
+		q.StreamsSet, q.Passing = false, q.Streams
+		q.Notes = append([]string{fmt.Sprintf("the default of %d streams does not hold the limits (%s): %d streams is the most that do", p.Streams, p.Refused[0], q.Streams)}, q.Notes...)
+		return q
+	}
+	return p
+}
+
+// notes is where the plan's own counts disagree, and what only the device
+// tells.
+func (p Plan) notes(a arch) []string {
+	var n []string
+	if p.Device <= p.Weights() {
+		return []string{fmt.Sprintf("the weights (%s) do not fit the device (%s)", gb(p.Weights()), gb(p.Device))}
+	}
+	if p.Batched && !p.Recorded() {
+		n = append(n, fmt.Sprintf("a conversation of %d tokens is past the indexers' budget of %d: its decode step is not recorded, and each row of the batch is computed on its own (qwen35.RecordsAt)", p.Context, p.RecordBudget))
+	}
+	n = append(n, p.unfit()...)
+	if p.BestSplit > 0 {
+		n = append(n, fmt.Sprintf("the first %d layers on the first device would leave the two holding %s and %s (MEMDOORLLM_GGML_SPLIT=%d)", p.BestSplit, gb(p.BestHeld[0]), gb(p.BestHeld[1]), p.BestSplit))
+	}
+	if p.Devices > 1 {
+		n = append(n, "over several devices no generated kernel runs (a compiled kernel is loaded for one device, ggml jitOn): ggml's own run every site")
+	}
+	switch {
+	case a.hyper:
+		n = append(n, "the streams and the budget are counted again after the self-check, from the memory in use then (recountStreams): fewer if it holds more than the weights")
+	case a.plain:
+		n = append(n, "the reserve is measured by the self-check when the model opens (measuredWorking), and the streams and the budget are counted again with it: this plan takes the default reserve")
+	case a.relAttn:
+		n = append(n, "the pools' budget is read once the weights are on the device (resolvePoolBudget): this plan takes the weights alone in use")
+	}
+	if p.Streams == 1 && !p.StreamsSet {
+		n = append(n, "one stream: this architecture has no measured batching on a GPU, or the device has no room for a second")
+	}
+	return n
+}
+
+// gb is n bytes in GB, as an opening prints them.
+func gb(n int64) string {
+	if n < 1e9 {
+		return fmt.Sprintf("%.1f MB", float64(n)/1e6)
+	}
+	return fmt.Sprintf("%.2f GB", float64(n)/1e9)
+}
+
+// String is the plan as memdoorllm explain prints it.
+func (p Plan) String() string {
+	var b strings.Builder
+	row := func(k, v string) { fmt.Fprintf(&b, "%-22s %s\n", k, v) }
+	row("model type", p.ModelType)
+	row("architecture", p.Arch)
+	if p.Devices > 1 {
+		row("devices", fmt.Sprintf("%d of %s, %s together", p.Devices, gb(p.DeviceEach), gb(p.Device)))
+	} else {
+		row("device", gb(p.Device))
+	}
+	if p.HostBytes > 0 {
+		row("weights", fmt.Sprintf("%s on the device (%s of the checkpoint stay on the host)", gb(p.Weights()), gb(p.HostBytes)))
+	} else {
+		row("weights", gb(p.Weights()))
+	}
+	if p.OtherBytes > 0 {
+		row("", fmt.Sprintf("%s of them outside the text stack (a vision tower)", gb(p.OtherBytes)))
+	}
+	row("working reserve", gb(p.Reserve))
+	row("room for caches", gb(max(0, p.Room())))
+	if p.TokenBytes > 0 {
+		row("cache a token", fmt.Sprintf("%d bytes (the description's)", p.TokenBytes))
+	} else {
+		row("cache a token", "not in the config")
+	}
+	if p.StateBytes > 0 {
+		row("state a conversation", gb(p.StateBytes))
+	}
+	if p.Cache > 0 {
+		row("a conversation", fmt.Sprintf("%s at %d tokens", gb(p.Cache), p.Context))
+	}
+	how := "the default"
+	if p.StreamsSet {
+		how = "as asked"
+	}
+	switch {
+	case p.Share > 0 && p.ByConfig:
+		row("streams", fmt.Sprintf("%d (%s; a stream counted at %s, %d tokens of its config's cache and its state)", p.Streams, how, gb(p.Share), plainStreamTokens))
+	case p.Share > 0:
+		row("streams", fmt.Sprintf("%d (%s; a stream counted at %s, the share measured for this architecture)", p.Streams, how, gb(p.Share)))
+	default:
+		row("streams", fmt.Sprintf("%d (%s)", p.Streams, how))
+	}
+	if !p.ByConfig && p.Share > 0 && p.Cache > 0 {
+		// The share holds a peak's copies and results beside the cache: on
+		// the model it was measured on (Qwen3.8-27B, 20 streams of ~2,400
+		// tokens) it is 2.7 times the conversation's own bytes.
+		row("", fmt.Sprintf("that share is %.1f times this model's conversation of %d tokens", float64(p.Share)/float64(p.Cache), p.Context))
+	}
+	switch {
+	case p.TokenBudget > 0:
+		row("token budget", fmt.Sprintf("%d tokens decoding together, %d a stream", p.TokenBudget, p.TokenBudget/max(p.Streams, 1)))
+	case p.PoolBytes > 0:
+		row("pool budget", gb(p.PoolBytes))
+	default:
+		row("token budget", "none")
+	}
+	switch {
+	case !p.Batched:
+		row("decode step", "one conversation at a time")
+	case p.RecordBudget == 0:
+		row("decode step", fmt.Sprintf("%d rows in one step, recorded once and replayed", p.Streams))
+	case p.Recorded():
+		row("decode step", fmt.Sprintf("%d rows in one step, recorded and replayed up to %d tokens a conversation (the indexers' budget)", p.Streams, p.RecordBudget))
+	default:
+		row("decode step", fmt.Sprintf("not recorded at %d tokens: past the indexers' budget of %d", p.Context, p.RecordBudget))
+	}
+	if p.Experts > 0 && p.Routed > 0 {
+		row("experts", fmt.Sprintf("%d a layer, %d routed a token", p.Experts, p.Routed))
+		read := p.expertsRead()
+		if p.ExpertBytes > 0 {
+			row("", fmt.Sprintf("%s of the weights (%.0f%%)", gb(p.ExpertBytes), 100*float64(p.ExpertBytes)/float64(max(p.Weights(), 1))))
+			row("", fmt.Sprintf("a step of %d rows routes %d a layer: at most %d of %d are read, %s", p.Streams, p.Streams*p.Routed, read, p.Experts, gb(p.ExpertBytes*int64(read)/int64(p.Experts))))
+		} else {
+			row("", fmt.Sprintf("a step of %d rows routes %d a layer: at most %d of %d are read", p.Streams, p.Streams*p.Routed, read, p.Experts))
+		}
+	}
+	if p.Ceiling > 0 {
+		row("cost", fmt.Sprintf("a step reads %s at the least: at most %.0f tok/s, %.1f a stream", gb(p.StepBytes), p.Ceiling, p.Ceiling/float64(p.Streams)))
+	} else {
+		row("cost", fmt.Sprintf("a step reads %s at the least (--gb-per-s for the tok/s that allows)", gb(p.StepBytes)))
+	}
+	for i, d := range p.Layout {
+		row(fmt.Sprintf("device %d", i), fmt.Sprintf("layers %d to %d: %s of weights, %s a conversation of %d tokens, %s held at %d streams",
+			d.First, d.Last, gb(d.Weights), gb(d.conversation(p.Context)), p.Context, gb(d.held(p.Streams, p.Context)), p.Streams))
+	}
+	if p.Affine8More > 0 {
+		if p.Affine8F16 {
+			row("8-bit weights", fmt.Sprintf("kept as f16, %s more", gb(p.Affine8More)))
+		} else {
+			row("8-bit weights", fmt.Sprintf("kept at 8.5 bits (f16 would take %s more)", gb(p.Affine8More)))
+		}
+	}
+	if len(p.FastPaths) == 0 {
+		row("fast paths", "none on by default")
+	} else {
+		row("fast paths", fmt.Sprintf("%d on by default (docs/flags.md)", len(p.FastPaths)))
+		for _, f := range p.FastPaths {
+			fmt.Fprintf(&b, "%-22s   %s\n", "", f)
+		}
+	}
+	for _, n := range p.Notes {
+		fmt.Fprintf(&b, "note: %s\n", n)
+	}
+	for _, r := range p.Refused {
+		fmt.Fprintf(&b, "refused: %s\n", r)
+	}
+	if len(p.Refused) > 0 && p.Passing > 0 {
+		fmt.Fprintf(&b, "refused: %d streams is the most that hold the limits\n", p.Passing)
+	}
+	return b.String()
+}

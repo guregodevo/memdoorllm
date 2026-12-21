@@ -180,11 +180,22 @@ func (m *Model) hyperForward(b engine.Backend, idsT engine.Tensor, S, offset int
 // step before it (BatchForward): every row under the indexers' budget. Past
 // it a row's keys are picked on the host.
 func (m *Model) RecordsAt(offsets []int) bool {
-	if m.hc == nil || m.hc.budget == 0 {
+	if m.hc == nil {
+		return true
+	}
+	return RecordsUnder(m.hc.budget, offsets)
+}
+
+// RecordsUnder is RecordsAt's rule for indexers of budget tokens (0: no
+// indexer, every step is the step before it): every row's next token
+// under the budget. The rule a step runs by and a plan made before the
+// model loads reads (llm.Explain).
+func RecordsUnder(budget int, offsets []int) bool {
+	if budget == 0 {
 		return true
 	}
 	for _, o := range offsets {
-		if o+1 > m.hc.budget {
+		if o+1 > budget {
 			return false
 		}
 	}

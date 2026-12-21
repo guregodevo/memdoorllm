@@ -972,15 +972,24 @@ func layerDevices(b engine.Backend, n int) []int {
 	if !ok || p.Devices() < 2 || n == 0 {
 		return nil
 	}
-	devs := p.Devices()
+	k, _ := strconv.Atoi(envvar.Getenv("MEMDOORLLM_GGML_SPLIT"))
+	return LayerSplit(n, p.Devices(), k)
+}
+
+// LayerSplit is the device of each of n layers over devs devices: as many
+// whole layers on each, in order, or the first `first` of them on the
+// first of two when first is in 1..n-1 (MEMDOORLLM_GGML_SPLIT). The rule a
+// model loads by (layerDevices) and a plan made before it reads
+// (llm.Explain).
+func LayerSplit(n, devs, first int) []int {
 	place := make([]int, n)
 	for i := range place {
 		place[i] = i * devs / n
 	}
-	if k, err := strconv.Atoi(envvar.Getenv("MEMDOORLLM_GGML_SPLIT")); err == nil && k > 0 && k < n {
+	if first > 0 && first < n {
 		for i := range place {
 			place[i] = 0
-			if i >= k {
+			if i >= first {
 				place[i] = 1
 			}
 		}

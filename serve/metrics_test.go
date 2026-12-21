@@ -242,3 +242,22 @@ func TestMetricsSayHowFullThePagedStoreIs(t *testing.T) {
 		t.Errorf("an engine with no paged store says its usage is %v", v)
 	}
 }
+
+// THE STEPS BY THEIR PATH, AND WHY THOSE NOT RECORDED WERE NOT: a step
+// computed as it comes gives the same tokens many times slower and fails
+// nothing (Qwen4 past its indexers' budget, 17.9 tok/s against 310.2:
+// finding 434), so the server gives the counts a benchmark prints.
+func TestMetricsGiveTheStepsByPathAndWhyOnesWereNotRecorded(t *testing.T) {
+	eng := &fakeBatcher{slots: 2,
+		paths: map[string]int64{"replay": 90, "record": 3, "plain": 7},
+		why:   map[string]int64{"a row past the indexers' budget": 6, `a "quoted" reason`: 1}}
+	_, url := newBatchServer(t, eng)
+	post(t, url+"/v1/chat/completions", `{"model":"Qwen3-8B-4bit","messages":[{"role":"user","content":"hello"}]}`)
+	want(t, scrape(t, url), map[string]float64{
+		`memdoorllm_decode_steps_by_path_total{path="replay"}`:                          90,
+		`memdoorllm_decode_steps_by_path_total{path="record"}`:                          3,
+		`memdoorllm_decode_steps_by_path_total{path="plain"}`:                           7,
+		`memdoorllm_steps_not_recorded_total{reason="a row past the indexers' budget"}`: 6,
+		`memdoorllm_steps_not_recorded_total{reason="a \"quoted\" reason"}`:             1,
+	})
+}

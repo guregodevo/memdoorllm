@@ -584,17 +584,21 @@ func (d *BatchDecoder) same(caches [][]qwen.LayerCache) bool {
 // are.
 func (d *BatchDecoder) record(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, on []bool, first bool) []float32 {
 	if d.off {
+		engine.NotRecorded("the backend records no batched step")
 		return nil
 	}
 	rp, ok := b.(engine.BatchStepReplayer)
 	if !ok {
 		d.off = true
+		engine.NotRecorded("the backend records no batched step")
 		return nil
 	}
 	if _, holds := b.(engine.RowHolder); on != nil && !holds {
+		engine.NotRecorded("rows held on a backend that holds none")
 		return nil // computed as usual
 	}
 	if ra, ok := d.m.(interface{ RecordsAt(offsets []int) bool }); ok && !ra.RecordsAt(offsets) {
+		engine.NotRecorded("a row past the indexers' budget")
 		return nil // computed as usual
 	}
 	var stacks []*lentRow // per recurrent layer, the batch's stack
@@ -610,6 +614,7 @@ func (d *BatchDecoder) record(b engine.Backend, toks []int32, offsets []int, cac
 		}
 		st := lc.lentStack(col)
 		if st == nil {
+			engine.NotRecorded("the rows are not stacked in this order yet")
 			return nil
 		}
 		stacks = append(stacks, st)
@@ -622,6 +627,7 @@ func (d *BatchDecoder) record(b engine.Backend, toks []int32, offsets []int, cac
 	moved := rp.BeginBatchStep(offsets, carry)
 	if moved == nil {
 		d.off = d.off || !first
+		engine.NotRecorded("the backend records no batched step")
 		return nil
 	}
 	if first {

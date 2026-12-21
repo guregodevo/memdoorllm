@@ -64,8 +64,13 @@ func describedFamily(t string, b engine.Backend) bool {
 		return false
 	}
 	c, ok := b.(interface{ IsCUDA() bool })
-	return describedByDefault[t] && ok && c.IsCUDA()
+	return describedOn(t, ok && c.IsCUDA())
 }
+
+// describedOn is describedFamily with nothing set in the environment, on a
+// backend that is CUDA or not: what a plan made before a backend exists
+// reads (Explain).
+func describedOn(t string, cuda bool) bool { return describedByDefault[t] && cuda }
 
 // scoresF32 is whether attention's q·k accumulates in f32: a forward from
 // its description with an attention that leaves q and k unnormed (by its

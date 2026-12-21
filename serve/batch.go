@@ -203,6 +203,12 @@ func (s *Server) runBatch(b Batcher) {
 	// (0: none did): nothing begins until fewer than that decode.
 	full := 0
 	defer func() { s.batch.decoding = 0; s.metrics.decoding.Store(0) }()
+	if sp, ok := b.(interface {
+		StepPaths() (paths, notRecorded map[string]int64)
+	}); ok {
+		read := sp.StepPaths
+		s.metrics.stepPaths.Store(&read)
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			s.engineFailed(b, r, append(append(owners, starting), startingMany...))
