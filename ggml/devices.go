@@ -3,11 +3,6 @@
 package ggml
 
 /*
-#ifndef _GNU_SOURCE
-#define _GNU_SOURCE // RTLD_NOLOAD on glibc
-#endif
-#include <dlfcn.h>
-#include <stdlib.h>
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -28,40 +23,6 @@ static ggml_backend_t memdoorllm_gpu_init(int i) {
 static ggml_backend_buffer_type_t memdoorllm_buft_of(struct ggml_tensor * t) {
 	ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
 	return buf ? ggml_backend_buffer_get_type(buf) : NULL;
-}
-
-// memdoorllm_portable is size bytes of host memory pinned for every GPU
-// (cudaHostRegister with cudaHostRegisterPortable, from the CUDA runtime
-// ggml-cuda loaded), NULL without it. ggml's host buffers (cudaMallocHost)
-// are pinned for the device current when they were made: a copy between
-// another device and them is staged by the driver through the first.
-static int (*memdoorllm_host_register)(void *, size_t, unsigned int) = NULL;
-static int (*memdoorllm_host_unregister)(void *) = NULL;
-static void * memdoorllm_portable(size_t size) {
-	static int looked = 0;
-	if (!looked) {
-		looked = 1;
-		const char *names[] = {"libcudart.so.12", "libcudart.so.13", "libcudart.so", NULL};
-		for (int i = 0; names[i] != NULL && memdoorllm_host_register == NULL; i++) {
-			void *h = dlopen(names[i], RTLD_NOW | RTLD_NOLOAD);
-			if (h == NULL) continue;
-			memdoorllm_host_register = (int (*)(void *, size_t, unsigned int)) dlsym(h, "cudaHostRegister");
-			memdoorllm_host_unregister = (int (*)(void *)) dlsym(h, "cudaHostUnregister");
-		}
-	}
-	if (memdoorllm_host_register == NULL || memdoorllm_host_unregister == NULL) return NULL;
-	void *p = NULL;
-	if (posix_memalign(&p, 4096, size) != 0) return NULL;
-	if (memdoorllm_host_register(p, size, 1) != 0) { // cudaHostRegisterPortable
-		free(p);
-		return NULL;
-	}
-	return p;
-}
-static void memdoorllm_portable_free(void *p) {
-	if (p == NULL) return;
-	memdoorllm_host_unregister(p);
-	free(p);
 }
 
 */
@@ -402,12 +363,6 @@ func (b *Backend) beOf(t *C.struct_ggml_tensor) C.ggml_backend_t {
 	return nil
 }
 
-// portable is n bytes of host memory pinned for every device, nil where
-// the CUDA runtime is not loaded; portableFree gives it back.
-func portable(n int) unsafe.Pointer { return C.memdoorllm_portable(C.size_t(n)) }
-
-func portableFree(p unsafe.Pointer) { C.memdoorllm_portable_free(p) }
-
 // foreignReads describes the nodes of g, run on be, that read a tensor in
 // another device's memory (TIMING): such a read is a peer copy the driver
 // runs behind the other device's queue. "" for none.
@@ -434,15 +389,16 @@ func (b *Backend) foreignReads(g *C.struct_ggml_cgraph, be C.ggml_backend_t) str
 	return fmt.Sprintf("%d reads: %s", n, strings.Join(out, "; "))
 }
 
-// stagedSends queues ss through pinned host memory: each source read on
-// its device's stream behind the part that computed it, an event there,
-// and the destination written on its own stream once the event is
-// reached. ggml's copy across devices, or a peer copy the driver stages
+// stagedSends queues ss through host memory: each source read on its
+// device's stream behind the part that computed it into memory that device
+// pinned, an event there, a relay (relay.go) to memory the destination
+// pinned, and the destination written on its own stream once the relay is
+// done. ggml's copy across devices, or a peer copy the driver stages
 // itself when the cards have no peer access (GeForce cards), waits on the
 // source's stream behind all that is queued there: two row groups
 // (MEMDOORLLM_ROW_GROUPS) over two RTX 3090s then ran one after the other,
-// the devices never busy at once (nsys, 2026-12-21). Without pinned memory
-// or events, ggml's copy.
+// the devices never busy at once (nsys, 2026-12-21). Without the CUDA
+// runtime, ggml's copy.
 func (b *Backend) stagedSends(ss []send) {
 	for i := range ss {
 		s := &ss[i]
@@ -460,10 +416,13 @@ func (b *Backend) stagedSends(ss []send) {
 			fmt.Fprintf(os.Stderr, "pipe: a send of %d bytes from device %d to %d staged (%s, %s)\n", int(C.ggml_nbytes(s.dst)), b.devOfT(s.src), b.devOfT(s.dst), C.GoString(&s.src.name[0]), C.GoString(C.ggml_op_desc(s.src)))
 		}
 		n := C.ggml_nbytes(s.dst)
-		C.ggml_backend_tensor_get_async(from, s.src, s.st.base, 0, n)
+		C.ggml_backend_tensor_get_async(from, s.src, s.st.from, 0, n)
 		C.ggml_backend_event_record(s.st.ev, from)
-		C.ggml_backend_event_wait(to, s.st.ev)
-		C.ggml_backend_tensor_set_async(to, s.dst, s.st.base, 0, n)
+		if !s.st.relay.run(s.st.ev, s.st.to, s.st.from, int(n)) {
+			panic("ggml: a copy between devices refused")
+		}
+		C.ggml_backend_event_wait(to, s.st.relay.done)
+		C.ggml_backend_tensor_set_async(to, s.dst, s.st.to, 0, n)
 	}
 }
 
@@ -473,16 +432,18 @@ var sendLogs int
 // devOfT is the device t's memory is on, -1 for none.
 func (b *Backend) devOfT(t *C.struct_ggml_tensor) int { return b.devOf(&tensor{t: t}) }
 
-// sendStage is a send's pinned bytes and the event its read records.
+// sendStage is a send's bytes in memory each device pinned, the event
+// its read records and the relay between them.
 type sendStage struct {
-	base unsafe.Pointer // pinned for every device (portable)
-	ev   C.ggml_backend_event_t
+	from, to unsafe.Pointer
+	ev       C.ggml_backend_event_t
+	relay    *relay
 }
 
 // staged makes s's stage on first use: false when the device has none.
 func (b *Backend) staged(s *send, from C.ggml_backend_t) bool {
 	if s.st != nil {
-		return s.st.base != nil
+		return s.st.relay != nil
 	}
 	s.st = &sendStage{}
 	dev := C.ggml_backend_get_device(from)
@@ -490,28 +451,33 @@ func (b *Backend) staged(s *send, from C.ggml_backend_t) bool {
 		!C.ggml_is_contiguous(s.src) || !C.ggml_is_contiguous(s.dst) {
 		return false
 	}
-	base := portable(int(C.ggml_nbytes(s.dst)))
-	ev := C.ggml_backend_event_new(dev)
-	if base == nil || ev == nil {
-		portableFree(base)
-		if ev != nil {
-			C.ggml_backend_event_free(ev)
-		}
+	n := int(C.ggml_nbytes(s.dst))
+	df, dt := b.devOfT(s.src), b.devOfT(s.dst)
+	st := &sendStage{from: b.pinnedOn(df, n), to: b.pinnedOn(dt, n), ev: C.ggml_backend_event_new(dev), relay: b.newRelay(dt)}
+	if st.from == nil || st.to == nil || st.ev == nil || st.relay == nil {
+		st.free()
 		return false
 	}
-	s.st.base, s.st.ev = base, ev
+	s.st = st
 	return true
+}
+
+// free gives back st, its copies done.
+func (st *sendStage) free() {
+	if st.ev != nil {
+		C.ggml_backend_event_synchronize(st.ev)
+		C.ggml_backend_event_free(st.ev)
+	}
+	st.relay.free()
+	pinnedFree(st.from)
+	pinnedFree(st.to)
 }
 
 // freeStages frees the stages of ss, their copies done.
 func freeStages(ss []send) {
 	for i := range ss {
 		if st := ss[i].st; st != nil {
-			if st.ev != nil {
-				C.ggml_backend_event_synchronize(st.ev)
-				C.ggml_backend_event_free(st.ev)
-			}
-			portableFree(st.base)
+			st.free()
 			ss[i].st = nil
 		}
 	}
