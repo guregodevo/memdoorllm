@@ -191,9 +191,7 @@ func TestGGMLRepliesDecodedTogetherAreTheRepliesAlone(t *testing.T) {
 	}{{"recorded, under the budget", "cpu", 6, 3, false, false}, {"recorded, past the budget", "cpu", 12, -1, false, false}, {"not recorded", "0", 6, 3, false, false},
 		{"past the budget, the picks made on the device", "cpu", 12, -1, true, false},
 		// Rows moved into and out of place (MEMDOORLLM_MOVE_ROWS, on for
-		// a server of several slots): the pool can hold more rows than the
-		// step's, which are its first ones (a server's 10 rows aborted in a
-		// reshape of all of them, 2026-12-21).
+		// a server of several slots), one reply ending past the budget.
 		{"past the budget, the picks made on the device, rows moved, one leaving", "cpu", 12, 10, true, true}} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Setenv("MEMDOORLLM_GGML_REPLAY", c.replay)
