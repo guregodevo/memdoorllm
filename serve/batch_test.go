@@ -24,10 +24,18 @@ type fakeBatcher struct {
 	largest int
 	first   int // the first step's batch
 
-	kvUsed, kvTotal int // a paged key/value store's blocks; 0, 0: none
+	// A paged key/value store's blocks (0, 0: none): kvUsed held whatever
+	// decodes (parked conversations), kvPerReply more for each reply begun
+	// and not finished.
+	kvUsed, kvTotal, kvPerReply int
+	live                        int
 }
 
-func (f *fakeBatcher) KVBlocks() (int, int) { return f.kvUsed, f.kvTotal }
+func (f *fakeBatcher) KVBlocks() (int, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.kvUsed + f.kvPerReply*f.live, f.kvTotal
+}
 
 type fakeReply struct {
 	words   []string
@@ -45,6 +53,7 @@ func (f *fakeBatcher) BeginChat(msgs []llm.Message, opts llm.Options, onDelta fu
 	last := msgs[len(msgs)-1].Content
 	f.mu.Lock()
 	f.begun = append(f.begun, last)
+	f.live++
 	f.mu.Unlock()
 	r := &fakeReply{words: strings.Fields("reply to " + last), onDelta: onDelta, cancel: opts.Cancel}
 	r.emit()
@@ -78,6 +87,9 @@ func (f *fakeBatcher) StepChats(rs []llm.Reply) {
 }
 
 func (f *fakeBatcher) FinishChat(r llm.Reply) string {
+	f.mu.Lock()
+	f.live--
+	f.mu.Unlock()
 	fr := r.(*fakeReply)
 	return strings.Join(fr.words[:fr.at], " ")
 }

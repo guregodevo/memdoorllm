@@ -280,13 +280,15 @@ func (s *Server) runBatch(b Batcher) {
 		stepped := time.Now()
 		b.StepChats(replies)
 		s.metrics.stepped(len(replies), time.Since(stepped))
-		if kv, ok := b.(interface{ KVBlocks() (int, int) }); ok {
-			s.metrics.kvBlocks(kv.KVBlocks())
-		}
 		for i := len(replies) - 1; i >= 0; i-- {
 			if replies[i].Done() {
 				finish(i)
 			}
+		}
+		// Read once the replies that ended gave their blocks back: read
+		// before, the last step's figure stayed on an idle server.
+		if kv, ok := b.(interface{ KVBlocks() (int, int) }); ok {
+			s.metrics.kvBlocks(kv.KVBlocks())
 		}
 	}
 }

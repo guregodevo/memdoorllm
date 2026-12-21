@@ -244,7 +244,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	sample("memdoorllm_prefix_cache_hits_total", "counter", "Prompt tokens the caches held already and did not read again.", float64(m.cachedTokens.Load()))
 	if total := m.kvTotal.Load(); total > 0 {
 		// vLLM's vllm:kv_cache_usage_perc: 1 is every block in use.
-		sample("memdoorllm_kv_cache_usage", "gauge", "Share of the paged key/value store's blocks in use at the latest decode step, parked conversations included (0 to 1).", float64(m.kvUsed.Load())/float64(total))
+		sample("memdoorllm_kv_cache_usage", "gauge", "Share of the paged key/value store's blocks in use after the latest decode step and the replies it ended, parked conversations included (0 to 1).", float64(m.kvUsed.Load())/float64(total))
 		sample("memdoorllm_kv_cache_blocks", "gauge", "Blocks of the paged key/value store at the latest decode step.", float64(total))
 	}
 	sample("memdoorllm_generation_tokens_total", "counter", "Tokens generated, thinking included, counted as each is committed.", float64(m.generationTokens.Load()))

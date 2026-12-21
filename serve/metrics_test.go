@@ -242,3 +242,15 @@ func TestMetricsSayHowFullThePagedStoreIs(t *testing.T) {
 		t.Errorf("an engine with no paged store says its usage is %v", v)
 	}
 }
+
+// THE STORE'S USAGE IS READ ONCE THE REPLIES THAT ENDED GAVE THEIR BLOCKS
+// BACK: an idle server says what its parked conversations hold, not its
+// last step's batch.
+func TestMetricsSayThePagedStoreIsFreedWhenRepliesEnd(t *testing.T) {
+	_, url := newBatchServer(t, &fakeBatcher{slots: 2, kvUsed: 1, kvTotal: 8, kvPerReply: 2})
+	post(t, url+"/v1/chat/completions", `{"model":"Qwen3-8B-4bit","messages":[{"role":"user","content":"hello"}]}`)
+	want(t, scrape(t, url), map[string]float64{
+		`memdoorllm_kv_cache_usage`:  0.125, // the parked block, not 3 of 8
+		`memdoorllm_kv_cache_blocks`: 8,
+	})
+}
