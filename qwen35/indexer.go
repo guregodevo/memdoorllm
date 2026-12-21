@@ -5,6 +5,7 @@ import (
 
 	"github.com/guregodevo/memdoorllm/blocks"
 	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"github.com/guregodevo/memdoorllm/qwen"
 	"github.com/guregodevo/memdoorllm/safetensors"
 )
@@ -97,9 +98,12 @@ func (x *Indexer) Select(b engine.Backend, h engine.Tensor, st *qwen.KVCache, of
 	s := b.MatMul(b.Reshape(q, 1, x.Heads*L, x.Dim), kt)   // [1, Heads*L, nb]
 	s = b.Add(s, b.ScalarMul(lo.Minimum(s, b.ScalarMul(s, 0)), -1))
 	s = b.ScalarMul(b.Mean(b.Reshape(s, x.Heads, L, nb), 0), float32(float64(x.Heads)/math.Sqrt(float64(x.Dim))))
+	k := min(x.Budget/r, nb)
+	if im, ok := b.(engine.IndexMasker); ok && indexMask {
+		return im.IndexMask(b.Reshape(s, L, nb), offset, T, r, k)
+	}
 	scores := b.Floats(s) // [L, nb]
 
-	k := min(x.Budget/r, nb)
 	inf := float32(math.Inf(-1))
 	mask := make([]float32, L*T)
 	for i := range mask {
@@ -124,6 +128,11 @@ func (x *Indexer) Select(b engine.Backend, h engine.Tensor, st *qwen.KVCache, of
 	}
 	return b.FromFloats(mask, L, T)
 }
+
+// indexMask (MEMDOORLLM_GGML_INDEX_MASK=1) makes the mask of the keys past
+// the budget on the device (engine.IndexMasker), the same set as the host's
+// pick: no scores read back at each indexed layer (#489).
+var indexMask = envvar.Getenv("MEMDOORLLM_GGML_INDEX_MASK") == "1"
 
 // IndexedAttention is an attention with an indexer's choice of keys
 // (blocks.Indexer).

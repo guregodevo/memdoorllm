@@ -693,6 +693,15 @@ type ExpertSummer interface {
 // keys, the lookup of its relative-position bias, and experts stored in
 // MLX's nvfp4 and mxfp8 formats. MLX has them; a model that needs them
 // refuses to load on a backend that does not.
+// IndexMasker makes an indexer's mask of keys on the device: from L
+// queries' block scores s [L, nb], query l at position offset+l reads the
+// k highest of the blocks of r tokens wholly in its past, ties to the
+// lower index, and its own unfinished block up to itself -> [L, T] of 0
+// and -Inf. No score is read back to the host.
+type IndexMasker interface {
+	IndexMask(s Tensor, offset, T, r, k int) Tensor
+}
+
 type LoopOps interface {
 	// Sqrt is the elementwise square root.
 	Sqrt(x Tensor) Tensor
