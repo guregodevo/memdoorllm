@@ -637,9 +637,9 @@ func TestMovingRowsAPromptBeforeTheStepIsRecordedIsReadInSlicesAfterItIs(t *test
 // FINISHED AFTER IT.
 //
 // A reply of 8 tokens decodes; a second prompt is read 4 tokens at a time,
-// and the steps between its slices end the first reply. The first reply's
-// row stays in the batch's stacks until the server finishes it, so no step
-// runs for the rest of the prompt. Both texts are the ones Chat gives alone.
+// and the steps between its slices end the first reply. The engine takes
+// its row back then (settleEndedBetween), and the server finishes it after
+// the prompt. Both texts are the ones Chat gives alone.
 func TestMovingRowsAReplyThatEndsWhileAPromptIsReadInSlicesIsFinishedAfterIt(t *testing.T) {
 	moveRowsOn(t)
 	slice := prefillSlice
@@ -684,6 +684,79 @@ func TestMovingRowsAReplyThatEndsWhileAPromptIsReadInSlicesIsFinishedAfterIt(t *
 	togetherB := e.FinishChat(rb)
 	if togetherA != aloneA || togetherB != aloneB {
 		t.Errorf("a %q, alone %q\nb %q, alone %q", togetherA, aloneA, togetherB, aloneB)
+	}
+}
+
+// MOVING ROWS, THE OTHER REPLIES STEP ON BETWEEN A PROMPT'S SLICES WHEN ONE
+// ENDS THERE (#369).
+//
+// Two replies decode, one of 8 tokens and one of 40; a third prompt is read
+// 4 tokens at a time, and the steps between its slices end the short
+// reply. Its row is taken back then, and the long reply goes on stepping
+// for the rest of the prompt: before, no step ran once the short reply
+// ended. Every text is the one Chat gives alone.
+func TestMovingRowsTheOtherRepliesStepOnWhenOneEndsBetweenSlices(t *testing.T) {
+	moveRowsOn(t)
+	slice := prefillSlice
+	prefillSlice = 4
+	t.Cleanup(func() { prefillSlice = slice })
+	e := batchEngine(t, 3)
+	sameKernels(t)
+	short, long := Options{Temp: 0, MaxTokens: 8}, Options{Temp: 0, MaxTokens: 40}
+	a := userPrompt("Name three prime numbers.")
+	c := userPrompt("Count from one to twenty in words.")
+	b := userPrompt("Write one sentence about the sea, and nothing else. Keep it under twenty words, do not use the word blue, and do not mention any fish, boats or birds at all.")
+	fresh := func() {
+		if e.slotDecoder != nil {
+			e.slotDecoder.Settle()
+		}
+		e.session, e.slots = e.q35.NewSession(), nil
+		e.session.PrefillChunk = prefillSlice
+	}
+	fresh()
+	aloneA := e.Chat(a, short)
+	fresh()
+	aloneC := e.Chat(c, long)
+	fresh()
+	aloneB := e.Chat(b, short)
+	fresh()
+	ra, err := e.BeginChat(a, short, nil)
+	if err != nil || ra == nil {
+		t.Fatalf("BeginChat a: %v %v", ra, err)
+	}
+	rc, err := e.BeginChat(c, long, nil)
+	if err != nil || rc == nil {
+		t.Fatalf("BeginChat c: %v %v", rc, err)
+	}
+	for i := 0; i < 3; i++ { // plain, recorded, replayed: the steps between slices replay it
+		e.StepChats([]Reply{ra, rc})
+	}
+	beforeA, beforeC := ra.(*chatGen).g.Len(), rc.(*chatGen).g.Len()
+	rb, err := e.BeginChat(b, short, nil) // its slices' steps end a
+	if err != nil || rb == nil {
+		t.Fatalf("BeginChat b: %v %v", rb, err)
+	}
+	if !ra.Done() {
+		t.Fatalf("the short reply did not end while the third prompt was read: the test wants a longer prompt")
+	}
+	gotA, gotC := ra.(*chatGen).g.Len()-beforeA, rc.(*chatGen).g.Len()-beforeC
+	t.Logf("while the prompt was read: the short reply %d tokens, the long one %d", gotA, gotC)
+	if !rc.Done() && gotC <= gotA+1 {
+		t.Errorf("the long reply got %d tokens while the prompt was read, the short one %d: no step ran after it ended", gotC, gotA)
+	}
+	out := map[Reply]string{ra: e.FinishChat(ra)}
+	live := []Reply{rc, rb}
+	for len(live) > 0 {
+		e.StepChats(live)
+		for j := len(live) - 1; j >= 0; j-- {
+			if live[j].Done() {
+				out[live[j]] = e.FinishChat(live[j])
+				live = slices.Delete(live, j, j+1)
+			}
+		}
+	}
+	if out[ra] != aloneA || out[rc] != aloneC || out[rb] != aloneB {
+		t.Errorf("a %q, alone %q\nc %q, alone %q\nb %q, alone %q", out[ra], aloneA, out[rc], aloneC, out[rb], aloneB)
 	}
 }
 

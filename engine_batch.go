@@ -97,8 +97,8 @@ func (e *Engine) repliesBetween() (live []Reply, gens []*qwen.Gen, ok bool) {
 		if !isChat {
 			return nil, nil, false
 		}
-		if !e.slotBusy[c.slot] {
-			continue // finished since the last step
+		if !e.slotBusy[c.slot] || e.endedBetween[c.slot] {
+			continue // finished since the last step, or its row taken back
 		}
 		if r.Done() {
 			return nil, nil, false
@@ -106,8 +106,8 @@ func (e *Engine) repliesBetween() (live []Reply, gens []*qwen.Gen, ok bool) {
 		live, gens = append(live, r), append(gens, c.g)
 	}
 	busy := 0
-	for _, b := range e.slotBusy {
-		if b {
+	for i, b := range e.slotBusy {
+		if b && !e.endedBetween[i] {
 			busy++
 		}
 	}
@@ -214,6 +214,9 @@ func (e *Engine) stepBetweenOwn() {
 		}
 	} else {
 		live = e.replaysBetween()
+		if live == nil && e.settleEndedBetween() {
+			live = e.leftBetween()
+		}
 		defer func() {
 			if r := recover(); r != nil {
 				panic(fmt.Sprintf("llm: a step between a prompt's slices failed: %v", r))
@@ -229,6 +232,51 @@ func (e *Engine) stepBetweenOwn() {
 	// goes on: nothing but StepChats runs beside a step in flight.
 	e.drainSteps()
 	e.stepsBetween += time.Since(t)
+}
+
+// settleEndedBetween takes back, on moving rows, the rows of the last
+// step's replies that ended while a prompt is read in slices, as
+// FinishChat would once the prompt is read, so that the other replies
+// step on between the slices (#369). Before, the rest of the prompt ran
+// with no step: a stream's longest gap stayed at 0.45 s when one reply
+// ended during another's prompt (finding 128). A row is taken back only
+// with room on the device for its own caches (AGENTS.md rule 19); else it
+// waits for the server, as before. It reports whether any reply's row was
+// taken back, now or earlier in this prompt.
+func (e *Engine) settleEndedBetween() bool {
+	if e.q35 == nil {
+		return false
+	}
+	for _, r := range e.stepReplies {
+		c, isChat := r.(*chatGen)
+		if !isChat || !e.slotBusy[c.slot] || e.endedBetween[c.slot] || !r.Done() {
+			continue
+		}
+		need := int64(e.slotTokens[c.slot])*e.q35.Desc.TokenBytes() + e.q35.Desc.StateBytes() // its prompt and its reply's room
+		if !deviceRoom(e.bk, need) {
+			return false
+		}
+		e.drainSteps()
+		e.settleStep(c.slot)
+		if e.endedBetween == nil {
+			e.endedBetween = map[int]bool{}
+		}
+		e.endedBetween[c.slot] = true
+	}
+	return len(e.endedBetween) > 0
+}
+
+// leftBetween is the replies that step between two slices once a reply's
+// row was taken back in this prompt (settleEndedBetween): the replies not
+// ended, in a step run plain or recorded if it is not the recorded one,
+// with room for a step's results (deviceRoom of nothing more: the working
+// reserve). Nil when none is left, or one ended and waits.
+func (e *Engine) leftBetween() []Reply {
+	live, _, ok := e.repliesBetween()
+	if !ok || !deviceRoom(e.bk, 0) {
+		return nil
+	}
+	return live
 }
 
 // rowsBetweenAny is MEMDOORLLM_ROWS_BETWEEN_ANY=1: on rows in place any step
@@ -1850,6 +1898,9 @@ func (e *Engine) finishSlot(c *chatGen) []int32 {
 		t := time.Now()
 		qwen.LogPipe(fmt.Sprintf("engine: finish slot %d", c.slot))
 		switch {
+		case e.endedBetween[c.slot]:
+			// Its row was taken back between a prompt's slices.
+			delete(e.endedBetween, c.slot)
 		case e.allReleased:
 			// Its row came back with the others'.
 		case e.everyReplyDone():

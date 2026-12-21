@@ -221,7 +221,11 @@ type Engine struct {
 	// allReleased: every row of the last step's batch was taken back at
 	// once (finishSlot), so the replies finished after the first have no
 	// row to take back.
-	allReleased  bool
+	allReleased bool
+	// endedBetween is the slots whose reply ended between a prompt's
+	// slices and whose row the engine took back then (settleEndedBetween),
+	// before the server finishes it.
+	endedBetween map[int]bool
 	stepsBetween time.Duration
 	slotStats    *batchStats // MEMDOORLLM_BATCH_STATS=1, else nil
 	// stepPaths counts the batched decode steps by how they ran, in
