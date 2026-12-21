@@ -293,6 +293,7 @@ func (b *Backend) modeStack(tw, ts *tensor, groupSize, bits int, mode string) *t
 	wg.Wait()
 	q := b.newWeight(typ, shape, raw, mode+" experts")
 	tw.q4 = q
+	q.loaded = q.loaded || tw.loaded || tw.ofLoaded // made of the weight, as it is
 	b.dropPacked(tw, ts)
 	return q
 }

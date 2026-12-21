@@ -130,6 +130,7 @@ func stackOnce(b engine.Backend, caches []*LinearCache, part func(c *LinearCache
 	if !ok || len(caches) < 2 {
 		return nil, false
 	}
+	placeWithRows(b, caches)
 	out := engine.Zeros(b, append([]int{len(caches)}, row...)...)
 	for j, c := range caches {
 		if c == nil {
@@ -140,6 +141,28 @@ func stackOnce(b engine.Backend, caches []*LinearCache, part func(c *LinearCache
 		}
 	}
 	return out, true
+}
+
+// placeWithRows makes the device holding the rows of caches the current
+// one (engine.PlaceWith), for the stack made next to hold them there. Made
+// on the device of the layer run last, a split model's stacks of 40 rows
+// of Qwen4-35B moved their layers' ops to the other GPU (an illegal memory
+// access); up to 32, under the backend's bound for copies, were copied
+// across at each step.
+func placeWithRows(b engine.Backend, caches []*LinearCache) {
+	for _, c := range caches {
+		if c == nil {
+			continue
+		}
+		if c.State != nil {
+			engine.PlaceWith(b, c.State)
+			return
+		}
+		if c.Conv != nil {
+			engine.PlaceWith(b, c.Conv)
+			return
+		}
+	}
 }
 
 // roomySpare is the most rows a stack or a pool keeps free
@@ -273,6 +296,7 @@ func (d *GatedDeltaNet) stackRoomy(b engine.Backend, caches []*LinearCache, room
 		return nil, nil
 	}
 	convDim := 2*d.KHeads*d.KDim + d.VHeads*d.VDim
+	placeWithRows(b, caches)
 	conv, state = engine.Zeros(b, room, d.ConvK-1, convDim), engine.Zeros(b, room, d.VHeads, d.VDim, d.KDim)
 	for j, c := range caches {
 		if c == nil {

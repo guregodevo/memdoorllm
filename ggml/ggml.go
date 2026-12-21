@@ -167,8 +167,17 @@ type Backend struct {
 	recGen uint64
 	// spreads are affine8's spread matrices, by the number of groups.
 	spreads map[int]*tensor
-	be      C.ggml_backend_t
-	buft    C.ggml_backend_buffer_type_t
+	// devs are the devices of a backend that holds several, cur the one
+	// recorded on, whose be, buft and constants the fields here are
+	// (devices.go); nil with one device. crossed counts the results copied
+	// between them; threads is the CPU's.
+	devs         []device
+	cur          int
+	crossed      int
+	warnedPinned bool
+	threads      int
+	be           C.ggml_backend_t
+	buft         C.ggml_backend_buffer_type_t
 	// repack is the CPU's weight-repacking buffer type, nil on a device:
 	// where a dense 4-bit weight goes as Q4_K (see q4K).
 	repack C.ggml_backend_buffer_type_t
@@ -386,6 +395,7 @@ func New() *Backend {
 			threads = n
 		}
 		C.ggml_backend_cpu_set_n_threads(b.be, C.int(threads))
+		b.threads = threads
 		if envvar.Getenv("MEMDOORLLM_GGML_REPACK") != "0" {
 			b.repack = C.memdoorllm_repack_buft(b.be)
 		}
@@ -396,6 +406,14 @@ func New() *Backend {
 	b.positions = map[[2]int]*tensor{}
 	b.masks = map[[4]int]*tensor{}
 	b.seqIDs = map[int]*tensor{}
+	if n := deviceCount(); n > 1 {
+		b.addDevices(n)
+	}
+	if !b.cpu {
+		jitDevice.Lock()
+		jitDevice.be = b.be
+		jitDevice.Unlock()
+	}
 	return b
 }
 
@@ -456,7 +474,33 @@ func libDir() string {
 
 func (b *Backend) Version() string { return "ggml-" + b.name }
 
+// jitDevice is the first GPU's backend, while one is open: JIT modules
+// load into its context (jitBuild).
+var jitDevice struct {
+	sync.Mutex
+	be C.ggml_backend_t
+}
+
+// jitDeviceCurrent makes the first GPU current on the calling thread, the
+// thread locked by the caller.
+func jitDeviceCurrent() {
+	jitDevice.Lock()
+	defer jitDevice.Unlock()
+	if jitDevice.be != nil {
+		C.ggml_backend_synchronize(jitDevice.be)
+	}
+}
+
 func (b *Backend) Close() {
+	first := b.be
+	if len(b.devs) > 0 {
+		first = b.devs[0].be // b.be is the current device's
+	}
+	jitDevice.Lock()
+	if jitDevice.be == first {
+		jitDevice.be = nil
+	}
+	jitDevice.Unlock()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.flushLocked()
@@ -471,6 +515,13 @@ func (b *Backend) Close() {
 	memMu.Lock()
 	drainOwned(b.buft)
 	memMu.Unlock()
+	for i := range b.devs {
+		if i != b.cur {
+			drainOwned(b.devs[i].buft)
+			C.ggml_backend_free(b.devs[i].be)
+		}
+	}
+	b.devs = nil
 	if b.be != nil {
 		C.ggml_backend_free(b.be)
 		b.be = nil
@@ -518,6 +569,15 @@ type tensor struct {
 	// (reshapedWeight); transposeOf: a 2D weight's transpose as a view,
 	// which MatMul reads as the weight (Transpose).
 	aliasOf, transposeOf *tensor
+	// across is this result's copy on device acrossDev (acrossLocked).
+	across    *tensor
+	acrossDev int
+	// loaded: pinned by PinAll, a weight of the load; a state the model
+	// pins after each step (Pin) is not one, whatever isWeight says.
+	loaded bool
+	// ofLoaded: computed from weights of the load alone (a cast, a norm's
+	// f32 copy): pinned (Pin), it is one too.
+	ofLoaded bool
 	// made holds what was made of a weight once and is kept with it, by
 	// what it is for: its transpose for a matmul, a convolution's taps.
 	// Each lives as long as it is held: by the weight or by a node that
@@ -574,6 +634,9 @@ type batch struct {
 	buf    C.ggml_backend_buffer_t // a cache's or a pool's buffer
 	pooled bool                    // buf is given back to ownPool, not freed (cachePool)
 	galloc C.ggml_gallocr_t        // the graph allocator that laid the batch out, owning its buffer
+	// leaves: the leaves over its results, of a recorded step's segment on
+	// one of several devices (sealLocked): later graphs read them.
+	leaves *C.struct_ggml_context
 	refs   int
 	// A cache buffer: base is the f16 tensor holding the whole capacity,
 	// every cache tensor a view of a prefix of it; Pin leaves it in place.
@@ -722,7 +785,10 @@ func (g *batch) release() {
 	if g.ctx != nil {
 		freeCtx(g.ctx, "a batch's context")
 	}
-	g.buf, g.galloc, g.ctx = nil, nil, nil
+	if g.leaves != nil {
+		freeCtx(g.leaves, "a segment's leaves")
+	}
+	g.buf, g.galloc, g.ctx, g.leaves = nil, nil, nil, nil
 }
 
 // pendingRef is a recorded, not yet computed result: its node in the
@@ -1172,14 +1238,25 @@ func (b *Backend) op(dt engine.DType, shape []int, inputs []*tensor, fn func(ctx
 		}
 		fmt.Fprintf(os.Stderr, "ggml op %s:%d %s -> %v\n", file[strings.LastIndex(file, "/")+1:], line, strings.Join(ins, " "), shape)
 	}
+	var moved []crossing
+	if len(b.devs) > 1 {
+		moved = b.placeLocked(inputs)
+	}
 	if b.rec == nil {
 		b.newRec()
 	}
 	node := fn(b.rec)
+	restore(moved)
 	if ctxCheck {
 		noteNodeSite(node, stackNames(4))
 	}
 	out := &tensor{t: node, shape: append([]int(nil), shape...), dt: dt}
+	if len(b.devs) > 1 {
+		out.ofLoaded = ofLoaded(inputs)
+	}
+	for _, m := range moved {
+		out.deps = append(out.deps, m.cp) // the copy the node reads, until it is computed
+	}
 	if check {
 		_, file, line, _ := runtime.Caller(1)
 		out.where = fmt.Sprintf("%s:%d", file[strings.LastIndex(file, "/")+1:], line)
@@ -1224,6 +1301,11 @@ func (b *Backend) op(dt engine.DType, shape []int, inputs []*tensor, fn func(ctx
 	}
 	b.mu.Unlock()
 	b.track(out)
+	for _, m := range moved {
+		if m.fresh {
+			b.track(m.cp)
+		}
+	}
 	return out
 }
 
@@ -1237,6 +1319,7 @@ func (b *Backend) flushLocked() {
 	}
 	if b.rec0 != nil {
 		b.rec0.spoil("a flush mid-step, from " + callers()) // a readback: the step is computed as it comes
+		b.runSealed(b.rec0)                                 // what other devices recorded before it
 	}
 	ctx, pending := b.rec, b.pending
 	b.rec, b.pending = nil, nil
@@ -1371,7 +1454,7 @@ func (b *Backend) flushLocked() {
 	}
 	t2 := time.Now()
 	var st C.enum_ggml_status
-	if asyncFlush && !prof && !check {
+	if asyncFlush && !prof && !check && len(b.devs) < 2 {
 		settle()
 		st = C.ggml_backend_graph_compute_async(b.be, g)
 		inflight.Lock()
@@ -1778,16 +1861,39 @@ var (
 // devFree is the free memory of the backend's device in bytes, 0 when it
 // names none.
 func (b *Backend) devFree() int64 {
+	if len(b.devs) > 1 {
+		return int64(C.memdoorllm_dev_free(b.be))
+	}
 	if free, ok := b.cudaFree(); ok {
 		return free
 	}
 	return int64(C.memdoorllm_dev_free(b.be))
 }
 
-// DeviceTotal is the device's memory in bytes, -1 on the CPU.
+// leastFree is the free bytes of the device with the fewest.
+func (b *Backend) leastFree() int64 {
+	least := int64(-1)
+	for _, d := range b.devs {
+		if f := int64(C.memdoorllm_dev_free(d.be)); least < 0 || f < least {
+			least = f
+		}
+	}
+	return least
+}
+
+// DeviceTotal is the device's memory in bytes, -1 on the CPU; the devices'
+// sum over several (MEMDOORLLM_GGML_DEVICES), as the model's layers and
+// their caches are spread over them.
 func (b *Backend) DeviceTotal() int64 {
 	if b.cpu {
 		return -1
+	}
+	if len(b.devs) > 1 {
+		var n int64
+		for _, d := range b.devs {
+			n += int64(C.memdoorllm_dev_total(d.be))
+		}
+		return n
 	}
 	return int64(C.memdoorllm_dev_total(b.be))
 }
@@ -1873,7 +1979,7 @@ func (b *Backend) PinAll() {
 	defer b.mu.Unlock()
 	for wp := range b.tracked {
 		if t := wp.Value(); t != nil {
-			t.pin = true
+			t.pin, t.loaded = true, true
 		} else {
 			delete(b.tracked, wp)
 		}
@@ -1893,6 +1999,10 @@ func (b *Backend) Pin(ts ...engine.Tensor) {
 		}
 		x := as(t)
 		x.pin = true
+		x.loaded = x.loaded || x.ofLoaded
+		if timing && len(b.devs) > 1 && x.where == "" {
+			x.where = pinSite()
+		}
 		if x.grp == nil && (x.t == nil || x.t.data != nil) {
 			continue // a leaf or a result with its own buffer: own does nothing
 		}
@@ -1969,9 +2079,22 @@ func (b *Backend) ownLocked(x *tensor) {
 	if x.grp == nil || x.t == nil || x.grp.base != nil {
 		return // a leaf, or a cache view: both already own their memory
 	}
+	if d := b.devOf(x); len(b.devs) > 1 && d >= 0 && d != b.cur {
+		b.onDeviceOf(x, func() { b.ownLocked(x) })
+		return
+	}
 	ctx := newCtx(ctxMem)
 	n := ne(x.shape)
 	t := C.memdoorllm_new(ctx, x.t._type, n[0], n[1], n[2], n[3])
+	if !bool(C.ggml_is_contiguous(x.t)) || !bool(C.ggml_are_same_shape(x.t, t)) {
+		// A copy needs the same layout; the result stays in its batch.
+		if timing {
+			fmt.Fprintf(os.Stderr, "ggml: a result of %v (ne %d %d %d %d, contiguous %v, op %s) stays in its batch on device %d\n",
+				x.shape, x.t.ne[0], x.t.ne[1], x.t.ne[2], x.t.ne[3], bool(C.ggml_is_contiguous(x.t)), C.GoString(C.ggml_op_desc(x.t)), b.devOf(x))
+		}
+		C.ggml_free(ctx)
+		return
+	}
 	size := C.ggml_backend_buft_get_alloc_size(b.buft, t)
 	memMu.Lock()
 	buf, addr, sl, at := b.takeSurvivor(size)
@@ -3292,7 +3415,7 @@ func (b *Backend) f32Weight(w *tensor) {
 		vals[i] = math.Float32frombits(uint32(h) << 16)
 	}
 	w.f32w = b.newFrom(engine.F32, w.shape, unsafe.Pointer(&vals[0]), n*4)
-	w.f32w.pin = true
+	w.f32w.pin, w.f32w.loaded = true, true // made of a weight, as it is
 }
 
 func (b *Backend) RMSNorm(x, weight engine.Tensor, eps float32) engine.Tensor {
@@ -3497,7 +3620,7 @@ func (b *Backend) rope(tx *tensor, dims int, traditional bool, base, scale float
 	b.mu.Lock()
 	if rs := b.rec0; rs != nil {
 		if L == 1 && offset == rs.offset {
-			tpos = rs.pos
+			tpos = b.here(rs.pos)
 		} else {
 			rs.spoil(fmt.Sprintf("RoPE of %d at %d", L, offset))
 		}
@@ -3532,7 +3655,7 @@ func (b *Backend) ropePositions(x engine.Tensor, dims int, traditional bool, bas
 	b.mu.Unlock()
 	if rs != nil {
 		if rs.offs != nil && len(pos) == len(rs.offs) {
-			return b.ropeAt(as(x), dims, traditional, base, scale, rs.posB, freqs)
+			return b.ropeAt(as(x), dims, traditional, base, scale, b.here(rs.posB), freqs)
 		}
 		rs.spoil("RoPE at several positions")
 	}
@@ -3562,7 +3685,7 @@ func (b *Backend) ropeRows(x engine.Tensor, dims int, traditional bool, base, sc
 	var tpos *tensor
 	if rs != nil {
 		if rs.offs != nil && len(pos) == len(rs.offs) {
-			tpos = rs.posB
+			tpos = b.here(rs.posB)
 		} else {
 			rs.spoil("RoPE at several positions")
 		}
@@ -3920,7 +4043,7 @@ func (b *Backend) sdpaRows(q engine.Tensor, ks, vs []engine.Tensor, scale float3
 		} else {
 			for j := range ks {
 				if tk, tv := as(ks[j]), as(vs[j]); tk.replay && tv.replay {
-					masks[j] = b.replayMaskRow(j, tk.shape[2], w)
+					masks[j] = b.here(b.replayMaskRow(j, tk.shape[2], w))
 					inputs = append(inputs, masks[j])
 				}
 			}
@@ -4260,6 +4383,7 @@ func (b *Backend) q8_0(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	C.ggml_backend_tensor_set(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
 	q := &tensor{t: t, ctx: ctx, buf: buf, shape: shape, dt: engine.F16, pin: true}
 	tw.q4 = q
+	q.loaded = q.loaded || tw.loaded || tw.ofLoaded // made of the weight, as it is
 	b.dropPacked(tw, ts, tb)
 	return q
 }
@@ -4357,6 +4481,7 @@ func (b *Backend) q4_1(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	repackDone(raw) // the copy to the device has returned
 	q := &tensor{t: t, ctx: ctx, buf: buf, shape: shape, dt: engine.F16, pin: true}
 	tw.q4 = q
+	q.loaded = q.loaded || tw.loaded || tw.ofLoaded // made of the weight, as it is
 	if !check {
 		b.dropPacked(tw, ts, tb) // one copy of the weight, not two
 	}
@@ -4444,6 +4569,7 @@ func (b *Backend) q4K(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	C.ggml_backend_tensor_set(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
 	q := &tensor{t: t, ctx: ctx, buf: buf, shape: shape, dt: engine.F16, pin: true}
 	tw.q4 = q
+	q.loaded = q.loaded || tw.loaded || tw.ofLoaded // made of the weight, as it is
 	b.dropPacked(tw, ts, tb)
 	return q
 }
@@ -4665,6 +4791,7 @@ func (b *Backend) affine8(x, tw, ts, tb *tensor, groupSize int) *tensor {
 	C.ggml_backend_tensor_set(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
 	q := &tensor{t: t, ctx: ctx, buf: buf, shape: shape, dt: engine.F16, pin: true, offCols: extra}
 	tw.q4 = q
+	q.loaded = q.loaded || tw.loaded || tw.ofLoaded // made of the weight, as it is
 	b.dropPacked(tw, ts, tb)
 	return q
 }
@@ -4754,8 +4881,9 @@ func (b *Backend) deviceF16(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	shape[len(shape)-1] = in
 	q := b.newFrom(engine.F16, shape, unsafe.Pointer(&raw[0]), len(raw))
 	b.relabel(q.buf, heldWeights)
-	q.pin = true
+	q.pin, q.loaded = true, true // made of a weight, as it is
 	tw.q4 = q
+	q.loaded = q.loaded || tw.loaded || tw.ofLoaded // made of the weight, as it is
 	b.dropPacked(tw, ts, tb)
 	return q
 }

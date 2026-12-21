@@ -451,6 +451,31 @@ type TokenInputs interface {
 	StepTokenFloats(toks []int32, offs []int, f func(toks []int32, offs []int) []float32, shape ...int) Tensor
 }
 
+// DevicePlacer is a backend that holds several devices (the GPUs of one
+// machine): a model split by layers names the device of each layer before
+// it loads it and before it runs it, and what the layer makes there (its
+// weights, its cache) stays there. A result read on another device is
+// copied across by the backend.
+type DevicePlacer interface {
+	Devices() int
+	PlaceOn(device int)
+}
+
+// DeviceFollower is a DevicePlacer that names a device by a tensor it
+// holds: what is made next with no input to place it (zeros, a stack its
+// rows are written into) goes to the device of the rows it will hold.
+type DeviceFollower interface {
+	PlaceWith(t Tensor)
+}
+
+// PlaceWith makes the device holding t the current one, where b holds
+// several (DeviceFollower); nothing otherwise.
+func PlaceWith(b Backend, t Tensor) {
+	if f, ok := b.(DeviceFollower); ok && t != nil {
+		f.PlaceWith(t)
+	}
+}
+
 // StepLimiter is a backend whose step being recorded can be told the
 // offset it holds below: past it the model's forward is another graph.
 type StepLimiter interface {

@@ -117,7 +117,7 @@ func (b *Backend) reshapedWeight(w *tensor, shape []int) *tensor {
 		C.ggml_free(ctx)
 		return nil
 	}
-	t = &tensor{t: a, ctx: ctx, shape: append([]int(nil), shape...), dt: w.dt, pin: true, aliasOf: w}
+	t = &tensor{t: a, ctx: ctx, shape: append([]int(nil), shape...), dt: w.dt, pin: true, aliasOf: w, loaded: w.loaded || w.ofLoaded}
 	b.mu.Lock()
 	if w.made == nil {
 		w.made = map[string]*tensor{}
@@ -167,7 +167,7 @@ func (b *Backend) transposedWeight(w *tensor) *tensor {
 // recorded is the step's, unpinned when the step is closed: this one is
 // taken out of the step's.
 func (b *Backend) kept(t *tensor) *tensor {
-	t.pin = true
+	t.pin, t.loaded = true, true // the same for the backend's life
 	b.mu.Lock()
 	if rs := b.rec0; rs != nil {
 		for i, l := range rs.leaves {
