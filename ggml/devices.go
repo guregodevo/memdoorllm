@@ -121,9 +121,6 @@ func (b *Backend) PlaceWith(t engine.Tensor) {
 	b.PlaceOn(d)
 }
 
-// Devices is how many devices the backend runs the model over.
-func (b *Backend) Devices() int { return max(1, len(b.devs)) }
-
 // use swaps the current device, with nothing recorded. Called with b.mu held.
 func (b *Backend) use(d int) {
 	c := &b.devs[b.cur]
