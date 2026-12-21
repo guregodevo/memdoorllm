@@ -3,6 +3,11 @@
 package ggml
 
 /*
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE // RTLD_NOLOAD on glibc
+#endif
+#include <dlfcn.h>
+#include <stdlib.h>
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -23,6 +28,40 @@ static ggml_backend_t memdoorllm_gpu_init(int i) {
 static ggml_backend_buffer_type_t memdoorllm_buft_of(struct ggml_tensor * t) {
 	ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
 	return buf ? ggml_backend_buffer_get_type(buf) : NULL;
+}
+
+// memdoorllm_portable is size bytes of host memory pinned for every GPU
+// (cudaHostRegister with cudaHostRegisterPortable, from the CUDA runtime
+// ggml-cuda loaded), NULL without it. ggml's host buffers (cudaMallocHost)
+// are pinned for the device current when they were made: a copy between
+// another device and them is staged by the driver through the first.
+static int (*memdoorllm_host_register)(void *, size_t, unsigned int) = NULL;
+static int (*memdoorllm_host_unregister)(void *) = NULL;
+static void * memdoorllm_portable(size_t size) {
+	static int looked = 0;
+	if (!looked) {
+		looked = 1;
+		const char *names[] = {"libcudart.so.12", "libcudart.so.13", "libcudart.so", NULL};
+		for (int i = 0; names[i] != NULL && memdoorllm_host_register == NULL; i++) {
+			void *h = dlopen(names[i], RTLD_NOW | RTLD_NOLOAD);
+			if (h == NULL) continue;
+			memdoorllm_host_register = (int (*)(void *, size_t, unsigned int)) dlsym(h, "cudaHostRegister");
+			memdoorllm_host_unregister = (int (*)(void *)) dlsym(h, "cudaHostUnregister");
+		}
+	}
+	if (memdoorllm_host_register == NULL || memdoorllm_host_unregister == NULL) return NULL;
+	void *p = NULL;
+	if (posix_memalign(&p, 4096, size) != 0) return NULL;
+	if (memdoorllm_host_register(p, size, 1) != 0) { // cudaHostRegisterPortable
+		free(p);
+		return NULL;
+	}
+	return p;
+}
+static void memdoorllm_portable_free(void *p) {
+	if (p == NULL) return;
+	memdoorllm_host_unregister(p);
+	free(p);
 }
 
 */
@@ -363,6 +402,12 @@ func (b *Backend) beOf(t *C.struct_ggml_tensor) C.ggml_backend_t {
 	return nil
 }
 
+// portable is n bytes of host memory pinned for every device, nil where
+// the CUDA runtime is not loaded; portableFree gives it back.
+func portable(n int) unsafe.Pointer { return C.memdoorllm_portable(C.size_t(n)) }
+
+func portableFree(p unsafe.Pointer) { C.memdoorllm_portable_free(p) }
+
 // stagedSends queues ss through pinned host memory: each source read on
 // its device's stream behind the part that computed it, an event there,
 // and the destination written on its own stream once the event is
@@ -390,15 +435,14 @@ func (b *Backend) stagedSends(ss []send) {
 
 // sendStage is a send's pinned bytes and the event its read records.
 type sendStage struct {
-	buf  C.ggml_backend_buffer_t
-	base unsafe.Pointer
+	base unsafe.Pointer // pinned for every device (portable)
 	ev   C.ggml_backend_event_t
 }
 
 // staged makes s's stage on first use: false when the device has none.
 func (b *Backend) staged(s *send, from C.ggml_backend_t) bool {
 	if s.st != nil {
-		return s.st.buf != nil
+		return s.st.base != nil
 	}
 	s.st = &sendStage{}
 	dev := C.ggml_backend_get_device(from)
@@ -406,22 +450,16 @@ func (b *Backend) staged(s *send, from C.ggml_backend_t) bool {
 		!C.ggml_is_contiguous(s.src) || !C.ggml_is_contiguous(s.dst) {
 		return false
 	}
-	buft := C.ggml_backend_dev_host_buffer_type(dev)
-	if buft == nil {
-		return false
-	}
-	buf := C.ggml_backend_buft_alloc_buffer(buft, C.ggml_nbytes(s.dst))
+	base := portable(int(C.ggml_nbytes(s.dst)))
 	ev := C.ggml_backend_event_new(dev)
-	if buf == nil || ev == nil {
-		if buf != nil {
-			C.ggml_backend_buffer_free(buf)
-		}
+	if base == nil || ev == nil {
+		portableFree(base)
 		if ev != nil {
 			C.ggml_backend_event_free(ev)
 		}
 		return false
 	}
-	s.st.buf, s.st.base, s.st.ev = buf, C.ggml_backend_buffer_get_base(buf), ev
+	s.st.base, s.st.ev = base, ev
 	return true
 }
 
@@ -433,9 +471,7 @@ func freeStages(ss []send) {
 				C.ggml_backend_event_synchronize(st.ev)
 				C.ggml_backend_event_free(st.ev)
 			}
-			if st.buf != nil {
-				C.ggml_backend_buffer_free(st.buf)
-			}
+			portableFree(st.base)
 			ss[i].st = nil
 		}
 	}

@@ -489,6 +489,8 @@ type stepPipe struct {
 	buf  [2]C.ggml_backend_buffer_t
 	base [2]unsafe.Pointer
 	ev   [2]C.ggml_backend_event_t
+	// portable: base is host memory pinned for every device, not buf's.
+	portable bool
 	// devEv: a run over several devices, an event a slot on each device
 	// but the last, after its graphs and carries (LaunchRows).
 	devEv   [2][]C.ggml_backend_event_t
@@ -542,13 +544,19 @@ func (b *Backend) newPipeOn(be C.ggml_backend_t, rows int) *stepPipe {
 	}
 	p := &stepPipe{size: pipeSlot, head: (4*rows + 255) &^ 255}
 	for i := range p.buf {
-		p.buf[i] = C.ggml_backend_buft_alloc_buffer(buft, C.size_t(p.size))
+		if len(b.devs) > 1 {
+			// Over several devices the slot is read and written by each:
+			// pinned for all of them (portable), or a copy between one and
+			// memory pinned for another goes through the other's queue.
+			p.base[i], p.portable = portable(p.size), true
+		} else if p.buf[i] = C.ggml_backend_buft_alloc_buffer(buft, C.size_t(p.size)); p.buf[i] != nil {
+			p.base[i] = C.ggml_backend_buffer_get_base(p.buf[i])
+		}
 		p.ev[i] = C.ggml_backend_event_new(dev)
-		if p.buf[i] == nil || p.ev[i] == nil {
+		if p.base[i] == nil || p.ev[i] == nil {
 			p.free()
 			return nil
 		}
-		p.base[i] = C.ggml_backend_buffer_get_base(p.buf[i])
 	}
 	return p
 }
@@ -571,6 +579,10 @@ func (p *stepPipe) free() {
 			C.ggml_backend_buffer_free(p.buf[i])
 			p.buf[i] = nil
 		}
+		if p.portable && p.base[i] != nil {
+			portableFree(p.base[i])
+		}
+		p.base[i] = nil
 	}
 }
 
