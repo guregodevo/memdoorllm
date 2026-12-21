@@ -382,6 +382,12 @@ func (b *Backend) beOf(t *C.struct_ggml_tensor) C.ggml_backend_t {
 	return nil
 }
 
+// pull copies src into dst on be's stream once ev is reached
+// (memdoorllm_pull): false without the patch.
+func pull(be C.ggml_backend_t, ev C.ggml_backend_event_t, dst, src *C.struct_ggml_tensor) bool {
+	return C.memdoorllm_pull(be, ev, dst, src) != 0
+}
+
 // sendAsync queues the copies of ss (splitAsync).
 func (b *Backend) sendAsync(ss []send) {
 	for _, s := range ss {

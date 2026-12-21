@@ -1570,7 +1570,7 @@ func (s *step) LaunchRows(offs []int, toks, set, ring []int32) bool {
 			// batch queued since (scripts/ggml-patches/peer-pull.py). Without
 			// the patch, ggml's copy, behind all that is queued.
 			to := s.b.beOf(s.rs.tokDst)
-			if C.memdoorllm_pull(to, p.ev[p.slot^1], s.rs.tokDst, s.rs.tokSrc) == 0 {
+			if !pull(to, p.ev[p.slot^1], s.rs.tokDst, s.rs.tokSrc) {
 				C.ggml_backend_tensor_copy_async(s.be, to, s.rs.tokSrc, s.rs.tokDst)
 			}
 		}
