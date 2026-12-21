@@ -76,8 +76,9 @@ func (m *Model) NewBatchDecoder() *BatchDecoder { return &BatchDecoder{m: m} }
 // offsets[j] on caches[j], a list of LinearCache and KVCache (and caches
 // of the model's own, which the decoder leaves alone); held, when not nil,
 // are the rows on and off. A model whose step is not always the step
-// before it also says so: RecordsAt(offsets) false has the step computed
-// as usual, not recorded (Qwen4 past its indexer's budget).
+// before it also says so: RecordsAt(b, offsets) false has the step
+// computed as usual, not recorded (Qwen4 past its indexer's budget, its
+// picks made on the host).
 type BatchForward interface {
 	ForwardBatchT(b engine.Backend, idsT engine.Tensor, offsets []int, caches [][]qwen.LayerCache, held *RowsOn) engine.Tensor
 	// JoinLayers is, for each cache of a conversation's list, the layer
@@ -597,7 +598,9 @@ func (d *BatchDecoder) record(b engine.Backend, toks []int32, offsets []int, cac
 		engine.NotRecorded("rows held on a backend that holds none")
 		return nil // computed as usual
 	}
-	if ra, ok := d.m.(interface{ RecordsAt(offsets []int) bool }); ok && !ra.RecordsAt(offsets) {
+	if ra, ok := d.m.(interface {
+		RecordsAt(b engine.Backend, offsets []int) bool
+	}); ok && !ra.RecordsAt(b, offsets) {
 		engine.NotRecorded("a row past the indexers' budget")
 		return nil // computed as usual
 	}

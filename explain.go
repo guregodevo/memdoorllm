@@ -24,6 +24,9 @@ type Target struct {
 	// Bandwidth is the bytes a second a device reads its memory at (an RTX
 	// 5090: 1,792e9), 0 for no estimate: a plan's cost is counted from it.
 	Bandwidth int64
+	// Off is the fast paths turned off, as NAME=0 in the environment does:
+	// a planner's hint, to see the plan without one.
+	Off []string
 	Limits
 }
 
@@ -94,6 +97,10 @@ type Plan struct {
 	// step is recorded and replayed, 0 for any length (the indexers'
 	// budget, qwen35.RecordsUnder).
 	RecordBudget int
+	// PicksOnDevice is whether rows past that budget pick their keys on the
+	// device and so stay in the recorded step (MEMDOORLLM_GGML_INDEX_MASK,
+	// qwen35.RowsPastBudget; #499).
+	PicksOnDevice bool
 
 	// Experts is the experts a layer routes among, Routed those a token
 	// takes, ExpertBytes their weights; 0 for a model with none (or
@@ -414,10 +421,15 @@ func planFor(a arch, cfg qwen.Config, in planIn) Plan {
 		}
 	}
 
-	for k, v := range fastPathsOver(true, a, p.Streams, p.Devices) {
+	on := fastPathsOver(true, a, p.Streams, p.Devices)
+	for _, k := range in.Off {
+		delete(on, k)
+	}
+	for k, v := range on {
 		p.FastPaths = append(p.FastPaths, k+"="+v)
 	}
 	sort.Strings(p.FastPaths)
+	p.PicksOnDevice = on[indexMaskEnv] == "1"
 
 	// A text step reads nothing outside the text stack (a vision tower).
 	p.StepBytes = p.Weights() - p.OtherBytes + int64(p.Streams)*p.Cache
@@ -453,8 +465,12 @@ func (a arch) name() string {
 // Recorded is whether the decode step of conversations of Context tokens is
 // recorded and replayed, by the model's own rule.
 func (p Plan) Recorded() bool {
-	return p.Batched && qwen35.RecordsUnder(p.RecordBudget, []int{p.Context - 1})
+	return p.Batched && (p.PicksOnDevice || qwen35.RecordsUnder(p.RecordBudget, []int{p.Context - 1}))
 }
+
+// indexMaskEnv is the fast path that keeps rows past the indexers' budget
+// in the recorded step.
+const indexMaskEnv = "MEMDOORLLM_GGML_INDEX_MASK"
 
 // expertsRead is the experts of a layer a step of the plan's streams reads
 // at most: one for each route, and no more than there are.
@@ -496,7 +512,7 @@ func (p Plan) refusals(l Limits) []string {
 	}
 	if l.Recorded && !p.Recorded() {
 		if p.Batched {
-			r = append(r, fmt.Sprintf("recorded: a conversation of %d tokens is past the indexers' budget of %d, its decode step is computed as it comes", p.Context, p.RecordBudget))
+			r = append(r, fmt.Sprintf("recorded: a conversation of %d tokens is past the indexers' budget of %d, its decode step is computed as it comes (%s is off)", p.Context, p.RecordBudget, indexMaskEnv))
 		} else {
 			r = append(r, "recorded: this model decodes one conversation at a time, with no batched step to record")
 		}
@@ -542,7 +558,7 @@ func (p Plan) notes(a arch) []string {
 		return []string{fmt.Sprintf("the weights (%s) do not fit the device (%s)", gb(p.Weights()), gb(p.Device))}
 	}
 	if p.Batched && !p.Recorded() {
-		n = append(n, fmt.Sprintf("a conversation of %d tokens is past the indexers' budget of %d: its decode step is not recorded, and each row of the batch is computed on its own (qwen35.RecordsAt)", p.Context, p.RecordBudget))
+		n = append(n, fmt.Sprintf("a conversation of %d tokens is past the indexers' budget of %d: its decode step is not recorded, and each row of the batch is computed on its own (qwen35.RecordsAt; %s=1 keeps it recorded)", p.Context, p.RecordBudget, indexMaskEnv))
 	}
 	n = append(n, p.unfit()...)
 	if p.BestSplit > 0 {
@@ -636,6 +652,8 @@ func (p Plan) String() string {
 		row("decode step", "one conversation at a time")
 	case p.RecordBudget == 0:
 		row("decode step", fmt.Sprintf("%d rows in one step, recorded once and replayed", p.Streams))
+	case p.PicksOnDevice:
+		row("decode step", fmt.Sprintf("%d rows in one step, recorded and replayed at any length (past the indexers' budget of %d a row picks its keys on the device, %s)", p.Streams, p.RecordBudget, indexMaskEnv))
 	case p.Recorded():
 		row("decode step", fmt.Sprintf("%d rows in one step, recorded and replayed up to %d tokens a conversation (the indexers' budget)", p.Streams, p.RecordBudget))
 	default:

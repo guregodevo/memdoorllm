@@ -177,19 +177,20 @@ func (m *Model) hyperForward(b engine.Backend, idsT engine.Tensor, S, offset int
 }
 
 // RecordsAt reports whether a batched step with row j at offsets[j] is the
-// step before it (BatchForward): every row under the indexers' budget. Past
-// it a row's keys are picked on the host.
-func (m *Model) RecordsAt(offsets []int) bool {
-	if m.hc == nil {
+// step before it (BatchForward): every row under the indexers' budget, or
+// the picks made on b's device (RowsPastBudget). Else past it a row's keys
+// are picked on the host.
+func (m *Model) RecordsAt(b engine.Backend, offsets []int) bool {
+	if m.hc == nil || RowsPastBudget(b) {
 		return true
 	}
 	return RecordsUnder(m.hc.budget, offsets)
 }
 
-// RecordsUnder is RecordsAt's rule for indexers of budget tokens (0: no
-// indexer, every step is the step before it): every row's next token
-// under the budget. The rule a step runs by and a plan made before the
-// model loads reads (llm.Explain).
+// RecordsUnder is RecordsAt's rule for indexers of budget tokens whose
+// picks are made on the host (0: no indexer, every step is the step before
+// it): every row's next token under the budget. The rule a step runs by
+// and a plan made before the model loads reads (llm.Explain).
 func RecordsUnder(budget int, offsets []int) bool {
 	if budget == 0 {
 		return true
@@ -206,11 +207,12 @@ func RecordsUnder(budget int, offsets []int) bool {
 // conversations' next tokens idsT [B], row j at offsets[j] on caches[j]:
 // the mixers, the projections, the experts and the n-gram embedding once
 // over the B rows, the recurrent states in stacks and the keys in pools.
-// With a row past the indexers' budget each row is computed on its own.
+// With a row past the indexers' budget each row is computed on its own,
+// unless the backend picks each row's keys on the device (RowsPastBudget).
 func (m *Model) hyperBatch(b engine.Backend, idsT engine.Tensor, offsets []int, caches [][]qwen.LayerCache, held *RowsOn) engine.Tensor {
 	B := len(offsets)
 	ids := b.Ints(idsT)
-	if !m.RecordsAt(offsets) {
+	if !m.RecordsAt(b, offsets) {
 		return m.hyperRowsAlone(b, ids, offsets, caches, held)
 	}
 	linear := func(at int) []*LinearCache {

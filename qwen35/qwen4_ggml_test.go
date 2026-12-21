@@ -76,7 +76,9 @@ func TestGGMLMatchesTheReference(t *testing.T) {
 // and for single tokens run twice; single tokens against one pass were off
 // by 16%, against pairs by 6%, chunks of 12 against 16 by 3%: random
 // weights route and pick blocks on near ties. Which kernel gives each of
-// those was not isolated.
+// those was not isolated. On an RTX 3090 (82 SMs) the halves too were 5%
+// off (#497): the n-gram gate's mean over 4·T rows took 512 threads a row
+// below 2 rows an SM, 32 above, until scripts/ggml-patches/reduce-rows.py.
 func TestGGMLStepsGiveTheLogitsOfOnePass(t *testing.T) {
 	b := ggml.New()
 	t.Cleanup(b.Close)
@@ -187,14 +189,40 @@ func TestGGMLRepliesDecodedTogetherAreTheRepliesAlone(t *testing.T) {
 	for _, c := range []struct {
 		name, replay   string
 		steps, leaveAt int
-	}{{"recorded, under the budget", "cpu", 6, 3}, {"recorded, past the budget", "cpu", 12, -1}, {"not recorded", "0", 6, 3}} {
+		mask, move     bool
+	}{{"recorded, under the budget", "cpu", 6, 3, false, false}, {"recorded, past the budget", "cpu", 12, -1, false, false}, {"not recorded", "0", 6, 3, false, false},
+		{"past the budget, the picks made on the device", "cpu", 12, -1, true, false},
+		// Rows moved into and out of place (MEMDOORLLM_MOVE_ROWS, on for
+		// a server of several slots), one reply ending past the budget.
+		{"past the budget, the picks made on the device, rows moved, one leaving", "cpu", 12, 10, true, true}} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Setenv("MEMDOORLLM_GGML_REPLAY", c.replay)
 			b := ggml.New()
 			defer b.Close()
+			tol := 2e-3
+			if c.mask {
+				// The rows past the budget decode together, each row's blocks
+				// scored in one product over the pool (SelectRows). On the
+				// CPU that is the bits of each row alone. On a GPU the
+				// product of B rows over the pool's room takes another
+				// kernel than one row's over its length (TF32, AGENTS.md
+				// rule 15), and the tiny model's near-equal block scores
+				// then pick other blocks: the logits part by more than
+				// rounding, so only the CPU is held here.
+				if b.DeviceTotal() >= 0 { // not the CPU
+					t.Skip("the picks of near-equal blocks part on a GPU (rule 15)")
+				}
+				t.Setenv("MEMDOORLLM_GGML_INDEX_MASK", "1")
+				tol = 0
+			}
+			if c.move {
+				was := engine.MoveRows
+				engine.MoveRows = true
+				t.Cleanup(func() { engine.MoveRows = was })
+			}
 			m, want := loadTiny(t, b, "f32")
 			b.PinAll()
-			checkRepliesTogether(t, b, m, wantInts(t, want, "tokens"), c.steps, c.leaveAt, 2e-3)
+			checkRepliesTogether(t, b, m, wantInts(t, want, "tokens"), c.steps, c.leaveAt, tol)
 		})
 	}
 }

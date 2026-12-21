@@ -32,6 +32,7 @@ func explainCmd(args []string, out io.Writer) error {
 	recorded := fs.Bool("recorded", false, "a limit: refuse a plan whose decode step is not recorded and replayed at --context")
 	fits := fs.Bool("fits", false, "a limit: refuse a plan whose streams of --context tokens pass the token budget, the room or a device; with no --streams, plan the most that fit")
 	gbPerS := fs.Float64("gb-per-s", 0, "the GB a second the GPU reads its memory at (an RTX 5090: 1792, an RTX 3090: 936), for the plan's cost in tok/s")
+	off := fs.String("off", "", "fast paths turned off, as NAME=0 in the environment does, comma separated (MEMDOORLLM_GGML_INDEX_MASK)")
 	asJSON := fs.Bool("json", false, "the plan as one line of JSON, for a script to check a run against (scripts/bench/planloop.sh)")
 	// The model may come before or after the flags.
 	var model string
@@ -51,7 +52,7 @@ func explainCmd(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	p, err := llm.Explain(dir, llm.Target{DeviceBytes: int64(*deviceGB * 1e9), Devices: *devices, Streams: *streams, Context: *context, Split: *split, Bandwidth: int64(*gbPerS * 1e9),
+	p, err := llm.Explain(dir, llm.Target{DeviceBytes: int64(*deviceGB * 1e9), Devices: *devices, Streams: *streams, Context: *context, Split: *split, Bandwidth: int64(*gbPerS * 1e9), Off: offList(*off),
 		Limits: llm.Limits{Recorded: *recorded, Fits: *fits}})
 	if err != nil {
 		return err
@@ -89,4 +90,15 @@ func modelDirOf(model string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("%s: not a directory and not an installed model (memdoorllm list)", model)
+}
+
+// offList is the names of --off.
+func offList(s string) []string {
+	var out []string
+	for _, k := range strings.Split(s, ",") {
+		if k = strings.TrimSpace(k); k != "" {
+			out = append(out, k)
+		}
+	}
+	return out
 }

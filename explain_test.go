@@ -112,6 +112,14 @@ func TestAPlanSaysWhenAConversationIsPastTheRecordedStep(t *testing.T) {
 	qwen4 := qwen.Config{ModelType: "qwen4_moe"}
 	in := on5090(19.76e9)
 	in.recordBudget = 4096
+	// With a row's pick made on the device (#499, on by default for this
+	// architecture on CUDA) the step is recorded at any length.
+	in.Context = 16000
+	if p := planFor(a, qwen4, in); !p.PicksOnDevice || !p.Recorded() || hasNote(p, "not recorded") || !strings.Contains(p.String(), "recorded and replayed at any length") {
+		t.Errorf("16,000 tokens with the picks on the device:\n%s", p)
+	}
+	// With it off the picks are the host's, and the budget holds.
+	in.Context, in.Off = 0, []string{indexMaskEnv}
 	if p := planFor(a, qwen4, in); !p.Recorded() || hasNote(p, "not recorded") || !strings.Contains(p.String(), "recorded and replayed up to 4096 tokens") {
 		t.Errorf("2,048 tokens under a budget of 4,096:\n%s", p)
 	}
@@ -254,6 +262,10 @@ func TestAPlanHeldToItsLimitsRefusesOrPlansTheStreamsThatPass(t *testing.T) {
 	// A step past the indexers' budget is refused whatever the streams.
 	hy := on5090(19.76e9)
 	hy.recordBudget, hy.Context, hy.Recorded = 4096, 16000, true
+	if q := planWithin(arch{hyper: true, tokenBytes: 23040}, qwen.Config{ModelType: "qwen4_moe"}, hy); len(q.Refused) != 0 {
+		t.Errorf("16,000 tokens with the picks on the device, held to a recorded step: refused %q", q.Refused)
+	}
+	hy.Off = []string{indexMaskEnv}
 	if q := planWithin(arch{hyper: true, tokenBytes: 23040}, qwen.Config{ModelType: "qwen4_moe"}, hy); len(q.Refused) != 1 || q.Passing != 0 || !strings.Contains(q.Refused[0], "indexers' budget of 4096") {
 		t.Errorf("16,000 tokens held to a recorded step: refused %q, passing %d", q.Refused, q.Passing)
 	}
