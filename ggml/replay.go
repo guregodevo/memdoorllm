@@ -399,6 +399,7 @@ func (rs *recording) setI(t *tensor, v []int32) {
 	if p := rs.stager(); p != nil && len(v) > 0 {
 		if at := p.stage(unsafe.Pointer(&v[0]), 4*len(v), rs.devIx(t)); at != nil {
 			C.ggml_backend_tensor_set_async(rs.beOf(t), t.t, at, 0, C.size_t(4*len(v)))
+			p.feed(t, at, 4*len(v))
 			return
 		}
 		p.fallbacks++
@@ -410,6 +411,7 @@ func (rs *recording) setF(t *tensor, v []float32) {
 	if p := rs.stager(); p != nil && len(v) > 0 {
 		if at := p.stage(unsafe.Pointer(&v[0]), 4*len(v), rs.devIx(t)); at != nil {
 			C.ggml_backend_tensor_set_async(rs.beOf(t), t.t, at, 0, C.size_t(4*len(v)))
+			p.feed(t, at, 4*len(v))
 			return
 		}
 		p.fallbacks++
@@ -504,6 +506,11 @@ type stepPipe struct {
 	// tokRelay: a slot's tokens, read back on the last device, relayed to
 	// the token input's (LaunchRows).
 	tokRelay [2]*relay
+	// fed: over several devices, the inputs the host wrote whole for the
+	// launch being made, by tensor, at their staged bytes (stagedSends);
+	// fedSends counts the sends written from them (pipeLog).
+	fed      map[*C.struct_ggml_tensor]unsafe.Pointer
+	fedSends int
 	// devEv: a run over several devices, an event a slot on each device
 	// but the last, after its graphs and carries (LaunchRows).
 	devEv   [2][]C.ggml_backend_event_t
@@ -541,6 +548,18 @@ func (p *stepPipe) stage(src unsafe.Pointer, n, d int) unsafe.Pointer {
 	copy(unsafe.Slice((*byte)(dst), n), unsafe.Slice((*byte)(src), n))
 	p.used = at + n
 	return dst
+}
+
+// feed notes that the host wrote t whole from at, for the sends that copy
+// t to another device: over several devices only.
+func (p *stepPipe) feed(t *tensor, at unsafe.Pointer, n int) {
+	if len(p.on[p.slot]) == 0 || t.t.view_src != nil || n != int(C.ggml_nbytes(t.t)) {
+		return
+	}
+	if p.fed == nil {
+		p.fed = map[*C.struct_ggml_tensor]unsafe.Pointer{}
+	}
+	p.fed[t.t] = at
 }
 
 // newPipe is a stepPipe on b's device, nil where it has no pinned host
@@ -1596,6 +1615,7 @@ func (s *step) LaunchRows(offs []int, toks, set, ring []int32) bool {
 		}
 	}
 	p.used, p.staging = p.head, true
+	clear(p.fed)
 	if toks != nil {
 		s.rs.setI(s.ids, toks)
 		s.ids.host = append(s.ids.host[:0], toks...)
@@ -1647,7 +1667,7 @@ func (s *step) LaunchRows(offs []int, toks, set, ring []int32) bool {
 			// from pinned copies made behind that run's parts.
 			C.ggml_backend_event_wait(s.rs.segs[0].be, p.ev[p.slot^1])
 		}
-		if !s.b.launchParts(s.rs.segs, s.rs.sends, s.be, s.g, s.rs.post) {
+		if !s.b.launchParts(s.rs.segs, s.rs.sends, s.be, s.g, s.rs.post, p) {
 			panic("ggml: a recorded decode step failed")
 		}
 		// The other devices' streams marked too: a collected run is done
@@ -1696,8 +1716,9 @@ func (s *step) Collect() []int32 {
 	}
 	pipeTimes.wait += time.Since(tw)
 	if pipeTimes.n++; pipeLog && pipeTimes.n == 200 {
-		fmt.Fprintf(os.Stderr, "pipe: 200 collected, a launch %.2f ms on the host, a collect %.2f ms waited\n",
-			float64(pipeTimes.launch.Microseconds())/200e3, float64(pipeTimes.wait.Microseconds())/200e3)
+		fmt.Fprintf(os.Stderr, "pipe: 200 collected, a launch %.2f ms on the host, a collect %.2f ms waited, %d sends written from the host\n",
+			float64(pipeTimes.launch.Microseconds())/200e3, float64(pipeTimes.wait.Microseconds())/200e3, p.fedSends)
+		p.fedSends = 0
 		pipeTimes.launch, pipeTimes.wait, pipeTimes.n = 0, 0, 0
 		if pipeRounds++; pipeRounds == 3 {
 			sendLogs = 0 // the sends of a launch in the steady state

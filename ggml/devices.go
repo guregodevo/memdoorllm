@@ -399,10 +399,24 @@ func (b *Backend) foreignReads(g *C.struct_ggml_cgraph, be C.ggml_backend_t) str
 // (MEMDOORLLM_ROW_GROUPS) over two RTX 3090s then ran one after the other,
 // the devices never busy at once (nsys, 2026-12-21). Without the CUDA
 // runtime, ggml's copy.
-func (b *Backend) stagedSends(ss []send) {
+//
+// A source the host wrote whole for this run (fed by p) is written to the
+// destination from the host as well: read back from its device, it would
+// wait there behind what another row group queued.
+func (b *Backend) stagedSends(ss []send, p *stepPipe) {
 	for i := range ss {
 		s := &ss[i]
 		from, to := b.beOf(s.src), b.beOf(s.dst)
+		if p != nil && to != nil {
+			if at, ok := p.fed[s.src]; ok && C.ggml_nbytes(s.src) == C.ggml_nbytes(s.dst) && C.ggml_is_contiguous(s.dst) {
+				n := int(C.ggml_nbytes(s.dst))
+				if m := p.stage(at, n, b.devOfT(s.dst)); m != nil {
+					C.ggml_backend_tensor_set_async(to, s.dst, m, 0, C.size_t(n))
+					p.fedSends++
+					continue
+				}
+			}
+		}
 		if from == nil || to == nil || from == to || !b.staged(s, from) {
 			if pipeLog && sendLogs < 40 {
 				sendLogs++
@@ -517,7 +531,7 @@ func (b *Backend) runParts(segs []segment, sends []send, be C.ggml_backend_t, g 
 		}
 		return true
 	}
-	ok := b.launchParts(segs, sends, be, g, post)
+	ok := b.launchParts(segs, sends, be, g, post, nil)
 	for i := range b.devs {
 		C.ggml_backend_synchronize(b.devs[i].be)
 	}
@@ -526,13 +540,13 @@ func (b *Backend) runParts(segs []segment, sends []send, be C.ggml_backend_t, g 
 
 // launchParts queues runParts' graphs and copies on the devices' streams
 // and returns without waiting for them.
-func (b *Backend) launchParts(segs []segment, sends []send, be C.ggml_backend_t, g *C.struct_ggml_cgraph, post []segment) bool {
+func (b *Backend) launchParts(segs []segment, sends []send, be C.ggml_backend_t, g *C.struct_ggml_cgraph, post []segment, p *stepPipe) bool {
 	ok := true
 	for _, sg := range segs {
-		b.stagedSends(sg.sends)
+		b.stagedSends(sg.sends, p)
 		ok = ok && C.ggml_backend_graph_compute_async(sg.be, sg.g) == C.GGML_STATUS_SUCCESS
 	}
-	b.stagedSends(sends)
+	b.stagedSends(sends, p)
 	ok = ok && C.ggml_backend_graph_compute_async(be, g) == C.GGML_STATUS_SUCCESS
 	for _, sg := range post {
 		ok = ok && C.ggml_backend_graph_compute_async(sg.be, sg.g) == C.GGML_STATUS_SUCCESS
