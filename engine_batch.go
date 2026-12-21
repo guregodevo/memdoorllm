@@ -216,6 +216,10 @@ func (e *Engine) stepBetweenOwn() {
 		live = e.replaysBetween()
 		if live == nil && e.settleEndedBetween() {
 			live = e.leftBetween()
+			_, _, okDbg := e.repliesBetween()
+			log.Printf("DBG369 left %d ok %v room %v ended %v busy %v", len(live), okDbg, deviceRoom(e.bk, 0), e.endedBetween, e.slotBusy)
+		} else if live == nil {
+			log.Printf("DBG369 no step: replies %d", len(e.stepReplies))
 		}
 		defer func() {
 			if r := recover(); r != nil {
@@ -254,6 +258,7 @@ func (e *Engine) settleEndedBetween() bool {
 		}
 		need := int64(e.slotTokens[c.slot])*e.q35.Desc.TokenBytes() + e.q35.Desc.StateBytes() // its prompt and its reply's room
 		if !deviceRoom(e.bk, need) {
+			log.Printf("DBG369 no room for %d bytes", need)
 			return false
 		}
 		e.drainSteps()
