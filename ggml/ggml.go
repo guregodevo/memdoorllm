@@ -2086,6 +2086,15 @@ func (b *Backend) ownLocked(x *tensor) {
 	ctx := newCtx(ctxMem)
 	n := ne(x.shape)
 	t := C.memdoorllm_new(ctx, x.t._type, n[0], n[1], n[2], n[3])
+	if !bool(C.ggml_is_contiguous(x.t)) || !bool(C.ggml_are_same_shape(x.t, t)) {
+		// A copy needs the same layout; the result stays in its batch.
+		if timing {
+			fmt.Fprintf(os.Stderr, "ggml: a result of %v (ne %d %d %d %d, contiguous %v, op %s) stays in its batch on device %d\n",
+				x.shape, x.t.ne[0], x.t.ne[1], x.t.ne[2], x.t.ne[3], bool(C.ggml_is_contiguous(x.t)), C.GoString(C.ggml_op_desc(x.t)), b.devOf(x))
+		}
+		C.ggml_free(ctx)
+		return
+	}
 	size := C.ggml_backend_buft_get_alloc_size(b.buft, t)
 	memMu.Lock()
 	buf, addr, sl, at := b.takeSurvivor(size)
