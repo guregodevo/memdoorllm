@@ -167,15 +167,13 @@ func (a *IndexedAttention) ForwardBatch(b engine.Backend, x engine.Tensor, kvs, 
 	split := a.Idx.Heads * a.Idx.Dim
 	qk := a.Idx.QK.Forward(b, x)
 	raw := b.Slice(qk, 2, split, split+a.Idx.Dim) // [1, B, Dim]
-	AppendKeys(b, idxs, raw, offsets, a.Idx.Dim)
-	if !pastBudget(offsets, a.Idx.Budget) {
+	pool := AppendKeys(b, idxs, raw, offsets, a.Idx.Dim)
+	if !pastBudget(offsets, a.Idx.Budget) || pool == nil {
 		if sl, ok := b.(engine.StepLimiter); ok {
 			sl.StepLimit(a.Idx.Budget) // past it the step is the masked one
 		}
 		return a.Base.ForwardBatch(b, x, kvs, offsets)
 	}
-	kp := b.(engine.KVPooler)
-	pool := poolOf(kp, idxs, offsets, 0, 1, a.Idx.Dim, 0)
 	return a.Base.ForwardBatchMasked(b, x, kvs, offsets, a.Idx.SelectRows(b, qk, pool, offsets))
 }
 

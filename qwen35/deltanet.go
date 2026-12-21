@@ -854,8 +854,9 @@ func TailLayer(n, c int) *GatedDeltaNet {
 // over them: into the pool the caches are lent to, or one made for them
 // (engine.KVPooler), as a batched attention writes its own; cache by cache
 // on a backend that pools nothing. The values kept beside them are the
-// keys again. Qwen4's indexer keeps each token's key this way.
-func AppendKeys(b engine.Backend, caches []*qwen.KVCache, k engine.Tensor, offsets []int, d int) {
+// keys again. Qwen4's indexer keeps each token's key this way. It returns
+// the pool written, nil when the backend pools nothing.
+func AppendKeys(b engine.Backend, caches []*qwen.KVCache, k engine.Tensor, offsets []int, d int) engine.Pool {
 	B := len(caches)
 	kp, pools := b.(engine.KVPooler)
 	if _, ok := b.(engine.RowAttention); !ok {
@@ -863,11 +864,12 @@ func AppendKeys(b engine.Backend, caches []*qwen.KVCache, k engine.Tensor, offse
 	}
 	if pools {
 		rows := b.Reshape(k, B, 1, 1, d)
-		poolOf(kp, caches, offsets, 0, 1, d, 0).Append(rows, nil, offsets)
+		pool := poolOf(kp, caches, offsets, 0, 1, d, 0)
+		pool.Append(rows, nil, offsets)
 		for j, c := range caches {
 			c.Grow(offsets[j] + 1)
 		}
-		return
+		return pool
 	}
 	ra, _ := b.(engine.BatchStepReplayer)
 	for j, c := range caches {
@@ -877,6 +879,7 @@ func AppendKeys(b engine.Backend, caches []*qwen.KVCache, k engine.Tensor, offse
 		row := b.Reshape(b.Slice(k, 1, j, j+1), 1, 1, 1, d)
 		c.UpdateKeys(b, row)
 	}
+	return nil
 }
 
 // TailWindow is, for conversations whose last n rows of some input a
