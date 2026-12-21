@@ -1412,8 +1412,8 @@ func (b *Backend) flushLocked() {
 			galloc = C.ggml_gallocr_new(b.buft)
 			laid = allocGraph(galloc, g)
 		}
-		fmt.Fprintf(os.Stderr, "ggml: no room for a batch of %d results: %.1f MiB free after a reclaim of %d rounds, %.1f before; the largest nodes: %s\n",
-			len(pending), float64(b.devFree())/(1<<20), rounds, float64(before)/(1<<20), largestNodes(g, 4))
+		fmt.Fprintf(os.Stderr, "ggml: no room for a batch of %d results: %.1f MiB free after a reclaim of %d rounds, %.1f before; the largest nodes: %s; %s\n",
+			len(pending), float64(b.devFree())/(1<<20), rounds, float64(before)/(1<<20), largestNodes(g, 4), b.Resident())
 		if !laid && edgeRoom > 0 && b.devFree() < edgeRoom {
 			// The reclaim left the device full: the next allocation
 			// fails as this one did, and a reclaim is six collections.
