@@ -350,7 +350,7 @@ func TestThe8BitWeightsAreF16WhereTheDeviceHasTheRoom(t *testing.T) {
 // there; two RTX 3090s, every device's memory together, more than one.
 func TestQwen4StreamsFitTheCard(t *testing.T) {
 	const mib = 1 << 20
-	tok, state := int64(23040), int64(62.8*mib)
+	tok, state := int64(23040), int64(65850000) // 62.8 MiB
 	for _, c := range []struct {
 		name        string
 		total, used int64
