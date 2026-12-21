@@ -1559,7 +1559,7 @@ func (s *step) LaunchRows(offs []int, toks, set, ring []int32) bool {
 	s.rs.fillRows(offs)
 	p.staging = false
 	if pipeLog {
-		fmt.Fprintf(os.Stderr, "pipe: %.3f ms step %p ggml launch, %d rows, %d bytes staged, %d writes not staged, %d in flight before, toks %v\n", float64(time.Since(pipeT0).Microseconds())/1e3, s, rows, p.used-p.head, p.fallbacks, len(p.queue), toks != nil)
+		fmt.Fprintf(os.Stderr, "pipe: %.3f ms step %p ggml launch, %d rows, %d bytes staged, %d writes not staged, %d in flight before, toks %v, %d embeddings and %d token inputs made on the host\n", float64(time.Since(pipeT0).Microseconds())/1e3, s, rows, p.used-p.head, p.fallbacks, len(p.queue), toks != nil, len(s.rs.embeds), len(s.rs.tokIns))
 	}
 	p.fallbacks = 0
 	tl := time.Now()
