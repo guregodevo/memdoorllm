@@ -24,6 +24,28 @@ static ggml_backend_buffer_type_t memdoorllm_buft_of(struct ggml_tensor * t) {
 	ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
 	return buf ? ggml_backend_buffer_get_type(buf) : NULL;
 }
+
+#include <dlfcn.h>
+// memdoorllm_pull copies src into dst on be's stream once ev is reached,
+// where the library has scripts/ggml-patches/peer-pull.py: 1 when it did,
+// 0 without the patch or for buffers it does not take.
+static int memdoorllm_pull(ggml_backend_t be, ggml_backend_event_t ev, struct ggml_tensor * dst, struct ggml_tensor * src) {
+	typedef int (*pull_fn)(ggml_backend_t, ggml_backend_event_t, struct ggml_tensor *, const struct ggml_tensor *);
+	static pull_fn f = NULL;
+	static int looked = 0;
+	if (!looked) {
+		looked = 1;
+		const char *names[] = {"libggml-cuda.so", "libggml-cuda.so.0", NULL};
+		for (int i = 0; names[i] != NULL && f == NULL; i++) {
+			void *h = dlopen(names[i], RTLD_NOW | RTLD_NOLOAD);
+			if (h == NULL) continue;
+			f = (pull_fn) dlsym(h, "memdoorllm_pull_v1");
+			dlclose(h);
+		}
+		if (f == NULL) f = (pull_fn) dlsym(RTLD_DEFAULT, "memdoorllm_pull_v1");
+	}
+	return f != NULL && be != NULL ? f(be, ev, dst, src) : 0;
+}
 */
 import "C"
 
@@ -374,7 +396,7 @@ func (b *Backend) sendAsync(ss []send) {
 // runParts runs a recorded step's graphs over several devices: segs, then
 // sends and the last graph g on be, then the carry graphs post; queued
 // (splitAsync) and waited for at the end, or each waited for in turn.
-func (b *Backend) runParts(segs []segment, sends []send, be C.ggml_backend_t, g *C.struct_ggml_cgraph, post []segment, tail []send) bool {
+func (b *Backend) runParts(segs []segment, sends []send, be C.ggml_backend_t, g *C.struct_ggml_cgraph, post []segment) bool {
 	if !splitAsync || len(b.devs) < 2 {
 		for _, sg := range segs {
 			runSends(sg.sends)
@@ -386,7 +408,6 @@ func (b *Backend) runParts(segs []segment, sends []send, be C.ggml_backend_t, g 
 		if C.ggml_backend_graph_compute(be, g) != C.GGML_STATUS_SUCCESS {
 			return false
 		}
-		runSends(tail)
 		for _, sg := range post {
 			if C.ggml_backend_graph_compute(sg.be, sg.g) != C.GGML_STATUS_SUCCESS {
 				return false
@@ -394,7 +415,7 @@ func (b *Backend) runParts(segs []segment, sends []send, be C.ggml_backend_t, g 
 		}
 		return true
 	}
-	ok := b.launchParts(segs, sends, be, g, post, tail)
+	ok := b.launchParts(segs, sends, be, g, post)
 	for i := range b.devs {
 		C.ggml_backend_synchronize(b.devs[i].be)
 	}
@@ -403,7 +424,7 @@ func (b *Backend) runParts(segs []segment, sends []send, be C.ggml_backend_t, g 
 
 // launchParts queues runParts' graphs and copies on the devices' streams
 // and returns without waiting for them.
-func (b *Backend) launchParts(segs []segment, sends []send, be C.ggml_backend_t, g *C.struct_ggml_cgraph, post []segment, tail []send) bool {
+func (b *Backend) launchParts(segs []segment, sends []send, be C.ggml_backend_t, g *C.struct_ggml_cgraph, post []segment) bool {
 	ok := true
 	for _, sg := range segs {
 		b.sendAsync(sg.sends)
@@ -411,7 +432,6 @@ func (b *Backend) launchParts(segs []segment, sends []send, be C.ggml_backend_t,
 	}
 	b.sendAsync(sends)
 	ok = ok && C.ggml_backend_graph_compute_async(be, g) == C.GGML_STATUS_SUCCESS
-	b.sendAsync(tail)
 	for _, sg := range post {
 		ok = ok && C.ggml_backend_graph_compute_async(sg.be, sg.g) == C.GGML_STATUS_SUCCESS
 	}

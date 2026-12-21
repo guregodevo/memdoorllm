@@ -264,14 +264,16 @@ type recording struct {
 	// copies on other devices after it (post), the cache holds of the
 	// segments' writes, the copies made for reads across devices, and
 	// whether the segments were computed once for a recording given up.
-	segs    []segment
-	sends   []send
-	post    []segment
-	tail    []send // copies after the last graph: the drawn tokens to the token input's device
-	grps    []*batch
-	across  map[acrossKey]*tensor
-	crossed []*tensor
-	ran     bool
+	segs  []segment
+	sends []send
+	post  []segment
+	// tokSrc, tokDst: the drawn tokens and the token input, on another
+	// device, that a run launched ahead copies them to.
+	tokSrc, tokDst *C.struct_ggml_tensor
+	grps           []*batch
+	across         map[acrossKey]*tensor
+	crossed        []*tensor
+	ran            bool
 }
 
 // tokFloats is an input a step fills with f of the tokens it runs on and
@@ -1183,10 +1185,9 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 		if d := b.devOf(as(ids)); len(b.devs) < 2 || d < 0 || d == b.cur {
 			C.ggml_build_forward_expand(g, C.ggml_cpy(ctx, sampled, as(ids).t))
 		} else {
-			// The token input is on another device: the drawn tokens are
-			// copied there after the last graph, device to device, and the
-			// next run launched before this one is read.
-			rs.tail = append(rs.tail, send{src: sampled, dst: as(ids).t})
+			// The token input is on another device: a run launched ahead
+			// pulls the tokens the run before drew there (LaunchRows).
+			rs.tokSrc, rs.tokDst = sampled, as(ids).t
 		}
 	}
 	posts := map[int][][2]*tensor{}
@@ -1272,7 +1273,7 @@ func (s *step) computeInto(out []float32) []float32 {
 	t0 := time.Now()
 	replayT.t0 = t0
 	settle()
-	if !s.b.runParts(s.rs.segs, s.rs.sends, s.be, s.g, s.rs.post, s.rs.tail) {
+	if !s.b.runParts(s.rs.segs, s.rs.sends, s.be, s.g, s.rs.post) {
 		panic("ggml: a recorded decode step failed")
 	}
 	t1 := time.Now()
@@ -1562,7 +1563,18 @@ func (s *step) LaunchRows(offs []int, toks, set, ring []int32) bool {
 	}
 	p.fallbacks = 0
 	if len(s.rs.segs) > 0 {
-		if !s.b.launchParts(s.rs.segs, s.rs.sends, s.be, s.g, s.rs.post, s.rs.tail) {
+		if toks == nil && s.rs.tokDst != nil {
+			// The tokens the run before drew, on the last device, pulled to
+			// the token input's behind that run's own event: the other
+			// devices' streams wait for that run alone, not for what another
+			// batch queued since (scripts/ggml-patches/peer-pull.py). Without
+			// the patch, ggml's copy, behind all that is queued.
+			to := s.b.beOf(s.rs.tokDst)
+			if C.memdoorllm_pull(to, p.ev[p.slot^1], s.rs.tokDst, s.rs.tokSrc) == 0 {
+				C.ggml_backend_tensor_copy_async(s.be, to, s.rs.tokSrc, s.rs.tokDst)
+			}
+		}
+		if !s.b.launchParts(s.rs.segs, s.rs.sends, s.be, s.g, s.rs.post) {
 			panic("ggml: a recorded decode step failed")
 		}
 		// The other devices' streams marked too: a collected run is done
