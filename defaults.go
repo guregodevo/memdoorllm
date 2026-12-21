@@ -825,10 +825,11 @@ func hyperStreams(tokenBytes, stateBytes, total, used int64) int {
 
 // hyperStateCopies is twice the states a conversation of Qwen4 holds on the
 // device at most: its own, its mark, and a share of a join's stack. One RTX
-// 3090 beside Qwen4-35B-A3B (2,380 MiB left after the self-check, 62.8 MiB
-// a state), a burst of 40 (2026-12-21): 13 conversations held 1,749 MiB of
-// states, 2.14 each; 12 streams served every load, 16 failed the engine.
-// 2.5 states and 2,048 tokens' cache give 11.
+// 3090 beside Qwen4-35B-A3B (23.0 of 25.3 GB in use after the self-check,
+// 66.2 MB a state), a burst of 40 (2026-12-21): 13 conversations held 1,749
+// MiB of states, 2.14 each; 12 streams served a burst of 40, 16 failed the
+// engine. 2.5 states and 2,048 tokens' cache, 212.6 MB a stream, give 10,
+// which served every load (finding 433).
 const hyperStateCopies = 5
 
 // recountHyper counts a model on streams' default streams and token budget

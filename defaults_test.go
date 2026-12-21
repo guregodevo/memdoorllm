@@ -344,22 +344,21 @@ func TestThe8BitWeightsAreF16WhereTheDeviceHasTheRoom(t *testing.T) {
 }
 
 // QWEN4'S STREAMS FIT THE CARD: from its config (23,040 bytes of caches a
-// token, 62.8 MiB of state) and the memory in use after the self-check. One
-// RTX 3090 (24,124 MiB, 21,746 in use) gives 11: 12 served every load and
-// 16 failed the engine (2026-12-21). An RTX 5090 gives the 40 measured
-// there; two RTX 3090s, every device's memory together, more than one.
+// token, 66.2 MB of state) and the memory in use after the self-check, as
+// the server printed them (2026-12-21). One RTX 3090, 23.0 of 25.3 GB in
+// use: 10, every load served (12 served a burst, 16 failed the engine). Two
+// RTX 3090s, 23.4 of 50.6 GB: 40, the most measured. An RTX 5090: 40.
 func TestQwen4StreamsFitTheCard(t *testing.T) {
-	const mib = 1 << 20
-	tok, state := int64(23040), int64(65850000) // 62.8 MiB
+	tok, state := int64(23040), int64(66.2e6)
 	for _, c := range []struct {
 		name        string
 		total, used int64
 		want        int
 	}{
-		{"one RTX 3090", 24124 * mib, 21746 * mib, 11},
+		{"one RTX 3090", 25.3e9, 23.0e9, 10},
+		{"two RTX 3090s", 50.6e9, 23.4e9, 40},
 		{"an RTX 5090", 33.7e9, 22.9e9, 40},
-		{"two RTX 3090s", 2 * 24124 * mib, 22180 * mib, 40},
-		{"full", 24124 * mib, 24124 * mib, 1},
+		{"full", 25.3e9, 25.3e9, 1},
 	} {
 		if got := hyperStreams(tok, state, c.total, c.used); got != c.want {
 			t.Errorf("%s: %d streams, want %d", c.name, got, c.want)
