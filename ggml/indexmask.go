@@ -1,0 +1,94 @@
+//go:build ggml
+
+package ggml
+
+/*
+#include "ggml.h"
+*/
+import "C"
+
+import (
+	"github.com/guregodevo/memdoorllm/engine"
+)
+
+// IndexMask is an indexer's mask of the keys L queries read, [L, T] of 0
+// and -Inf, made on the device from their block scores s [L, nb]: query l,
+// at positions[l], reads the k highest of its blocks wholly in its
+// past (done = (offset+l+1)/r of them), ties to the lower index, and its
+// own unfinished block up to itself (engine.IndexMasker). The set is the
+// host's (qwen35's topBlocks), so the mask is the same bits: the k-th
+// highest score is the threshold, the blocks above it are read, and of
+// those equal to it the first in index order until k are (a cumulative
+// sum). Everything stays 0 or 1 until the log at the end.
+func (b *Backend) IndexMask(s engine.Tensor, positions []int, T, r, k int) engine.Tensor {
+	ts := as(s)
+	L, nb := ts.shape[0], ts.shape[1]
+	// Each query's blocks done, their tokens, and its past, from its
+	// position: in a batched step being recorded, inputs each run fills
+	// from the rows' offsets (one query a row).
+	of := func(f func(p int) int) func([]int) []float32 {
+		return func(ps []int) []float32 {
+			out := make([]float32, len(ps))
+			for l, p := range ps {
+				out[l] = float32(f(p))
+			}
+			return out
+		}
+	}
+	td := as(b.StepRowFloats(positions, of(func(p int) int { return (p + 1) / r }), L, 1))
+	tdr := as(b.StepRowFloats(positions, of(func(p int) int { return (p + 1) / r * r }), L, 1))
+	tp := as(b.StepRowFloats(positions, of(func(p int) int { return p + 1 }), L, 1))
+	return b.op(engine.F32, []int{L, T}, []*tensor{ts, td, tdr, tp}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		sv := contig(ctx, f32(ctx, ts)) // ne (nb, L)
+		grid := func(t *C.struct_ggml_tensor, like *C.struct_ggml_tensor) *C.struct_ggml_tensor {
+			return C.ggml_repeat(ctx, t, like)
+		}
+		// A block is valid while wholly in the query's past: n < done, and
+		// both are whole numbers, so done - n > 0.
+		n := C.ggml_reshape_2d(ctx, C.ggml_arange(ctx, 0, C.float(nb), 1), C.int64_t(nb), 1)
+		valid := C.ggml_step(ctx, C.ggml_sub(ctx, grid(td.t, sv), grid(n, sv)))
+		var sel *C.struct_ggml_tensor
+		if nb <= k {
+			sel = valid // every block in the past is read
+		} else {
+			// Invalid blocks score -1, under every score (a ReLU's mean).
+			sv = C.ggml_add(ctx, C.ggml_mul(ctx, sv, valid), C.ggml_sub(ctx, valid, C.ggml_fill(ctx, valid, 1)))
+			order := C.ggml_argsort(ctx, sv, C.GGML_SORT_ORDER_DESC) // ne (nb, L)
+			kth := C.ggml_view_2d(ctx, order, 1, C.int64_t(L), order.nb[1], C.size_t(k-1)*order.nb[0])
+			kth = C.ggml_cont(ctx, kth) // ne (1, L)
+			// Row l's value at its k-th index: a batched get_rows over rows
+			// of one value.
+			vals := C.ggml_reshape_3d(ctx, sv, 1, C.int64_t(nb), C.int64_t(L))
+			thr := C.ggml_get_rows(ctx, vals, C.ggml_reshape_2d(ctx, kth, 1, C.int64_t(L))) // ne (1, 1, L)
+			thr = grid(C.ggml_reshape_2d(ctx, thr, 1, C.int64_t(L)), sv)
+			gt := C.ggml_step(ctx, C.ggml_sub(ctx, sv, thr))
+			lt := C.ggml_step(ctx, C.ggml_sub(ctx, thr, sv))
+			eq := C.ggml_sub(ctx, C.ggml_sub(ctx, C.ggml_fill(ctx, sv, 1), gt), lt)
+			// Of the equal ones, those whose rank (1, 2, ...) is at most
+			// k less the count above: k + 1 - count - rank > 0.
+			above := C.ggml_sum_rows(ctx, gt) // ne (1, L)
+			room := grid(C.ggml_sub(ctx, C.ggml_fill(ctx, above, C.float(k+1)), above), sv)
+			take := C.ggml_mul(ctx, eq, C.ggml_step(ctx, C.ggml_sub(ctx, room, C.ggml_cumsum(ctx, eq))))
+			sel = C.ggml_mul(ctx, C.ggml_add(ctx, gt, take), valid)
+		}
+		// Each block's r tokens, then zeros to T.
+		exp := C.ggml_repeat_4d(ctx, C.ggml_reshape_3d(ctx, sel, 1, C.int64_t(nb), C.int64_t(L)), C.int64_t(r), C.int64_t(nb), C.int64_t(L), 1)
+		exp = C.ggml_reshape_2d(ctx, C.ggml_cont(ctx, exp), C.int64_t(nb*r), C.int64_t(L))
+		if pad := T - nb*r; pad > 0 {
+			z := C.ggml_fill(ctx, C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_F32, C.int64_t(pad), C.int64_t(L)), 0)
+			exp = C.ggml_concat(ctx, exp, z, 0)
+		}
+		// Token t: its block's pick while t < done*r, else read while t <= p.
+		t := C.ggml_reshape_2d(ctx, C.ggml_arange(ctx, 0, C.float(T), 1), C.int64_t(T), 1)
+		tg := grid(t, exp)
+		inBlocks := C.ggml_step(ctx, C.ggml_sub(ctx, grid(tdr.t, exp), tg))
+		causal := C.ggml_step(ctx, C.ggml_sub(ctx, grid(tp.t, exp), tg))
+		allowed := C.ggml_add(ctx, C.ggml_mul(ctx, exp, inBlocks), C.ggml_mul(ctx, C.ggml_sub(ctx, C.ggml_fill(ctx, inBlocks, 1), inBlocks), causal))
+		return C.ggml_log(ctx, allowed)
+	})
+}
+
+// RoPEAt is RoPE with token i of x at pos[i] (engine.PositionsRoPE).
+func (b *Backend) RoPEAt(x engine.Tensor, dims int, traditional bool, base, scale float32, pos engine.Tensor) engine.Tensor {
+	return b.ropeAt(as(x), dims, traditional, base, scale, as(pos), nil)
+}

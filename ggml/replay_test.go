@@ -128,3 +128,54 @@ func TestRecordedStepCarryAndRoPE(t *testing.T) {
 	step.Close()
 	g.Close()
 }
+
+// A WEIGHT FIRST READ IN A RECORDED STEP KEEPS ITS F32 COPY AFTER THE STEP.
+//
+// A small bf16 weight is read through an f32 copy made at its first read
+// (f32Weight). Made while a step was recorded, the copy was one of the
+// step's leaves, let go when the step closed and swept under the weight:
+// Qwen4's indexer norms, first read in the step recorded past the budget,
+// then read another tensor's memory and aborted a server (2026-12-21).
+func TestAWeightFirstReadInARecordedStepKeepsItsCopy(t *testing.T) {
+	replayOnCPU, replayTest = true, true
+	defer func() { replayOnCPU, replayTest = false, false }()
+	g := New()
+	defer g.Close()
+	const D = 128
+	wv, xv := rnd(D, 41), rnd(4*D, 42)
+	w := g.Cast(g.FromFloats(wv, D), engine.BF16)
+	g.Pin(w)
+	g.PinAll()
+	want := func(x []float32) []float32 {
+		wb := g.Floats(g.Cast(w, engine.F32)) // the weight as bf16 holds it
+		out := make([]float32, len(x))
+		for r := 0; r < len(x)/D; r++ {
+			ss := 0.0
+			for _, v := range x[r*D : (r+1)*D] {
+				ss += float64(v) * float64(v)
+			}
+			inv := 1 / math.Sqrt(ss/D+1e-6)
+			for i := 0; i < D; i++ {
+				out[r*D+i] = float32(float64(x[r*D+i]) * inv * float64(wb[i]))
+			}
+		}
+		return out
+	}
+	exp := want(xv)
+	if g.BeginStep(0, nil) == nil {
+		t.Fatal("no recording")
+	}
+	xl := as(g.FromFloats(xv, 4, D))
+	out := g.Reshape(g.RMSNorm(xl, w, 1e-6), 1, 1, 4*D)
+	st, got := g.EndStep(g.FromInt32([]int32{0}, 1), out, nil)
+	if st == nil {
+		t.Fatal("the step was not recorded")
+	}
+	diffOK(t, "the recorded step", 1e-4, got, exp)
+	st.Close()
+	g.Sweep()
+	for i := 0; i < 8; i++ { // take the memory the copy had, were it freed
+		g.Floats(g.Add(g.FromFloats(rnd(D*D, int64(50+i)), D, D), g.FromFloats(rnd(D*D, int64(60+i)), D, D)))
+	}
+	diffOK(t, "the weight read after the step", 1e-4, g.Floats(g.RMSNorm(g.FromFloats(xv, 4, D), w, 1e-6)), exp)
+}

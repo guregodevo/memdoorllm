@@ -1,10 +1,12 @@
 package qwen35
 
 import (
+	"fmt"
 	"math"
 
 	"github.com/guregodevo/memdoorllm/blocks"
 	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"github.com/guregodevo/memdoorllm/qwen"
 	"github.com/guregodevo/memdoorllm/safetensors"
 )
@@ -97,9 +99,16 @@ func (x *Indexer) Select(b engine.Backend, h engine.Tensor, st *qwen.KVCache, of
 	s := b.MatMul(b.Reshape(q, 1, x.Heads*L, x.Dim), kt)   // [1, Heads*L, nb]
 	s = b.Add(s, b.ScalarMul(lo.Minimum(s, b.ScalarMul(s, 0)), -1))
 	s = b.ScalarMul(b.Mean(b.Reshape(s, x.Heads, L, nb), 0), float32(float64(x.Heads)/math.Sqrt(float64(x.Dim))))
+	k := min(x.Budget/r, nb)
+	if im, ok := b.(engine.IndexMasker); ok && indexMask() {
+		pos := make([]int, L)
+		for l := range pos {
+			pos[l] = offset + l
+		}
+		return im.IndexMask(b.Reshape(s, L, nb), pos, T, r, k)
+	}
 	scores := b.Floats(s) // [L, nb]
 
-	k := min(x.Budget/r, nb)
 	inf := float32(math.Inf(-1))
 	mask := make([]float32, L*T)
 	for i := range mask {
@@ -125,6 +134,12 @@ func (x *Indexer) Select(b engine.Backend, h engine.Tensor, st *qwen.KVCache, of
 	return b.FromFloats(mask, L, T)
 }
 
+// indexMask (MEMDOORLLM_GGML_INDEX_MASK=1) makes the mask of the keys past
+// the budget on the device (engine.IndexMasker), the same set as the host's
+// pick: no scores read back at each indexed layer (#489). Read at each
+// call, as memdoorllm's defaults set it.
+func indexMask() bool { return envvar.Getenv("MEMDOORLLM_GGML_INDEX_MASK") == "1" }
+
 // IndexedAttention is an attention with an indexer's choice of keys
 // (blocks.Indexer).
 type IndexedAttention struct {
@@ -144,17 +159,89 @@ func (a *IndexedAttention) Forward(b engine.Backend, x engine.Tensor, kv, idx *q
 }
 
 // ForwardBatch runs B conversations' next tokens x [1, B, hidden], row j
-// at offsets[j], every one under the indexer's budget: each reads all of
-// its keys, and its indexer key is written beside the others' in one pool
-// (AppendKeys). The step holds until a row reaches the budget.
+// at offsets[j]: its indexer key is written beside the others' in one pool
+// (AppendKeys). Under the indexer's budget each row reads all of its keys,
+// and a recorded step holds until a row reaches it. Past it each row reads
+// the keys its pick leaves (SelectRows), in one attention over the B rows:
+// right for rows under the budget too, so that step holds to no budget.
 func (a *IndexedAttention) ForwardBatch(b engine.Backend, x engine.Tensor, kvs, idxs []*qwen.KVCache, offsets []int) engine.Tensor {
 	split := a.Idx.Heads * a.Idx.Dim
-	raw := b.Slice(a.Idx.QK.Forward(b, x), 2, split, split+a.Idx.Dim) // [1, B, Dim]
-	AppendKeys(b, idxs, raw, offsets, a.Idx.Dim)
-	if sl, ok := b.(engine.StepLimiter); ok {
-		sl.StepLimit(a.Idx.Budget)
+	qk := a.Idx.QK.Forward(b, x)
+	raw := b.Slice(qk, 2, split, split+a.Idx.Dim) // [1, B, Dim]
+	pool := AppendKeys(b, idxs, raw, offsets, a.Idx.Dim)
+	if !pastBudget(offsets, a.Idx.Budget) || pool == nil {
+		if sl, ok := b.(engine.StepLimiter); ok {
+			sl.StepLimit(a.Idx.Budget) // past it the step is the masked one
+		}
+		return a.Base.ForwardBatch(b, x, kvs, offsets)
 	}
-	return a.Base.ForwardBatch(b, x, kvs, offsets)
+	return a.Base.ForwardBatchMasked(b, x, kvs, offsets, a.Idx.SelectRows(b, qk, pool, offsets))
+}
+
+// pastBudget reports whether a row at offsets[j] reads past budget keys.
+func pastBudget(offsets []int, budget int) bool {
+	for _, o := range offsets {
+		if o+1 > budget {
+			return true
+		}
+	}
+	return false
+}
+
+// RowsPastBudget reports whether b can decode a batch with rows past the
+// indexers' budget together (IndexedAttention.ForwardBatch): each row's
+// pick made on the device, its pooled attention masked by it.
+func RowsPastBudget(b engine.Backend) bool {
+	_, im := b.(engine.IndexMasker)
+	_, ra := b.(engine.RowAttention)
+	_, kp := b.(engine.KVPooler)
+	_, rr := b.(engine.RelRows)
+	_, pr := b.(engine.PositionsRoPE)
+	return indexMask() && im && ra && kp && rr && pr
+}
+
+// SelectRows is Select for B rows of one token each, row j at offsets[j],
+// their indexer keys in pool (written this step): the mask of the keys each
+// reads, [B, room] of 0 and -Inf, every row's blocks scored in one product.
+// A row under the budget reads all of its keys.
+func (x *Indexer) SelectRows(b engine.Backend, qk engine.Tensor, pool engine.Pool, offsets []int) engine.Tensor {
+	B, r := len(offsets), x.Ratio
+	room := pool.Room()
+	nb := room / r
+	// The step's rows are the pool's first B: it can hold more, spare
+	// rows for replies that join (poolOf).
+	keys := b.Slice(pool.Tensors()[0], 0, 0, B) // [B, 1, room, Dim]
+	rows := b.Reshape(b.Slice(keys, 2, 0, nb*r), B, nb, r, x.Dim)
+	mean := b.Mean(b.Cast(rows, engine.F32), 2) // [B, nb, Dim]
+	if sh := mean.Shape(); len(sh) != 3 || sh[0] != B || sh[1] != nb || sh[2] != x.Dim {
+		panic(fmt.Sprintf("qwen35: the indexer's block means %v, want [%d %d %d]: keys %v, pool of %d rows, room %d", sh, B, nb, x.Dim, pool.Tensors()[0].Shape(), pool.Rows(), room))
+	}
+	if rr, ok := b.(engine.RawReader); ok {
+		mean = b.Cast(mean, rr.DTypeOf(qk))
+	}
+	blocks := x.KNorm.Forward(b, mean)
+	// Block n rotated at n (scaled by r): the same positions at every step,
+	// an input a recorded step fills with them (a RoPE of nb tokens at 0
+	// would end the recording).
+	at := b.(engine.RelRows).StepRowInts(offsets, func([]int) []int32 {
+		p := make([]int32, nb)
+		for n := range p {
+			p[n] = int32(n)
+		}
+		return p
+	}, nb)
+	blocks = b.(engine.PositionsRoPE).RoPEAt(b.Reshape(blocks, 1, B, nb, x.Dim), x.RopeDims, false, x.RopeBase, float32(r), at)
+	kt := b.Transpose(b.Reshape(b.Cast(blocks, engine.F32), B, nb, x.Dim), 0, 2, 1) // [B, Dim, nb]
+	split := x.Heads * x.Dim
+	q := b.Reshape(b.Slice(qk, 2, 0, split), 1, B, x.Heads, x.Dim)
+	q = b.Transpose(x.QNorm.Forward(b, q), 0, 2, 1, 3) // [1, Heads, B, Dim]
+	q = b.(engine.RowAttention).RoPEPositions(q, x.RopeDims, false, x.RopeBase, 1.0, offsets)
+	q = b.Reshape(b.Transpose(b.Cast(q, engine.F32), 2, 1, 0, 3), B, x.Heads, x.Dim)
+	lo := b.(engine.LoopOps)
+	s := b.MatMul(q, kt) // [B, Heads, nb]
+	s = b.Add(s, b.ScalarMul(lo.Minimum(s, b.ScalarMul(s, 0)), -1))
+	s = b.ScalarMul(b.Mean(s, 1), float32(float64(x.Heads)/math.Sqrt(float64(x.Dim))))
+	return b.(engine.IndexMasker).IndexMask(s, offsets, room, r, min(x.Budget/r, nb))
 }
 
 // topBlocks appends to order the indices of the k highest scores of row
