@@ -267,6 +267,7 @@ type recording struct {
 	segs    []segment
 	sends   []send
 	post    []segment
+	tail    []send // copies after the last graph: the drawn tokens to the token input's device
 	grps    []*batch
 	across  map[acrossKey]*tensor
 	crossed []*tensor
@@ -1037,17 +1038,15 @@ func shapeOf(t *C.struct_ggml_tensor) []int {
 
 // step is a recorded decode step (engine.Step).
 type step struct {
-	b  *Backend
-	be C.ggml_backend_t // the device of the last graph (the step's only one, on one device)
-	// hostToks: a run launched ahead is given its tokens (NeedsTokens).
-	hostToks bool
-	rs       *recording
-	ctx      *C.struct_ggml_context
-	g        *C.struct_ggml_cgraph
-	galloc   C.ggml_gallocr_t
-	ids      *tensor
-	logits   *tensor
-	vocab    int
+	b      *Backend
+	be     C.ggml_backend_t // the device of the last graph (the step's only one, on one device)
+	rs     *recording
+	ctx    *C.struct_ggml_context
+	g      *C.struct_ggml_cgraph
+	galloc C.ggml_gallocr_t
+	ids    *tensor
+	logits *tensor
+	vocab  int
 	// uid: the graph has a uid of its own, so ggml-cuda launches its CUDA
 	// graph without comparing its nodes first (staticGraph).
 	uid  bool
@@ -1167,7 +1166,6 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 	}
 	var sampled *C.struct_ggml_tensor
 	var sset, sring *tensor
-	hostToks := false
 	if candIdx != nil && engine.GPUSample && b.sampleIn() && candN <= 1024 {
 		// Each row's token drawn on the device, into the token input the
 		// next run reads. The settings start zero: a temperature of zero
@@ -1185,7 +1183,10 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 		if d := b.devOf(as(ids)); len(b.devs) < 2 || d < 0 || d == b.cur {
 			C.ggml_build_forward_expand(g, C.ggml_cpy(ctx, sampled, as(ids).t))
 		} else {
-			hostToks = true // the token input is on another device: a launch is given the tokens
+			// The token input is on another device: the drawn tokens are
+			// copied there after the last graph, device to device, and the
+			// next run launched before this one is read.
+			rs.tail = append(rs.tail, send{src: sampled, dst: as(ids).t})
 		}
 	}
 	posts := map[int][][2]*tensor{}
@@ -1227,7 +1228,7 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 		panic("ggml: no room on the device for a recorded decode step")
 	}
 	b.noteGalloc(galloc, heldSteps)
-	s := &step{b: b, be: b.be, rs: rs, ctx: ctx, g: g, galloc: galloc, ids: as(ids), logits: tl, vocab: numel(tl.shape), hostToks: hostToks}
+	s := &step{b: b, be: b.be, rs: rs, ctx: ctx, g: g, galloc: galloc, ids: as(ids), logits: tl, vocab: numel(tl.shape)}
 	releaseGrps(rs.grps)
 	rs.grps = nil
 	for _, sg := range rs.segs {
@@ -1271,7 +1272,7 @@ func (s *step) computeInto(out []float32) []float32 {
 	t0 := time.Now()
 	replayT.t0 = t0
 	settle()
-	if !s.b.runParts(s.rs.segs, s.rs.sends, s.be, s.g, s.rs.post) {
+	if !s.b.runParts(s.rs.segs, s.rs.sends, s.be, s.g, s.rs.post, s.rs.tail) {
 		panic("ggml: a recorded decode step failed")
 	}
 	t1 := time.Now()
@@ -1514,11 +1515,10 @@ func (s *step) Piped() bool {
 }
 
 // NeedsTokens reports that a run launched ahead must be given its tokens
-// (engine.TokenPipe): it reads inputs the host makes of them (embeddings
-// read on the host, a model's own token inputs), or its token input lies
-// on another device than the draw.
+// (qwen.TokenStepper): it reads inputs the host makes of them (embeddings
+// read on the host, a model's own token inputs).
 func (s *step) NeedsTokens() bool {
-	return len(s.rs.embeds) > 0 || len(s.rs.tokIns) > 0 || s.hostToks
+	return len(s.rs.embeds) > 0 || len(s.rs.tokIns) > 0
 }
 
 // LaunchRows launches a run without waiting for it (engine.PipeStep): the
@@ -1562,7 +1562,7 @@ func (s *step) LaunchRows(offs []int, toks, set, ring []int32) bool {
 	}
 	p.fallbacks = 0
 	if len(s.rs.segs) > 0 {
-		if !s.b.launchParts(s.rs.segs, s.rs.sends, s.be, s.g, s.rs.post) {
+		if !s.b.launchParts(s.rs.segs, s.rs.sends, s.be, s.g, s.rs.post, s.rs.tail) {
 			panic("ggml: a recorded decode step failed")
 		}
 		// The other devices' streams marked too: a collected run is done
