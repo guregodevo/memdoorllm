@@ -2,7 +2,6 @@ package qwen35
 
 import (
 	"math"
-	"sort"
 
 	"github.com/guregodevo/memdoorllm/blocks"
 	"github.com/guregodevo/memdoorllm/engine"
@@ -107,18 +106,12 @@ func (x *Indexer) Select(b engine.Backend, h engine.Tensor, st *qwen.KVCache, of
 		mask[i] = inf
 	}
 	order := make([]int, 0, nb)
+	buf := make([]float32, 0, nb)
 	for l := 0; l < L; l++ {
 		p := offset + l
 		done := (p + 1) / r // the blocks wholly in the query's past
 		row := scores[l*nb : (l+1)*nb]
-		order = order[:0]
-		for n := 0; n < done; n++ {
-			order = append(order, n)
-		}
-		if done > k {
-			sort.SliceStable(order, func(a, c int) bool { return row[order[a]] > row[order[c]] })
-			order = order[:k]
-		}
+		order = topBlocks(order[:0], buf, row[:done], k)
 		m := mask[l*T : (l+1)*T]
 		for _, n := range order {
 			for t := n * r; t < (n+1)*r; t++ {
@@ -162,4 +155,67 @@ func (a *IndexedAttention) ForwardBatch(b engine.Backend, x engine.Tensor, kvs, 
 		sl.StepLimit(a.Idx.Budget)
 	}
 	return a.Base.ForwardBatch(b, x, kvs, offsets)
+}
+
+// topBlocks appends to order the indices of the k highest scores of row
+// (all of them when k covers the row), ties to the lower index: the first
+// k of a stable sort by score, highest first, as a set. A quickselect
+// finds the k-th score, so a row costs its length, not a sort: a 15,000
+// token prompt of Qwen4 spent 98 s sorting on the host (2026-12-21).
+func topBlocks(order []int, buf, row []float32, k int) []int {
+	if len(row) <= k {
+		for n := range row {
+			order = append(order, n)
+		}
+		return order
+	}
+	thr := kthHighest(append(buf[:0], row...), k)
+	for n, v := range row {
+		if v > thr {
+			order = append(order, n)
+		}
+	}
+	for n, v := range row {
+		if len(order) == k {
+			break
+		}
+		if v == thr {
+			order = append(order, n)
+		}
+	}
+	return order
+}
+
+// kthHighest is the k-th highest value of v (k from 1), v reordered. The
+// split is three ways, above the pivot, equal and below: the scores are
+// ReLU'd, and many can be 0.
+func kthHighest(v []float32, k int) float32 {
+	lo, hi, want := 0, len(v), k-1 // v[lo:hi] holds the answer
+	for hi-lo > 1 {
+		a, b, c := v[lo], v[lo+(hi-lo)/2], v[hi-1]
+		pivot := max(min(a, b), min(max(a, b), c)) // the median of the three
+		gt, i, lt := lo, lo, hi                    // v[lo:gt] > pivot, v[gt:i] == pivot, v[lt:hi] < pivot
+		for i < lt {
+			switch x := v[i]; {
+			case x > pivot:
+				v[gt], v[i] = v[i], v[gt]
+				gt++
+				i++
+			case x < pivot:
+				lt--
+				v[lt], v[i] = v[i], v[lt]
+			default:
+				i++
+			}
+		}
+		switch {
+		case want < gt:
+			hi = gt
+		case want >= lt:
+			lo = lt
+		default:
+			return pivot
+		}
+	}
+	return v[want]
 }
