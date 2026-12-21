@@ -196,7 +196,9 @@ func RowsPastBudget(b engine.Backend) bool {
 	_, im := b.(engine.IndexMasker)
 	_, ra := b.(engine.RowAttention)
 	_, kp := b.(engine.KVPooler)
-	return indexMask() && im && ra && kp
+	_, rr := b.(engine.RelRows)
+	_, pr := b.(engine.PositionsRoPE)
+	return indexMask() && im && ra && kp && rr && pr
 }
 
 // SelectRows is Select for B rows of one token each, row j at offsets[j],
@@ -214,7 +216,17 @@ func (x *Indexer) SelectRows(b engine.Backend, qk engine.Tensor, pool engine.Poo
 		mean = b.Cast(mean, rr.DTypeOf(qk))
 	}
 	blocks := x.KNorm.Forward(b, mean)
-	blocks = b.RoPE(b.Reshape(blocks, 1, B, nb, x.Dim), x.RopeDims, false, x.RopeBase, float32(r), 0)
+	// Block n rotated at n (scaled by r): the same positions at every step,
+	// an input a recorded step fills with them (a RoPE of nb tokens at 0
+	// would end the recording).
+	at := b.(engine.RelRows).StepRowInts(offsets, func([]int) []int32 {
+		p := make([]int32, nb)
+		for n := range p {
+			p[n] = int32(n)
+		}
+		return p
+	}, nb)
+	blocks = b.(engine.PositionsRoPE).RoPEAt(b.Reshape(blocks, 1, B, nb, x.Dim), x.RopeDims, false, x.RopeBase, float32(r), at)
 	kt := b.Transpose(b.Reshape(b.Cast(blocks, engine.F32), B, nb, x.Dim), 0, 2, 1) // [B, Dim, nb]
 	split := x.Heads * x.Dim
 	q := b.Reshape(b.Slice(qk, 2, 0, split), 1, B, x.Heads, x.Dim)

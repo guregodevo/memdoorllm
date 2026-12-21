@@ -244,6 +244,13 @@ type Pool interface {
 	Row(j, n int) (k, v Tensor)
 }
 
+// PositionsRoPE is RoPE with token i of x [..., L, D] at pos[i], pos an
+// I32 tensor [L]: positions a recorded step holds as an input (StepRowInts)
+// rather than its own position.
+type PositionsRoPE interface {
+	RoPEAt(x Tensor, dims int, traditional bool, base, scale float32, pos Tensor) Tensor
+}
+
 // MaskedPool is a Pool whose attention takes a mask of its own beside the
 // rows' lengths: extra [B, n] is added to row j's mask over its first keys,
 // n at least the keys read (an indexer's pick).

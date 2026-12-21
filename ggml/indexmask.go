@@ -87,3 +87,8 @@ func (b *Backend) IndexMask(s engine.Tensor, positions []int, T, r, k int) engin
 		return C.ggml_log(ctx, allowed)
 	})
 }
+
+// RoPEAt is RoPE with token i of x at pos[i] (engine.PositionsRoPE).
+func (b *Backend) RoPEAt(x engine.Tensor, dims int, traditional bool, base, scale float32, pos engine.Tensor) engine.Tensor {
+	return b.ropeAt(as(x), dims, traditional, base, scale, as(pos), nil)
+}
