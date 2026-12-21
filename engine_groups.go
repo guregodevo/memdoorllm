@@ -20,9 +20,14 @@ var rowGroups = envvar.Getenv("MEMDOORLLM_ROW_GROUPS") == "2"
 
 // splitGroups makes the second row group on the first BeginChat, for n
 // slots: the engine keeps n-n/2 of them, its twin n/2. Qwen3.5's family
-// only, at 4 slots and more.
+// only, at 4 slots and more, over two devices and more: on one the groups
+// only halve each step's rows (one RTX 3090, 40 short: 401.8 tok/s and a
+// first token of 18.7 s).
 func (e *Engine) splitGroups(n int) {
 	if !rowGroups || e.lead != nil || e.twin != nil || !e.deltaRows() || n < 4 {
+		return
+	}
+	if d, ok := e.bk.(interface{ Devices() int }); !ok || d.Devices() < 2 {
 		return
 	}
 	t := &Engine{bk: e.bk, window: e.window, tok: e.tok, mtype: e.mtype, stops: e.stops, vocab: e.vocab,
