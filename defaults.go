@@ -786,6 +786,10 @@ func recountStreams(b engine.Backend, a arch, cfg qwen.Config, peak int64) {
 		return
 	}
 	used := total - free
+	if a.hyper && a.stateBytes > 0 {
+		a.recountHyper(total, used)
+		return
+	}
 	if a.plain {
 		a.working = measuredWorking(peak)
 	}
@@ -802,6 +806,52 @@ func recountStreams(b engine.Backend, a arch, cfg qwen.Config, peak int64) {
 				rowsInPlaceTokens = n * 3 / 2
 			}
 			fmt.Fprintf(os.Stderr, "memdoorllm: the replies decoding together hold up to %d tokens after the self-check\n", n)
+		}
+	}
+}
+
+// hyperStreams is the streams a model on streams (Qwen4's) decodes together
+// on devices of total bytes, used of them in use after its self-check: the
+// room left over a stream's cache of plainStreamTokens and its recurrent
+// state held hyperStateCopies times, at most plainMaxStreams. Over several
+// devices total and used are every device's, so the streams grow with them.
+func hyperStreams(tokenBytes, stateBytes, total, used int64) int {
+	per := tokenBytes*plainStreamTokens + stateBytes*hyperStateCopies/2
+	if per <= 0 || total <= used {
+		return 1
+	}
+	return int(max(1, min(plainMaxStreams, (total-used)/per)))
+}
+
+// hyperStateCopies is twice the states a conversation of Qwen4 holds on the
+// device at most: its own, its mark, and a share of a join's stack. One RTX
+// 3090 beside Qwen4-35B-A3B (23.0 of 25.3 GB in use after the self-check,
+// 66.2 MB a state), a burst of 40 (2026-12-21): 13 conversations held 1,749
+// MiB of states, 2.14 each; 12 streams served a burst of 40, 16 failed the
+// engine. 2.5 states and 2,048 tokens' cache, 212.6 MB a stream, give 10,
+// which served every load (finding 433).
+const hyperStateCopies = 5
+
+// recountHyper counts a model on streams' default streams and token budget
+// from its config and the devices' memory in use after its self-check
+// (hyperStreams), lowering them when they come out fewer: an RTX 5090's
+// share (streamBytes) gave one RTX 3090 16 streams, and a burst of 40
+// failed the engine (#488).
+func (a arch) recountHyper(total, used int64) {
+	if _, set := envvar.Lookup("MEMDOORLLM_PARALLEL"); !set && parallel > 1 {
+		if n := hyperStreams(a.tokenBytes, a.stateBytes, total, used); n < parallel {
+			parallel = n
+			fmt.Fprintf(os.Stderr, "memdoorllm: %d streams by default after the self-check (%.1f of %.1f GB in use; %.1f MB a stream: %d tokens' cache, %.1f states of %.1f MB; MEMDOORLLM_PARALLEL=N sets them)\n",
+				n, float64(used)/1e9, float64(total)/1e9, float64(a.tokenBytes*plainStreamTokens+a.stateBytes*hyperStateCopies/2)/1e6,
+				plainStreamTokens, float64(hyperStateCopies)/2, float64(a.stateBytes)/1e6)
+		}
+	}
+	if _, set := envvar.Lookup("MEMDOORLLM_TOKEN_BUDGET"); !set && tokenBudget > 0 && a.tokenBytes > 0 {
+		// The streams' states first: the tokens share what is left.
+		left := total - used - int64(max(parallel, 1))*a.stateBytes*hyperStateCopies/2
+		if n := int(max(0, left) / a.tokenBytes); n < tokenBudget {
+			tokenBudget = max(n, plainStreamTokens)
+			fmt.Fprintf(os.Stderr, "memdoorllm: the replies decoding together hold up to %d tokens after the self-check\n", tokenBudget)
 		}
 	}
 }

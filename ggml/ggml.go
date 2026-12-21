@@ -342,8 +342,12 @@ var flushEvery = func() int {
 }()
 
 // spreadAbove is the batch buffer size from which a flush considers moving
-// its held results out (flushLocked).
-const spreadAbove = 256 << 20
+// its held results out (flushLocked). At 256 MiB a prompt of 15,049 tokens
+// on one RTX 3090 beside Qwen4-35B's 20.9 GB of weights kept every batch of
+// its last 256-token chunk whole, 88 to 228 MiB each, for the states the
+// next chunk reads: 2,066 MiB of batches with 60 MiB held in them, and the
+// prompt found no room at 6,400 tokens (#488).
+const spreadAbove = 64 << 20
 
 // maxNodes bounds one recording context (results and intermediates): a
 // result is about two nodes, so flushEvery results leave room to spare.
@@ -1412,8 +1416,8 @@ func (b *Backend) flushLocked() {
 			galloc = C.ggml_gallocr_new(b.buft)
 			laid = allocGraph(galloc, g)
 		}
-		fmt.Fprintf(os.Stderr, "ggml: no room for a batch of %d results: %.1f MiB free after a reclaim of %d rounds, %.1f before; the largest nodes: %s\n",
-			len(pending), float64(b.devFree())/(1<<20), rounds, float64(before)/(1<<20), largestNodes(g, 4))
+		fmt.Fprintf(os.Stderr, "ggml: no room for a batch of %d results: %.1f MiB free after a reclaim of %d rounds, %.1f before; the largest nodes: %s; %s\n",
+			len(pending), float64(b.devFree())/(1<<20), rounds, float64(before)/(1<<20), largestNodes(g, 4), b.Resident())
 		if !laid && edgeRoom > 0 && b.devFree() < edgeRoom {
 			// The reclaim left the device full: the next allocation
 			// fails as this one did, and a reclaim is six collections.
@@ -1742,8 +1746,11 @@ func (b *Backend) moreRoom() bool {
 }
 
 // allocCtx allocates ctx's tensors on the device, again after the buffers
-// kept for reuse are freed, then after each thing OnNoRoom's function gives
-// up; nil when there is still no room.
+// kept for reuse are freed, after a collection of what nobody holds, then
+// after each thing OnNoRoom's function gives up; nil when there is still no
+// room. askRoom's order: a burst of 40 on one RTX 3090 failed a join's key
+// and value pool with nothing waiting to give up, and the engine failed
+// its 13 replies (#488).
 func (b *Backend) allocCtx(ctx *C.struct_ggml_context) C.ggml_backend_buffer_t {
 	try := func() C.ggml_backend_buffer_t {
 		if failCtxAllocs > 0 {
@@ -1754,6 +1761,10 @@ func (b *Backend) allocCtx(ctx *C.struct_ggml_context) C.ggml_backend_buffer_t {
 	}
 	buf := try()
 	if buf == nil && b.drainKept() {
+		buf = try()
+	}
+	if buf == nil && !b.cpu {
+		b.reclaimRound()
 		buf = try()
 	}
 	for buf == nil && b.moreRoom() {
