@@ -76,7 +76,9 @@ func TestGGMLMatchesTheReference(t *testing.T) {
 // and for single tokens run twice; single tokens against one pass were off
 // by 16%, against pairs by 6%, chunks of 12 against 16 by 3%: random
 // weights route and pick blocks on near ties. Which kernel gives each of
-// those was not isolated.
+// those was not isolated. On an RTX 3090 (82 SMs) the halves too were 5%
+// off (#497): the n-gram gate's mean over 4·T rows took 512 threads a row
+// below 2 rows an SM, 32 above, until scripts/ggml-patches/reduce-rows.py.
 func TestGGMLStepsGiveTheLogitsOfOnePass(t *testing.T) {
 	b := ggml.New()
 	t.Cleanup(b.Close)
