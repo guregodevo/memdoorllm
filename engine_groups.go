@@ -1,6 +1,9 @@
 package llm
 
 import (
+	"log"
+	"time"
+
 	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/envvar"
 )
@@ -103,13 +106,41 @@ func (e *Engine) stepGroups(rs []Reply) {
 			b = append(b, r)
 		}
 	}
+	t0 := time.Now()
 	if len(a) > 0 {
 		e.stepChats(a)
 	}
+	t1 := time.Now()
 	if len(b) > 0 {
 		e.twin.stepChats(b)
 	}
+	if groupLog {
+		gl.a += t1.Sub(t0)
+		gl.b += time.Since(t1)
+		if !gl.last.IsZero() {
+			gl.out += t0.Sub(gl.last)
+		}
+		gl.last = time.Now()
+		if gl.n++; gl.n == 200 {
+			log.Printf("row groups: 200 rounds of %d+%d rows, a round: first group %.2f ms, second %.2f, outside %.2f",
+				len(a), len(b), ms(gl.a)/200, ms(gl.b)/200, ms(gl.out)/200)
+			gl = groupTimes{last: gl.last}
+		}
+	}
 }
+
+// groupLog is MEMDOORLLM_GROUP_LOG=1: where a round of the two groups goes.
+var groupLog = envvar.Getenv("MEMDOORLLM_GROUP_LOG") == "1"
+
+type groupTimes struct {
+	a, b, out time.Duration
+	n         int
+	last      time.Time
+}
+
+var gl groupTimes
+
+func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
 
 // beginGroups is BeginChats over two row groups: each prompt given a group
 // (groupFor), each group's prompts begun together.
