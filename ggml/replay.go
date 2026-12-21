@@ -1239,20 +1239,8 @@ func (s *step) computeInto(out []float32) []float32 {
 	t0 := time.Now()
 	replayT.t0 = t0
 	settle()
-	for _, sg := range s.rs.segs {
-		runSends(sg.sends)
-		if st := C.ggml_backend_graph_compute(sg.be, sg.g); st != C.GGML_STATUS_SUCCESS {
-			panic("ggml: a recorded decode step failed")
-		}
-	}
-	runSends(s.rs.sends)
-	if st := C.ggml_backend_graph_compute(s.be, s.g); st != C.GGML_STATUS_SUCCESS {
+	if !s.b.runParts(s.rs.segs, s.rs.sends, s.be, s.g, s.rs.post) {
 		panic("ggml: a recorded decode step failed")
-	}
-	for _, sg := range s.rs.post {
-		if st := C.ggml_backend_graph_compute(sg.be, sg.g); st != C.GGML_STATUS_SUCCESS {
-			panic("ggml: a recorded decode step failed")
-		}
 	}
 	t1 := time.Now()
 	s.b.stats.addGraph(int(C.ggml_graph_n_nodes(s.g)), 0, 0, int64(C.ggml_gallocr_get_buffer_size(s.galloc, 0)), 0, t1.Sub(t0))

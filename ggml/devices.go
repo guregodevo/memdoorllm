@@ -337,6 +337,78 @@ func runSends(ss []send) {
 	}
 }
 
+// splitAsync queues a recorded step's parts over several devices without
+// waiting between them (runParts): each part's graph on its device's
+// stream, each copy between devices on its source's stream with the
+// destination's stream waiting for it, and a device's carry copies beside
+// the parts after its own. Waited for, every part ran one after the other
+// and the carry copies after the last. MEMDOORLLM_GGML_SPLIT_ASYNC=0 turns
+// it off.
+var splitAsync = envvar.Getenv("MEMDOORLLM_GGML_SPLIT_ASYNC") != "0"
+
+// beOf is the backend of the device holding t, nil for a buffer no device
+// names (the host's).
+func (b *Backend) beOf(t *C.struct_ggml_tensor) C.ggml_backend_t {
+	if bt := C.memdoorllm_buft_of(t); bt != nil {
+		for i := range b.devs {
+			if b.devs[i].buft == bt {
+				return b.devs[i].be
+			}
+		}
+	}
+	return nil
+}
+
+// sendAsync queues the copies of ss (splitAsync).
+func (b *Backend) sendAsync(ss []send) {
+	for _, s := range ss {
+		from, to := b.beOf(s.src), b.beOf(s.dst)
+		if from == nil || to == nil {
+			C.ggml_backend_tensor_copy(s.src, s.dst)
+			continue
+		}
+		C.ggml_backend_tensor_copy_async(from, to, s.src, s.dst)
+	}
+}
+
+// runParts runs a recorded step's graphs over several devices: segs, then
+// sends and the last graph g on be, then the carry graphs post; queued
+// (splitAsync) and waited for at the end, or each waited for in turn.
+func (b *Backend) runParts(segs []segment, sends []send, be C.ggml_backend_t, g *C.struct_ggml_cgraph, post []segment) bool {
+	if !splitAsync || len(b.devs) < 2 {
+		for _, sg := range segs {
+			runSends(sg.sends)
+			if C.ggml_backend_graph_compute(sg.be, sg.g) != C.GGML_STATUS_SUCCESS {
+				return false
+			}
+		}
+		runSends(sends)
+		if C.ggml_backend_graph_compute(be, g) != C.GGML_STATUS_SUCCESS {
+			return false
+		}
+		for _, sg := range post {
+			if C.ggml_backend_graph_compute(sg.be, sg.g) != C.GGML_STATUS_SUCCESS {
+				return false
+			}
+		}
+		return true
+	}
+	ok := true
+	for _, sg := range segs {
+		b.sendAsync(sg.sends)
+		ok = ok && C.ggml_backend_graph_compute_async(sg.be, sg.g) == C.GGML_STATUS_SUCCESS
+	}
+	b.sendAsync(sends)
+	ok = ok && C.ggml_backend_graph_compute_async(be, g) == C.GGML_STATUS_SUCCESS
+	for _, sg := range post {
+		ok = ok && C.ggml_backend_graph_compute_async(sg.be, sg.g) == C.GGML_STATUS_SUCCESS
+	}
+	for i := range b.devs {
+		C.ggml_backend_synchronize(b.devs[i].be)
+	}
+	return ok
+}
+
 // switchLocked makes device d the current one: what was recorded on the
 // device before is sealed as a segment while a step is recorded, computed
 // there otherwise. Called with b.mu held; a panic (no room) unlocks it, as
