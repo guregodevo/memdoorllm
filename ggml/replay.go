@@ -1562,6 +1562,8 @@ func (s *step) LaunchRows(offs []int, toks, set, ring []int32) bool {
 		fmt.Fprintf(os.Stderr, "pipe: ggml launch, %d rows, %d bytes staged, %d writes not staged, %d in flight before\n", rows, p.used-p.head, p.fallbacks, len(p.queue))
 	}
 	p.fallbacks = 0
+	tl := time.Now()
+	defer func() { pipeTimes.launch += time.Since(tl) }()
 	if len(s.rs.segs) > 0 {
 		if toks == nil && s.rs.tokDst != nil {
 			// The tokens the run before drew, on the last device, pulled to
@@ -1613,12 +1615,26 @@ func (s *step) Collect() []int32 {
 	}
 	slot := p.queue[0]
 	p.queue = p.queue[1:]
+	tw := time.Now()
 	C.ggml_backend_event_synchronize(p.ev[slot])
 	for _, ev := range p.devEv[slot] {
 		C.ggml_backend_event_synchronize(ev)
 	}
+	pipeTimes.wait += time.Since(tw)
+	if pipeTimes.n++; pipeLog && pipeTimes.n == 200 {
+		fmt.Fprintf(os.Stderr, "pipe: 200 collected, a launch %.2f ms on the host, a collect %.2f ms waited\n",
+			float64(pipeTimes.launch.Microseconds())/200e3, float64(pipeTimes.wait.Microseconds())/200e3)
+		pipeTimes.launch, pipeTimes.wait, pipeTimes.n = 0, 0, 0
+	}
 	rows := int(C.ggml_nelements(s.sampled))
 	return append([]int32(nil), unsafe.Slice((*int32)(p.base[slot]), rows)...)
+}
+
+// pipeTimes is the host's time in launches and in collects' waits
+// (pipeLog, every 200 collects).
+var pipeTimes struct {
+	launch, wait time.Duration
+	n            int
 }
 
 // Launched is how many runs wait to be collected (engine.PipeStep).
