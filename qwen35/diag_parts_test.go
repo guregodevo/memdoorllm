@@ -146,3 +146,105 @@ func TestDiagWhereLayerOneParts(t *testing.T) {
 		t.Logf("%-14s off by %.3g of %.3g", name, d, sc)
 	}
 }
+
+// firstAlong is the first n along axis ax of vals shaped sh.
+func firstAlong(vals []float32, sh []int, ax, n int) ([]float32, []int) {
+	outer, inner := 1, 1
+	for i := 0; i < ax; i++ {
+		outer *= sh[i]
+	}
+	for i := ax + 1; i < len(sh); i++ {
+		inner *= sh[i]
+	}
+	var out []float32
+	for o := 0; o < outer; o++ {
+		base := o * sh[ax] * inner
+		out = append(out, vals[base:base+n*inner]...)
+	}
+	ns := append([]int(nil), sh...)
+	ns[ax] = n
+	return out, ns
+}
+
+// TestDiagWhichPartOfLayerOnePartsAlone: each part of layer 1 given the
+// same input in both passes (the 2n pass's, its first n for the other).
+func TestDiagWhichPartOfLayerOnePartsAlone(t *testing.T) {
+	b := ggml.New()
+	t.Cleanup(b.Close)
+	m, want := loadTiny(t, b, "f32")
+	b.PinAll()
+	ids := wantInts(t, want, "tokens")
+	S := len(ids)
+	n := S / 2
+	const L = 1
+	axis := func(sh []int, k int) int {
+		for a, d := range sh {
+			if d == k {
+				return a
+			}
+		}
+		t.Fatalf("no axis of %d in %v", k, sh)
+		return -1
+	}
+	type in struct {
+		v  []float32
+		sh []int
+	}
+	ins := map[string]in{}
+	host := func(x engine.Tensor) in { return in{b.Floats(x), x.Shape()} }
+	// The 2n pass, keeping each part's input.
+	var h0 in
+	m.hyperStreams(b, b.FromInt32(ids, S), S, 0, m.newCaches(), func(i int, h engine.Tensor) {
+		if i == L-1 {
+			h0 = host(h)
+		}
+	})
+	l := m.Blocks[L]
+	{
+		caches := m.newCaches()
+		h := b.FromFloats(h0.v, h0.sh...)
+		h = l.ple.Forward(b, h, ids, []int{0}, false,
+			[]*histCache{caches[m.hc.histAt[L]].(*histCache)}, []*LinearCache{caches[m.hc.tailAt[L]].(*LinearCache)}, nil)
+		ins["mixHC"] = host(h)
+		mix, inject := l.mixHC.Forward(b, h)
+		ins["mixer"] = host(mix)
+		h = l.mixHC.injectInto(b, h, m.hyperMixer(b, L, mix, caches, 0), inject)
+		ins["ffnHC"] = host(h)
+		mix, _ = l.ffnHC.Forward(b, h)
+		ins["ffn"] = host(mix)
+	}
+	part := func(name string, k int) []float32 {
+		x := ins[name]
+		v, sh := x.v, x.sh
+		if k != S {
+			v, sh = firstAlong(v, sh, axis(sh, S), k)
+		}
+		caches := m.newCaches()
+		t := b.FromFloats(v, sh...)
+		var o engine.Tensor
+		switch name {
+		case "mixHC":
+			o, _ = l.mixHC.Forward(b, t)
+		case "mixer":
+			o = m.hyperMixer(b, L, t, caches, 0)
+		case "ffnHC":
+			o, _ = l.ffnHC.Forward(b, t)
+		case "ffn":
+			o = l.hyperFFN(b, t)
+		}
+		ov, osh := b.Floats(o), o.Shape()
+		if k == S {
+			ov, _ = firstAlong(ov, osh, axis(osh, S), n)
+		}
+		return ov
+	}
+	for _, name := range []string{"mixHC", "mixer", "ffnHC", "ffn"} {
+		a, p := part(name, n), part(name, S)
+		d, sc := 0.0, 0.0
+		for j := range a {
+			d = math.Max(d, math.Abs(float64(a[j]-p[j])))
+			sc = math.Max(sc, math.Abs(float64(p[j])))
+		}
+		t.Logf("%-6s alone off by %.3g of %.3g", name, d, sc)
+	}
+}
