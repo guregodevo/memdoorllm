@@ -187,13 +187,14 @@ func TestGGMLRepliesDecodedTogetherAreTheRepliesAlone(t *testing.T) {
 	for _, c := range []struct {
 		name, replay   string
 		steps, leaveAt int
-		mask           bool
-	}{{"recorded, under the budget", "cpu", 6, 3, false}, {"recorded, past the budget", "cpu", 12, -1, false}, {"not recorded", "0", 6, 3, false},
-		{"past the budget, the picks made on the device", "cpu", 12, -1, true},
-		// A reply that ends past the budget leaves the pool its rows: the
-		// step's are its first ones (a server's 10 rows aborted in a
+		mask, move     bool
+	}{{"recorded, under the budget", "cpu", 6, 3, false, false}, {"recorded, past the budget", "cpu", 12, -1, false, false}, {"not recorded", "0", 6, 3, false, false},
+		{"past the budget, the picks made on the device", "cpu", 12, -1, true, false},
+		// Rows moved into and out of place (MEMDOORLLM_MOVE_ROWS, on for
+		// a server of several slots): the pool can hold more rows than the
+		// step's, which are its first ones (a server's 10 rows aborted in a
 		// reshape of all of them, 2026-12-21).
-		{"past the budget, the picks made on the device, one leaving", "cpu", 12, 10, true}} {
+		{"past the budget, the picks made on the device, rows moved, one leaving", "cpu", 12, 10, true, true}} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Setenv("MEMDOORLLM_GGML_REPLAY", c.replay)
 			b := ggml.New()
@@ -213,6 +214,11 @@ func TestGGMLRepliesDecodedTogetherAreTheRepliesAlone(t *testing.T) {
 				}
 				t.Setenv("MEMDOORLLM_GGML_INDEX_MASK", "1")
 				tol = 0
+			}
+			if c.move {
+				was := engine.MoveRows
+				engine.MoveRows = true
+				t.Cleanup(func() { engine.MoveRows = was })
 			}
 			m, want := loadTiny(t, b, "f32")
 			b.PinAll()
