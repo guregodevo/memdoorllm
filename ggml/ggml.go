@@ -1746,8 +1746,11 @@ func (b *Backend) moreRoom() bool {
 }
 
 // allocCtx allocates ctx's tensors on the device, again after the buffers
-// kept for reuse are freed, then after each thing OnNoRoom's function gives
-// up; nil when there is still no room.
+// kept for reuse are freed, after a collection of what nobody holds, then
+// after each thing OnNoRoom's function gives up; nil when there is still no
+// room. askRoom's order: a burst of 40 on one RTX 3090 failed a join's key
+// and value pool with nothing waiting to give up, and the engine failed
+// its 13 replies (#488).
 func (b *Backend) allocCtx(ctx *C.struct_ggml_context) C.ggml_backend_buffer_t {
 	try := func() C.ggml_backend_buffer_t {
 		if failCtxAllocs > 0 {
@@ -1758,6 +1761,10 @@ func (b *Backend) allocCtx(ctx *C.struct_ggml_context) C.ggml_backend_buffer_t {
 	}
 	buf := try()
 	if buf == nil && b.drainKept() {
+		buf = try()
+	}
+	if buf == nil && !b.cpu {
+		b.reclaimRound()
 		buf = try()
 	}
 	for buf == nil && b.moreRoom() {
