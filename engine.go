@@ -262,6 +262,10 @@ func Open(modelDir string) (*Engine, error) {
 		// On streams: its architecture is its own (arch.hyper), with the
 		// fast paths measured on it (AGENTS.md rule 9), not Qwen3.8's.
 		a = arch{hyper: true}
+		if onDescription {
+			// Counted again after the self-check (recountStreams).
+			a.stateBytes = desc.StateBytes()
+		}
 	}
 	if onDescription {
 		a.tokenBytes = desc.TokenBytes()
@@ -428,7 +432,7 @@ func Open(modelDir string) (*Engine, error) {
 		if bp, ok := b.(engine.BatchPeaker); ok {
 			peak = bp.BatchPeak()
 		}
-		if a.plain { // another's are its architecture's (resolveHyperBudget)
+		if a.plain || a.hyper { // another's are its architecture's (resolveTokenBudget)
 			recountStreams(b, a, cfg, peak)
 		}
 	}
