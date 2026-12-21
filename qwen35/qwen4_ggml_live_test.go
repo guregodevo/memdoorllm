@@ -289,10 +289,8 @@ func TestLiveRowsPastTheBudgetDecodeTogetherWithinTheFloor(t *testing.T) {
 			s := m.NewSession()
 			s.Prefill(b, tile(n, 7*j), nil)
 			caches[j], offsets[j] = s.Caches, n
-			if sw, ok := b.(engine.Sweeper); ok {
-				for _, c := range caches[j] {
-					sw.Pin(c.Tensors()...)
-				}
+			for _, c := range caches[j] {
+				b.Pin(c.Tensors()...)
 			}
 		}
 		d := m.NewBatchDecoder()
