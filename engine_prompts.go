@@ -123,7 +123,7 @@ func (e *Engine) BeginChats(reqs []ChatRequest) ([]Reply, []error) {
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
 	e.slotSessions()
-	if e.twin != nil {
+	if len(e.others) > 0 {
 		return e.beginGroups(qs, errs)
 	}
 	e.drainSteps()
