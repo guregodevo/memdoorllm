@@ -589,9 +589,16 @@ const replicaMax = 64 << 20
 // current device: every pinned input elsewhere not a cache and under
 // replicaMax together. A weight of the load is then copied here once
 // (acrossLocked keeps the copy); anything else (a state the model pins) is
-// copied at each read, or sent at each run of a recorded step.
+// sent at each run of a recorded step. Outside one, an op that reads a
+// state the model pins on another device moves there: its result is kept
+// (a row taken back from a stack, a stack made of rows) and stays beside
+// the layer it belongs to. Made on the device that happened to be current,
+// the states of a split Qwen4-35B drifted to the other GPU as rows joined
+// and left: up to 32 rows copied across at each step, at 40 (past
+// replicaMax) their layers' ops moved there and the step failed.
 func (b *Backend) replicable(inputs []*tensor) bool {
 	var bytes C.size_t
+	recording := b.rec0 != nil && b.rec0.ok
 	for _, in := range inputs {
 		if in == nil || !in.pin || in.input {
 			continue
@@ -599,6 +606,9 @@ func (b *Backend) replicable(inputs []*tensor) bool {
 		d := b.devOf(in)
 		if d < 0 || d == b.cur {
 			continue
+		}
+		if !recording && !in.loaded {
+			return false
 		}
 		if in.t == nil || in.t.view_src != nil || in.grp != nil && in.grp.base != nil {
 			if timing && b.rec0 != nil {
