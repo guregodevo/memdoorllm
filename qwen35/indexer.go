@@ -1,6 +1,7 @@
 package qwen35
 
 import (
+	"fmt"
 	"math"
 
 	"github.com/guregodevo/memdoorllm/blocks"
@@ -212,6 +213,9 @@ func (x *Indexer) SelectRows(b engine.Backend, qk engine.Tensor, pool engine.Poo
 	keys := b.Slice(pool.Tensors()[0], 0, 0, B) // [B, 1, room, Dim]
 	rows := b.Reshape(b.Slice(keys, 2, 0, nb*r), B, nb, r, x.Dim)
 	mean := b.Mean(b.Cast(rows, engine.F32), 2) // [B, nb, Dim]
+	if sh := mean.Shape(); len(sh) != 3 || sh[0] != B || sh[1] != nb || sh[2] != x.Dim {
+		panic(fmt.Sprintf("qwen35: the indexer's block means %v, want [%d %d %d]: keys %v, pool of %d rows, room %d", sh, B, nb, x.Dim, pool.Tensors()[0].Shape(), pool.Rows(), room))
+	}
 	if rr, ok := b.(engine.RawReader); ok {
 		mean = b.Cast(mean, rr.DTypeOf(qk))
 	}
