@@ -3454,6 +3454,15 @@ func (b *Backend) f32Weight(w *tensor) {
 	}
 	w.f32w = b.newFrom(engine.F32, w.shape, unsafe.Pointer(&vals[0]), n*4)
 	w.f32w.pin, w.f32w.loaded = true, true // made of a weight, as it is
+	b.mu.Lock()
+	if rs := b.rec0; rs != nil && len(rs.leaves) > 0 && rs.leaves[len(rs.leaves)-1] == w.f32w {
+		// The weight's, not the step's: a step's leaves are let go when it
+		// ends, and the copy was swept under the weight. Qwen4's indexer
+		// norms, first read in a step recorded past the budget, then read
+		// another tensor's memory (2026-12-21).
+		rs.leaves = rs.leaves[:len(rs.leaves)-1]
+	}
+	b.mu.Unlock()
 }
 
 func (b *Backend) RMSNorm(x, weight engine.Tensor, eps float32) engine.Tensor {
