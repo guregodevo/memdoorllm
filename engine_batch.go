@@ -1380,8 +1380,7 @@ func (e *Engine) stepChats(rs []Reply) {
 		t := time.Now()
 		rows := e.rowsInUse()
 		qwen.StepRows(e.bk, e.slotDecoder.(qwen.RowStepper), rows, byslot[:len(rows)])
-		e.slotStats.step(e.slotDecoder.Ran(), len(gens), time.Since(t))
-		e.slotStats.flush()
+		e.ranStep(len(gens), time.Since(t))
 		return
 	}
 	if !slices.Equal(set, e.slotStep) {
@@ -1402,8 +1401,35 @@ func (e *Engine) stepChats(rs []Reply) {
 	t := time.Now()
 	qwen.StepBatch(e.bk, e.slotDecoder, gens)
 	qwen.LogPipe(fmt.Sprintf("engine: %d rows, slots %v, the step %s", len(gens), set, e.slotDecoder.Ran()))
-	e.slotStats.step(e.slotDecoder.Ran(), len(gens), time.Since(t))
+	e.ranStep(len(gens), time.Since(t))
+}
+
+// stepPathNames are the ways a batched decode step runs (a decoder's Ran):
+// replayed from its recording, recorded, or computed as it comes.
+var stepPathNames = [3]string{"replay", "record", "plain"}
+
+// ranStep counts the batched step of rows replies that just ran, by its
+// path.
+func (e *Engine) ranStep(rows int, d time.Duration) {
+	kind := e.slotDecoder.Ran()
+	if i := slices.Index(stepPathNames[:], kind); i >= 0 {
+		e.stepPaths[i].Add(1)
+	}
+	e.slotStats.step(kind, rows, d)
 	e.slotStats.flush()
+}
+
+// StepPaths is the batched decode steps since the model opened by how they
+// ran (replay, record, plain), and the steps not recorded since the
+// process began by why (engine.NotRecorded). A box whose steps are plain
+// decodes the same tokens many times slower and fails nothing: these are
+// the counts that say so. Any thread may call it.
+func (e *Engine) StepPaths() (paths, notRecorded map[string]int64) {
+	paths = make(map[string]int64, len(stepPathNames))
+	for i, name := range stepPathNames {
+		paths[name] = e.stepPaths[i].Load()
+	}
+	return paths, engine.NotRecordedCounts()
 }
 
 // rowsInUse is the slots a step on rows in place stacks: up to the last

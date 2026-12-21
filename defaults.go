@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/guregodevo/memdoorllm/blocks"
 	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/hostfit"
 	"github.com/guregodevo/memdoorllm/inkling2"
@@ -90,6 +91,33 @@ func archOf(cfg qwen.Config, inkling bool) arch {
 	return arch{deltaNet: cfg.FullAttnInterval > 0 && cfg.LinearVHeads > 0, relAttn: inkling, routed: cfg.TopK}
 }
 
+// archFor is the architecture a model opens with: its config's (archOf),
+// its description's where it is read on streams (desc.HC), and a plain
+// model's where its forward comes from its description on no measured
+// architecture. Its cache a token and its state are its description's.
+func archFor(cfg qwen.Config, desc blocks.Model, onDescription bool) arch {
+	a := archOf(cfg, inkling2.Handles(cfg.ModelType))
+	if desc.HC > 0 {
+		// On streams: its architecture is its own (arch.hyper), with the
+		// fast paths measured on it (AGENTS.md rule 9), not Qwen3.8's.
+		a = arch{hyper: true}
+		if onDescription {
+			// Counted again after the self-check (recountStreams).
+			a.stateBytes = desc.StateBytes()
+		}
+	}
+	if onDescription {
+		a.tokenBytes = desc.TokenBytes()
+	}
+	if onDescription && !a.hyper && !a.deltaNet && !a.relAttn { // on qwen35's stack
+		// A model of a measured architecture keeps it, family or not: as
+		// plain, Qwen4 took another's fast paths and 34 streams, one
+		// stream 91.7 against 169.0 tok/s (finding 411).
+		a.plain, a.stateBytes = true, desc.StateBytes()
+	}
+	return a
+}
+
 // fastPath is a measured fast path: the value its env var takes when not
 // set, where on says (the model's architecture, an NVIDIA GPU, the replies
 // decoded together).
@@ -148,7 +176,7 @@ var fastPaths = func() []fastPath {
 	// the first token the same; greedy replies the same bits; peak memory
 	// the same. Two groups, as measured; more over more GPUs is opt-in.
 	out = append(out, fastPath{"MEMDOORLLM_ROW_GROUPS", "2", func(a arch, cuda bool, parallel int) bool {
-		return cuda && a.hyper && parallel >= 4 && gpuDevices() >= 2
+		return cuda && a.hyper && parallel >= 4 // over two GPUs and more: fastPathDevices
 	}})
 	// Its mixers' mean over 4 streams and its experts' sum over 8 as an
 	// average pooling (ggml.meanPool): alternated twice on the RTX 5090
@@ -582,9 +610,20 @@ func weightBytes(modelDir string) int64 {
 // not set, for a model of architecture a on a backend (cuda: ggml on an
 // NVIDIA GPU) decoding up to parallel replies together.
 func defaultFastPaths(cuda bool, a arch, parallel int) map[string]string {
+	return fastPathsOver(cuda, a, parallel, gpuDevices())
+}
+
+// fastPathDevices is the fewest GPUs a model is split over for a fast path
+// to be on, for those measured over several (finding 432).
+var fastPathDevices = map[string]int{"MEMDOORLLM_ROW_GROUPS": 2}
+
+// fastPathsOver is defaultFastPaths for a model split over devices GPUs:
+// what an opening reads from MEMDOORLLM_GGML_DEVICES and a plan made
+// before it is given (Explain).
+func fastPathsOver(cuda bool, a arch, parallel, devices int) map[string]string {
 	d := map[string]string{}
 	for _, f := range fastPaths {
-		if f.on(a, cuda, parallel) {
+		if f.on(a, cuda, parallel) && devices >= fastPathDevices[f.env] {
 			d[f.env] = f.value
 		}
 	}
@@ -911,12 +950,19 @@ const workingBytes = 4e9
 // (the factor of three is the 27B's, not measured there). 0 for Inkling 2,
 // whose budget is in bytes (resolvePoolBudget), and on the CPU.
 func defaultTokenBudget(a arch, cfg qwen.Config, device, weights int64) int {
+	return tokenBudgetAt(a, cfg, device, weights, parallel)
+}
+
+// tokenBudgetAt is defaultTokenBudget for streams replies decoded
+// together, which a plain model's states are counted over: the one formula
+// a model's opening and its plan (Explain) both read.
+func tokenBudgetAt(a arch, cfg qwen.Config, device, weights int64, streams int) int {
 	if a.hyper {
 		return 0 // its own (resolveHyperBudget)
 	}
 	if a.plain {
 		// The streams' states first: the tokens share what is left.
-		return tokenBudgetFor(a.tokenBytes, device, weights+int64(max(parallel, 1))*heldState(a.stateBytes), a.reserve())
+		return tokenBudgetFor(a.tokenBytes, device, weights+int64(max(streams, 1))*heldState(a.stateBytes), a.reserve())
 	}
 	if a.relAttn || device <= 0 || cfg.Layers <= 0 || cfg.NKVHeads <= 0 || cfg.HeadDim <= 0 {
 		return 0

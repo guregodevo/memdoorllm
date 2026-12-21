@@ -54,6 +54,10 @@ func main() {
 		if err := evalCmd(os.Args[2:], os.Stdout); err != nil {
 			fail(err)
 		}
+	case "explain":
+		if err := explainCmd(os.Args[2:], os.Stdout); err != nil {
+			fail(err)
+		}
 	case "weights":
 		if err := weightsCmd(os.Args[2:], os.Stdout); err != nil {
 			fail(err)
@@ -82,6 +86,7 @@ func usage() {
        memdoorllm eval compare [--alpha 0.05] BASE.json [CONTROL.json...] EDITED.json
        memdoorllm eval failures [--each 10] [--chars 600] SCORE.json
        memdoorllm eval curve [--budgets 2048,4096] SCORE.json
+       memdoorllm explain MODEL [--device-gb 33.7] [--devices 1] [--split K] [--streams N] [--context 2048] [--gb-per-s G] [--recorded] [--fits] [--json]
        memdoorllm weights shift --match REGEXP --by DELTA [--url URL]
        memdoorllm weights revert|save|load [--url URL] [PATH]
        memdoorllm upgrade [--check] [--force] [VERSION]

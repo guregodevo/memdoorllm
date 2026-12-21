@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/guregodevo/memdoorllm/envvar"
@@ -223,6 +224,9 @@ type Engine struct {
 	allReleased  bool
 	stepsBetween time.Duration
 	slotStats    *batchStats // MEMDOORLLM_BATCH_STATS=1, else nil
+	// stepPaths counts the batched decode steps by how they ran, in
+	// stepPathNames' order (StepPaths).
+	stepPaths [3]atomic.Int64
 	// ink2 is the loaded Inkling 2 text stack (nil for other families).
 	ink2 *inkling2.Model
 	// vision is set for a model with a vision tower (nil otherwise).
@@ -264,25 +268,7 @@ func Open(modelDir string) (*Engine, error) {
 	}
 	e := &Engine{bk: bk, mtype: cfg.ModelType, stops: map[int32]bool{}, vocab: cfg.Vocab, modelDir: modelDir, window: ContextLength(modelDir)}
 	b := e.bk
-	a := archOf(cfg, inkling2.Handles(cfg.ModelType))
-	if desc.HC > 0 {
-		// On streams: its architecture is its own (arch.hyper), with the
-		// fast paths measured on it (AGENTS.md rule 9), not Qwen3.8's.
-		a = arch{hyper: true}
-		if onDescription {
-			// Counted again after the self-check (recountStreams).
-			a.stateBytes = desc.StateBytes()
-		}
-	}
-	if onDescription {
-		a.tokenBytes = desc.TokenBytes()
-	}
-	if onDescription && !a.hyper && !a.deltaNet && !a.relAttn { // on qwen35's stack (below)
-		// A model of a measured architecture keeps it, family or not: as
-		// plain, Qwen4 took another's fast paths and 34 streams, one
-		// stream 91.7 against 169.0 tok/s (finding 411).
-		a.plain, a.stateBytes = true, desc.StateBytes()
-	}
+	a := archFor(cfg, desc, onDescription)
 	st, err := safetensors.OpenModel(modelDir)
 	if err != nil {
 		return nil, err

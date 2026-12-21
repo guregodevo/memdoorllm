@@ -50,10 +50,18 @@ const replayBucket = 256
 // replayLog (MEMDOORLLM_GGML_REPLAYLOG=1) says why a step is not replayed.
 var replayLog = envvar.Getenv("MEMDOORLLM_GGML_REPLAYLOG") == "1"
 
-// spoil marks the step as one that cannot be replayed.
-func (rs *recording) spoil(why string) {
-	if rs.ok && replayLog {
-		fmt.Fprintf(os.Stderr, "ggml replay: step at %d not replayed: %s\n", rs.offset, why)
+// spoil marks the step as one that cannot be replayed, and counts it by
+// why (engine.NotRecorded).
+func (rs *recording) spoil(why string) { rs.spoilAt(why, "") }
+
+// spoilAt is spoil with the numbers of this step, for replayLog: they are
+// not part of what is counted.
+func (rs *recording) spoilAt(why, detail string) {
+	if rs.ok {
+		engine.NotRecorded(why)
+		if replayLog {
+			fmt.Fprintf(os.Stderr, "ggml replay: step at %d not replayed: %s%s\n", rs.offset, why, detail)
+		}
 	}
 	rs.ok = false
 }

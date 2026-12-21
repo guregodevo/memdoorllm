@@ -99,6 +99,8 @@ curl -s localhost:8090/metrics | grep -v _bucket
 | `memdoorllm_time_per_output_token_seconds` | histogram | a reply's mean time a token after its first |
 | `memdoorllm_request_seconds` | histogram | from a request's arrival to the end of its reply |
 | `memdoorllm_decode_steps_total`, `memdoorllm_decode_step_rows_total` | counter | batched decode steps and the replies they decoded; rows over steps is the mean batch |
+| `memdoorllm_decode_steps_by_path_total{path}` | counter | those steps by how they ran: `replay` (from a recording), `record`, `plain` (computed as it came, many times slower with the same tokens). A load that is slow with no failure shows here |
+| `memdoorllm_steps_not_recorded_total{reason}` | counter | steps computed as they came, by why (`a row past the indexers' budget`, `a flush mid-step`, …). `scripts/bench/cellmetrics.py` prints both |
 | `memdoorllm_decode_step_seconds` | histogram | one batched decode step |
 | `memdoorllm_decision_questions_total` | counter | questions answered by `/v1/systemone` |
 | `memdoorllm_decision_seconds` | histogram | one decision request on the engine |

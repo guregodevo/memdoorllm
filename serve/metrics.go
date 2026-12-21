@@ -31,6 +31,9 @@ type metrics struct {
 	stepRows         atomic.Int64 // rows of those steps: tokens they decoded
 	questions        atomic.Int64 // decision questions answered
 	kvUsed, kvTotal  atomic.Int64 // the paged key/value store's blocks at the latest step
+	// stepPaths reads the engine's decode steps by how they ran and those
+	// not recorded by why (llm.Engine.StepPaths); nil with no such engine.
+	stepPaths atomic.Pointer[func() (paths, notRecorded map[string]int64)]
 
 	mu       sync.Mutex
 	finished map[string]int64 // chat requests by how they ended
@@ -253,6 +256,22 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	hist("memdoorllm_time_per_output_token_seconds", "A reply's mean time a token after its first.", m.perToken)
 	hist("memdoorllm_request_seconds", "From a chat request's arrival to the end of its reply.", m.request)
 	sample("memdoorllm_decode_steps_total", "counter", "Batched decode steps.", float64(m.steps.Load()))
+	if read := m.stepPaths.Load(); read != nil {
+		labelled := func(name, help, label string, by map[string]int64) {
+			fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s counter\n", name, help, name)
+			keys := make([]string, 0, len(by))
+			for k := range by {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				fmt.Fprintf(&b, "%s{%s=\"%s\"} %d\n", name, label, escapeLabel(k), by[k])
+			}
+		}
+		paths, why := (*read)()
+		labelled("memdoorllm_decode_steps_by_path_total", "Batched decode steps by how they ran: replayed from a recording, recorded, or plain (computed as they came, many times slower).", "path", paths)
+		labelled("memdoorllm_steps_not_recorded_total", "Steps computed as they came rather than recorded, by why.", "reason", why)
+	}
 	sample("memdoorllm_decode_step_rows_total", "counter", "Replies decoded by those steps, one token each.", float64(m.stepRows.Load()))
 	hist("memdoorllm_decode_step_seconds", "One batched decode step, every reply's token.", m.step)
 	sample("memdoorllm_decision_questions_total", "counter", "Decision questions answered (POST /v1/systemone).", float64(m.questions.Load()))

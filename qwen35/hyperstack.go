@@ -181,11 +181,22 @@ func (m *Model) hyperForward(b engine.Backend, idsT engine.Tensor, S, offset int
 // the picks made on b's device (RowsPastBudget). Else past it a row's keys
 // are picked on the host.
 func (m *Model) RecordsAt(b engine.Backend, offsets []int) bool {
-	if m.hc == nil || m.hc.budget == 0 || RowsPastBudget(b) {
+	if m.hc == nil || RowsPastBudget(b) {
+		return true
+	}
+	return RecordsUnder(m.hc.budget, offsets)
+}
+
+// RecordsUnder is RecordsAt's rule for indexers of budget tokens whose
+// picks are made on the host (0: no indexer, every step is the step before
+// it): every row's next token under the budget. The rule a step runs by
+// and a plan made before the model loads reads (llm.Explain).
+func RecordsUnder(budget int, offsets []int) bool {
+	if budget == 0 {
 		return true
 	}
 	for _, o := range offsets {
-		if o+1 > m.hc.budget {
+		if o+1 > budget {
 			return false
 		}
 	}

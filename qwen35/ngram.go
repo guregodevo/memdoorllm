@@ -159,16 +159,23 @@ func ngramRows(ids, hist []int32, mults, sizes []int64, n, headsPer int, eos int
 	return rows
 }
 
-// HostBytes is the bytes of d's n-gram tables in st, which stay on disk
-// and are read by row on the host: the part of the checkpoint the device
-// never holds (11.5 GB of Qwen4-35B-A3B's 31).
-func HostBytes(st *safetensors.File, d blocks.Model) int64 {
+// HostTables is the prefixes of d's tensors that stay on disk and are read
+// by row on the host: its n-gram tables.
+func HostTables(d blocks.Model) []string {
 	var tables []string
 	for _, l := range d.Layers {
 		if l.NGram.Kind != "" {
 			tables = append(tables, d.Prefix+l.NGram.Path+".ple_embedding.")
 		}
 	}
+	return tables
+}
+
+// HostBytes is the bytes of d's n-gram tables in st, which stay on disk
+// and are read by row on the host: the part of the checkpoint the device
+// never holds (11.5 GB of Qwen4-35B-A3B's 31).
+func HostBytes(st *safetensors.File, d blocks.Model) int64 {
+	tables := HostTables(d)
 	var n int64
 	for _, name := range st.Names() {
 		in := false

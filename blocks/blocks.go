@@ -506,50 +506,42 @@ type IndexerDims struct {
 // blocks (rule 7's one place for a described model).
 func (m Model) TokenBytes() int64 {
 	var n int64
-	for _, l := range m.Layers {
-		d := m.Dims
-		if l.HeadDim > 0 {
-			d.HeadDim, d.KVHeads = l.HeadDim, l.KVHeads
-		}
-		n += l.Mixer.Kind.TokenBytes(d) + l.FFN.Kind.TokenBytes(d) + l.Indexer.Kind.TokenBytes(d)
+	for i := range m.Layers {
+		n += m.LayerTokenBytes(i)
 	}
 	return n
+}
+
+// LayerTokenBytes is layer i's part of TokenBytes: what the device that
+// holds the layer caches a token (a model split over devices by layers).
+func (m Model) LayerTokenBytes(i int) int64 {
+	l, d := m.Layers[i], m.Dims
+	if l.HeadDim > 0 {
+		d.HeadDim, d.KVHeads = l.HeadDim, l.KVHeads
+	}
+	return l.Mixer.Kind.TokenBytes(d) + l.FFN.Kind.TokenBytes(d) + l.Indexer.Kind.TokenBytes(d)
 }
 
 // StateBytes is the bytes a conversation holds whatever its length.
 func (m Model) StateBytes() int64 {
 	var n int64
-	for _, l := range m.Layers {
-		n += l.Mixer.Kind.StateBytes(m.Dims) + l.FFN.Kind.StateBytes(m.Dims) + l.NGram.Kind.StateBytes(m.Dims)
+	for i := range m.Layers {
+		n += m.LayerStateBytes(i)
 	}
 	return n
+}
+
+// LayerStateBytes is layer i's part of StateBytes.
+func (m Model) LayerStateBytes(i int) int64 {
+	l := m.Layers[i]
+	return l.Mixer.Kind.StateBytes(m.Dims) + l.FFN.Kind.StateBytes(m.Dims) + l.NGram.Kind.StateBytes(m.Dims)
 }
 
 // Blocks is every block in order, the embedding first and the head last.
 func (m Model) Blocks() []Block {
 	out := []Block{m.Embed}
-	for _, l := range m.Layers {
-		out = append(out, l.InputNorm, l.Mixer)
-		if l.FFN.Kind != "" { // a mixer alone has none (Nemotron-H's)
-			out = append(out, l.FFN)
-		}
-		if l.Scalar.Kind != "" {
-			out = append(out, l.Scalar)
-		}
-		if l.PostNorm.Kind != "" {
-			out = append(out, l.PostNorm)
-		}
-		for _, n := range []Block{l.MixerOutNorm, l.FFNOutNorm, l.Side, l.Router, l.SideNorm, l.FFNMidNorm, l.SideOutNorm, l.Laurel, l.AltUp, l.PerLayer,
-			l.MixerHC, l.FFNHC, l.NGram, l.Indexer, l.Shared} {
-			if n.Kind != "" {
-				out = append(out, n)
-			}
-		}
-		if l.NGram.Kind != "" && m.NGram != nil {
-			for i := range m.NGram.Tables {
-				out = append(out, Block{Kind: Embedding, Path: fmt.Sprintf("%s.ple_embedding.ngram_embedding.%d", l.NGram.Path, i)})
-			}
-		}
+	for i := range m.Layers {
+		out = append(out, m.LayerBlocks(i)...)
 	}
 	if p := m.PerLayer; p != nil {
 		out = append(out, p.Embed, p.Proj, p.Norm)
@@ -561,6 +553,34 @@ func (m Model) Blocks() []Block {
 	}
 	if m.Head != nil {
 		out = append(out, *m.Head)
+	}
+	return out
+}
+
+// LayerBlocks is layer i's blocks, in Blocks' order: what the device that
+// holds the layer holds of the weights.
+func (m Model) LayerBlocks(i int) []Block {
+	l := m.Layers[i]
+	out := []Block{l.InputNorm, l.Mixer}
+	if l.FFN.Kind != "" { // a mixer alone has none (Nemotron-H's)
+		out = append(out, l.FFN)
+	}
+	if l.Scalar.Kind != "" {
+		out = append(out, l.Scalar)
+	}
+	if l.PostNorm.Kind != "" {
+		out = append(out, l.PostNorm)
+	}
+	for _, n := range []Block{l.MixerOutNorm, l.FFNOutNorm, l.Side, l.Router, l.SideNorm, l.FFNMidNorm, l.SideOutNorm, l.Laurel, l.AltUp, l.PerLayer,
+		l.MixerHC, l.FFNHC, l.NGram, l.Indexer, l.Shared} {
+		if n.Kind != "" {
+			out = append(out, n)
+		}
+	}
+	if l.NGram.Kind != "" && m.NGram != nil {
+		for i := range m.NGram.Tables {
+			out = append(out, Block{Kind: Embedding, Path: fmt.Sprintf("%s.ple_embedding.ngram_embedding.%d", l.NGram.Path, i)})
+		}
 	}
 	return out
 }
