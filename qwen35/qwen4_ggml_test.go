@@ -189,7 +189,11 @@ func TestGGMLRepliesDecodedTogetherAreTheRepliesAlone(t *testing.T) {
 		steps, leaveAt int
 		mask           bool
 	}{{"recorded, under the budget", "cpu", 6, 3, false}, {"recorded, past the budget", "cpu", 12, -1, false}, {"not recorded", "0", 6, 3, false},
-		{"past the budget, the picks made on the device", "cpu", 12, -1, true}} {
+		{"past the budget, the picks made on the device", "cpu", 12, -1, true},
+		// A reply that ends past the budget leaves the pool its rows: the
+		// step's are its first ones (a server's 10 rows aborted in a
+		// reshape of all of them, 2026-12-21).
+		{"past the budget, the picks made on the device, one leaving", "cpu", 12, 10, true}} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Setenv("MEMDOORLLM_GGML_REPLAY", c.replay)
 			b := ggml.New()

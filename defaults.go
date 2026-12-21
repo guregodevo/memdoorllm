@@ -157,12 +157,13 @@ var fastPaths = func() []fastPath {
 	// 1,100 tokens 457.2 -> 560.5. KL from the reference 0.032 nats.
 	out = append(out, fastPath{"MEMDOORLLM_GGML_MEAN_POOL", "1", hyper})
 	// Past its indexers' budget (2,048 tokens) each row's pick made on the
-	// device and the rows decoded together, not one at a time with the
-	// scores read to the host (#489). Two RTX 3090s, alternated twice
-	// (2026-12-21): 20 prompts of 1,900 tokens 18.3, 17.8 -> 155.8, 160.7
-	// tok/s; a 16k prompt's 256 tokens 81.8, 82.1 -> 25.3 s; 12 short
-	// 526.5 -> 518.4, 525.6. Next token's mean KL from the step alone on
-	// the checkpoint 0.00001 nats, under the budget the same.
+	// device and the rows decoded together in the recorded step, not one at
+	// a time with the scores read to the host (#489, finding 434). Two RTX
+	// 3090s, alternated twice (2026-12-21): a 16k prompt's 256 tokens 81.3,
+	// 81.9 -> 9.4, 9.2 s; 20 prompts of 1,900 tokens 17.9, 17.9 -> 310.8,
+	// 310.2 tok/s; one stream, 12 short, 40 short, a burst of 40 and peak
+	// memory the same. Next token's mean KL from the step alone on the
+	// checkpoint 0.00001 nats, under the budget the same.
 	out = append(out, fastPath{"MEMDOORLLM_GGML_INDEX_MASK", "1", hyper})
 	// Several replies: a reply that ends moves the last row into its
 	// place, so the step stays recorded (one request on a server of 8

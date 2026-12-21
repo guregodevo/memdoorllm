@@ -207,7 +207,9 @@ func (x *Indexer) SelectRows(b engine.Backend, qk engine.Tensor, pool engine.Poo
 	B, r := len(offsets), x.Ratio
 	room := pool.Room()
 	nb := room / r
-	keys := pool.Tensors()[0] // [B, 1, room, Dim]
+	// The step's rows are the pool's first B: it can hold more, spare
+	// rows for replies that join (poolOf).
+	keys := b.Slice(pool.Tensors()[0], 0, 0, B) // [B, 1, room, Dim]
 	rows := b.Reshape(b.Slice(keys, 2, 0, nb*r), B, nb, r, x.Dim)
 	mean := b.Mean(b.Cast(rows, engine.F32), 2) // [B, nb, Dim]
 	if rr, ok := b.(engine.RawReader); ok {
