@@ -187,14 +187,32 @@ func TestGGMLRepliesDecodedTogetherAreTheRepliesAlone(t *testing.T) {
 	for _, c := range []struct {
 		name, replay   string
 		steps, leaveAt int
-	}{{"recorded, under the budget", "cpu", 6, 3}, {"recorded, past the budget", "cpu", 12, -1}, {"not recorded", "0", 6, 3}} {
+		mask           bool
+	}{{"recorded, under the budget", "cpu", 6, 3, false}, {"recorded, past the budget", "cpu", 12, -1, false}, {"not recorded", "0", 6, 3, false},
+		{"past the budget, the picks made on the device", "cpu", 12, -1, true}} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Setenv("MEMDOORLLM_GGML_REPLAY", c.replay)
 			b := ggml.New()
 			defer b.Close()
+			tol := 2e-3
+			if c.mask {
+				// The rows past the budget decode together, each row's blocks
+				// scored in one product over the pool (SelectRows). On the
+				// CPU that is the bits of each row alone. On a GPU the
+				// product of B rows over the pool's room takes another
+				// kernel than one row's over its length (TF32, AGENTS.md
+				// rule 15), and the tiny model's near-equal block scores
+				// then pick other blocks: the logits part by more than
+				// rounding, so only the CPU is held here.
+				if b.DeviceTotal() >= 0 { // not the CPU
+					t.Skip("the picks of near-equal blocks part on a GPU (rule 15)")
+				}
+				t.Setenv("MEMDOORLLM_GGML_INDEX_MASK", "1")
+				tol = 0
+			}
 			m, want := loadTiny(t, b, "f32")
 			b.PinAll()
-			checkRepliesTogether(t, b, m, wantInts(t, want, "tokens"), c.steps, c.leaveAt, 2e-3)
+			checkRepliesTogether(t, b, m, wantInts(t, want, "tokens"), c.steps, c.leaveAt, tol)
 		})
 	}
 }

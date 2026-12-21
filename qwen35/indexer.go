@@ -99,7 +99,7 @@ func (x *Indexer) Select(b engine.Backend, h engine.Tensor, st *qwen.KVCache, of
 	s = b.Add(s, b.ScalarMul(lo.Minimum(s, b.ScalarMul(s, 0)), -1))
 	s = b.ScalarMul(b.Mean(b.Reshape(s, x.Heads, L, nb), 0), float32(float64(x.Heads)/math.Sqrt(float64(x.Dim))))
 	k := min(x.Budget/r, nb)
-	if im, ok := b.(engine.IndexMasker); ok && indexMask {
+	if im, ok := b.(engine.IndexMasker); ok && indexMask() {
 		pos := make([]int, L)
 		for l := range pos {
 			pos[l] = offset + l
@@ -135,8 +135,9 @@ func (x *Indexer) Select(b engine.Backend, h engine.Tensor, st *qwen.KVCache, of
 
 // indexMask (MEMDOORLLM_GGML_INDEX_MASK=1) makes the mask of the keys past
 // the budget on the device (engine.IndexMasker), the same set as the host's
-// pick: no scores read back at each indexed layer (#489).
-var indexMask = envvar.Getenv("MEMDOORLLM_GGML_INDEX_MASK") == "1"
+// pick: no scores read back at each indexed layer (#489). Read at each
+// call, as memdoorllm's defaults set it.
+func indexMask() bool { return envvar.Getenv("MEMDOORLLM_GGML_INDEX_MASK") == "1" }
 
 // IndexedAttention is an attention with an indexer's choice of keys
 // (blocks.Indexer).
@@ -194,7 +195,7 @@ func RowsPastBudget(b engine.Backend) bool {
 	_, im := b.(engine.IndexMasker)
 	_, ra := b.(engine.RowAttention)
 	_, kp := b.(engine.KVPooler)
-	return indexMask && im && ra && kp
+	return indexMask() && im && ra && kp
 }
 
 // SelectRows is Select for B rows of one token each, row j at offsets[j],
