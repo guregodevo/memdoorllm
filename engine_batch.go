@@ -258,7 +258,7 @@ func (e *Engine) settleEndedBetween() bool {
 		}
 		need := int64(e.slotTokens[c.slot])*e.q35.Desc.TokenBytes() + e.q35.Desc.StateBytes() // its prompt and its reply's room
 		if !deviceRoom(e.bk, need) {
-			log.Printf("DBG369 no room for %d bytes", need)
+			log.Printf("DBG369 no room for %d bytes: free %d, working %d", need, stackFree(e.bk), workingBytes)
 			return false
 		}
 		e.drainSteps()
