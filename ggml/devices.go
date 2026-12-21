@@ -408,7 +408,7 @@ func (b *Backend) stagedSends(ss []send, p *stepPipe) {
 		s := &ss[i]
 		from, to := b.beOf(s.src), b.beOf(s.dst)
 		if p != nil && to != nil {
-			if at, ok := p.fed[s.src]; ok && C.ggml_nbytes(s.src) == C.ggml_nbytes(s.dst) && C.ggml_is_contiguous(s.dst) {
+			if at, ok := p.fed[s.src]; ok && C.ggml_nbytes(s.src) == C.ggml_nbytes(s.dst) && bool(C.ggml_is_contiguous(s.dst)) {
 				n := int(C.ggml_nbytes(s.dst))
 				if m := p.stage(at, n, b.devOfT(s.dst)); m != nil {
 					C.ggml_backend_tensor_set_async(to, s.dst, m, 0, C.size_t(n))
