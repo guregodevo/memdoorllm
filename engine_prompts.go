@@ -122,8 +122,11 @@ func (e *Engine) BeginChats(reqs []ChatRequest) ([]Reply, []error) {
 	}
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
-	e.drainSteps()
 	e.slotSessions()
+	if e.twin != nil {
+		return e.beginGroups(qs, errs)
+	}
+	e.drainSteps()
 	ids := make([][]int32, 0, len(qs))
 	for i, q := range qs {
 		if errs[i] == nil {

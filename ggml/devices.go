@@ -393,6 +393,16 @@ func (b *Backend) runParts(segs []segment, sends []send, be C.ggml_backend_t, g 
 		}
 		return true
 	}
+	ok := b.launchParts(segs, sends, be, g, post)
+	for i := range b.devs {
+		C.ggml_backend_synchronize(b.devs[i].be)
+	}
+	return ok
+}
+
+// launchParts queues runParts' graphs and copies on the devices' streams
+// and returns without waiting for them.
+func (b *Backend) launchParts(segs []segment, sends []send, be C.ggml_backend_t, g *C.struct_ggml_cgraph, post []segment) bool {
 	ok := true
 	for _, sg := range segs {
 		b.sendAsync(sg.sends)
@@ -402,9 +412,6 @@ func (b *Backend) runParts(segs []segment, sends []send, be C.ggml_backend_t, g 
 	ok = ok && C.ggml_backend_graph_compute_async(be, g) == C.GGML_STATUS_SUCCESS
 	for _, sg := range post {
 		ok = ok && C.ggml_backend_graph_compute_async(sg.be, sg.g) == C.GGML_STATUS_SUCCESS
-	}
-	for i := range b.devs {
-		C.ggml_backend_synchronize(b.devs[i].be)
 	}
 	return ok
 }

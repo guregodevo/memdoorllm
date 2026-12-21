@@ -65,7 +65,12 @@ func (e *Engine) slicesOn() bool {
 // at once read in slices gave the replies begun 3 steps a prompt, at 1 to
 // 19 rows, and the last prompt its first token 1.2 s later (a burst of 20 of
 // the 27B 710–723 → 676–677 tok/s, RTX 5090, 2026-12-05).
-func (e *Engine) PromptsWaiting(n int) { e.promptsWaiting = n }
+func (e *Engine) PromptsWaiting(n int) {
+	e.promptsWaiting = n
+	if e.twin != nil {
+		e.twin.promptsWaiting = n
+	}
+}
 
 // keepsStepFor: the batch's recorded step stays while slot reads a prompt
 // in slices (slicesOn), so that a step between two slices is the step
@@ -178,6 +183,14 @@ func (e *Engine) recordBeforeSlices(slot int) (ran bool) {
 // batch's, not the prompt's: it goes up as a step's failure does, to the
 // reset of every session.
 func (e *Engine) stepBetween() {
+	e.stepBetweenOwn()
+	if p := e.peer(); p != nil && p.slotDecoder != nil {
+		p.stepBetweenOwn() // the other group's replies are no part of this prompt
+	}
+}
+
+// stepBetweenOwn is stepBetween of this row group's replies.
+func (e *Engine) stepBetweenOwn() {
 	var live []Reply
 	if e.fixedRowsOn() {
 		byslot := make([]*qwen.Gen, len(e.slots))
@@ -238,6 +251,15 @@ var ErrNoSlot = errors.New("llm: every slot holds a reply")
 // tokensHeld is what the busy slots hold against tokenBudget.
 func (e *Engine) tokensHeld() int {
 	n := 0
+	if p := e.peer(); p != nil {
+		n = p.ownTokensHeld()
+	}
+	return n + e.ownTokensHeld()
+}
+
+// ownTokensHeld is tokensHeld of this row group alone.
+func (e *Engine) ownTokensHeld() int {
+	n := 0
 	for i, busy := range e.slotBusy {
 		if busy {
 			n += e.slotTokens[i]
@@ -264,6 +286,7 @@ type Reply interface{ Done() bool }
 
 // chatGen is the Engine's Reply: a generation on one slot's session.
 type chatGen struct {
+	grp    *Engine // the row group holding its slot (nil: the engine's own)
 	slot   int
 	g      *qwen.Gen
 	opened bool // the prompt ended inside the think block
@@ -311,9 +334,13 @@ type rowParker interface {
 // keeps no paged store. Called on the engine's thread.
 func (e *Engine) KVBlocks() (used, total int) {
 	if c, ok := e.slotDecoder.(interface{ Cells() (int, int) }); ok {
-		return c.Cells()
+		used, total = c.Cells()
 	}
-	return 0, 0
+	if e.twin != nil {
+		u, t := e.twin.KVBlocks()
+		used, total = used+u, total+t
+	}
+	return used, total
 }
 
 // drainSteps collects the batched step launched ahead, if any
@@ -429,6 +456,10 @@ func (e *Engine) slotSessions() {
 		return
 	}
 	n := e.Slots()
+	e.splitGroups(n)
+	if e.groupSlots > 0 {
+		n = e.groupSlots
+	}
 	e.slots = make([]*qwen.Session, n)
 	e.slotBusy = make([]bool, n)
 	e.slotTokens = make([]int, n)
@@ -436,8 +467,11 @@ func (e *Engine) slotSessions() {
 	e.slotFirst = make([]int, n)
 	e.slotPrompt = make([][]int32, n)
 	e.beginning = -1
-	if rm, ok := e.bk.(engine.RoomMaker); ok {
+	if rm, ok := e.bk.(engine.RoomMaker); ok && e.lead == nil {
 		rm.OnNoRoom(e.giveUpWaiting)
+		if e.twin != nil {
+			rm.OnNoRoom(e.giveUpEither)
+		}
 		resolveParkBudget()
 	}
 	newSession := e.newSlotSession()
@@ -900,10 +934,11 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 	}
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
-	e.drainSteps()
 	e.slotSessions()
-	e.dropIdle([][]int32{q.ids})
-	return e.beginEncoded(q, nil)
+	g := e.groupFor(q.ids, [2]int{})
+	g.drainSteps()
+	g.dropIdle([][]int32{q.ids})
+	return g.beginEncoded(q, nil)
 }
 
 // ChatRequest is one request of BeginChats: BeginChat's arguments.
@@ -971,7 +1006,7 @@ func (e *Engine) beginEncoded(q encodedChat, grp *promptGroup) (Reply, error) {
 	if grp != nil && !grp.takes(e, slot, ids, maxTok) {
 		grp.flush() // the prompts set aside are read before this one
 	} else if grp != nil {
-		c := &chatGen{slot: slot, opened: e.opensThinking(opts)}
+		c := &chatGen{grp: e, slot: slot, opened: e.opensThinking(opts)}
 		read, on := e.leftToRead(slot, ids)
 		if on {
 			grp.inPlace = e.readsInPlace(slot)
@@ -1001,7 +1036,7 @@ func (e *Engine) beginEncoded(q encodedChat, grp *promptGroup) (Reply, error) {
 	if g == nil {
 		return nil, nil
 	}
-	return &chatGen{slot: slot, g: g, opened: e.opensThinking(opts)}, nil
+	return &chatGen{grp: e, slot: slot, g: g, opened: e.opensThinking(opts)}, nil
 }
 
 // beginSlotOrNoRoom is beginSlot, or ErrNoRoom when the device had no room
@@ -1245,7 +1280,11 @@ func (e *Engine) markBegun(slot int) {
 func (e *Engine) StepChats(rs []Reply) {
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
-	e.stepChats(rs)
+	if e.twin == nil {
+		e.stepChats(rs)
+	} else {
+		e.stepGroups(rs)
+	}
 	if p, ok := e.bk.(interface{ JITProfileTick() }); ok {
 		p.JITProfileTick() // the JIT's routing profile (MEMDOORLLM_GGML_JIT_PROFILE=1)
 	}
@@ -1627,6 +1666,9 @@ func (e *Engine) replaysRows() bool {
 // caches, 4.4 GB of pools beside them and a graph of 3.25 GB, and every
 // reply failed for room (RTX 5090, the 27B, 2026-12-07, finding 157).
 func (e *Engine) StackFirst() bool {
+	if e.twin != nil && e.twin.StackFirst() {
+		return true
+	}
 	if !e.fixedRowsOn() || !e.deltaRows() || !stackFirst {
 		return false
 	}
@@ -1717,6 +1759,13 @@ func (e *Engine) packSlots(rs []Reply) {
 func (e *Engine) ResetSessions() {
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
+	if e.twin != nil {
+		e.twin.resetSessions()
+	}
+	e.resetSessions()
+}
+
+func (e *Engine) resetSessions() {
 	e.drainSteps()
 	if a, ok := e.bk.(interface{ AbortStep() }); ok {
 		a.AbortStep()
@@ -1744,7 +1793,8 @@ func (e *Engine) ResetSessions() {
 // FinishChat ends a reply, done or not, frees its slot and returns its text.
 func (e *Engine) FinishChat(r Reply) string {
 	c := r.(*chatGen)
-	text, _ := e.reply(e.finishSlot(c), c.opened)
+	g := c.group(e)
+	text, _ := g.reply(g.finishSlot(c), c.opened)
 	return text
 }
 

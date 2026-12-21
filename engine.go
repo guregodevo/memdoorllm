@@ -205,8 +205,13 @@ type Engine struct {
 	// again (restackSlots).
 	restacks    int
 	slotDecoder slotDecoder
-	slotStep    []int // the slots of the last StepChats, in its order
-	rowOrder    []int // the slots in the order of their rows in the batch's stacks (engine.RoomyRows); nil when no row is lent
+	// twin is the second row group of a model decoding its replies in two
+	// (MEMDOORLLM_ROW_GROUPS=2, engine_groups.go), lead its first, the engine
+	// opened; groupSlots the slots of this group, 0 with one group.
+	twin, lead *Engine
+	groupSlots int
+	slotStep   []int // the slots of the last StepChats, in its order
+	rowOrder   []int // the slots in the order of their rows in the batch's stacks (engine.RoomyRows); nil when no row is lent
 	// stepReplies are the replies of the last StepChats; stepsBetween the
 	// time a prefill in slices gave to their steps (prefillSlice).
 	stepReplies []Reply
