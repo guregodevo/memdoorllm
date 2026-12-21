@@ -3,6 +3,8 @@
 package ggml
 
 /*
+#define _GNU_SOURCE
+#include <dlfcn.h>
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -25,7 +27,6 @@ static ggml_backend_buffer_type_t memdoorllm_buft_of(struct ggml_tensor * t) {
 	return buf ? ggml_backend_buffer_get_type(buf) : NULL;
 }
 
-#include <dlfcn.h>
 // memdoorllm_pull copies src into dst on be's stream once ev is reached,
 // where the library has scripts/ggml-patches/peer-pull.py: 1 when it did,
 // 0 without the patch or for buffers it does not take.
