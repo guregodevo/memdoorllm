@@ -448,8 +448,16 @@ func (b *Backend) stagedSends(ss []send) {
 		s := &ss[i]
 		from, to := b.beOf(s.src), b.beOf(s.dst)
 		if from == nil || to == nil || from == to || !b.staged(s, from) {
+			if pipeLog && sendLogs < 40 {
+				sendLogs++
+				fmt.Fprintf(os.Stderr, "pipe: a send of %d bytes from device %d to %d by ggml's copy (%s)\n", int(C.ggml_nbytes(s.dst)), b.devOfT(s.src), b.devOfT(s.dst), C.GoString(&s.src.name[0]))
+			}
 			b.sendAsync(ss[i : i+1])
 			continue
+		}
+		if pipeLog && sendLogs < 40 {
+			sendLogs++
+			fmt.Fprintf(os.Stderr, "pipe: a send of %d bytes from device %d to %d staged (%s)\n", int(C.ggml_nbytes(s.dst)), b.devOfT(s.src), b.devOfT(s.dst), C.GoString(&s.src.name[0]))
 		}
 		n := C.ggml_nbytes(s.dst)
 		C.ggml_backend_tensor_get_async(from, s.src, s.st.base, 0, n)
@@ -458,6 +466,12 @@ func (b *Backend) stagedSends(ss []send) {
 		C.ggml_backend_tensor_set_async(to, s.dst, s.st.base, 0, n)
 	}
 }
+
+// sendLogs counts the sends the pipe log described.
+var sendLogs int
+
+// devOfT is the device t's memory is on, -1 for none.
+func (b *Backend) devOfT(t *C.struct_ggml_tensor) int { return b.devOf(&tensor{t: t}) }
 
 // sendStage is a send's pinned bytes and the event its read records.
 type sendStage struct {
