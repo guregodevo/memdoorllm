@@ -3,8 +3,6 @@
 package ggml
 
 /*
-#define _GNU_SOURCE
-#include <dlfcn.h>
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -27,26 +25,6 @@ static ggml_backend_buffer_type_t memdoorllm_buft_of(struct ggml_tensor * t) {
 	return buf ? ggml_backend_buffer_get_type(buf) : NULL;
 }
 
-// memdoorllm_pull copies src into dst on be's stream once ev is reached,
-// where the library has scripts/ggml-patches/peer-pull.py: 1 when it did,
-// 0 without the patch or for buffers it does not take.
-static int memdoorllm_pull(ggml_backend_t be, ggml_backend_event_t ev, struct ggml_tensor * dst, struct ggml_tensor * src) {
-	typedef int (*pull_fn)(ggml_backend_t, ggml_backend_event_t, struct ggml_tensor *, const struct ggml_tensor *);
-	static pull_fn f = NULL;
-	static int looked = 0;
-	if (!looked) {
-		looked = 1;
-		const char *names[] = {"libggml-cuda.so", "libggml-cuda.so.0", NULL};
-		for (int i = 0; names[i] != NULL && f == NULL; i++) {
-			void *h = dlopen(names[i], RTLD_NOW | RTLD_NOLOAD);
-			if (h == NULL) continue;
-			f = (pull_fn) dlsym(h, "memdoorllm_pull_v1");
-			dlclose(h);
-		}
-		if (f == NULL) f = (pull_fn) dlsym(RTLD_DEFAULT, "memdoorllm_pull_v1");
-	}
-	return f != NULL && be != NULL ? f(be, ev, dst, src) : 0;
-}
 */
 import "C"
 
@@ -54,7 +32,6 @@ import (
 	"fmt"
 	"os"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"unsafe"
@@ -75,7 +52,6 @@ import (
 // device is one of the backend's devices and the small constants made on it.
 type device struct {
 	be        C.ggml_backend_t
-	partEv    C.ggml_backend_event_t // marks a launched step's part on this device (partEv)
 	buft      C.ggml_backend_buffer_type_t
 	name      string
 	positions map[[2]int]*tensor
@@ -348,7 +324,10 @@ type segment struct {
 
 // send copies a tensor computed or written on one device into a tensor
 // on another.
-type send struct{ src, dst *C.struct_ggml_tensor }
+type send struct {
+	src, dst *C.struct_ggml_tensor
+	st       *sendStage // its pinned bytes and event when queued (stagedSends)
+}
 
 // acrossKey is a tensor read on another device while a step is recorded.
 type acrossKey struct {
@@ -384,44 +363,81 @@ func (b *Backend) beOf(t *C.struct_ggml_tensor) C.ggml_backend_t {
 	return nil
 }
 
-// pull copies src into dst on be's stream once ev is reached
-// (memdoorllm_pull): false without the patch.
-func pull(be C.ggml_backend_t, ev C.ggml_backend_event_t, dst, src *C.struct_ggml_tensor) bool {
-	if C.memdoorllm_pull(be, ev, dst, src) != 0 {
-		pipeTimes.pulls++
-		return true
-	}
-	pipeTimes.copies++
-	return false
-}
-
-// partEv is the event a launch marks a device's part with, made on first
-// use; nil where the device has none.
-func (b *Backend) partEv(be C.ggml_backend_t) C.ggml_backend_event_t {
-	for i := range b.devs {
-		if b.devs[i].be == be {
-			if b.devs[i].partEv == nil {
-				b.devs[i].partEv = C.ggml_backend_event_new(C.ggml_backend_get_device(be))
-			}
-			return b.devs[i].partEv
-		}
-	}
-	return nil
-}
-
-// pullSends queues ss, each pulled on its destination's stream behind the
-// event of its source's part (marked: the devices whose part this launch
-// marked), not run on the source's stream behind all that is queued on the
-// destination, as ggml's copy does: there the first device waited for the
-// last to finish the other row group's step before it went on
-// (MEMDOORLLM_ROW_GROUPS). Without peer-pull.py, ggml's copy.
-func (b *Backend) pullSends(ss []send, marked []C.ggml_backend_t) {
-	for _, s := range ss {
+// stagedSends queues ss through pinned host memory: each source read on
+// its device's stream behind the part that computed it, an event there,
+// and the destination written on its own stream once the event is
+// reached. ggml's copy across devices, or a peer copy the driver stages
+// itself when the cards have no peer access (GeForce cards), waits on the
+// source's stream behind all that is queued there: two row groups
+// (MEMDOORLLM_ROW_GROUPS) over two RTX 3090s then ran one after the other,
+// the devices never busy at once (nsys, 2026-12-21). Without pinned memory
+// or events, ggml's copy.
+func (b *Backend) stagedSends(ss []send) {
+	for i := range ss {
+		s := &ss[i]
 		from, to := b.beOf(s.src), b.beOf(s.dst)
-		if from != nil && to != nil && slices.Contains(marked, from) && pull(to, b.partEv(from), s.dst, s.src) {
+		if from == nil || to == nil || from == to || !b.staged(s, from) {
+			b.sendAsync(ss[i : i+1])
 			continue
 		}
-		b.sendAsync([]send{s})
+		n := C.ggml_nbytes(s.dst)
+		C.ggml_backend_tensor_get_async(from, s.src, s.st.base, 0, n)
+		C.ggml_backend_event_record(s.st.ev, from)
+		C.ggml_backend_event_wait(to, s.st.ev)
+		C.ggml_backend_tensor_set_async(to, s.dst, s.st.base, 0, n)
+	}
+}
+
+// sendStage is a send's pinned bytes and the event its read records.
+type sendStage struct {
+	buf  C.ggml_backend_buffer_t
+	base unsafe.Pointer
+	ev   C.ggml_backend_event_t
+}
+
+// staged makes s's stage on first use: false when the device has none.
+func (b *Backend) staged(s *send, from C.ggml_backend_t) bool {
+	if s.st != nil {
+		return s.st.buf != nil
+	}
+	s.st = &sendStage{}
+	dev := C.ggml_backend_get_device(from)
+	if dev == nil || !C.ggml_are_same_shape(s.src, s.dst) || s.src._type != s.dst._type ||
+		!C.ggml_is_contiguous(s.src) || !C.ggml_is_contiguous(s.dst) {
+		return false
+	}
+	buft := C.ggml_backend_dev_host_buffer_type(dev)
+	if buft == nil {
+		return false
+	}
+	buf := C.ggml_backend_buft_alloc_buffer(buft, C.ggml_nbytes(s.dst))
+	ev := C.ggml_backend_event_new(dev)
+	if buf == nil || ev == nil {
+		if buf != nil {
+			C.ggml_backend_buffer_free(buf)
+		}
+		if ev != nil {
+			C.ggml_backend_event_free(ev)
+		}
+		return false
+	}
+	s.st.buf, s.st.base, s.st.ev = buf, C.ggml_backend_buffer_get_base(buf), ev
+	return true
+}
+
+// freeStages frees the stages of ss, their copies done.
+func freeStages(ss []send) {
+	for i := range ss {
+		if st := ss[i].st; st != nil {
+			if st.ev != nil {
+				C.ggml_backend_event_synchronize(st.ev)
+				C.ggml_backend_event_free(st.ev)
+			}
+			if st.buf != nil {
+				C.ggml_backend_buffer_free(st.buf)
+			}
+			ss[i].st = nil
+		}
 	}
 }
 
@@ -470,16 +486,11 @@ func (b *Backend) runParts(segs []segment, sends []send, be C.ggml_backend_t, g 
 // and returns without waiting for them.
 func (b *Backend) launchParts(segs []segment, sends []send, be C.ggml_backend_t, g *C.struct_ggml_cgraph, post []segment) bool {
 	ok := true
-	var marked []C.ggml_backend_t // the devices whose part this launch marked (partEv)
 	for _, sg := range segs {
-		b.pullSends(sg.sends, marked)
+		b.stagedSends(sg.sends)
 		ok = ok && C.ggml_backend_graph_compute_async(sg.be, sg.g) == C.GGML_STATUS_SUCCESS
-		if ev := b.partEv(sg.be); ev != nil {
-			C.ggml_backend_event_record(ev, sg.be)
-			marked = append(marked, sg.be)
-		}
 	}
-	b.pullSends(sends, marked)
+	b.stagedSends(sends)
 	ok = ok && C.ggml_backend_graph_compute_async(be, g) == C.GGML_STATUS_SUCCESS
 	for _, sg := range post {
 		ok = ok && C.ggml_backend_graph_compute_async(sg.be, sg.g) == C.GGML_STATUS_SUCCESS

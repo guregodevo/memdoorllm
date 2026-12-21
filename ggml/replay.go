@@ -1186,7 +1186,7 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 			C.ggml_build_forward_expand(g, C.ggml_cpy(ctx, sampled, as(ids).t))
 		} else {
 			// The token input is on another device: a run launched ahead
-			// pulls the tokens the run before drew there (LaunchRows).
+			// writes there the tokens the run before drew (LaunchRows).
 			rs.tokSrc, rs.tokDst = sampled, as(ids).t
 		}
 	}
@@ -1566,19 +1566,18 @@ func (s *step) LaunchRows(offs []int, toks, set, ring []int32) bool {
 	defer func() { pipeTimes.launch += time.Since(tl) }()
 	if len(s.rs.segs) > 0 {
 		if toks == nil && s.rs.tokDst != nil {
-			// The tokens the run before drew, on the last device, pulled to
-			// the token input's behind that run's own event: the other
-			// devices' streams wait for that run alone, not for what another
-			// batch queued since (scripts/ggml-patches/peer-pull.py). Without
-			// the patch, ggml's copy, behind all that is queued.
+			// The tokens the run before drew, read back to pinned memory
+			// behind it on the last device (the head of its slot), written
+			// to the token input's device once that run's event is reached:
+			// that device waits for this batch's run alone, not for what
+			// another batch queued since on the last one (stagedSends).
 			to := s.b.beOf(s.rs.tokDst)
-			if !pull(to, p.ev[p.slot^1], s.rs.tokDst, s.rs.tokSrc) {
-				C.ggml_backend_tensor_copy_async(s.be, to, s.rs.tokSrc, s.rs.tokDst)
-			}
+			C.ggml_backend_event_wait(to, p.ev[p.slot^1])
+			C.ggml_backend_tensor_set_async(to, s.rs.tokDst, p.base[p.slot^1], 0, C.size_t(4*rows))
 		} else {
 			// The run's first part waits for the run before to end: the
-			// parts' results it overwrites are pulled by the later devices
-			// on their own streams (pullSends).
+			// parts' results it overwrites are read by the later devices
+			// from pinned copies made behind that run's parts.
 			C.ggml_backend_event_wait(s.rs.segs[0].be, p.ev[p.slot^1])
 		}
 		if !s.b.launchParts(s.rs.segs, s.rs.sends, s.be, s.g, s.rs.post) {
@@ -1627,9 +1626,9 @@ func (s *step) Collect() []int32 {
 	}
 	pipeTimes.wait += time.Since(tw)
 	if pipeTimes.n++; pipeLog && pipeTimes.n == 200 {
-		fmt.Fprintf(os.Stderr, "pipe: 200 collected, a launch %.2f ms on the host, a collect %.2f ms waited, %d copies pulled, %d not\n",
-			float64(pipeTimes.launch.Microseconds())/200e3, float64(pipeTimes.wait.Microseconds())/200e3, pipeTimes.pulls, pipeTimes.copies)
-		pipeTimes.launch, pipeTimes.wait, pipeTimes.n, pipeTimes.pulls, pipeTimes.copies = 0, 0, 0, 0, 0
+		fmt.Fprintf(os.Stderr, "pipe: 200 collected, a launch %.2f ms on the host, a collect %.2f ms waited\n",
+			float64(pipeTimes.launch.Microseconds())/200e3, float64(pipeTimes.wait.Microseconds())/200e3)
+		pipeTimes.launch, pipeTimes.wait, pipeTimes.n = 0, 0, 0
 	}
 	rows := int(C.ggml_nelements(s.sampled))
 	return append([]int32(nil), unsafe.Slice((*int32)(p.base[slot]), rows)...)
@@ -1638,9 +1637,8 @@ func (s *step) Collect() []int32 {
 // pipeTimes is the host's time in launches and in collects' waits
 // (pipeLog, every 200 collects).
 var pipeTimes struct {
-	launch, wait  time.Duration
-	n             int
-	pulls, copies int // copies across devices pulled (peer-pull.py), and by ggml's copy
+	launch, wait time.Duration
+	n            int
 }
 
 // Launched is how many runs wait to be collected (engine.PipeStep).
@@ -1778,6 +1776,10 @@ func (s *step) Close() {
 		p.free() // waits for a run still on the device
 		s.rs.pipe = nil
 	}
+	for _, sg := range s.rs.segs {
+		freeStages(sg.sends)
+	}
+	freeStages(s.rs.sends)
 	if p := s.rs.sync; p != nil {
 		p.free()
 		s.rs.sync = nil
