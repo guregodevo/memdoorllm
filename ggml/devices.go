@@ -54,6 +54,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"unsafe"
@@ -74,6 +75,7 @@ import (
 // device is one of the backend's devices and the small constants made on it.
 type device struct {
 	be        C.ggml_backend_t
+	partEv    C.ggml_backend_event_t // marks a launched step's part on this device (partEv)
 	buft      C.ggml_backend_buffer_type_t
 	name      string
 	positions map[[2]int]*tensor
@@ -388,6 +390,36 @@ func pull(be C.ggml_backend_t, ev C.ggml_backend_event_t, dst, src *C.struct_ggm
 	return C.memdoorllm_pull(be, ev, dst, src) != 0
 }
 
+// partEv is the event a launch marks a device's part with, made on first
+// use; nil where the device has none.
+func (b *Backend) partEv(be C.ggml_backend_t) C.ggml_backend_event_t {
+	for i := range b.devs {
+		if b.devs[i].be == be {
+			if b.devs[i].partEv == nil {
+				b.devs[i].partEv = C.ggml_backend_event_new(C.ggml_backend_get_device(be))
+			}
+			return b.devs[i].partEv
+		}
+	}
+	return nil
+}
+
+// pullSends queues ss, each pulled on its destination's stream behind the
+// event of its source's part (marked: the devices whose part this launch
+// marked), not run on the source's stream behind all that is queued on the
+// destination, as ggml's copy does: there the first device waited for the
+// last to finish the other row group's step before it went on
+// (MEMDOORLLM_ROW_GROUPS). Without peer-pull.py, ggml's copy.
+func (b *Backend) pullSends(ss []send, marked []C.ggml_backend_t) {
+	for _, s := range ss {
+		from, to := b.beOf(s.src), b.beOf(s.dst)
+		if from != nil && to != nil && slices.Contains(marked, from) && pull(to, b.partEv(from), s.dst, s.src) {
+			continue
+		}
+		b.sendAsync([]send{s})
+	}
+}
+
 // sendAsync queues the copies of ss (splitAsync).
 func (b *Backend) sendAsync(ss []send) {
 	for _, s := range ss {
@@ -433,11 +465,16 @@ func (b *Backend) runParts(segs []segment, sends []send, be C.ggml_backend_t, g 
 // and returns without waiting for them.
 func (b *Backend) launchParts(segs []segment, sends []send, be C.ggml_backend_t, g *C.struct_ggml_cgraph, post []segment) bool {
 	ok := true
+	var marked []C.ggml_backend_t // the devices whose part this launch marked (partEv)
 	for _, sg := range segs {
-		b.sendAsync(sg.sends)
+		b.pullSends(sg.sends, marked)
 		ok = ok && C.ggml_backend_graph_compute_async(sg.be, sg.g) == C.GGML_STATUS_SUCCESS
+		if ev := b.partEv(sg.be); ev != nil {
+			C.ggml_backend_event_record(ev, sg.be)
+			marked = append(marked, sg.be)
+		}
 	}
-	b.sendAsync(sends)
+	b.pullSends(sends, marked)
 	ok = ok && C.ggml_backend_graph_compute_async(be, g) == C.GGML_STATUS_SUCCESS
 	for _, sg := range post {
 		ok = ok && C.ggml_backend_graph_compute_async(sg.be, sg.g) == C.GGML_STATUS_SUCCESS
