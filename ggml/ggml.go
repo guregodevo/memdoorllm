@@ -342,8 +342,12 @@ var flushEvery = func() int {
 }()
 
 // spreadAbove is the batch buffer size from which a flush considers moving
-// its held results out (flushLocked).
-const spreadAbove = 256 << 20
+// its held results out (flushLocked). At 256 MiB a prompt of 15,049 tokens
+// on one RTX 3090 beside Qwen4-35B's 20.9 GB of weights kept every batch of
+// its last 256-token chunk whole, 88 to 228 MiB each, for the states the
+// next chunk reads: 2,066 MiB of batches with 60 MiB held in them, and the
+// prompt found no room at 6,400 tokens (#488).
+const spreadAbove = 64 << 20
 
 // maxNodes bounds one recording context (results and intermediates): a
 // result is about two nodes, so flushEvery results leave room to spare.
