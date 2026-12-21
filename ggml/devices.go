@@ -408,6 +408,32 @@ func portable(n int) unsafe.Pointer { return C.memdoorllm_portable(C.size_t(n)) 
 
 func portableFree(p unsafe.Pointer) { C.memdoorllm_portable_free(p) }
 
+// foreignReads describes the nodes of g, run on be, that read a tensor in
+// another device's memory (TIMING): such a read is a peer copy the driver
+// runs behind the other device's queue. "" for none.
+func (b *Backend) foreignReads(g *C.struct_ggml_cgraph, be C.ggml_backend_t) string {
+	var out []string
+	n := 0
+	for i := 0; i < int(C.ggml_graph_n_nodes(g)); i++ {
+		node := C.ggml_graph_node(g, C.int(i))
+		for j := 0; j < C.GGML_MAX_SRC; j++ {
+			src := node.src[j]
+			if src == nil {
+				continue
+			}
+			if o := b.beOf(src); o != nil && o != be {
+				if n++; len(out) < 6 {
+					out = append(out, fmt.Sprintf("node %d %s reads %s %v", i, C.GoString(C.ggml_op_desc(node)), C.GoString(&src.name[0]), [4]int64{int64(src.ne[0]), int64(src.ne[1]), int64(src.ne[2]), int64(src.ne[3])}))
+				}
+			}
+		}
+	}
+	if n == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d reads: %s", n, strings.Join(out, "; "))
+}
+
 // stagedSends queues ss through pinned host memory: each source read on
 // its device's stream behind the part that computed it, an event there,
 // and the destination written on its own stream once the event is

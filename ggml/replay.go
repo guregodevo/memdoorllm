@@ -1274,6 +1274,14 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 		}
 		parts = append(parts, fmt.Sprintf("%d nodes after %d sends", int(C.ggml_graph_n_nodes(g)), len(rs.sends)), fmt.Sprintf("%d carry graphs", len(rs.post)))
 		fmt.Fprintf(os.Stderr, "ggml replay: a step over %d devices: %s\n", len(b.devs), strings.Join(parts, "; "))
+		for _, sg := range rs.segs {
+			if x := b.foreignReads(sg.g, sg.be); x != "" {
+				fmt.Fprintf(os.Stderr, "ggml replay: a part reads another device's memory: %s\n", x)
+			}
+		}
+		if x := b.foreignReads(g, s.be); x != "" {
+			fmt.Fprintf(os.Stderr, "ggml replay: the last part reads another device's memory: %s\n", x)
+		}
 	}
 	return s, s.compute()
 }
