@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/ggml"
+	"github.com/guregodevo/memdoorllm/qwen"
 	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
@@ -203,4 +205,123 @@ func TestLiveRepliesDecodedTogetherAreTheRepliesAlone(t *testing.T) {
 	t.Setenv("MEMDOORLLM_GGML_PADDECODE", "1")
 	b, m, ids := liveModel(t)
 	checkRepliesTogether(t, b, m, ids, 8, 4, 0.1)
+}
+
+// ROWS PAST THE INDEXERS' BUDGET DECODE TOGETHER WITHIN THE FLOOR, on a
+// published checkpoint.
+//
+// Past the budget the batched decoder scores every row's blocks over the
+// pool and masks its pooled attention with the pick (SelectRows,
+// MEMDOORLLM_GGML_INDEX_MASK=1); a step alone picks over its own cache. On
+// the CPU these are the same bits (TestGGMLRepliesDecodedTogetherAreTheRepliesAlone);
+// on a GPU the product of several rows takes other kernels (rule 15). Three
+// conversations are fed the tokens each decodes alone, so that both see the
+// same ones, and the next token's mean KL from the step alone is held to
+// twice the floor: the same three under the budget, decoded together as a
+// server has done since #144. A row past the budget decoded as a batch of
+// one is logged too: it is how one conversation now decodes there.
+func TestLiveRowsPastTheBudgetDecodeTogetherWithinTheFloor(t *testing.T) {
+	t.Setenv("MEMDOORLLM_GGML_INDEX_MASK", "1")
+	b, m, ids := liveModel(t)
+	if !RowsPastBudget(b) {
+		t.Skip("the backend does not pick on the device")
+	}
+	tile := func(n, shift int) []int32 {
+		out := make([]int32, n)
+		for i := range out {
+			out[i] = ids[(i+shift)%len(ids)]
+		}
+		return out
+	}
+	logp := func(row []float32) []float64 {
+		top := math.Inf(-1)
+		for _, v := range row {
+			top = math.Max(top, float64(v))
+		}
+		sum := 0.0
+		for _, v := range row {
+			sum += math.Exp(float64(v) - top)
+		}
+		out := make([]float64, len(row))
+		for i, v := range row {
+			out[i] = float64(v) - top - math.Log(sum)
+		}
+		return out
+	}
+	kl := func(want, got []float32) float64 {
+		lw, lg := logp(want), logp(got)
+		s := 0.0
+		for i := range lw {
+			s += math.Exp(lw[i]) * (lw[i] - lg[i])
+		}
+		return s
+	}
+	argmax := func(v []float32) int32 {
+		best := 0
+		for i := range v {
+			if v[i] > v[best] {
+				best = i
+			}
+		}
+		return int32(best)
+	}
+	const steps = 6
+	// run feeds each prompt's reply alone to the batched decoder, rows
+	// together, and returns the mean KL from the steps alone and the steps
+	// where the next token differs.
+	run := func(lens []int) (float64, int) {
+		alone := make([][]int32, len(lens))
+		aloneLogits := make([][][]float32, len(lens))
+		for j, n := range lens {
+			p := tile(n, 7*j)
+			s := m.NewSession()
+			tok, off := argmax(s.Prefill(b, p, nil)), n
+			for range steps {
+				alone[j] = append(alone[j], tok)
+				l := b.Floats(m.forwardCachedT(b, b.FromInt32([]int32{tok}, 1), 1, off, s.Caches))
+				aloneLogits[j] = append(aloneLogits[j], l)
+				tok, off = argmax(l), off+1
+			}
+		}
+		caches := make([][]qwen.LayerCache, len(lens))
+		offsets := make([]int, len(lens))
+		for j, n := range lens {
+			s := m.NewSession()
+			s.Prefill(b, tile(n, 7*j), nil)
+			caches[j], offsets[j] = s.Caches, n
+			if sw, ok := b.(engine.Sweeper); ok {
+				for _, c := range caches[j] {
+					sw.Pin(c.Tensors()...)
+				}
+			}
+		}
+		d := m.NewBatchDecoder()
+		total, other := 0.0, 0
+		for n := range steps {
+			tk := make([]int32, len(lens))
+			for j := range lens {
+				tk[j] = alone[j][n]
+			}
+			got := d.Step(b, tk, slices.Clone(offsets), caches)
+			V := len(got) / len(lens)
+			for j := range lens {
+				row := got[j*V : (j+1)*V]
+				total += kl(aloneLogits[j][n], row)
+				if argmax(row) != argmax(aloneLogits[j][n]) {
+					other++
+				}
+				offsets[j]++
+			}
+		}
+		d.Settle()
+		return total / float64(steps*len(lens)), other
+	}
+	floor, fo := run([]int{1300, 1500, 1700})
+	past, po := run([]int{2300, 2500, 2700})
+	one, oo := run([]int{2600})
+	t.Logf("next token's mean KL from the step alone: under the budget, together %.5f nats (another token %d of %d); past it, together %.5f (%d of %d), a batch of one %.5f (%d of %d)",
+		floor, fo, 3*steps, past, po, 3*steps, one, oo, steps)
+	if past > 2*floor+1e-4 {
+		t.Errorf("rows past the budget decoded together: mean KL %.5f nats, past twice the floor's %.5f", past, floor)
+	}
 }
