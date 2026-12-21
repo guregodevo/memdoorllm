@@ -387,7 +387,12 @@ func (b *Backend) beOf(t *C.struct_ggml_tensor) C.ggml_backend_t {
 // pull copies src into dst on be's stream once ev is reached
 // (memdoorllm_pull): false without the patch.
 func pull(be C.ggml_backend_t, ev C.ggml_backend_event_t, dst, src *C.struct_ggml_tensor) bool {
-	return C.memdoorllm_pull(be, ev, dst, src) != 0
+	if C.memdoorllm_pull(be, ev, dst, src) != 0 {
+		pipeTimes.pulls++
+		return true
+	}
+	pipeTimes.copies++
+	return false
 }
 
 // partEv is the event a launch marks a device's part with, made on first

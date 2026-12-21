@@ -1627,9 +1627,9 @@ func (s *step) Collect() []int32 {
 	}
 	pipeTimes.wait += time.Since(tw)
 	if pipeTimes.n++; pipeLog && pipeTimes.n == 200 {
-		fmt.Fprintf(os.Stderr, "pipe: 200 collected, a launch %.2f ms on the host, a collect %.2f ms waited\n",
-			float64(pipeTimes.launch.Microseconds())/200e3, float64(pipeTimes.wait.Microseconds())/200e3)
-		pipeTimes.launch, pipeTimes.wait, pipeTimes.n = 0, 0, 0
+		fmt.Fprintf(os.Stderr, "pipe: 200 collected, a launch %.2f ms on the host, a collect %.2f ms waited, %d copies pulled, %d not\n",
+			float64(pipeTimes.launch.Microseconds())/200e3, float64(pipeTimes.wait.Microseconds())/200e3, pipeTimes.pulls, pipeTimes.copies)
+		pipeTimes.launch, pipeTimes.wait, pipeTimes.n, pipeTimes.pulls, pipeTimes.copies = 0, 0, 0, 0, 0
 	}
 	rows := int(C.ggml_nelements(s.sampled))
 	return append([]int32(nil), unsafe.Slice((*int32)(p.base[slot]), rows)...)
@@ -1638,8 +1638,9 @@ func (s *step) Collect() []int32 {
 // pipeTimes is the host's time in launches and in collects' waits
 // (pipeLog, every 200 collects).
 var pipeTimes struct {
-	launch, wait time.Duration
-	n            int
+	launch, wait  time.Duration
+	n             int
+	pulls, copies int // copies across devices pulled (peer-pull.py), and by ggml's copy
 }
 
 // Launched is how many runs wait to be collected (engine.PipeStep).
