@@ -24,6 +24,13 @@ var rowGroups = func() int {
 	return n
 }()
 
+// gpuDevices is the GPUs the ggml backend splits a model over
+// (MEMDOORLLM_GGML_DEVICES), 1 when not set.
+func gpuDevices() int {
+	n, _ := strconv.Atoi(envvar.Getenv("MEMDOORLLM_GGML_DEVICES"))
+	return max(n, 1)
+}
+
 // splitGroups makes the row groups after the first on the first BeginChat,
 // for n slots: as many as rowGroups, the backend's devices and n/2 allow
 // (two slots a group at least), the slots shared out evenly, the engine's

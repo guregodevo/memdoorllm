@@ -77,6 +77,35 @@ func TestTheFastPathsAreOnByDefaultOnlyWhereTheyWereMeasuredBetter(t *testing.T)
 	}
 }
 
+// TWO ROW GROUPS ARE ON WHERE THEY WERE MEASURED: Qwen4's architecture on
+// CUDA over two GPUs, 4 streams and more (finding 432); not on one GPU,
+// not for 2 streams, not off CUDA, not for another architecture.
+func TestTwoRowGroupsAreOnOverTwoGPUsWhereMeasured(t *testing.T) {
+	const k = "MEMDOORLLM_ROW_GROUPS"
+	qwen4 := arch{hyper: true}
+	if v, on := defaultFastPaths(true, qwen4, 40)[k]; on {
+		t.Errorf("one GPU: %s=%s", k, v)
+	}
+	t.Setenv("MEMDOORLLM_GGML_DEVICES", "2")
+	for _, c := range []struct {
+		cuda     bool
+		model    arch
+		parallel int
+		want     string
+	}{
+		{true, qwen4, 40, "2"},
+		{true, qwen4, 4, "2"},
+		{true, qwen4, 2, ""},
+		{false, qwen4, 40, ""},
+		{true, arch{deltaNet: true}, 40, ""},
+		{true, arch{relAttn: true}, 40, ""},
+	} {
+		if got := defaultFastPaths(c.cuda, c.model, c.parallel)[k]; got != c.want {
+			t.Errorf("cuda %v, %+v, %d streams: %q, want %q", c.cuda, c.model, c.parallel, got, c.want)
+		}
+	}
+}
+
 // THE EXPERTS' SUM AS ADDED ROWS IS ON WHERE IT WAS MEASURED: on CUDA, for a
 // model with no family whose config routes 2 to 15 experts a token
 // (Nemotron 3.5 Lightning's 6, finding 402), the fused sum's range; not for
