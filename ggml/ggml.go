@@ -1412,8 +1412,8 @@ func (b *Backend) flushLocked() {
 			galloc = C.ggml_gallocr_new(b.buft)
 			laid = allocGraph(galloc, g)
 		}
-		fmt.Fprintf(os.Stderr, "ggml: no room for a batch of %d results: %.1f MiB free after a reclaim of %d rounds, %.1f before\n",
-			len(pending), float64(b.devFree())/(1<<20), rounds, float64(before)/(1<<20))
+		fmt.Fprintf(os.Stderr, "ggml: no room for a batch of %d results: %.1f MiB free after a reclaim of %d rounds, %.1f before; the largest nodes: %s\n",
+			len(pending), float64(b.devFree())/(1<<20), rounds, float64(before)/(1<<20), largestNodes(g, 4))
 		if !laid && edgeRoom > 0 && b.devFree() < edgeRoom {
 			// The reclaim left the device full: the next allocation
 			// fails as this one did, and a reclaim is six collections.
@@ -1937,6 +1937,33 @@ func viewOfResult(n *C.struct_ggml_tensor) bool {
 }
 
 // opHist is the graph's node count per op, most frequent first.
+// largestNodes names the n largest nodes of g, op, shape and MiB: what a
+// batch that did not fit asked for.
+func largestNodes(g *C.struct_ggml_cgraph, n int) string {
+	type node struct {
+		op    string
+		shape [4]int64
+		bytes int64
+	}
+	var all []node
+	var sum int64
+	for i := 0; i < int(C.ggml_graph_n_nodes(g)); i++ {
+		t := C.ggml_graph_node(g, C.int(i))
+		if t.view_src != nil {
+			continue
+		}
+		nb := int64(C.ggml_nbytes(t))
+		sum += nb
+		all = append(all, node{C.GoString(C.ggml_op_desc(t)), [4]int64{int64(t.ne[0]), int64(t.ne[1]), int64(t.ne[2]), int64(t.ne[3])}, nb})
+	}
+	slices.SortFunc(all, func(a, c node) int { return int(c.bytes - a.bytes) })
+	var out []string
+	for _, x := range all[:min(n, len(all))] {
+		out = append(out, fmt.Sprintf("%s %v %.0f MiB", x.op, x.shape, float64(x.bytes)/(1<<20)))
+	}
+	return fmt.Sprintf("%s (%.0f MiB in all nodes, before reuse)", strings.Join(out, ", "), float64(sum)/(1<<20))
+}
+
 func opHist(g *C.struct_ggml_cgraph) string {
 	var buf [4096]C.char
 	C.memdoorllm_op_hist(g, &buf[0], 4096)
