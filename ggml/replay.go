@@ -1559,7 +1559,7 @@ func (s *step) LaunchRows(offs []int, toks, set, ring []int32) bool {
 	s.rs.fillRows(offs)
 	p.staging = false
 	if pipeLog {
-		fmt.Fprintf(os.Stderr, "pipe: ggml launch, %d rows, %d bytes staged, %d writes not staged, %d in flight before\n", rows, p.used-p.head, p.fallbacks, len(p.queue))
+		fmt.Fprintf(os.Stderr, "pipe: %.3f ms step %p ggml launch, %d rows, %d bytes staged, %d writes not staged, %d in flight before, toks %v\n", float64(time.Since(pipeT0).Microseconds())/1e3, s, rows, p.used-p.head, p.fallbacks, len(p.queue), toks != nil)
 	}
 	p.fallbacks = 0
 	tl := time.Now()
@@ -1624,6 +1624,9 @@ func (s *step) Collect() []int32 {
 	for _, ev := range p.devEv[slot] {
 		C.ggml_backend_event_synchronize(ev)
 	}
+	if pipeLog {
+		fmt.Fprintf(os.Stderr, "pipe: %.3f ms step %p collected after %.3f ms, %d in flight left\n", float64(time.Since(pipeT0).Microseconds())/1e3, s, float64(time.Since(tw).Microseconds())/1e3, len(p.queue))
+	}
 	pipeTimes.wait += time.Since(tw)
 	if pipeTimes.n++; pipeLog && pipeTimes.n == 200 {
 		fmt.Fprintf(os.Stderr, "pipe: 200 collected, a launch %.2f ms on the host, a collect %.2f ms waited\n",
@@ -1633,6 +1636,9 @@ func (s *step) Collect() []int32 {
 	rows := int(C.ggml_nelements(s.sampled))
 	return append([]int32(nil), unsafe.Slice((*int32)(p.base[slot]), rows)...)
 }
+
+// pipeT0 is when the process began, for the pipe log's times.
+var pipeT0 = time.Now()
 
 // pipeTimes is the host's time in launches and in collects' waits
 // (pipeLog, every 200 collects).
