@@ -1652,10 +1652,16 @@ func (s *step) Collect() []int32 {
 		fmt.Fprintf(os.Stderr, "pipe: 200 collected, a launch %.2f ms on the host, a collect %.2f ms waited\n",
 			float64(pipeTimes.launch.Microseconds())/200e3, float64(pipeTimes.wait.Microseconds())/200e3)
 		pipeTimes.launch, pipeTimes.wait, pipeTimes.n = 0, 0, 0
+		if pipeRounds++; pipeRounds == 3 {
+			sendLogs = 0 // the sends of a launch in the steady state
+		}
 	}
 	rows := int(C.ggml_nelements(s.sampled))
 	return append([]int32(nil), unsafe.Slice((*int32)(p.base[slot]), rows)...)
 }
+
+// pipeRounds counts the pipe log's reports.
+var pipeRounds int
 
 // pipeT0 is when the process began, for the pipe log's times.
 var pipeT0 = time.Now()

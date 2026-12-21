@@ -450,14 +450,14 @@ func (b *Backend) stagedSends(ss []send) {
 		if from == nil || to == nil || from == to || !b.staged(s, from) {
 			if pipeLog && sendLogs < 40 {
 				sendLogs++
-				fmt.Fprintf(os.Stderr, "pipe: a send of %d bytes from device %d to %d by ggml's copy (%s)\n", int(C.ggml_nbytes(s.dst)), b.devOfT(s.src), b.devOfT(s.dst), C.GoString(&s.src.name[0]))
+				fmt.Fprintf(os.Stderr, "pipe: a send of %d bytes from device %d to %d by ggml's copy (%s, %s)\n", int(C.ggml_nbytes(s.dst)), b.devOfT(s.src), b.devOfT(s.dst), C.GoString(&s.src.name[0]), C.GoString(C.ggml_op_desc(s.src)))
 			}
 			b.sendAsync(ss[i : i+1])
 			continue
 		}
 		if pipeLog && sendLogs < 40 {
 			sendLogs++
-			fmt.Fprintf(os.Stderr, "pipe: a send of %d bytes from device %d to %d staged (%s)\n", int(C.ggml_nbytes(s.dst)), b.devOfT(s.src), b.devOfT(s.dst), C.GoString(&s.src.name[0]))
+			fmt.Fprintf(os.Stderr, "pipe: a send of %d bytes from device %d to %d staged (%s, %s)\n", int(C.ggml_nbytes(s.dst)), b.devOfT(s.src), b.devOfT(s.dst), C.GoString(&s.src.name[0]), C.GoString(C.ggml_op_desc(s.src)))
 		}
 		n := C.ggml_nbytes(s.dst)
 		C.ggml_backend_tensor_get_async(from, s.src, s.st.base, 0, n)
