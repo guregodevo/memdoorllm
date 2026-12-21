@@ -205,8 +205,15 @@ type Engine struct {
 	// again (restackSlots).
 	restacks    int
 	slotDecoder slotDecoder
-	slotStep    []int // the slots of the last StepChats, in its order
-	rowOrder    []int // the slots in the order of their rows in the batch's stacks (engine.RoomyRows); nil when no row is lent
+	// others are the row groups after the first of a model decoding its
+	// replies in several (MEMDOORLLM_ROW_GROUPS=N, engine_groups.go), on
+	// the first, the engine opened; lead is that one, on the others;
+	// groupSlots the slots of this group, 0 with one group.
+	others     []*Engine
+	lead       *Engine
+	groupSlots int
+	slotStep   []int // the slots of the last StepChats, in its order
+	rowOrder   []int // the slots in the order of their rows in the batch's stacks (engine.RoomyRows); nil when no row is lent
 	// stepReplies are the replies of the last StepChats; stepsBetween the
 	// time a prefill in slices gave to their steps (prefillSlice).
 	stepReplies []Reply

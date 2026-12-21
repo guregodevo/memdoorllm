@@ -1321,6 +1321,18 @@ type PipeStepper interface {
 	StepCollect() []int32
 }
 
+// TokenStepper is a PipeStepper that can tell whether its next run must be
+// given the host's tokens (a step that reads inputs made of them).
+type TokenStepper interface {
+	StepNeedsTokens(caches [][]LayerCache) bool
+}
+
+// needsTokens: st's step over gens is launched with the host's tokens.
+func needsTokens(st BatchStepper, gens []*Gen) bool {
+	ts, ok := st.(TokenStepper)
+	return ok && ts.StepNeedsTokens(gensCaches(gens))
+}
+
 // inFlight is a step launched and not yet collected: its replies in row
 // order, and the offsets it read at.
 type inFlight struct {
@@ -1369,6 +1381,28 @@ func stepPiped(b engine.Backend, st BatchStepper, gens []*Gen) bool {
 		return false
 	}
 	live := liveGens(gens)
+	if f := launched[st]; f != nil && sameGens(f.gens, live) && needsTokens(st, live) {
+		// A step whose next run reads the host's tokens (TokenStepper): the
+		// one in flight is collected and committed first, then the next
+		// launched with what it drew. Two batches stepped in turn (the
+		// engine's row groups) keep two GPUs busy: one batch's next run
+		// starts on the first device while the other's runs on the second.
+		commitLaunched(f.gens, ps.StepCollect())
+		delete(launched, st)
+		if anyDone(f.gens) {
+			logPipe("collected: a reply ended", f.gens)
+			return true
+		}
+		ids, offsets := make([]int32, len(live)), make([]int, len(live))
+		for j, g := range live {
+			ids[j], offsets[j] = g.tok, g.valid
+		}
+		set, ring := sampleRows(live)
+		if ps.StepLaunch(b, offsets, gensCaches(live), candidatesFor(live), ids, set, ring) {
+			launched[st] = &inFlight{gens: live, offsets: offsets}
+		}
+		return true
+	}
 	if f := launched[st]; f != nil {
 		if sameGens(f.gens, live) {
 			next := make([]int, len(f.offsets))

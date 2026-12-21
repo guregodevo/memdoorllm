@@ -138,6 +138,18 @@ var fastPaths = func() []fastPath {
 		out = append(out, fastPath{k, "1", hyper})
 	}
 	out = append(out, fastPath{"MEMDOORLLM_GGML_TOPK", topKDefault, hyper})
+	// Over two GPUs the slots are two row groups stepped in turn, one
+	// group's step on a device while the other's is on the other device
+	// (engine_groups.go). Qwen4-35B-A3B 4-bit on 2× RTX 3090, two rounds
+	// alternated against one batch split over both (finding 432): 4 streams
+	// 271.2, 272.5 -> 315.9, 315.8 tok/s; 12 short 531.2, 531.1 -> 633.5,
+	// 658.6; 40 short 845.7, 850.9 -> 1,023.2, 1,029.2; a burst of 40 596.2,
+	// 598.5 -> 705.2, 689.9; one stream and 16k and 32k prompts the same;
+	// the first token the same; greedy replies the same bits; peak memory
+	// the same. Two groups, as measured; more over more GPUs is opt-in.
+	out = append(out, fastPath{"MEMDOORLLM_ROW_GROUPS", "2", func(a arch, cuda bool, parallel int) bool {
+		return cuda && a.hyper && parallel >= 4 && gpuDevices() >= 2
+	}})
 	// Its mixers' mean over 4 streams and its experts' sum over 8 as an
 	// average pooling (ggml.meanPool): alternated twice on the RTX 5090
 	// with 100-token prompts, one stream 165.8 -> 171.9 tok/s, 4 streams
@@ -624,6 +636,8 @@ func applyFastPath(k, v string, n int) {
 		sliceAlways = true
 	case "MEMDOORLLM_GPU_PIPE":
 		engine.GPUPipe = true
+	case "MEMDOORLLM_ROW_GROUPS":
+		rowGroups = n
 	}
 }
 

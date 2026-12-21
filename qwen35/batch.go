@@ -344,6 +344,13 @@ func (d *BatchDecoder) StepLaunch(b engine.Backend, offsets []int, caches [][]qw
 	return true
 }
 
+// StepNeedsTokens reports that the step over caches launched ahead must be
+// given the host's tokens (qwen.TokenStepper).
+func (d *BatchDecoder) StepNeedsTokens(caches [][]qwen.LayerCache) bool {
+	nt, ok := d.stepOver(caches).(interface{ NeedsTokens() bool })
+	return ok && nt.NeedsTokens()
+}
+
 // stepOver is the recorded step whose rows are caches' conversations: the
 // batch's, or the one kept for its first rows when they are those
 // (engine.RowPrefix on rows that stay in place); nil for none.

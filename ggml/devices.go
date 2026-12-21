@@ -24,6 +24,7 @@ static ggml_backend_buffer_type_t memdoorllm_buft_of(struct ggml_tensor * t) {
 	ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
 	return buf ? ggml_backend_buffer_get_type(buf) : NULL;
 }
+
 */
 import "C"
 
@@ -323,7 +324,10 @@ type segment struct {
 
 // send copies a tensor computed or written on one device into a tensor
 // on another.
-type send struct{ src, dst *C.struct_ggml_tensor }
+type send struct {
+	src, dst *C.struct_ggml_tensor
+	st       *sendStage // its pinned bytes and event when queued (stagedSends)
+}
 
 // acrossKey is a tensor read on another device while a step is recorded.
 type acrossKey struct {
@@ -357,6 +361,140 @@ func (b *Backend) beOf(t *C.struct_ggml_tensor) C.ggml_backend_t {
 		}
 	}
 	return nil
+}
+
+// foreignReads describes the nodes of g, run on be, that read a tensor in
+// another device's memory (TIMING): such a read is a peer copy the driver
+// runs behind the other device's queue. "" for none.
+func (b *Backend) foreignReads(g *C.struct_ggml_cgraph, be C.ggml_backend_t) string {
+	var out []string
+	n := 0
+	for i := 0; i < int(C.ggml_graph_n_nodes(g)); i++ {
+		node := C.ggml_graph_node(g, C.int(i))
+		for j := 0; j < C.GGML_MAX_SRC; j++ {
+			src := node.src[j]
+			if src == nil {
+				continue
+			}
+			if o := b.beOf(src); o != nil && o != be {
+				if n++; len(out) < 6 {
+					out = append(out, fmt.Sprintf("node %d %s reads %s %v", i, C.GoString(C.ggml_op_desc(node)), C.GoString(&src.name[0]), [4]int64{int64(src.ne[0]), int64(src.ne[1]), int64(src.ne[2]), int64(src.ne[3])}))
+				}
+			}
+		}
+	}
+	if n == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d reads: %s", n, strings.Join(out, "; "))
+}
+
+// stagedSends queues ss through host memory: each source read on its
+// device's stream behind the part that computed it into memory that device
+// pinned, an event there, a relay (relay.go) to memory the destination
+// pinned, and the destination written on its own stream once the relay is
+// done. ggml's copy across devices, or a peer copy the driver stages
+// itself when the cards have no peer access (GeForce cards), waits on the
+// source's stream behind all that is queued there: two row groups
+// (MEMDOORLLM_ROW_GROUPS) over two RTX 3090s then ran one after the other,
+// the devices never busy at once (nsys, 2026-12-21). Without the CUDA
+// runtime, ggml's copy.
+//
+// A source the host wrote whole for this run (fed by p) is written to the
+// destination from the host as well: read back from its device, it would
+// wait there behind what another row group queued.
+func (b *Backend) stagedSends(ss []send, p *stepPipe) {
+	for i := range ss {
+		s := &ss[i]
+		from, to := b.beOf(s.src), b.beOf(s.dst)
+		if p != nil && to != nil {
+			if at, ok := p.fed[s.src]; ok && C.ggml_nbytes(s.src) == C.ggml_nbytes(s.dst) && bool(C.ggml_is_contiguous(s.dst)) {
+				n := int(C.ggml_nbytes(s.dst))
+				if m := p.stage(at, n, b.devOfT(s.dst)); m != nil {
+					C.ggml_backend_tensor_set_async(to, s.dst, m, 0, C.size_t(n))
+					p.fedSends++
+					continue
+				}
+			}
+		}
+		if from == nil || to == nil || from == to || !b.staged(s, from) {
+			if pipeLog && sendLogs < 40 {
+				sendLogs++
+				fmt.Fprintf(os.Stderr, "pipe: a send of %d bytes from device %d to %d by ggml's copy (%s, %s)\n", int(C.ggml_nbytes(s.dst)), b.devOfT(s.src), b.devOfT(s.dst), C.GoString(&s.src.name[0]), C.GoString(C.ggml_op_desc(s.src)))
+			}
+			b.sendAsync(ss[i : i+1])
+			continue
+		}
+		if pipeLog && sendLogs < 40 {
+			sendLogs++
+			fmt.Fprintf(os.Stderr, "pipe: a send of %d bytes from device %d to %d staged (%s, %s)\n", int(C.ggml_nbytes(s.dst)), b.devOfT(s.src), b.devOfT(s.dst), C.GoString(&s.src.name[0]), C.GoString(C.ggml_op_desc(s.src)))
+		}
+		n := C.ggml_nbytes(s.dst)
+		C.ggml_backend_tensor_get_async(from, s.src, s.st.from, 0, n)
+		C.ggml_backend_event_record(s.st.ev, from)
+		if !s.st.relay.run(s.st.ev, s.st.to, s.st.from, int(n)) {
+			panic("ggml: a copy between devices refused")
+		}
+		C.ggml_backend_event_wait(to, s.st.relay.done)
+		C.ggml_backend_tensor_set_async(to, s.dst, s.st.to, 0, n)
+	}
+}
+
+// sendLogs counts the sends the pipe log described.
+var sendLogs int
+
+// devOfT is the device t's memory is on, -1 for none.
+func (b *Backend) devOfT(t *C.struct_ggml_tensor) int { return b.devOf(&tensor{t: t}) }
+
+// sendStage is a send's bytes in memory each device pinned, the event
+// its read records and the relay between them.
+type sendStage struct {
+	from, to unsafe.Pointer
+	ev       C.ggml_backend_event_t
+	relay    *relay
+}
+
+// staged makes s's stage on first use: false when the device has none.
+func (b *Backend) staged(s *send, from C.ggml_backend_t) bool {
+	if s.st != nil {
+		return s.st.relay != nil
+	}
+	s.st = &sendStage{}
+	dev := C.ggml_backend_get_device(from)
+	if dev == nil || !C.ggml_are_same_shape(s.src, s.dst) || s.src._type != s.dst._type ||
+		!C.ggml_is_contiguous(s.src) || !C.ggml_is_contiguous(s.dst) {
+		return false
+	}
+	n := int(C.ggml_nbytes(s.dst))
+	df, dt := b.devOfT(s.src), b.devOfT(s.dst)
+	st := &sendStage{from: b.pinnedOn(df, n), to: b.pinnedOn(dt, n), ev: C.ggml_backend_event_new(dev), relay: b.newRelay(dt)}
+	if st.from == nil || st.to == nil || st.ev == nil || st.relay == nil {
+		st.free()
+		return false
+	}
+	s.st = st
+	return true
+}
+
+// free gives back st, its copies done.
+func (st *sendStage) free() {
+	if st.ev != nil {
+		C.ggml_backend_event_synchronize(st.ev)
+		C.ggml_backend_event_free(st.ev)
+	}
+	st.relay.free()
+	pinnedFree(st.from)
+	pinnedFree(st.to)
+}
+
+// freeStages frees the stages of ss, their copies done.
+func freeStages(ss []send) {
+	for i := range ss {
+		if st := ss[i].st; st != nil {
+			st.free()
+			ss[i].st = nil
+		}
+	}
 }
 
 // sendAsync queues the copies of ss (splitAsync).
@@ -393,18 +531,25 @@ func (b *Backend) runParts(segs []segment, sends []send, be C.ggml_backend_t, g 
 		}
 		return true
 	}
+	ok := b.launchParts(segs, sends, be, g, post, nil)
+	for i := range b.devs {
+		C.ggml_backend_synchronize(b.devs[i].be)
+	}
+	return ok
+}
+
+// launchParts queues runParts' graphs and copies on the devices' streams
+// and returns without waiting for them.
+func (b *Backend) launchParts(segs []segment, sends []send, be C.ggml_backend_t, g *C.struct_ggml_cgraph, post []segment, p *stepPipe) bool {
 	ok := true
 	for _, sg := range segs {
-		b.sendAsync(sg.sends)
+		b.stagedSends(sg.sends, p)
 		ok = ok && C.ggml_backend_graph_compute_async(sg.be, sg.g) == C.GGML_STATUS_SUCCESS
 	}
-	b.sendAsync(sends)
+	b.stagedSends(sends, p)
 	ok = ok && C.ggml_backend_graph_compute_async(be, g) == C.GGML_STATUS_SUCCESS
 	for _, sg := range post {
 		ok = ok && C.ggml_backend_graph_compute_async(sg.be, sg.g) == C.GGML_STATUS_SUCCESS
-	}
-	for i := range b.devs {
-		C.ggml_backend_synchronize(b.devs[i].be)
 	}
 	return ok
 }
