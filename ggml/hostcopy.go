@@ -172,9 +172,15 @@ func (b *Backend) FromHost(h engine.HostCopy) engine.Tensor {
 }
 
 // DeviceFree is the device's free bytes, -1 on the CPU (engine.DeviceMemory).
+// Over several devices it is the least free one's times their count: the
+// layers, and so the caches a token adds, are split evenly, and the first
+// device full fails the step.
 func (b *Backend) DeviceFree() int64 {
 	if b.cpu {
 		return -1
+	}
+	if len(b.devs) > 1 {
+		return b.leastFree() * int64(len(b.devs))
 	}
 	return b.devFree()
 }

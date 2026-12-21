@@ -1861,16 +1861,39 @@ var (
 // devFree is the free memory of the backend's device in bytes, 0 when it
 // names none.
 func (b *Backend) devFree() int64 {
+	if len(b.devs) > 1 {
+		return int64(C.memdoorllm_dev_free(b.be))
+	}
 	if free, ok := b.cudaFree(); ok {
 		return free
 	}
 	return int64(C.memdoorllm_dev_free(b.be))
 }
 
-// DeviceTotal is the device's memory in bytes, -1 on the CPU.
+// leastFree is the free bytes of the device with the fewest.
+func (b *Backend) leastFree() int64 {
+	least := int64(-1)
+	for _, d := range b.devs {
+		if f := int64(C.memdoorllm_dev_free(d.be)); least < 0 || f < least {
+			least = f
+		}
+	}
+	return least
+}
+
+// DeviceTotal is the device's memory in bytes, -1 on the CPU; the devices'
+// sum over several (MEMDOORLLM_GGML_DEVICES), as the model's layers and
+// their caches are spread over them.
 func (b *Backend) DeviceTotal() int64 {
 	if b.cpu {
 		return -1
+	}
+	if len(b.devs) > 1 {
+		var n int64
+		for _, d := range b.devs {
+			n += int64(C.memdoorllm_dev_total(d.be))
+		}
+		return n
 	}
 	return int64(C.memdoorllm_dev_total(b.be))
 }
