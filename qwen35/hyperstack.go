@@ -177,10 +177,11 @@ func (m *Model) hyperForward(b engine.Backend, idsT engine.Tensor, S, offset int
 }
 
 // RecordsAt reports whether a batched step with row j at offsets[j] is the
-// step before it (BatchForward): every row under the indexers' budget. Past
-// it a row's keys are picked on the host.
-func (m *Model) RecordsAt(offsets []int) bool {
-	if m.hc == nil || m.hc.budget == 0 {
+// step before it (BatchForward): every row under the indexers' budget, or
+// the picks made on b's device (RowsPastBudget). Else past it a row's keys
+// are picked on the host.
+func (m *Model) RecordsAt(b engine.Backend, offsets []int) bool {
+	if m.hc == nil || m.hc.budget == 0 || RowsPastBudget(b) {
 		return true
 	}
 	for _, o := range offsets {
@@ -200,7 +201,7 @@ func (m *Model) RecordsAt(offsets []int) bool {
 func (m *Model) hyperBatch(b engine.Backend, idsT engine.Tensor, offsets []int, caches [][]qwen.LayerCache, held *RowsOn) engine.Tensor {
 	B := len(offsets)
 	ids := b.Ints(idsT)
-	if !m.RecordsAt(offsets) && !RowsPastBudget(b) {
+	if !m.RecordsAt(b, offsets) {
 		return m.hyperRowsAlone(b, ids, offsets, caches, held)
 	}
 	linear := func(at int) []*LinearCache {

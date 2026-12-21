@@ -23,16 +23,21 @@ import (
 func (b *Backend) IndexMask(s engine.Tensor, positions []int, T, r, k int) engine.Tensor {
 	ts := as(s)
 	L, nb := ts.shape[0], ts.shape[1]
-	done := make([]float32, L)
-	doneR := make([]float32, L)
-	past := make([]float32, L)
-	for l := range done {
-		p := positions[l]
-		done[l] = float32((p + 1) / r)
-		doneR[l] = float32((p + 1) / r * r)
-		past[l] = float32(p + 1)
+	// Each query's blocks done, their tokens, and its past, from its
+	// position: in a batched step being recorded, inputs each run fills
+	// from the rows' offsets (one query a row).
+	of := func(f func(p int) int) func([]int) []float32 {
+		return func(ps []int) []float32 {
+			out := make([]float32, len(ps))
+			for l, p := range ps {
+				out[l] = float32(f(p))
+			}
+			return out
+		}
 	}
-	td, tdr, tp := as(b.FromFloats(done, L, 1)), as(b.FromFloats(doneR, L, 1)), as(b.FromFloats(past, L, 1))
+	td := as(b.StepRowFloats(positions, of(func(p int) int { return (p + 1) / r }), L, 1))
+	tdr := as(b.StepRowFloats(positions, of(func(p int) int { return (p + 1) / r * r }), L, 1))
+	tp := as(b.StepRowFloats(positions, of(func(p int) int { return p + 1 }), L, 1))
 	return b.op(engine.F32, []int{L, T}, []*tensor{ts, td, tdr, tp}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		sv := contig(ctx, f32(ctx, ts)) // ne (nb, L)
 		grid := func(t *C.struct_ggml_tensor, like *C.struct_ggml_tensor) *C.struct_ggml_tensor {

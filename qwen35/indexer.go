@@ -160,17 +160,18 @@ func (a *IndexedAttention) Forward(b engine.Backend, x engine.Tensor, kv, idx *q
 // ForwardBatch runs B conversations' next tokens x [1, B, hidden], row j
 // at offsets[j]: its indexer key is written beside the others' in one pool
 // (AppendKeys). Under the indexer's budget each row reads all of its keys,
-// and the step holds until a row reaches it. Past it each row reads the
-// keys its pick leaves (SelectRows), in one attention over the B rows.
+// and a recorded step holds until a row reaches it. Past it each row reads
+// the keys its pick leaves (SelectRows), in one attention over the B rows:
+// right for rows under the budget too, so that step holds to no budget.
 func (a *IndexedAttention) ForwardBatch(b engine.Backend, x engine.Tensor, kvs, idxs []*qwen.KVCache, offsets []int) engine.Tensor {
 	split := a.Idx.Heads * a.Idx.Dim
 	qk := a.Idx.QK.Forward(b, x)
 	raw := b.Slice(qk, 2, split, split+a.Idx.Dim) // [1, B, Dim]
 	AppendKeys(b, idxs, raw, offsets, a.Idx.Dim)
-	if sl, ok := b.(engine.StepLimiter); ok {
-		sl.StepLimit(a.Idx.Budget)
-	}
 	if !pastBudget(offsets, a.Idx.Budget) {
+		if sl, ok := b.(engine.StepLimiter); ok {
+			sl.StepLimit(a.Idx.Budget) // past it the step is the masked one
+		}
 		return a.Base.ForwardBatch(b, x, kvs, offsets)
 	}
 	kp := b.(engine.KVPooler)

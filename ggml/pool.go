@@ -224,7 +224,7 @@ func (p *kvPool) AttendWindow(q engine.Tensor, lens []int, w int, scale float32)
 
 // AttendMasked is Attend with extra [B, n] added to row j's mask over its
 // first keys, n at least the keys read (engine.MaskedPool): an indexer's
-// pick of the keys each row reads. Never recorded.
+// pick of the keys each row reads.
 func (p *kvPool) AttendMasked(q engine.Tensor, lens []int, scale float32, extra engine.Tensor) engine.Tensor {
 	return p.attendExtra(q, lens, scale, 0, as(extra))
 }
@@ -244,7 +244,7 @@ func (p *kvPool) attendExtra(q engine.Tensor, lens []int, scale float32, w int, 
 	b.mu.Lock()
 	rs := b.rec0
 	b.mu.Unlock()
-	recorded := rs != nil && rs.offs != nil && len(rs.offs) == B && extra == nil
+	recorded := rs != nil && rs.offs != nil && len(rs.offs) == B
 	var L int
 	var mask *tensor
 	if recorded {
