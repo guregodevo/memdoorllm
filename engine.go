@@ -274,13 +274,15 @@ func Open(modelDir string) (*Engine, error) {
 		return nil, err
 	}
 	var hostBytes int64 // the weights the device never holds
+	var host []string
 	if desc.NGram != nil {
-		hostBytes = qwen35.HostBytes(st, desc)
+		hostBytes, host = qwen35.HostBytes(st, desc), qwen35.HostTables(desc)
 	}
-	resolveStreams(b, a, modelDir, hostBytes)
-	resolveTokenBudget(b, a, cfg, modelDir)
+	weights := deviceWeightBytes(modelDir, st, cfg, host, hostBytes)
+	resolveStreams(b, a, weights)
+	resolveTokenBudget(b, a, cfg, weights)
 	resolveFastPaths(b, a, cfg.ModelType)
-	resolveAffine8(b, st, cfg, modelDir, hostBytes)
+	resolveAffine8(b, st, cfg, weights)
 	if qwen35.HostMarks() || (a.relAttn && inkling2.HostMarks()) {
 		if p, ok := b.(interface{ PrepareHostCopies() }); ok {
 			p.PrepareHostCopies() // pinned memory for the marks' copies, before any request (finding 117)
@@ -312,7 +314,7 @@ func Open(modelDir string) (*Engine, error) {
 	switch family {
 	case "described":
 		if a.hyper {
-			resolveHyperBudget(b, modelDir, desc.TokenBytes(), hostBytes)
+			resolveHyperBudget(b, weights, desc.TokenBytes())
 		}
 		m, err := qwen35.LoadDescribed(b, st, cfg, desc)
 		if err != nil {

@@ -67,6 +67,9 @@ type Plan struct {
 	Devices                        int
 	DeviceEach, Device             int64
 	Checkpoint, HostBytes, Reserve int64
+	// Repack is what the weights take on a GPU past the checkpoint's
+	// bytes, once repacked (heldSize: an affine 4-bit weight as Q4_1).
+	Repack int64
 
 	// TokenBytes and StateBytes are the description's cache a token and
 	// state a conversation (a delta net's, a convolution's tail), 0 where
@@ -169,7 +172,7 @@ func (d DevicePlan) held(streams, context int) int64 {
 }
 
 // Weights is the bytes of the checkpoint the devices hold.
-func (p Plan) Weights() int64 { return p.Checkpoint - p.HostBytes }
+func (p Plan) Weights() int64 { return p.Checkpoint + p.Repack - p.HostBytes }
 
 // Room is the device memory left beside the weights and the reserve.
 func (p Plan) Room() int64 { return p.Device - p.Weights() - p.Reserve }
@@ -186,7 +189,7 @@ type layerWeights struct {
 	other int64
 }
 
-func weightsByLayer(d blocks.Model, st *safetensors.File) layerWeights {
+func weightsByLayer(d blocks.Model, st *safetensors.File, cfg qwen.Config) layerWeights {
 	type owner struct {
 		prefix string
 		layer  int // -1: the embedding
@@ -213,7 +216,7 @@ names:
 				continue names
 			}
 		}
-		n := st.Size(name)
+		n := heldSize(st, cfg, name)
 		for _, o := range owners {
 			if name != o.prefix && !strings.HasPrefix(name, o.prefix+".") {
 				continue
@@ -323,18 +326,22 @@ func Explain(modelDir string, t Target) (Plan, error) {
 	}
 	defer st.Close()
 	in := planIn{Target: t, checkpoint: weightBytes(modelDir), described: onDescription}
+	var host []string
 	if onDescription {
 		in.desc = &desc
 		in.state = desc.StateBytes()
-		w := weightsByLayer(desc, st)
+		w := weightsByLayer(desc, st, cfg)
 		in.weights = &w
 		if desc.NGram != nil {
-			in.hostBytes = qwen35.HostBytes(st, desc)
+			in.hostBytes, host = qwen35.HostBytes(st, desc), qwen35.HostTables(desc)
 		}
 		if desc.Indexer != nil {
 			in.recordBudget = desc.Indexer.Budget
 		}
 	}
+	// What the device holds past the checkpoint's bytes, as the opening
+	// counts it (deviceWeightBytes).
+	in.repack = repackBytes(st, cfg, host)
 	p := planWithin(archFor(cfg, desc, onDescription), cfg, in)
 	p.Affine8More, p.Affine8F16 = affine8AsF16(affine8Values(st, cfg), p.Device, p.Weights())
 	return p, nil
@@ -347,6 +354,7 @@ func Explain(modelDir string, t Target) (Plan, error) {
 type planIn struct {
 	Target
 	checkpoint, hostBytes, state int64
+	repack                       int64 // repackBytes
 	recordBudget                 int
 	described                    bool
 	desc                         *blocks.Model
@@ -364,7 +372,7 @@ func planFor(a arch, cfg qwen.Config, in planIn) Plan {
 		ModelType: cfg.ModelType, Arch: a.name(), Described: in.described,
 		Batched:    a.hyper || a.deltaNet || a.relAttn || a.plain,
 		DeviceEach: in.DeviceBytes, Devices: max(in.Devices, 1),
-		Checkpoint: in.checkpoint, HostBytes: in.hostBytes,
+		Checkpoint: in.checkpoint, HostBytes: in.hostBytes, Repack: in.repack,
 		Reserve: a.reserve(), TokenBytes: a.tokenBytes, StateBytes: max(in.state, a.stateBytes), Context: context,
 		RecordBudget: in.recordBudget, Experts: cfg.NumExperts, Routed: cfg.TopK,
 	}
@@ -611,6 +619,9 @@ func (p Plan) String() string {
 	}
 	if p.HostBytes > 0 {
 		row("weights", fmt.Sprintf("%s on the device (%s of the checkpoint stay on the host)", gb(p.Weights()), gb(p.HostBytes)))
+		if p.Repack != 0 {
+			row("", fmt.Sprintf("%s of them past the checkpoint's bytes: its affine weights repacked (4-bit as Q4_1)", gb(p.Repack)))
+		}
 	} else {
 		row("weights", gb(p.Weights()))
 	}
