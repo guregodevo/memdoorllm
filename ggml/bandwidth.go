@@ -1,3 +1,5 @@
+//go:build ggml
+
 package ggml
 
 import "github.com/guregodevo/memdoorllm/engine"
