@@ -131,7 +131,7 @@ func TestAParametersValueIsChosenByRule9(t *testing.T) {
 	if c := all.choose("20", once); c.Chosen != "20" || !strings.Contains(c.Why, "rule 18") {
 		t.Errorf("one run each: %+v", c)
 	}
-	lost := append(slices.Clone(main), cells(cellOf(all.Env, "40", "burst", 1100, 1.8, 0.2), cellOf(all.Env, "40", "one", 140, 0.3, 0.05))...)
+	lost := append(slices.Clone(main), cells(cellOf(all.Env, "40", "burst", 1100, 1.8, 0.2), cellOf(all.Env, "40", "one", 130, 0.3, 0.05))...)
 	if c := all.choose("20", lost); c.Chosen != "20" || !strings.Contains(c.Why, "40 loses one") {
 		t.Errorf("40 gains a burst and loses one stream in every run: %+v", c)
 	}
