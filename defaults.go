@@ -3,6 +3,7 @@ package llm
 import (
 	"fmt"
 	"github.com/guregodevo/memdoorllm/envvar"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -911,13 +912,21 @@ func resolveMeasured(b engine.Backend, a arch, modelDir string, stateBytes int64
 		parallel = m.streams(device, a.tokenBytes, stateBytes, plainStreamTokens)
 	}
 	if !budgetSet {
-		tokenBudget = m.tokenBudget(device, a.tokenBytes, stateBytes, parallel)
+		// The room with no state taken: each reply decoding takes its own
+		// (stateTokens) when it begins. A budget less the most streams'
+		// states held 4 replies of 7,500 tokens to 2 where the device, as
+		// measured, held 4 of 8,448 (Qwen4-35B-A3B, RTX 3090: 19,565
+		// tokens at 7 streams' states, 38,764 at 4's).
+		tokenBudget = m.tokenBudget(device, a.tokenBytes, stateBytes, 0)
+		if per := m.TokenCopies * float64(a.tokenBytes); per > 0 {
+			stateTokens = int(math.Ceil(m.StateCopies * float64(stateBytes) / per))
+		}
 		if _, set := envvar.Lookup("MEMDOORLLM_ROWS_IN_PLACE_TOKENS"); !set && rowsInPlaceTokens > 0 {
-			rowsInPlaceTokens = tokenBudget
+			rowsInPlaceTokens = m.tokenBudget(device, a.tokenBytes, stateBytes, parallel)
 		}
 	}
-	fmt.Fprintf(os.Stderr, "memdoorllm: %d streams and %d tokens decoding together, from this checkpoint's %d loads measured on this card (%.2f GB working, %.1f states and %.1f caches a token a stream; memdoorllm analyze show; MEMDOORLLM_PLAN_STATS=0 for the constants)\n",
-		parallel, tokenBudget, m.Points, float64(m.Working)/1e9, m.StateCopies, m.TokenCopies)
+	fmt.Fprintf(os.Stderr, "memdoorllm: %d streams and %d tokens decoding together less %d a reply for its states (%d at %d streams), from this checkpoint's %d loads measured on this card (%.2f GB working, %.1f states and %.1f caches a token a stream; memdoorllm analyze show; MEMDOORLLM_PLAN_STATS=0 for the constants)\n",
+		parallel, tokenBudget, stateTokens, tokenBudget-parallel*stateTokens, parallel, m.Points, float64(m.Working)/1e9, m.StateCopies, m.TokenCopies)
 	return !streamsSet || !budgetSet, true
 }
 
@@ -1117,6 +1126,12 @@ func (a arch) hyperCounts(total, used int64, streams, budget int, streamsSet, bu
 // bound: a request past it waits for a reply to end. Set when a model opens
 // (resolveTokenBudget), MEMDOORLLM_TOKEN_BUDGET=N sets it, 0 turns it off.
 var tokenBudget int
+
+// stateTokens is the tokens of tokenBudget one reply's states take beside
+// its own tokens, where the budget comes from the memory measured
+// (resolveMeasured): BeginChat counts it for each reply decoding and the
+// one beginning. 0 where the budget already counts the streams' states.
+var stateTokens int
 
 // rowsInPlaceTokens is the most tokens the rows stacked may have room for
 // in place, each as long as the longest conversation and the pools' spare

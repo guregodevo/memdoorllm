@@ -251,22 +251,28 @@ var ErrNoSlot = errors.New("llm: every slot holds a reply")
 
 // tokensHeld is what the busy slots hold against tokenBudget.
 func (e *Engine) tokensHeld() int {
-	n := 0
-	for _, g := range e.groups() {
-		n += g.ownTokensHeld()
-	}
+	n, _ := e.held()
 	return n
 }
 
-// ownTokensHeld is tokensHeld of this row group alone.
-func (e *Engine) ownTokensHeld() int {
-	n := 0
+// held is the tokens the busy slots hold against tokenBudget, and the
+// replies they are.
+func (e *Engine) held() (tokens, replies int) {
+	for _, g := range e.groups() {
+		t, r := g.ownHeld()
+		tokens, replies = tokens+t, replies+r
+	}
+	return tokens, replies
+}
+
+// ownHeld is held of this row group alone.
+func (e *Engine) ownHeld() (tokens, replies int) {
 	for i, busy := range e.slotBusy {
 		if busy {
-			n += e.slotTokens[i]
+			tokens, replies = tokens+e.slotTokens[i], replies+1
 		}
 	}
-	return n
+	return tokens, replies
 }
 
 // ErrNoRoom is BeginChat's answer when a prompt's prefill found no room on
@@ -989,11 +995,15 @@ func (e *Engine) beginEncoded(q encodedChat, grp *promptGroup) (Reply, error) {
 	began := !e.sameConversation(slot, sharedPrefix(e.slots[slot].IDs, ids))
 	e.beginning = slot
 	defer func() { e.beginning, e.startsFrom = -1, nil }()
-	if held := e.tokensHeld(); tokenBudget > 0 && held > 0 && held+need > tokenBudget {
+	// The budget less the states of the replies decoding and this one's,
+	// where the measured model counts them apart (stateTokens): the room
+	// is shared by the replies there are, not the most there may be.
+	held, replies := e.held()
+	if budget := tokenBudget - (replies+1)*stateTokens; tokenBudget > 0 && held > 0 && held+need > budget {
 		// Beside the replies decoding, this one's tokens would pass what
 		// the device holds: it waits for one of them to end, as a prompt
 		// whose prefill found no room does.
-		return nil, fmt.Errorf("%w: %d tokens beside %d, a budget of %d", ErrNoRoom, need, held, tokenBudget)
+		return nil, fmt.Errorf("%w: %d tokens beside %d, a budget of %d", ErrNoRoom, need, held, budget)
 	}
 	if err := e.placeRows(slot, need); err != nil {
 		return nil, err
