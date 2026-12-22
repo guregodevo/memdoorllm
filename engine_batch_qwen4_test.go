@@ -412,13 +412,16 @@ func TestQwen4ARepliesStatesAreCountedAsItBegins(t *testing.T) {
 // reads its share and comes back with ErrReadOn, and the next call, after a
 // step of the replies begun, reads on from where it stopped, with the
 // prompts still waiting. Three prompts of 12, 7 and 10 tokens on a budget
-// of 8: rounds of 2 tokens each until each is read, its reply then begun.
-// The replies are the ones the prompts read one at a time give.
+// of 6: rounds of 2 tokens each until each is read, its reply then begun.
+// The replies are the ones each prompt read alone in the same slices gives
+// (a budget of 2, one prompt a call): reading in slices is not reading
+// whole, on any backend (MEMDOORLLM_PREFILL_SLICE's KL), and what the
+// rounds add is the slices of several prompts in one forward.
 func TestQwen4ReadsThePromptsWaitingInRounds(t *testing.T) {
 	t.Setenv("MEMDOORLLM_GGML_JIT_TUNE", "0")
 	withParallel(t, 3)
 	oldLate, oldBudget := beginLate, promptRowsTokens
-	beginLate, promptRowsTokens = true, 8
+	beginLate = true
 	t.Cleanup(func() { beginLate, promptRowsTokens = oldLate, oldBudget })
 	promptOf := func(n, seed int) []int32 {
 		ids := make([]int32, n)
@@ -432,8 +435,9 @@ func TestQwen4ReadsThePromptsWaitingInRounds(t *testing.T) {
 		{ids: promptOf(7, 8), maxTok: 6},
 		{ids: promptOf(10, 9), maxTok: 5},
 	}
-	decode := func(rounds string) (got [][]int32, calls, readOn int) {
-		t.Setenv("MEMDOORLLM_PROMPT_ROUNDS", rounds)
+	decode := func(budget int, alone bool) (got [][]int32, calls, readOn int) {
+		t.Setenv("MEMDOORLLM_PROMPT_ROUNDS", "1")
+		promptRowsTokens = budget
 		e := qwen4Engine(t) // each run on caches of its own: nothing read by the other is reused
 		mlxComputeMu.Lock()
 		e.slotSessions()
@@ -451,24 +455,27 @@ func TestQwen4ReadsThePromptsWaitingInRounds(t *testing.T) {
 				for _, i := range pending {
 					batch = append(batch, qs[i])
 				}
+				if alone {
+					batch = batch[:1]
+				}
 				mlxComputeMu.Lock()
 				rs, errs := e.beginAll(batch, make([]error, len(batch)))
 				mlxComputeMu.Unlock()
 				calls++
 				var still []int
-				for k, i := range pending {
+				for k, i := range pending[:len(batch)] {
 					switch {
 					case errors.Is(errs[k], ErrReadOn):
 						still = append(still, i)
 						readOn++
 					case errs[k] != nil:
-						t.Fatalf("rounds %s, request %d: %v", rounds, i, errs[k])
+						t.Fatalf("budget %d, request %d: %v", budget, i, errs[k])
 					case rs[k] != nil:
 						live = append(live, rs[k])
 						at[rs[k]] = i
 					}
 				}
-				pending = still
+				pending = append(still, pending[len(batch):]...)
 			}
 			if len(live) == 0 {
 				continue
@@ -483,15 +490,15 @@ func TestQwen4ReadsThePromptsWaitingInRounds(t *testing.T) {
 		}
 		return got, calls, readOn
 	}
-	want, _, _ := decode("0")
-	got, calls, readOn := decode("1")
+	want, _, _ := decode(2, true)
+	got, calls, readOn := decode(6, false)
 	t.Logf("rounds: %d calls, %d prompts read in part", calls, readOn)
 	if readOn == 0 || calls < 3 {
-		t.Errorf("rounds of 8 tokens: %d calls, %d read in part; want the prompts read in parts", calls, readOn)
+		t.Errorf("rounds of 6 tokens: %d calls, %d read in part; want the prompts read in parts", calls, readOn)
 	}
 	for i := range qs {
 		if !slices.Equal(got[i], want[i]) {
-			t.Errorf("request %d: read in rounds %v, read one at a time %v", i, got[i], want[i])
+			t.Errorf("request %d: read in rounds %v, read alone in the same slices %v", i, got[i], want[i])
 		}
 	}
 }
