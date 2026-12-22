@@ -97,7 +97,7 @@ func (x *Indexer) poolStep(b engine.Backend, pool engine.Pool, k engine.Tensor, 
 	cur := b.(engine.RowGatherer).RowsAt(b.Reshape(keys, B, room/r, r*x.Dim), blk) // [B, 1, r*Dim]
 	own := b.Cast(b.Cast(b.Reshape(k, B, 1, x.Dim), engine.F16), engine.F32)       // as the cache keeps it
 	cells := b.Concat(b.Slice(b.Reshape(cur, B, r, x.Dim), 1, 0, r-1), own, 1)     // [B, r, Dim]
-	mean := b.Reshape(b.Mean(b.Reshape(cells, B, 1, r, x.Dim), 2), B, 1, x.Dim) // as poolChunk's
+	mean := b.Reshape(b.Mean(b.Reshape(cells, B, 1, r, x.Dim), 2), B, 1, x.Dim)    // as poolChunk's
 	if rr2, ok := b.(engine.RawReader); ok {
 		mean = b.Cast(mean, rr2.DTypeOf(like))
 	}
