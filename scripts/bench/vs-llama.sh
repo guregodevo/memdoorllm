@@ -2,10 +2,12 @@
 # vs-llama.sh BIN: BIN with no flag against llama.cpp's llama-server on the same host, alternated twice, the same
 # loads, clients and seeds as vs-vllm.sh (cells in lib.sh). Writes $BENCH_LOGS/vs-llama.out, then DONE. ~1 h: nohup.
 # LLAMA the llama-server executable (/root/llama.cpp/build/bin/llama-server), GGUF its model file, LLAMA_ARGS its
-# flags (default: every layer on the device, flash attention, the GGUF's chat template, 16 slots of 4,096 tokens).
-source "$(dirname "$0")/lib.sh"; BIN=$1
+# flags (default: every layer on the device, flash attention, the GGUF's chat template, 8 slots of 8,192 tokens: the
+# streams memdoorllm's planner gives a 24 GB card). CELLS the cell function of lib.sh (cells; long for long prompts).
+# Every reply runs to its max_tokens on both servers (ignore_eos): the same work.
+source "$(dirname "$0")/lib.sh"; BIN=$1; export IGNORE_EOS=1; CELLS=${CELLS:-cells}
 LLAMA=${LLAMA:-/root/llama.cpp/build/bin/llama-server}
-LLAMA_ARGS=${LLAMA_ARGS:--ngl 999 -fa on --jinja -np 16 -c 65536}; LLAMA_ARGS="$LLAMA_ARGS --metrics" # agents.py counts tokens from /metrics
+LLAMA_ARGS=${LLAMA_ARGS:--ngl 999 -fa on --jinja -np 8 -c 65536}; LLAMA_ARGS="$LLAMA_ARGS --metrics" # agents.py counts tokens from /metrics
 out=$L/vs-llama.out; rm -f "$out"
 echo "$(nvidia-smi --query-gpu=name,power.limit --format=csv,noheader), $(lscpu | grep "Model name" | sed "s/.*: *//"), llama.cpp $(cd "$(dirname "$LLAMA")/../.." && git log --oneline -1 2>/dev/null), $LLAMA_ARGS" >> "$out"
 stopall() {
@@ -22,7 +24,7 @@ for rep in 1 2; do for srv in md lc; do
   up $port || { echo "$srv: did not start ($(grep -a -m1 -i "error" "$L/vs-$srv.log" | cut -c1-200))" >> "$out"; continue; }
   warm $port $model $u "$L/vs-$srv.log" 2>> "$out"
   nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -lms 500 > "$L/vs-$srv.mem" 2>&1 & nv=$!
-  cells $port $model $u $((9000+rep*100)) $srv >> "$out"
+  $CELLS $port $model $u $((9000+rep*100)) $srv >> "$out"
   kill $nv
   echo "$srv: device peak $(sort -n "$L/vs-$srv.mem" | tail -1) MiB, load $(cut -d" " -f1 /proc/loadavg)" >> "$out"
 done; done

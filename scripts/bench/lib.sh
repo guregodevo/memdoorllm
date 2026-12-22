@@ -43,6 +43,14 @@ cells() {
   echo "$n 20 one every 1.0 s: $(STAGGER_SEED=$((sd+7)) python3 "$HERE/arrivals.py" $1 $2 20 1.0 1100 512 $u 2>&1 | python3 -c "$CELL_S")"
   echo "$n 8 agents: $(python3 "$HERE/agents.py" $1 $2 8 6 96 $((sd+8)) 2>&1 | tail -1)"
 }
+# long PORT MODEL USAGE SEED NAME: long prompts, the use case (coders and agents): one stream, 2 and 4 streams of
+# ~7,000 tokens (5,000 words), 512 out each, seeds SEED+1 to SEED+3.
+long() {
+  local C="python3 $HERE/streams.py $1 $2" u=$3 sd=$4 n=$5
+  echo "$n one of 7k: $($C 1 5000 512 $u $((sd+1)) | python3 -c "$CELL_J")"
+  echo "$n 2 of 7k: $($C 2 5000 512 $u $((sd+2)) | python3 -c "$CELL_J")"
+  echo "$n 4 of 7k: $($C 4 5000 512 $u $((sd+3)) | python3 -c "$CELL_J")"
+}
 # stop BIN: kill the processes running BIN, by pid, then wait for every GPU's memory to come back.
 stop() {
   for p in $(ps -eo pid,comm | awk -v b="$(basename "$1" | cut -c1-15)" '$2==b{print $1}'); do kill "$p"; done
