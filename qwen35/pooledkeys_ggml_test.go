@@ -36,10 +36,8 @@ func TestGGMLKeptBlockKeysAreTheBlocksKeys(t *testing.T) {
 		s1.Prefill(b, ids[3:14], nil)
 		caches := [][]qwen.LayerCache{s0.Caches, s1.Caches}
 		for _, cs := range caches {
-			if sw, ok := b.(engine.Sweeper); ok {
-				for _, c := range cs {
-					sw.Pin(c.Tensors()...)
-				}
+			for _, c := range cs {
+				b.Pin(c.Tensors()...)
 			}
 		}
 		d := m.NewBatchDecoder()
