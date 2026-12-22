@@ -551,7 +551,7 @@ func pow1m(p float64, n int) float64 {
 func (b *Backend) jitMoERoute(ti *tensor, E, K, T int, prof *tensor) *tensor {
 	if r := ti.jitRoute; r != nil && r.shape[0] == E {
 		// Not one a Sweep freed: ids kept across steps (the tuner's, pinned
-		// while a site is tuned a slice a tick) outlive a route made in one
+		// while a site is tuned) outlive a route made in one
 		// step's graph, and a freed one's buffer faulted the next kernel
 		// that read it (finding 395).
 		memMu.Lock()

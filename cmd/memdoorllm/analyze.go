@@ -62,7 +62,6 @@ func analyzeCmd(args []string, in io.Reader, out io.Writer) error {
 	}
 	stats := llm.LoadPlanStats(dir, device, *devices)
 	stats.Model = model
-	const mib = 1 << 20
 	switch verb {
 	case "cell":
 		if *load == "" || *streams <= 0 || (*param == "") != (*value == "") {

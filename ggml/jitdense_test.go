@@ -112,67 +112,6 @@ var jitBenchShapes = map[string][]struct {
 	},
 }
 
-// TestJITKernelBench times ggml's kernel and the tuner's best JIT variant on
-// each model's weight shapes (synthetic weights of the shape, MLX 4-bit
-// with groups of 64), on the device with a cold L2, at 1, 8, 16 and 40
-// tokens: the kernels' own benchmark, before any end-to-end run.
-// JIT_BENCH=1 runs it; JIT_BENCH_MODEL=a,b keeps those models.
-func TestJITKernelBench(t *testing.T) {
-	if os.Getenv("JIT_BENCH") != "1" {
-		t.Skip("JIT_BENCH=1 runs it")
-	}
-	g := New()
-	defer g.Close()
-	if !g.JITAvailable() {
-		t.Skip("needs ggml-cuda with jit.py and NVRTC")
-	}
-	t.Setenv("MEMDOORLLM_GGML_JIT_MOE", "1")
-	t.Setenv("MEMDOORLLM_GGML_JIT_DENSE", "1")
-	t.Setenv("MEMDOORLLM_JIT_CACHE", t.TempDir())
-	saved := jitBuckets
-	jitBuckets = []int{1, 8, 16, 40}
-	defer func() { jitBuckets = saved }()
-	const gs, bits = 64, 4
-	keep := os.Getenv("JIT_BENCH_MODEL")
-	var sum strings.Builder
-	for _, model := range []string{"qwen3.5-9b", "qwen3.8-27b", "inkling-2-mini", "qwen4-35b-a3b"} {
-		if keep != "" && !strings.Contains(keep, model) {
-			continue
-		}
-		for _, sh := range jitBenchShapes[model] {
-			P, G := sh.in*bits/32, sh.in/gs
-			sc, bi := rnd(sh.E*sh.out*G, 2), rnd(sh.E*sh.out*G, 3)
-			for i := range sc {
-				sc[i] *= 0.02
-				bi[i] *= 0.1
-			}
-			lead := []int{sh.out}
-			if sh.E > 1 {
-				lead = []int{sh.E, sh.out}
-			}
-			w := g.FromRaw(engine.U32, rndPackedU32(sh.E*sh.out*P, 1), append(lead, P)...)
-			s := g.Cast(g.FromFloats(sc, append(lead, G)...), engine.F16)
-			b := g.Cast(g.FromFloats(bi, append(lead, G)...), engine.F16)
-			site := jitSite{In: sh.in, Out: sh.out, E: sh.E, K: sh.K, A1: sh.inputPerTok, Dense: sh.E == 1}
-			plan := g.tuneSite(site, w, s, b, gs, bits)
-			fmt.Fprintf(&sum, "%-15s %-20s %6dx%-6d", model, sh.name, sh.out, sh.in)
-			for _, bk := range jitBuckets {
-				c := plan[bk]
-				best, name := c.Times["ggml"], "ggml"
-				for n, us := range c.Times {
-					if n != "ggml" && us < best {
-						best, name = us, n
-					}
-				}
-				fmt.Fprintf(&sum, " | %2d: ggml %6.1f jit %6.1f (%4.2fx) %s", bk, c.Times["ggml"], best, c.Times["ggml"]/best, name)
-			}
-			sum.WriteString("\n")
-			g.Eval()
-		}
-	}
-	t.Logf("us a call, device clock, cold L2; ratio = ggml / best:\n%s", sum.String())
-}
-
 // TestGGMLDenseRowsBench times ggml's own product of an MLX 4-bit weight
 // (Q4_1 on the device) with a few rows, on the device clock with a cold L2,
 // at Qwen3.8-27B's fused shapes (out x in), and gives the weight's bytes
