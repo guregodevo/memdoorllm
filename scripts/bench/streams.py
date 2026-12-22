@@ -25,7 +25,7 @@ def one(i, out):
     body = json.dumps(req_body).encode()
     req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", body,
                                  {"Content-Type": "application/json"})
-    t0 = time.time(); first = last = None; toks = 0; finish = None; counted = None
+    t0 = time.time(); first = last = None; toks = 0; finish = None; counted = None; text = []
     with urllib.request.urlopen(req, timeout=3600) as r:
         for line in r:
             line = line.strip()
@@ -37,13 +37,14 @@ def one(i, out):
             ch = (d.get("choices") or [{}])[0]
             delta = ch.get("delta") or {}
             if delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning"):
+                text.append(delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning"))
                 now = time.time(); toks += 1
                 first = first or now; last = now
             finish = ch.get("finish_reason") or finish
     if counted is not None:
         toks = counted
     out[i] = dict(ttft=(first or t0) - t0, e2e=(last or t0) - t0, toks=toks, rate=(toks - 1) / (last - first) if toks > 1 else 0,
-                  start=first, end=last, finish=finish)
+                  start=first, end=last, finish=finish, text="".join(text))
 
 
 out = [None] * n
@@ -54,6 +55,9 @@ for x in th:
 for x in th:
     x.join()
 wall = time.time() - t
+if os.environ.get("TEXT_OUT"):  # the replies, to compare two servers' (TEMP=0)
+    with open(os.environ["TEXT_OUT"], "w") as f:
+        json.dump([o["text"] for o in out], f)
 rates = [o["rate"] for o in out]
 both = max(o["start"] for o in out), min(o["end"] for o in out)
 print(json.dumps(dict(n=n, wall=round(wall, 2), mean_stream=round(sum(rates) / n, 1), sum_streams=round(sum(rates), 1),
