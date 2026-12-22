@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
-	"os"
-	"sort"
 	"testing"
 
 	"github.com/guregodevo/memdoorllm/cpu"

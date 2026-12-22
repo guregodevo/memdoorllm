@@ -890,8 +890,8 @@ func TestThePeakSaysWhatItHeld(t *testing.T) {
 	if !strings.Contains(said, "CONCAT at TestThePeakSaysWhatItHeld <") {
 		t.Errorf("the concatenation's code not named: %s", said)
 	}
-	if sizes := g.BatchSizes(); len(sizes) != 1 || sizes[0] != ops["buffer"] {
-		t.Errorf("the batches since the reset: %v, want one of %d", sizes, ops["buffer"])
+	if sizes := g.BatchSizes(); sizes.N() != 1 || int64(sizes.Max()) != ops["buffer"] {
+		t.Errorf("the batches since the reset: %d, the largest %.0f, want one of %d", sizes.N(), sizes.Max(), ops["buffer"])
 	}
 	var n0, n1 int64
 	_, after, _ := g.ForwardSizes()
