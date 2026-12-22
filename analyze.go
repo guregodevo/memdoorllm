@@ -223,7 +223,7 @@ func (e *Engine) analyzeParams(s AnalyzeShape, n int, base int64, used func() in
 				return err
 			}
 			from := used()
-			p, cell, _, err := e.analyzeLoad(l.s, n, base, used)
+			_, cell, _, err := e.analyzeLoad(l.s, n, base, used)
 			n++
 			if err != nil {
 				return err
