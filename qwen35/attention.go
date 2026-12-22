@@ -263,7 +263,7 @@ var AttnSeen func(q, k, v, out engine.Tensor)
 // does not (Qwen4's indexer; the mask is causal already). The scores are
 // computed in f32 with plain matmuls: the backends' attention ops take a
 // causal mask or none.
-func (a *Attention) ForwardMasked(b engine.Backend, x engine.Tensor, cache *qwen.KVCache, offset int, mask engine.Tensor) engine.Tensor {
+func (a *Attention) ForwardMasked(b engine.Backend, x engine.Tensor, cache *qwen.KVCache, offset int, mask engine.Tensor, keep int) engine.Tensor {
 	if a.Sinks != nil {
 		panic("qwen35: attention sinks under a mask of keys")
 	}
@@ -282,7 +282,7 @@ func (a *Attention) ForwardMasked(b engine.Backend, x engine.Tensor, cache *qwen
 		k, v = cache.Update(b, k, v)
 	}
 	if ma, ok := b.(engine.MaskedAttention); ok {
-		if out, ok := ma.SDPAMasked(q, k, v, a.Scale, mask); ok {
+		if out, ok := ma.SDPAMasked(q, k, v, a.Scale, mask, keep); ok {
 			if hasDT {
 				out = b.Cast(out, dt)
 			}

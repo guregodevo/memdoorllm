@@ -4109,21 +4109,124 @@ func SetFreshFlash(on bool) bool {
 // three ops, a chunk past Qwen4's budget of 2,048 keys held its scores,
 // [T, L, heads] in f32: a 256-token chunk at 26k tokens asked for 35 GB of
 // nodes and found no room on a 24 GB card, and a 32k prompt read in 31.9 s
-// where llama.cpp took 11.4 (RTX 3090, finding 443).
-func (b *Backend) SDPAMasked(q, k, v engine.Tensor, scale float32, mask engine.Tensor) (engine.Tensor, bool) {
-	tq, tk, tv, tm := as(q), as(k), as(v), as(mask)
+// where llama.cpp took 11.4 (RTX 3090, finding 443). With keep known and
+// MEMDOORLLM_GGML_PROMPT_ROWS, each 8 queries read only the keys they keep
+// (sdpaRows).
+func (b *Backend) SDPAMasked(q, k, v engine.Tensor, scale float32, mask engine.Tensor, keep int) (engine.Tensor, bool) {
+	tq, tk, tv := as(q), as(k), as(v)
 	H, Lq, Dv := tq.shape[1], tq.shape[2], tv.shape[3]
 	if !freshFlash || b.flash || b.cpu || Lq < 32 || tq.shape[0] != 1 || tk.kv8() || tv.kv8() || b.sinks != nil || !flashHeads(tk.shape[3], Dv, H, tk.shape[1], tk.shape[2]) {
 		return nil, false
 	}
+	if !promptRows {
+		keep = 0
+	}
+	return b.sdpaMasked(q, k, v, scale, mask, keep), true
+}
+
+// promptRows (MEMDOORLLM_GGML_PROMPT_ROWS=1): SDPAMasked reads each 8
+// queries' kept keys only (sdpaRows).
+var promptRows = envvar.Getenv("MEMDOORLLM_GGML_PROMPT_ROWS") == "1"
+
+// rowsGroup is the queries that share one list of keys in sdpaRows:
+// ggml-cuda's flash kernel takes 8 queries of a key head's 8 query heads
+// in a tile (ncols1 x ncols2, fattn.cu), and the tile reads the union of
+// its queries' keys.
+const rowsGroup = 8
+
+// sdpaMasked is SDPAMasked's op: dense under the mask, or with keep > 0
+// over each group of queries' own list of keys (sdpaRows).
+func (b *Backend) sdpaMasked(q, k, v engine.Tensor, scale float32, mask engine.Tensor, keep int) engine.Tensor {
+	tq, tk, tv, tm := as(q), as(k), as(v), as(mask)
+	H, Lq, Dv := tq.shape[1], tq.shape[2], tv.shape[3]
 	return b.op(engine.F32, []int{1, H, Lq, Dv}, []*tensor{tq, tk, tv, tm}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		if keep > 0 {
+			return sdpaRows(ctx, tq, tk, tv, tm, scale, b.softcap, keep)
+		}
 		kk := C.ggml_cast(ctx, contig(ctx, tk.t), C.GGML_TYPE_F16)
 		vv := C.ggml_cast(ctx, contig(ctx, tv.t), C.GGML_TYPE_F16) // a value cache kept transposed, copied back
 		m := C.ggml_cast(ctx, contig(ctx, tm.t), C.GGML_TYPE_F16)
 		r := C.ggml_flash_attn_ext(ctx, f32(ctx, tq), kk, vv, m, C.float(scale), 0, C.float(b.softcap)) // ne (Dv, H, Lq, 1)
 		C.ggml_prec_set_acc(r, C.GGML_PREC_F32)
 		return C.ggml_cont(ctx, C.ggml_permute(ctx, r, 0, 2, 1, 3)) // ne (Dv, Lq, H, 1)
-	}), true
+	})
+}
+
+// sdpaRows is the masked attention with each group of rowsGroup queries
+// over its own list of keys (ggml_flash_attn_ext_rows), as llama.cpp reads
+// Qwen4's prompts: the keys any of the group's queries keeps, in order,
+// then padding. A dense kernel under the mask reads every key of the
+// context, a cost that grows with it; a list holds at most rowsGroup*keep
+// keys, the kernel stops at its padding (KV_max), and K stays in the cache.
+// The lists are made from the mask on the device: the group's union, its
+// running count the slot each kept key is written to (set_rows), the keys
+// not kept written past the list's end. Same keys, same softmax: only the
+// order of the sums differs.
+func sdpaRows(ctx *C.struct_ggml_context, tq, tk, tv, tm *tensor, scale, softcap float32, keep int) *C.struct_ggml_tensor {
+	H, Lq, D, Dv, T := tq.shape[1], tq.shape[2], tq.shape[3], tv.shape[3], tk.shape[2]
+	const g = rowsGroup
+	G := (Lq + g - 1) / g
+	Lp := G * g
+	pad := func(n int) int { return (n + 255) / 256 * 256 } // the kernel's key tile (FATTN_KQ_STRIDE)
+	n := pad(min(T, g*keep))
+	i64 := func(v int) C.int64_t { return C.int64_t(v) }
+
+	// Queries: ne (D, Lq, H) -> (D, g, H, G), padded to whole groups.
+	qq := contig(ctx, f32(ctx, tq))
+	if Lp > Lq {
+		qq = C.ggml_pad(ctx, qq, 0, C.int(Lp-Lq), 0, 0)
+	}
+	qq = C.ggml_permute(ctx, C.ggml_reshape_4d(ctx, qq, i64(D), i64(g), i64(G), i64(H)), 0, 1, 3, 2)
+
+	// Which keys each query keeps, 1 or 0 (exp of 0 and -Inf); a padded
+	// query keeps none.
+	sel := C.ggml_exp(ctx, contig(ctx, f32(ctx, tm))) // ne (T, Lq)
+	if Lp > Lq {
+		sel = C.ggml_pad(ctx, sel, 0, C.int(Lp-Lq), 0, 0)
+	}
+	sel3 := C.ggml_reshape_3d(ctx, sel, i64(T), i64(g), i64(G))
+	var u *C.struct_ggml_tensor
+	for j := 0; j < g; j++ {
+		row := C.ggml_view_2d(ctx, sel3, i64(T), i64(G), sel3.nb[2], C.size_t(j)*sel3.nb[1])
+		if u == nil {
+			u = C.ggml_cont(ctx, row)
+		} else {
+			u = C.ggml_add(ctx, u, row)
+		}
+	}
+	u = C.ggml_step(ctx, u) // ne (T, G): kept by any query of the group
+	// Key t's slot: its rank among the kept, or n+t past the list.
+	t := C.ggml_reshape_2d(ctx, C.ggml_arange(ctx, 0, C.float(T), 1), i64(T), 1)
+	d := C.ggml_scale_bias(ctx, C.ggml_sub(ctx, C.ggml_cumsum(ctx, u), t), 1, C.float(-1-n))
+	slot := C.ggml_scale_bias(ctx, C.ggml_add(ctx, C.ggml_mul(ctx, u, d), t), 1, C.float(n))
+	src := C.ggml_reshape_3d(ctx, C.ggml_repeat(ctx, t, u), 1, i64(T), i64(G))
+	list := C.ggml_fill(ctx, C.ggml_new_tensor_3d(ctx, C.GGML_TYPE_F32, 1, i64(n+T), i64(G)), C.float(T)) // T: padding
+	list = C.ggml_set_rows(ctx, list, src, C.ggml_cast(ctx, slot, C.GGML_TYPE_I32))
+	list = C.ggml_reshape_2d(ctx, list, i64(n+T), i64(G))
+	lf := C.ggml_cont(ctx, C.ggml_view_2d(ctx, list, i64(n), i64(G), list.nb[1], 0)) // ne (n, G)
+	// The kernel's rows: padding -1.
+	past := C.ggml_step(ctx, C.ggml_scale_bias(ctx, lf, 1, C.float(0.5-float32(T))))
+	rows := C.ggml_cast(ctx, C.ggml_sub(ctx, lf, C.ggml_scale(ctx, past, C.float(T+1))), C.GGML_TYPE_I32)
+
+	// Each query's mask over its group's list: its keeps gathered by the
+	// list (row T, added, keeps nothing), 0 and -Inf.
+	selT := C.ggml_pad(ctx, C.ggml_cont(ctx, C.ggml_permute(ctx, sel3, 1, 0, 2, 3)), 0, 1, 0, 0) // ne (g, T+1, G)
+	mg := C.ggml_get_rows(ctx, selT, C.ggml_cast(ctx, lf, C.GGML_TYPE_I32))                      // ne (g, n, G)
+	m := C.ggml_cast(ctx, C.ggml_log(ctx, C.ggml_cont(ctx, C.ggml_permute(ctx, mg, 1, 0, 2, 3))), C.GGML_TYPE_F16)
+	m = C.ggml_reshape_4d(ctx, m, i64(n), i64(g), 1, i64(G))
+
+	kk, vv := tk.t, tv.t
+	if kk.nb[0] != C.size_t(C.ggml_type_size(kk._type)) || (kk._type != C.GGML_TYPE_F16 && !bool(C.ggml_is_contiguous(kk))) {
+		kk = C.ggml_cont(ctx, kk)
+	}
+	if kk._type != C.GGML_TYPE_F16 {
+		kk = C.ggml_cast(ctx, kk, C.GGML_TYPE_F16)
+	}
+	vv = C.ggml_cast(ctx, contig(ctx, vv), C.GGML_TYPE_F16)                                        // a value cache kept transposed, copied back
+	r := C.ggml_flash_attn_ext_rows(ctx, qq, kk, vv, m, rows, C.float(scale), 0, C.float(softcap)) // ne (Dv, H, g, G)
+	C.ggml_prec_set_acc(r, C.GGML_PREC_F32)
+	r = C.ggml_permute(ctx, C.ggml_reshape_3d(ctx, r, i64(Dv), i64(H), i64(Lp)), 0, 2, 1, 3) // ne (Dv, Lp, H)
+	return C.ggml_cont(ctx, C.ggml_view_3d(ctx, r, i64(Dv), i64(Lq), i64(H), r.nb[1], r.nb[2], 0))
 }
 
 var _ engine.MaskedAttention = (*Backend)(nil)

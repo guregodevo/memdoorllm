@@ -133,9 +133,11 @@ type KVAppender interface {
 // each query reads (an indexer's pick), in one op that holds no scores:
 // q [1, H, L, D] over k, v [1, Hk, T, D] and mask [L, T] of 0 and -Inf ->
 // [1, H, L, Dv]; ok false where the backend has no such op for these
-// shapes, the caller then computing the scores itself.
+// shapes, the caller then computing the scores itself. keep is the most
+// keys a query reads (an indexer's budget and its unfinished block), 0
+// when not known: a backend may then read only the keys a query keeps.
 type MaskedAttention interface {
-	SDPAMasked(q, k, v Tensor, scale float32, mask Tensor) (out Tensor, ok bool)
+	SDPAMasked(q, k, v Tensor, scale float32, mask Tensor, keep int) (out Tensor, ok bool)
 }
 
 // RowAttention is a backend that runs one decode step's attention for B
