@@ -278,6 +278,12 @@ type Backend struct {
 	// (engine.BatchPeaker).
 	batchPeak  C.size_t
 	batchParts PeakParts
+	// traceSites names the code that recorded each result (TraceSites),
+	// for what a peak held.
+	traceSites atomic.Bool
+	// forwardSizes counts every batch laid out by its buffer's bytes
+	// (ForwardSizes, BatchSizes).
+	forwardSizes sizeHist
 	// forwardPeak is the largest batch since the backend opened and what
 	// it held at its peak (ForwardPeak).
 	forwardPeak struct {
@@ -1302,7 +1308,7 @@ func (b *Backend) op(dt engine.DType, shape []int, inputs []*tensor, fn func(ctx
 	if check {
 		ref.strong = out
 	}
-	if prof {
+	if prof || b.traceSites.Load() {
 		ref.site = profSite()
 	}
 	b.pending = append(b.pending, ref)
@@ -1453,7 +1459,7 @@ func (b *Backend) flushLocked() {
 		checkFreedData(g)
 	}
 	b.lastBatch.bytes, b.lastBatch.results, b.lastBatch.held = C.ggml_gallocr_get_buffer_size(galloc, 0), len(pending), len(live)
-	b.notePeak(g, galloc)
+	b.notePeak(g, galloc, pending)
 	if b.chunk.asked > 0 {
 		b.chunk.peak = max(b.chunk.peak, b.lastBatch.bytes)
 	}
@@ -2005,6 +2011,7 @@ func (b *Backend) ResetBatchPeak() {
 	b.flush()
 	b.mu.Lock()
 	b.batchPeak, b.batchParts = 0, PeakParts{}
+	b.forwardSizes.recent = b.forwardSizes.recent[:0]
 	b.mu.Unlock()
 }
 

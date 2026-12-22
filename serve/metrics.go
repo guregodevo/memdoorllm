@@ -40,6 +40,9 @@ type metrics struct {
 	// forwardPeak reads the largest forward's results at their peak by op
 	// (llm.Engine.ForwardPeak); nil with no such engine.
 	forwardPeak atomic.Pointer[func() map[string]int64]
+	// forwardSizes reads every forward's batch of results by its bytes
+	// (llm.Engine.ForwardSizes); nil with no such engine.
+	forwardSizes atomic.Pointer[func() (bounds, counts []int64, sum int64)]
 	// deviceBytes and devices are the engine's devices' memory together and
 	// their count (llm.Engine.DeviceBytes), 0 with none.
 	deviceBytes, devices atomic.Int64
@@ -284,6 +287,19 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 	byLabel(m.deviceHeld.Load(), "memdoorllm_device_held_bytes", "held", "Device memory the engine holds, by what for (weights repacked, leaves, caches, pools, results), and the device's memory in use.")
+	if read := m.forwardSizes.Load(); read != nil {
+		if bounds, counts, sum := (*read)(); len(bounds) > 0 {
+			const name = "memdoorllm_forward_bytes"
+			fmt.Fprintf(&b, "# HELP %s Every forward's batch of results by its buffer's bytes, since the model opened: its p50 and p99 (histogram_quantile), against the room a plan left.\n# TYPE %s histogram\n", name, name)
+			var cum int64
+			for i, le := range bounds {
+				cum += counts[i]
+				fmt.Fprintf(&b, "%s_bucket{le=\"%d\"} %d\n", name, le, cum)
+			}
+			cum += counts[len(bounds)]
+			fmt.Fprintf(&b, "%s_bucket{le=\"+Inf\"} %d\n%s_sum %d\n%s_count %d\n", name, cum, name, sum, name, cum)
+		}
+	}
 	byLabel(m.forwardPeak.Load(), "memdoorllm_forward_peak_bytes", "op", "The largest batch of results one forward laid out since the model opened: the results alive together at its peak, by the op that made them, and the batch's buffer (op=\"buffer\"; past their sum, fragmentation).")
 	if n := m.deviceBytes.Load(); n > 0 {
 		sample("memdoorllm_device_bytes", "gauge", "The memory of the devices the model is on, together, as the backend reads it: what a plan's statistics are kept by.", float64(n))

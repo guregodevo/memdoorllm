@@ -88,6 +88,13 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 	})
 	// What is in use with the model loaded and nothing served: one base for
 	// every load, as the fit reads it.
+	// Each result's code named, for what a peak held: a stack read an op,
+	// which a measuring run affords.
+	for _, g := range e.groups() {
+		if r, ok := g.bk.(engine.PeakReader); ok {
+			r.TraceSites(true)
+		}
+	}
 	base := used()
 	if log != nil {
 		fmt.Fprintf(log, "analyze: base %.2f GB in use, held %s\n", float64(base)/1e9, heldSaid(e.DeviceHeld()))
@@ -117,13 +124,17 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 		}
 		stats.Points = append(stats.Points, p)
 		if log != nil {
-			fmt.Fprintf(log, "analyze: %d streams of %d tokens: %.2f -> %.2f GB in use%s; the largest forward's results: prompts %.2f GB, steps %.2f; held at the peak %s\n",
-				p.Streams, p.Tokens, float64(p.Base)/1e9, float64(p.Peak)/1e9, noRoomSaid(p.NoRoom), float64(p.PromptBatch)/1e9, float64(p.StepBatch)/1e9, heldSaid(p.Held))
-			if said.prompt != "" {
-				fmt.Fprintf(log, "analyze:   prompts' largest forward: %s\n", said.prompt)
-			}
-			if said.step != "" {
-				fmt.Fprintf(log, "analyze:   steps' largest forward: %s\n", said.step)
+			fmt.Fprintf(log, "analyze: %d streams of %d tokens: %.2f -> %.2f GB in use%s; held at the peak %s\n",
+				p.Streams, p.Tokens, float64(p.Base)/1e9, float64(p.Peak)/1e9, noRoomSaid(p.NoRoom), heldSaid(p.Held))
+			for _, ph := range []struct {
+				name string
+				f    *ForwardStats
+				line string
+			}{{"prompts", p.Prompt, said.prompt}, {"steps", p.Step, said.step}} {
+				if ph.f != nil {
+					fmt.Fprintf(log, "analyze:   %s: %d forwards, results p50 %.0f MiB, p99 %.0f, max %.0f; the largest: %s\n",
+						ph.name, ph.f.N, float64(ph.f.P50)/(1<<20), float64(ph.f.P99)/(1<<20), float64(ph.f.Max)/(1<<20), ph.line)
+				}
 			}
 		}
 		if p.NoRoom > 0 {
@@ -144,27 +155,26 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 			p.Peak, p.Held = u, e.DeviceHeld()
 		}
 	}
-	// The largest batch of results a forward laid out, by phase (the
-	// prompts' reads and the rows joining, then the steps), and what it
-	// held at its peak by op, with a line naming its largest results.
-	bp, _ := e.bk.(engine.BatchPeaker)
+	// The forwards' batches of results by phase (the prompts' reads and
+	// the rows joining, then the steps), and what the largest held at its
+	// peak, by op and by the code that recorded it.
 	pr, _ := e.bk.(engine.PeakReader)
-	phase := func(into *int64, ops *map[string]int64, line *string) {
-		if bp == nil {
+	bp, _ := e.bk.(engine.BatchPeaker)
+	phase := func(into **ForwardStats, line *string) {
+		if pr == nil || bp == nil {
 			return
 		}
-		if b := bp.BatchPeak(); b > *into {
-			*into = b
-			if pr != nil {
-				*ops, *line = pr.BatchPeakOps()
-			}
+		f := forwardStats(pr.BatchSizes())
+		if f.N > 0 {
+			f.ByOp, *line = pr.BatchPeakOps()
+			*into = &f
 		}
 		bp.ResetBatchPeak()
 	}
 	if bp != nil {
 		bp.ResetBatchPeak()
 	}
-	defer phase(&p.StepBatch, &p.StepOps, &said.step)
+	defer phase(&p.Step, &said.step)
 	var live []Reply
 	// Each reply is finished as soon as it is done, before the next step,
 	// as the server does: a done reply's row stays in the batch's stacks
@@ -194,7 +204,7 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 		r, err := e.BeginChat([]Message{{Role: "user", Content: analyzePrompt(n, i, s.Tokens)}}, opts, nil)
 		if errors.Is(err, ErrNoRoom) || errors.Is(err, ErrNoSlot) {
 			p.NoRoom++
-			phase(&p.PromptBatch, &p.PromptOps, &said.prompt)
+			phase(&p.Prompt, &said.prompt)
 			return p, said, nil
 		}
 		if err != nil {
@@ -211,7 +221,7 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 		}
 		live = append(live, r)
 	}
-	phase(&p.PromptBatch, &p.PromptOps, &said.prompt)
+	phase(&p.Prompt, &said.prompt)
 	for len(live) > 0 {
 		e.StepChats(live)
 		seen()
@@ -310,4 +320,15 @@ func noRoomSaid(n int) string {
 		return ""
 	}
 	return fmt.Sprintf(", out of device memory %d times", n)
+}
+
+// forwardStats is sizes' count, p50, p99 and largest.
+func forwardStats(sizes []int64) ForwardStats {
+	if len(sizes) == 0 {
+		return ForwardStats{}
+	}
+	s := slices.Clone(sizes)
+	slices.Sort(s)
+	at := func(q float64) int64 { return s[min(len(s)-1, int(q*float64(len(s))))] }
+	return ForwardStats{N: len(s), P50: at(0.50), P99: at(0.99), Max: s[len(s)-1]}
 }

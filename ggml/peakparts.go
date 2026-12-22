@@ -21,6 +21,7 @@ type PeakPart struct {
 	Op    string
 	Shape [4]int64
 	Bytes int64
+	Site  string // the code that recorded it, with TraceSites on
 }
 
 // PeakParts is what a batch's buffer held at its peak. The graph
@@ -32,8 +33,9 @@ type PeakPart struct {
 type PeakParts struct {
 	Buffer, Live int64
 	ByOp         map[string]int64
-	Largest      []PeakPart // the largest, at most peakLargest
-	Nodes        int        // the graph's nodes
+	BySite       map[string]int64 // by op and the code that recorded it, with TraceSites on
+	Largest      []PeakPart       // the largest, at most peakLargest
+	Nodes        int              // the graph's nodes
 }
 
 const peakLargest = 8
@@ -51,15 +53,32 @@ func (p PeakParts) String() string {
 	}
 	var big []string
 	for _, x := range p.Largest {
-		big = append(big, fmt.Sprintf("%s %v %.0f", x.Op, x.Shape, float64(x.Bytes)/(1<<20)))
+		at := ""
+		if x.Site != "" {
+			at = " at " + x.Site
+		}
+		big = append(big, fmt.Sprintf("%s %v %.0f%s", x.Op, x.Shape, float64(x.Bytes)/(1<<20), at))
 	}
-	return fmt.Sprintf("buffer %.0f MiB, %.0f alive at its peak of %d nodes; by op (MiB): %s; the largest: %s",
+	sites := make([]string, 0, len(p.BySite))
+	for k := range p.BySite {
+		sites = append(sites, k)
+	}
+	slices.SortFunc(sites, func(a, b string) int { return cmp.Compare(p.BySite[b], p.BySite[a]) })
+	var bySite []string
+	for _, k := range sites[:min(peakLargest, len(sites))] {
+		bySite = append(bySite, fmt.Sprintf("%s %.0f", k, float64(p.BySite[k])/(1<<20)))
+	}
+	out := fmt.Sprintf("buffer %.0f MiB, %.0f alive at its peak of %d nodes; by op (MiB): %s; the largest: %s",
 		float64(p.Buffer)/(1<<20), float64(p.Live)/(1<<20), p.Nodes, strings.Join(by, ", "), strings.Join(big, ", "))
+	if len(bySite) > 0 {
+		out += "; by the code that recorded them (MiB): " + strings.Join(bySite, ", ")
+	}
+	return out
 }
 
 // peakParts reads g, laid out by a graph allocator whose buffer is size
 // bytes, for what its buffer held at its peak.
-func peakParts(g *C.struct_ggml_cgraph, size C.size_t) PeakParts {
+func peakParts(g *C.struct_ggml_cgraph, size C.size_t, sites map[*C.struct_ggml_tensor]string) PeakParts {
 	type key = *C.struct_ggml_tensor
 	n := int(C.ggml_graph_n_nodes(g))
 	root := func(t key) key {
@@ -135,9 +154,15 @@ func peakParts(g *C.struct_ggml_cgraph, size C.size_t) PeakParts {
 			continue
 		}
 		seen[t.data] = true
-		x := PeakPart{C.GoString(C.ggml_op_desc(t)), [4]int64{int64(t.ne[0]), int64(t.ne[1]), int64(t.ne[2]), int64(t.ne[3])}, int64(C.ggml_backend_buffer_get_alloc_size(buf, t))}
+		x := PeakPart{C.GoString(C.ggml_op_desc(t)), [4]int64{int64(t.ne[0]), int64(t.ne[1]), int64(t.ne[2]), int64(t.ne[3])}, int64(C.ggml_backend_buffer_get_alloc_size(buf, t)), sites[t]}
 		p.Live += x.Bytes
 		p.ByOp[x.Op] += x.Bytes
+		if x.Site != "" {
+			if p.BySite == nil {
+				p.BySite = map[string]int64{}
+			}
+			p.BySite[x.Op+" at "+x.Site] += x.Bytes
+		}
 		parts = append(parts, x)
 	}
 	slices.SortFunc(parts, func(a, b PeakPart) int { return cmp.Compare(b.Bytes, a.Bytes) })
@@ -149,12 +174,22 @@ func peakParts(g *C.struct_ggml_cgraph, size C.size_t) PeakParts {
 // ResetBatchPeak and since the backend opened, and what each held at its
 // peak (BatchPeakParts, ForwardPeak). Called with b.mu held. Read only
 // when a batch is the largest yet: a walk of the graph's nodes.
-func (b *Backend) notePeak(g *C.struct_ggml_cgraph, galloc C.ggml_gallocr_t) {
+func (b *Backend) notePeak(g *C.struct_ggml_cgraph, galloc C.ggml_gallocr_t, pending []pendingRef) {
 	size := C.ggml_gallocr_get_buffer_size(galloc, 0)
+	b.forwardSizes.observe(int64(size))
 	if size <= b.batchPeak && size <= b.forwardPeak.size {
 		return
 	}
-	parts := peakParts(g, size)
+	var sites map[*C.struct_ggml_tensor]string
+	for _, r := range pending {
+		if r.site != "" {
+			if sites == nil {
+				sites = map[*C.struct_ggml_tensor]string{}
+			}
+			sites[r.node] = r.site
+		}
+	}
+	parts := peakParts(g, size, sites)
 	if size > b.batchPeak {
 		b.batchPeak, b.batchParts = size, parts
 	}
@@ -192,4 +227,62 @@ func (p PeakParts) byOp() map[string]int64 {
 	}
 	out["buffer"] = p.Buffer
 	return out
+}
+
+// TraceSites names, while on, the code that recorded each result, for what
+// a forward's peak held (BatchPeakOps): a stack read an op, which a
+// measuring run (llm.Analyze) affords and a server does not.
+func (b *Backend) TraceSites(on bool) { b.traceSites.Store(on) }
+
+// forwardBounds are the buckets of forwardSizes: 1 MiB to 64 GiB, doubling.
+var forwardBounds = func() []int64 {
+	var out []int64
+	for b := int64(1 << 20); b <= 1<<36; b *= 2 {
+		out = append(out, b)
+	}
+	return out
+}()
+
+// sizeHist counts the batches of results a backend laid out by their
+// buffer's bytes: since it opened, by bucket (ForwardSizes), and each since
+// ResetBatchPeak (BatchSizes), at most recentCap of them.
+type sizeHist struct {
+	counts []int64 // len(forwardBounds)+1
+	sum    int64
+	recent []int64
+}
+
+const recentCap = 1 << 16
+
+func (h *sizeHist) observe(v int64) {
+	if h.counts == nil {
+		h.counts = make([]int64, len(forwardBounds)+1)
+	}
+	i, _ := slices.BinarySearch(forwardBounds, v)
+	h.counts[i]++
+	h.sum += v
+	if len(h.recent) < recentCap {
+		h.recent = append(h.recent, v)
+	}
+}
+
+// ForwardSizes is every batch of results laid out since the backend
+// opened, by its buffer's bytes: counts[i] at most bounds[i], the last past
+// every bound (engine.PeakReader).
+func (b *Backend) ForwardSizes() (bounds, counts []int64, sum int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	h := &b.forwardSizes
+	counts = make([]int64, len(forwardBounds)+1)
+	copy(counts, h.counts)
+	return forwardBounds, counts, h.sum
+}
+
+// BatchSizes is the batches laid out since ResetBatchPeak by their
+// buffer's bytes, in order (engine.PeakReader).
+func (b *Backend) BatchSizes() []int64 {
+	b.flush()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]int64(nil), b.forwardSizes.recent...)
 }

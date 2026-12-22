@@ -1459,6 +1459,30 @@ func (e *Engine) ForwardPeak() map[string]int64 {
 	return out
 }
 
+// ForwardSizes is every forward's batch of results since the model
+// opened by its buffer's bytes, e's backends together (engine.PeakReader):
+// counts[i] at most bounds[i], the last past them all. Nil bounds with
+// no such backend.
+func (e *Engine) ForwardSizes() (bounds, counts []int64, sum int64) {
+	seen := map[engine.PeakReader]bool{}
+	for _, g := range e.groups() {
+		r, ok := g.bk.(engine.PeakReader)
+		if !ok || seen[r] {
+			continue
+		}
+		seen[r] = true
+		bs, cs, s := r.ForwardSizes()
+		if counts == nil {
+			bounds, counts = bs, make([]int64, len(cs))
+		}
+		for i := range cs {
+			counts[i] += cs[i]
+		}
+		sum += s
+	}
+	return bounds, counts, sum
+}
+
 // DeviceBytes is the memory of the devices the model is on, together, as
 // the backend reads it, and how many they are; 0 with no such backend. A
 // plan's statistics are kept by it (PlanStats), so what measures a server

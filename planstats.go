@@ -40,17 +40,23 @@ type MemPoint struct {
 	Streams, Tokens int
 	Base, Peak      int64
 	NoRoom          int
-	// What Analyze found the peak made of: the largest batch of results a
-	// forward laid out while the load's prompts were begun (their reads,
-	// the rows joining) and while its replies stepped, and what the
-	// engine's buffers held at the peak, by what for (ggml's ledger). 0 and
-	// nil for a point measured by another engine than this one's.
-	PromptBatch, StepBatch int64            `json:",omitempty"`
-	Held                   map[string]int64 `json:",omitempty"`
-	// PromptOps and StepOps are those two batches' results alive at their
-	// peak, by the op that made them, "buffer" the batch's buffer
-	// (engine.PeakReader).
-	PromptOps, StepOps map[string]int64 `json:",omitempty"`
+	// What Analyze found the peak made of: the forwards' batches of
+	// results while the load's prompts were begun (their reads, the rows
+	// joining) and while its replies stepped, and what the engine's
+	// buffers held at the peak, by what for (ggml's ledger). Nil for a
+	// point measured by another engine than this one's.
+	Prompt, Step *ForwardStats    `json:",omitempty"`
+	Held         map[string]int64 `json:",omitempty"`
+}
+
+// ForwardStats is a phase's forwards by the bytes of their batch of
+// results (the graph allocator's buffer): how many, their p50, p99 and
+// largest, and what the largest held at its peak by op ("buffer" its
+// buffer; engine.PeakReader).
+type ForwardStats struct {
+	N             int
+	P50, P99, Max int64
+	ByOp          map[string]int64 `json:",omitempty"`
 }
 
 // PlanCell is one load measured with Param at Value: the load's name

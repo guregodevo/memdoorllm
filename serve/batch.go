@@ -222,6 +222,12 @@ func (s *Server) runBatch(b Batcher) {
 		read := fp.ForwardPeak
 		s.metrics.forwardPeak.Store(&read)
 	}
+	if fs, ok := b.(interface {
+		ForwardSizes() (bounds, counts []int64, sum int64)
+	}); ok {
+		read := fs.ForwardSizes
+		s.metrics.forwardSizes.Store(&read)
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			s.engineFailed(b, r, append(append(owners, starting), startingMany...))

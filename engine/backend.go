@@ -703,9 +703,16 @@ type BatchPeaker interface {
 // with "buffer" the batch's buffer (past their sum, its fragmentation).
 // BatchPeakOps is the largest since ResetBatchPeak, with a line naming its
 // largest results; ForwardPeak the largest since the backend opened.
+// ForwardSizes counts every batch since the backend opened by its
+// buffer's bytes (counts[i] at most bounds[i], the last past them all), and
+// BatchSizes is each since ResetBatchPeak: their p50 and p99.
+// TraceSites names the code that recorded each result, for BatchPeakOps.
 type PeakReader interface {
 	BatchPeakOps() (map[string]int64, string)
 	ForwardPeak() map[string]int64
+	ForwardSizes() (bounds, counts []int64, sum int64)
+	BatchSizes() []int64
+	TraceSites(on bool)
 }
 
 // ExpertSummer sums a mixture's experts: the sum over k of y [1, L, K, D]

@@ -1303,7 +1303,7 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 	}
 	b.noteGalloc(galloc, heldSteps)
 	b.mu.Lock()
-	b.notePeak(g, galloc)
+	b.notePeak(g, galloc, nil)
 	b.mu.Unlock()
 	s := &step{b: b, be: b.be, rs: rs, ctx: ctx, g: g, galloc: galloc, ids: as(ids), logits: tl, vocab: numel(tl.shape)}
 	releaseGrps(rs.grps)

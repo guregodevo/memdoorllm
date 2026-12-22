@@ -866,6 +866,8 @@ func TestThePeakSaysWhatItHeld(t *testing.T) {
 	x := g.FromFloats(rnd(512*512, 42), 512, 512) // 1 MiB
 	g.Eval()
 	g.ResetBatchPeak()
+	g.TraceSites(true)
+	_, before, _ := g.ForwardSizes()
 	y := g.SiLU(g.Concat(g.SiLU(x), g.Exp(x), 0))
 	if got := g.Floats(y); len(got) != 2*512*512 {
 		t.Fatalf("%d values", len(got))
@@ -883,6 +885,20 @@ func TestThePeakSaysWhatItHeld(t *testing.T) {
 	}
 	if live < 4<<20 || live > ops["buffer"] {
 		t.Errorf("%d bytes alive at the peak of a buffer of %d: want 4 MiB at least, within the buffer", live, ops["buffer"])
+	}
+	if !strings.Contains(said, "CONCAT at Concat <") {
+		t.Errorf("the concatenation's code not named: %s", said)
+	}
+	if sizes := g.BatchSizes(); len(sizes) != 1 || sizes[0] != ops["buffer"] {
+		t.Errorf("the batches since the reset: %v, want one of %d", sizes, ops["buffer"])
+	}
+	var n0, n1 int64
+	_, after, _ := g.ForwardSizes()
+	for i := range after {
+		n0, n1 = n0+before[i], n1+after[i]
+	}
+	if n1 != n0+1 {
+		t.Errorf("batches counted since the backend opened: %d then %d", n0, n1)
 	}
 	if fp := g.ForwardPeak(); fp["buffer"] < ops["buffer"] {
 		t.Errorf("the peak since the backend opened, %d, under the last one's, %d", fp["buffer"], ops["buffer"])
