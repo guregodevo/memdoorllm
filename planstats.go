@@ -35,14 +35,7 @@ type PlanStats struct {
 	// at each bucket of tokens a call and its time against ggml's, tuned
 	// by Analyze before its loads (engine.KernelTuner).
 	Kernels []engine.KernelPlan `json:",omitempty"`
-	// Spread is how far two runs of one cell parted in ANALYZE (a
-	// parameter's default measured before and after its values): a gain
-	// under it is not one. 0 before any was measured: planSpread.
-	Spread float64 `json:",omitempty"`
 }
-
-// spread is the spread a gain must pass: the one measured, or planSpread.
-func (s PlanStats) spread() float64 { return max(planSpread, s.Spread) }
 
 // jointParam names the cells of the chosen values measured together
 // ("chosen") against every default ("defaults"): SCOOT's and
@@ -98,6 +91,11 @@ type PlanCell struct {
 	Plain        int
 	NoRoom       int
 	KL           float64
+	// Round is the run's place among the alternated runs of one parameter
+	// (ANALYZE: planRounds of each value, in turn), Peak the device's
+	// bytes in use at the load's peak.
+	Round int   `json:",omitempty"`
+	Peak  int64 `json:",omitempty"`
 }
 
 // worseThan is how cell m, of load, is worse than b by more than spread,
@@ -367,6 +365,9 @@ type planParam struct {
 	Default  func(a arch, streams int) string
 	Valid    func(a arch, streams, devices int) bool
 	SameBits bool
+	// Sampling: it acts on the tokens drawn, not on a greedy decode's
+	// time: ANALYZE, decoding greedily, does not buy runs of it.
+	Sampling bool
 	Why      string
 }
 
@@ -399,7 +400,7 @@ var planParams = []planParam{
 		Why: "the 27B at 20 streams: 6 gave 447.5 -> 522.5 tok/s; Qwen4 at 40 slots, all at once ran out of room 17 to 51 times (findings 44, 147)"},
 	{Env: "MEMDOORLLM_MMQ_FEW_ROWS", Values: []string{"24", "40"}, Default: fixed("40"), Valid: func(a arch, streams, _ int) bool { return streams > 24 },
 		Why: "Inkling 2 Mini at 40 short 1,601 -> 1,644 tok/s; the 27B not measured (finding 284)"},
-	{Env: "MEMDOORLLM_GGML_TOPK", Values: []string{"84", "256"}, Valid: anyArch,
+	{Env: "MEMDOORLLM_GGML_TOPK", Values: []string{"84", "256"}, Valid: anyArch, Sampling: true,
 		Default: func(a arch, _ int) string {
 			if a.relAttn {
 				return "256"
@@ -458,9 +459,65 @@ func (p planParam) cells(def string, all []PlanCell) []PlanCell {
 	return out
 }
 
-// planSpread is how far two runs of one cell on one box part: under it a
-// difference is not one (rule 14, rule 18: a shared rented host is noisy).
-const planSpread = 0.02
+// planRounds is the runs of a load each value needs before a difference
+// counts, alternated on one box (rule 18: a shared rented host is noisy,
+// one run each proves nothing; playbook 2.17: at least four runs a build).
+const planRounds = 4
+
+// runs are one value's runs of one load.
+type runs []PlanCell
+
+// span is the lowest, highest and mean of f over r.
+func (r runs) span(f func(PlanCell) float64) (lo, hi, mean float64) {
+	for i, c := range r {
+		v := f(c)
+		if i == 0 || v < lo {
+			lo = v
+		}
+		if i == 0 || v > hi {
+			hi = v
+		}
+		mean += v / float64(len(r))
+	}
+	return lo, hi, mean
+}
+
+// against compares runs m with b, both of load, by their ranges: worse
+// names what every run of m lost to every run of b (tok/s, the first
+// token, the longest gap, steps plain) or that m ran out of device memory
+// where b did not; better is whether every run of m beat every run of b in
+// tok/s or the first token, or b ran out of memory and m did not. Ranges
+// that overlap are within the spread: no constant decides it.
+func (m runs) against(b runs, load string) (worse string, better bool) {
+	tokS := func(c PlanCell) float64 { return c.TokS }
+	first := func(c PlanCell) float64 { return c.FirstP50 }
+	gap := func(c PlanCell) float64 { return c.GapP90 }
+	plain := func(c PlanCell) float64 { return float64(c.Plain) }
+	room := func(c PlanCell) float64 { return float64(c.NoRoom) }
+	mt, Mt, mtm := m.span(tokS)
+	bt, Bt, btm := b.span(tokS)
+	mf, Mf, _ := m.span(first)
+	bf, Bf, _ := b.span(first)
+	mg, _, _ := m.span(gap)
+	_, Bg, _ := b.span(gap)
+	mp, _, _ := m.span(plain)
+	_, Bp, _ := b.span(plain)
+	_, Mr, _ := m.span(room)
+	_, Br, _ := b.span(room)
+	switch {
+	case Mr > 0 && Br == 0:
+		return load + ": out of device memory", false
+	case Mt < bt:
+		return fmt.Sprintf("%s: %.1f against %.1f tok/s (every run)", load, mtm, btm), false
+	case mf > Bf:
+		return fmt.Sprintf("%s: first token %.2f-%.2f against %.2f-%.2f s", load, mf, Mf, bf, Bf), false
+	case mg > Bg:
+		return fmt.Sprintf("%s: longest gap past every run of the default's", load), false
+	case mp > Bp:
+		return fmt.Sprintf("%s: more steps plain in every run", load), false
+	}
+	return "", mt > Bt || Mf < bf || (Br > 0 && Mr == 0)
+}
 
 // ParamChoice is a planner's verdict on one parameter: the value main
 // gives it, the value the statistics choose (Default again when they
@@ -475,21 +532,20 @@ type ParamChoice struct {
 }
 
 // choose is AGENTS.md rule 9 made a function: a value replaces the default
-// when, in every load measured for both, it is no worse than the default by
-// more than spread (tok/s lower, the first token or the longest gap
-// later, more steps plain, out of room more often), in one of them better
-// by more, and it gives the same bits or its KL was measured. Among such
-// values the one with the largest mean gain in tok/s.
-func (p planParam) choose(def string, cells []PlanCell, spread float64) ParamChoice {
-	spread = max(spread, planSpread)
+// when, in every load measured for both, planRounds runs each, it is no
+// worse than the default (runs.against: the first token, the longest gap,
+// tok/s, steps plain, out of room), in one of them better, and it gives
+// the same bits or its KL was measured. Among such values the one with the
+// largest mean gain in tok/s.
+func (p planParam) choose(def string, cells []PlanCell) ParamChoice {
 	c := ParamChoice{Env: p.Env, Default: def, Chosen: def}
-	by := map[string]map[string]PlanCell{} // value, load
+	by := map[string]map[string]runs{} // value, load
 	for _, cell := range p.cells(def, cells) {
 		if by[cell.Value] == nil {
-			by[cell.Value] = map[string]PlanCell{}
+			by[cell.Value] = map[string]runs{}
 			c.Measured = append(c.Measured, cell.Value)
 		}
-		by[cell.Value][cell.key()] = cell
+		by[cell.Value][cell.key()] = append(by[cell.Value][cell.key()], cell)
 	}
 	sort.Strings(c.Measured)
 	base := by[def]
@@ -503,7 +559,7 @@ func (p planParam) choose(def string, cells []PlanCell, spread float64) ParamCho
 		if v == def {
 			continue
 		}
-		gain, loads, better, worse := 0.0, 0, false, ""
+		gain, loads, better, worse, few := 0.0, 0, false, "", false
 		klKnown := p.SameBits
 		for load, b := range base {
 			m, ok := by[v][load]
@@ -511,27 +567,37 @@ func (p planParam) choose(def string, cells []PlanCell, spread float64) ParamCho
 				continue
 			}
 			loads++
-			klKnown = klKnown || m.KL >= 0
-			if worse = m.worseThan(b, load, spread); worse != "" {
+			klKnown = klKnown || slices.ContainsFunc(m, func(c PlanCell) bool { return c.KL >= 0 })
+			if len(m) < planRounds || len(b) < planRounds {
+				few = true
+				continue
+			}
+			w, bt := m.against(b, load)
+			if w != "" {
+				worse = w
 				break
 			}
-			if b.TokS > 0 {
-				gain += m.TokS/b.TokS - 1
+			_, _, mm := m.span(func(c PlanCell) float64 { return c.TokS })
+			_, _, bm := b.span(func(c PlanCell) float64 { return c.TokS })
+			if bm > 0 {
+				gain += mm/bm - 1
 			}
-			better = better || m.betterThan(b, spread)
+			better = better || bt
 		}
 		switch {
 		case loads == 0:
 			lost = append(lost, v+" shares no load with "+def)
 		case worse != "":
 			lost = append(lost, v+" loses "+worse)
+		case few:
+			lost = append(lost, fmt.Sprintf("%s has a load of fewer than %d runs a value: one run each proves nothing (rule 18)", v, planRounds))
 		case !better:
-			lost = append(lost, v+" is within the spread")
+			lost = append(lost, v+" is within the spread of its runs")
 		case !klKnown:
 			lost = append(lost, v+" gains but changes bits and its KL was not measured")
 		case gain/float64(loads) > best:
 			best, c.Chosen = gain/float64(loads), v
-			c.Why = fmt.Sprintf("%s: no load of %d worse, tok/s %+.1f%% on average", v, loads, 100*gain/float64(loads))
+			c.Why = fmt.Sprintf("%s: no load of %d worse in %d runs each, one better in every run, tok/s %+.1f%% on average", v, loads, planRounds, 100*gain/float64(loads))
 		}
 	}
 	if c.Chosen == def {
@@ -551,32 +617,45 @@ func (s PlanStats) Choices(a arch, streams, devices int) []ParamChoice {
 		if !p.Valid(a, streams, devices) {
 			continue
 		}
-		out = append(out, p.choose(p.Default(a, streams), s.Cells, s.spread()))
+		out = append(out, p.choose(p.Default(a, streams), s.Cells))
 	}
-	// The chosen values together against every default: kept only when
-	// they are no worse in it and better by more than the spread.
-	var chosen, defaults *PlanCell
-	for i, c := range s.Cells {
+	// The chosen values together against every default, in each load:
+	// kept only when no load is worse and one better (runs.against).
+	chosen, defaults := map[string]runs{}, map[string]runs{}
+	for _, c := range s.Cells {
 		switch {
 		case c.Param == jointParam && c.Value == "chosen":
-			chosen = &s.Cells[i]
+			chosen[c.key()] = append(chosen[c.key()], c)
 		case c.Param == jointParam && c.Value == "defaults":
-			defaults = &s.Cells[i]
+			defaults[c.key()] = append(defaults[c.key()], c)
 		}
 	}
-	if chosen == nil || defaults == nil {
+	if len(chosen) == 0 {
 		return out
 	}
-	why := chosen.worseThan(*defaults, "together", s.spread())
-	if why == "" && !chosen.betterThan(*defaults, s.spread()) {
-		why = fmt.Sprintf("together: %.1f against %.1f tok/s, within the spread of %.1f%%", chosen.TokS, defaults.TokS, 100*s.spread())
+	why, better := "", false
+	for load, b := range defaults {
+		m := chosen[load]
+		if len(m) < planRounds || len(b) < planRounds {
+			why = fmt.Sprintf("%s: fewer than %d runs together", load, planRounds)
+			break
+		}
+		w, bt := m.against(b, load)
+		if w != "" {
+			why = w
+			break
+		}
+		better = better || bt
+	}
+	if why == "" && !better {
+		why = "within the spread of their runs in every load"
 	}
 	if why == "" {
 		return out
 	}
 	for i := range out {
 		if out[i].Chosen != out[i].Default {
-			out[i].Why = fmt.Sprintf("main's value kept: %s=%s alone, but the values chosen %s", out[i].Env, out[i].Chosen, why)
+			out[i].Why = fmt.Sprintf("main's value kept: %s=%s alone, but the values chosen together: %s", out[i].Env, out[i].Chosen, why)
 			out[i].Chosen = out[i].Default
 		}
 	}
@@ -662,43 +741,64 @@ func (s SLA) broken(c PlanCell) string {
 
 // meet is the parameter's value for the SLA: of the values whose cell of
 // the SLA's load holds it, the one with the most tok/s (the default at a
-// tie within planSpread). ok is false when no measured value holds it, or
+// default's runs reach the fastest's). ok is false when no measured value holds it, or
 // none was measured: Why says which.
 func (p planParam) meet(def string, cells []PlanCell, sla SLA) (ParamChoice, bool) {
 	c := ParamChoice{Env: p.Env, Default: def, Chosen: def}
-	var held []PlanCell
-	var broke []string
+	by := map[string]runs{}
 	for _, cell := range p.cells(def, cells) {
 		if cell.Load != sla.Load {
 			continue
 		}
-		if !contains(c.Measured, cell.Value) {
+		if by[cell.Value] == nil {
 			c.Measured = append(c.Measured, cell.Value)
 		}
-		if why := sla.broken(cell); why != "" {
-			broke = append(broke, cell.Value+": "+why)
-			continue
-		}
-		held = append(held, cell)
+		by[cell.Value] = append(by[cell.Value], cell)
 	}
 	sort.Strings(c.Measured)
 	if len(c.Measured) == 0 {
 		c.Why = fmt.Sprintf("no %q load measured for it: nothing to promise from", sla.Load)
 		return c, false
 	}
+	// A value holds the SLA when every run of it did.
+	tokS := func(c PlanCell) float64 { return c.TokS }
+	var held, broke []string
+	for _, v := range c.Measured {
+		why := ""
+		for _, r := range by[v] {
+			if why = sla.broken(r); why != "" {
+				break
+			}
+		}
+		if why != "" {
+			broke = append(broke, v+": "+why)
+			continue
+		}
+		held = append(held, v)
+	}
 	if len(held) == 0 {
-		sort.Strings(broke)
 		c.Why = "no measured value holds the SLA: " + strings.Join(broke, "; ")
 		return c, false
 	}
+	// The fastest by mean; the default instead when its runs reach the
+	// fastest's.
 	best := held[0]
-	for _, h := range held[1:] {
-		if h.TokS > best.TokS*(1+planSpread) || (best.Value != def && h.Value == def && h.TokS >= best.TokS*(1-planSpread)) {
-			best = h
+	for _, v := range held[1:] {
+		_, _, m := by[v].span(tokS)
+		_, _, bm := by[best].span(tokS)
+		if m > bm {
+			best = v
 		}
 	}
-	c.Chosen, c.Streams = best.Value, best.Streams
-	c.Why = fmt.Sprintf("%s holds the SLA at %.1f tok/s (%d of %d values measured hold it)", best.Value, best.TokS, len(held), len(c.Measured))
+	if slices.Contains(held, def) && best != def {
+		_, dhi, _ := by[def].span(tokS)
+		if blo, _, _ := by[best].span(tokS); dhi >= blo {
+			best = def
+		}
+	}
+	_, _, m := by[best].span(tokS)
+	c.Chosen, c.Streams = best, by[best][0].Streams
+	c.Why = fmt.Sprintf("%s holds the SLA at %.1f tok/s, the mean of %d runs (%d of %d values measured hold it)", best, m, len(by[best]), len(held), len(c.Measured))
 	return c, true
 }
 

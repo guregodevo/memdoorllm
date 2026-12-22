@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"github.com/guregodevo/memdoorllm/envvar"
 	"io"
-	"math"
 	"os"
 	"slices"
 	"strconv"
@@ -18,7 +17,13 @@ import (
 
 // AnalyzeShape is one load Analyze runs: Streams conversations decoded
 // together, each a prompt of about Tokens tokens and a reply of Reply.
-type AnalyzeShape struct{ Streams, Tokens, Reply int }
+type AnalyzeShape struct {
+	Streams, Tokens, Reply int
+	// Stagger is the time between two prompts' arrivals, the others
+	// decoding meanwhile, as the benches' staggered load (one a second);
+	// 0: every prompt at once, a burst.
+	Stagger time.Duration `json:",omitempty"`
+}
 
 // analyzeShapes are the loads Analyze runs when it is given none: each
 // number of streams at each length from a short conversation to the
@@ -32,7 +37,7 @@ func analyzeShapes(window int) []AnalyzeShape {
 	for _, n := range []int{1, 2, 4, 8, 16, 24, 32} {
 		for _, t := range []int{256, 2048, 8192, 32768, 131072} {
 			if window <= 0 || t+analyzeReply <= window {
-				s = append(s, AnalyzeShape{n, t, analyzeReply})
+				s = append(s, AnalyzeShape{Streams: n, Tokens: t, Reply: analyzeReply})
 			}
 		}
 	}
@@ -179,7 +184,7 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 		}
 	}
 	if at.Streams > 0 {
-		if err := e.analyzeParams(at, len(shapes), &stats, log); err != nil {
+		if err := e.analyzeParams(at, len(shapes), base, used, &stats, log); err != nil {
 			return stats, err
 		}
 	}
@@ -187,13 +192,45 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 }
 
 // analyzeParams measures each parameter the planner resolves (planParams)
-// at shape s, one after another (coordinate descent): its default and each
-// value, the others as chosen so far, each a burst cell (Param, Value),
-// then sets it to the value the planner chooses (planParam.choose) for the
-// next. A parameter read once at start keeps its default, said so. What
-// it measured replaces an earlier run's cells of these parameters.
-func (e *Engine) analyzeParams(s AnalyzeShape, n int, stats *PlanStats, log io.Writer) error {
+// at shape s as AGENTS.md's rules 9, 18 and 20 ask of a change: in each of
+// the loads a change must not lose (one prompt, a burst, staggered
+// arrivals, with the peak memory), planRounds runs of each value
+// alternated on this box, the others as chosen so far (coordinate
+// descent); then it sets the value the planner chooses (planParam.choose)
+// for the next. Then the values chosen, together, against every default,
+// planRounds runs alternated. A parameter read once at start, one that
+// changes the bits (no KL is measured here), or one that acts on sampling
+// keeps its default, said so. What it measured replaces an earlier run's
+// cells of these parameters.
+func (e *Engine) analyzeParams(s AnalyzeShape, n int, base int64, used func() int64, stats *PlanStats, log io.Writer) error {
 	_, devices := e.DeviceBytes()
+	loads := []struct {
+		name string
+		s    AnalyzeShape
+	}{
+		{"one", AnalyzeShape{Streams: 1, Tokens: s.Tokens, Reply: s.Reply}},
+		{"burst", s},
+		{"staggered", AnalyzeShape{Streams: s.Streams, Tokens: s.Tokens, Reply: s.Reply, Stagger: time.Second}},
+	}
+	// run measures every load once with the values set, as cells of
+	// param=value, round r.
+	run := func(param, value string, r int) error {
+		for _, l := range loads {
+			p, cell, _, err := e.analyzeLoad(l.s, n, base, used)
+			n++
+			e.clearLoad(p.NoRoom)
+			if err != nil {
+				return err
+			}
+			cell.Param, cell.Value, cell.Load, cell.Round = param, value, l.name, r
+			stats.Cells = append(stats.Cells, cell)
+			if log != nil {
+				fmt.Fprintf(log, "analyze: %s=%s run %d, %s of %d x %d tokens: %.1f tok/s, one stream %.1f, first token p50 %.2f s p90 %.2f, longest gap p90 %.2f s, peak %.2f GB%s\n",
+					param, value, r+1, l.name, l.s.Streams, l.s.Tokens, cell.TokS, cell.OneStream, cell.FirstP50, cell.FirstP90, cell.GapP90, float64(cell.Peak)/1e9, noRoomSaid(cell.NoRoom))
+			}
+		}
+		return nil
+	}
 	var keep []func()
 	defer func() {
 		for _, k := range keep {
@@ -209,73 +246,57 @@ func (e *Engine) analyzeParams(s AnalyzeShape, n int, stats *PlanStats, log io.W
 		if _, set := envvar.Lookup(par.Env); set {
 			continue // set by hand: not the planner's
 		}
-		if !setParam(par.Env, def) {
+		why := ""
+		switch {
+		case par.Sampling:
+			why = "acts on the tokens drawn, and ANALYZE decodes greedily"
+		case !par.SameBits:
+			why = "changes the bits, and ANALYZE measures no KL"
+		case !setParam(par.Env, def):
+			why = "read once at start"
+		}
+		if why != "" {
 			if log != nil {
-				fmt.Fprintf(log, "analyze: %s read once at start: not measured, its default %s\n", par.Env, def)
+				fmt.Fprintf(log, "analyze: %s %s: not measured, its default %s\n", par.Env, why, def)
 			}
 			continue
 		}
 		keep = append(keep, func() { setParam(par.Env, def); os.Unsetenv(par.Env) })
 		stats.Cells = slices.DeleteFunc(stats.Cells, func(c PlanCell) bool { return c.Param == par.Env })
-		// Its default first and again last: how far two runs of one cell
-		// part is the spread a gain must pass (stats.Spread).
 		values := append([]string{def}, slices.DeleteFunc(slices.Clone(par.Values), func(v string) bool { return v == def })...)
-		values = append(values, def)
-		var first PlanCell
-		for i, v := range values {
-			setParam(par.Env, v)
-			p, cell, _, err := e.analyzeLoad(s, n, 0, func() int64 { return 0 })
-			n++
-			e.clearLoad(p.NoRoom)
-			if err != nil {
-				return err
-			}
-			cell.Param, cell.Value = par.Env, v
-			switch {
-			case i == 0:
-				first = cell
-			case i == len(values)-1 && first.TokS > 0 && cell.TokS > 0:
-				stats.Spread = max(stats.Spread, math.Abs(cell.TokS-first.TokS)/max(cell.TokS, first.TokS))
-			}
-			stats.Cells = append(stats.Cells, cell)
-			if log != nil {
-				fmt.Fprintf(log, "analyze: %s=%s, %d streams of %d tokens: %.1f tok/s, one stream %.1f, first token p90 %.2f s, longest gap p90 %.2f s%s\n",
-					par.Env, v, cell.Streams, s.Tokens, cell.TokS, cell.OneStream, cell.FirstP90, cell.GapP90, noRoomSaid(cell.NoRoom))
+		for r := 0; r < planRounds; r++ {
+			for _, v := range values {
+				setParam(par.Env, v)
+				if err := run(par.Env, v, r); err != nil {
+					return err
+				}
 			}
 		}
-		c := par.choose(def, stats.Cells, stats.spread())
+		c := par.choose(def, stats.Cells)
 		setParam(par.Env, c.Chosen)
 		if c.Chosen != def {
 			chosen = append(chosen, [2]string{par.Env, c.Chosen})
 			defaults = append(defaults, [2]string{par.Env, def})
 		}
 		if log != nil {
-			fmt.Fprintf(log, "analyze: %s: %s (%s; spread %.1f%%)\n", par.Env, c.Chosen, c.Why, 100*stats.spread())
+			fmt.Fprintf(log, "analyze: %s: %s (%s)\n", par.Env, c.Chosen, c.Why)
 		}
 	}
-	// The values chosen one at a time, together, against every default
-	// (Choices keeps them only when they win so).
 	stats.Cells = slices.DeleteFunc(stats.Cells, func(c PlanCell) bool { return c.Param == jointParam })
 	if len(chosen) == 0 {
 		return nil
 	}
-	for _, arm := range []struct {
-		name string
-		set  [][2]string
-	}{{"defaults", defaults}, {"chosen", chosen}} {
-		for _, kv := range arm.set {
-			setParam(kv[0], kv[1])
-		}
-		_, cell, _, err := e.analyzeLoad(s, n, 0, func() int64 { return 0 })
-		n++
-		e.clearLoad(cell.NoRoom)
-		if err != nil {
-			return err
-		}
-		cell.Param, cell.Value = jointParam, arm.name
-		stats.Cells = append(stats.Cells, cell)
-		if log != nil {
-			fmt.Fprintf(log, "analyze: %s together: %.1f tok/s, one stream %.1f, first token p90 %.2f s\n", arm.name, cell.TokS, cell.OneStream, cell.FirstP90)
+	for r := 0; r < planRounds; r++ {
+		for _, arm := range []struct {
+			name string
+			set  [][2]string
+		}{{"defaults", defaults}, {"chosen", chosen}} {
+			for _, kv := range arm.set {
+				setParam(kv[0], kv[1])
+			}
+			if err := run(jointParam, arm.name, r); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -346,31 +367,7 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 		}
 	}()
 	opts := Options{Temp: 0, MaxTokens: s.Reply}
-	for i := 0; i < s.Streams; i++ {
-		r, err := e.BeginChat([]Message{{Role: "user", Content: analyzePrompt(n, i, s.Tokens)}}, opts, nil)
-		if errors.Is(err, ErrNoRoom) || errors.Is(err, ErrNoSlot) {
-			p.NoRoom++
-			phase(&p.Prompt, &said.prompt)
-			return p, cell, said, nil
-		}
-		if err != nil {
-			return p, cell, said, err
-		}
-		if r == nil {
-			continue
-		}
-		now := time.Now() // its prompt read and its first token taken
-		clocks[r] = &replyClock{first: now, last: now, tokens: 1}
-		seen()
-		p.Streams++
-		if r.Done() {
-			finish(r)
-			continue
-		}
-		live = append(live, r)
-	}
-	phase(&p.Prompt, &said.prompt)
-	for len(live) > 0 {
+	step := func() {
 		e.StepChats(live)
 		now := time.Now()
 		for _, r := range live {
@@ -390,6 +387,44 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 			}
 		}
 		live = kept
+	}
+	for i := 0; i < s.Streams; i++ {
+		// A staggered load's next arrival: the others decode until it.
+		if due := start.Add(time.Duration(i) * s.Stagger); i > 0 && s.Stagger > 0 {
+			for time.Now().Before(due) {
+				if len(live) == 0 {
+					time.Sleep(time.Until(due))
+					break
+				}
+				step()
+			}
+		}
+		arrived := time.Now()
+		r, err := e.BeginChat([]Message{{Role: "user", Content: analyzePrompt(n, i, s.Tokens)}}, opts, nil)
+		if errors.Is(err, ErrNoRoom) || errors.Is(err, ErrNoSlot) {
+			p.NoRoom++
+			phase(&p.Prompt, &said.prompt)
+			return p, cell, said, nil
+		}
+		if err != nil {
+			return p, cell, said, err
+		}
+		if r == nil {
+			continue
+		}
+		now := time.Now() // its prompt read and its first token taken
+		clocks[r] = &replyClock{arrived: arrived, first: now, last: now, tokens: 1}
+		seen()
+		p.Streams++
+		if r.Done() {
+			finish(r)
+			continue
+		}
+		live = append(live, r)
+	}
+	phase(&p.Prompt, &said.prompt)
+	for len(live) > 0 {
+		step()
 	}
 	return p, cell, said, nil
 }
@@ -496,25 +531,25 @@ func kernelsSaid(ks []engine.KernelPlan) string {
 	return fmt.Sprintf("%d sites, %d of %d buckets on a JIT kernel: %s", len(sites), len(parts), len(ks), strings.Join(parts, "; "))
 }
 
-// replyClock is a reply's times in a load: its first token, its last, how
+// replyClock is a reply's times in a load: its arrival, its first token, its last, how
 // many it took, and the longest wait between two.
 type replyClock struct {
-	first, last time.Time
-	tokens      int
-	gap         time.Duration
+	arrived, first, last time.Time
+	tokens               int
+	gap                  time.Duration
 }
 
 // burstCell is load s's speed as a "burst" cell at main's settings (Param
 // ""): the speed SLA's statistics (PlanStats.streamsFor).
 func (e *Engine) burstCell(s AnalyzeShape, p MemPoint, clocks map[Reply]*replyClock, start time.Time, paths0 map[string]int64) PlanCell {
-	c := PlanCell{Load: "burst", Streams: p.Streams, PromptTokens: s.Tokens, ReplyTokens: s.Reply, NoRoom: p.NoRoom, KL: -1}
+	c := PlanCell{Load: "burst", Streams: p.Streams, PromptTokens: s.Tokens, ReplyTokens: s.Reply, NoRoom: p.NoRoom, KL: -1, Peak: p.Peak}
 	if len(clocks) == 0 {
 		return c
 	}
 	var firsts, gaps, ones []float64
 	tokens, end := 0, start
 	for _, k := range clocks {
-		firsts = append(firsts, k.first.Sub(start).Seconds())
+		firsts = append(firsts, k.first.Sub(k.arrived).Seconds())
 		gaps = append(gaps, k.gap.Seconds())
 		if d := k.last.Sub(k.first).Seconds(); d > 0 && k.tokens > 1 {
 			ones = append(ones, float64(k.tokens-1)/d)
