@@ -60,7 +60,7 @@ wrong = []
 if held:
     # The weights as the device holds them: their repacked copies and the leaves made from the host.
     dev = held.get("weights, repacked", 0) + held.get("leaves", 0)
-    want = plan["Checkpoint"] - plan["HostBytes"]
+    want = plan["Checkpoint"] + plan.get("Repack", 0) - plan["HostBytes"]  # Plan.Weights: as the device holds them
     print(f"plan: weights {want / 1e9:.2f} GB on the device; run, warm: weights repacked "
           f"{held.get('weights, repacked', 0) / 1e9:.2f} GB, leaves {held.get('leaves', 0) / 1e9:.2f}, "
           f"in all {dev / 1e9:.2f} ({(dev - want) / want * 100:+.0f}%); device used {held.get('device used', 0) / 1e9:.2f} of {plan['Device'] / 1e9:.2f} GB")
