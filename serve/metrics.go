@@ -37,6 +37,9 @@ type metrics struct {
 	// deviceHeld reads the backends' device bytes by what they hold
 	// (llm.Engine.DeviceHeld); nil with no such engine.
 	deviceHeld atomic.Pointer[func() map[string]int64]
+	// deviceBytes and devices are the engine's devices' memory together and
+	// their count (llm.Engine.DeviceBytes), 0 with none.
+	deviceBytes, devices atomic.Int64
 
 	mu       sync.Mutex
 	finished map[string]int64 // chat requests by how they ended
@@ -266,11 +269,15 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 				keys = append(keys, k)
 			}
 			sort.Strings(keys)
-			fmt.Fprintf(&b, "# HELP memdoorllm_device_bytes Device memory the engine holds, by what for (weights repacked, leaves, caches, pools, results), and the device's memory in use.\n# TYPE memdoorllm_device_bytes gauge\n")
+			fmt.Fprintf(&b, "# HELP memdoorllm_device_held_bytes Device memory the engine holds, by what for (weights repacked, leaves, caches, pools, results), and the device's memory in use.\n# TYPE memdoorllm_device_held_bytes gauge\n")
 			for _, k := range keys {
-				fmt.Fprintf(&b, "memdoorllm_device_bytes{held=\"%s\"} %d\n", escapeLabel(k), by[k])
+				fmt.Fprintf(&b, "memdoorllm_device_held_bytes{held=\"%s\"} %d\n", escapeLabel(k), by[k])
 			}
 		}
+	}
+	if n := m.deviceBytes.Load(); n > 0 {
+		sample("memdoorllm_device_bytes", "gauge", "The memory of the devices the model is on, together, as the backend reads it: what a plan's statistics are kept by.", float64(n))
+		sample("memdoorllm_devices", "gauge", "The devices the model is split over.", float64(m.devices.Load()))
 	}
 	if read := m.stepPaths.Load(); read != nil {
 		labelled := func(name, help, label string, by map[string]int64) {

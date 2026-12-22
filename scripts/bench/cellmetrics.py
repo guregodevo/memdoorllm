@@ -10,7 +10,7 @@ failure (finding 434), and this is the line that says so.
 The quantiles are read from the histograms' buckets as Prometheus's histogram_quantile
 reads them, linear within a bucket. The dollars are at the box's billed $/h, not its
 listing (rule 20)."""
-import subprocess, sys, time, urllib.request
+import json, os, subprocess, sys, time, urllib.request
 
 
 def scrape(port):
@@ -108,6 +108,16 @@ def main():
           f"longest gap p90 {quantile(gp, ng, .9)} s; "
           f"prompt {prompt / max(nr, 1):.0f} tokens ({hit / max(prompt, 1) * 100:.0f}% cached), reply {gen / max(nr, 1):.0f}; "
           f"${per_m:.3f}/M at ${dph}/h{steps_line(a, b)}", flush=True)
+    if os.environ.get("CELL_JSON"):
+        # The cell as memdoorllm analyze cell reads it (llm.PlanCell).
+        paths = dict((p, n) for n, p in labelled(a, b, "memdoorllm_decode_steps_by_path_total"))
+        num = lambda q: float(q.lstrip(">")) if q != "-" else 0.0
+        with open(os.environ["CELL_JSON"], "w") as f:
+            json.dump({"PromptTokens": int(prompt / max(nr, 1)), "ReplyTokens": int(gen / max(nr, 1)), "TokS": round(tps, 2),
+                       "OneStream": 0.0 if one != one else round(one, 2),
+                       "FirstP50": num(quantile(ft, n, .5)), "FirstP90": num(quantile(ft, n, .9)), "GapP90": num(quantile(gp, ng, .9)),
+                       "Replay": int(paths.get("replay", 0)), "Record": int(paths.get("record", 0)), "Plain": int(paths.get("plain", 0)),
+                       "NoRoom": 0 if nr > 0 else 1}, f)
 
 
 if __name__ == "__main__":

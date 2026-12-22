@@ -43,7 +43,7 @@ MEMDOORLLM_PARALLEL=$N "$BIN" serve --host 127.0.0.1 --port "$PORT" --model "$MO
 up "$PORT" || { echo "THE SERVER DID NOT COME UP"; tail -30 "$L/planloop-serve.log"; exit 1; }
 warm "$PORT" "$MODEL" nousage "$L/planloop-serve.log"
 # What the device holds once warm, by what for (memdoorllm_device_bytes), against the plan's weights.
-curl -s "http://127.0.0.1:$PORT/metrics" | grep '^memdoorllm_device_bytes' > "$L/planloop-held.txt"
+curl -s "http://127.0.0.1:$PORT/metrics" | grep '^memdoorllm_device_held_bytes' > "$L/planloop-held.txt"
 
 echo "== 4 check"
 # ~0.8 words a token of streams.py's prompts; the line below gives the tokens they were.

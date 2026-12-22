@@ -281,6 +281,7 @@ func Open(modelDir string) (*Engine, error) {
 	weights := deviceWeightBytes(modelDir, st, cfg, host, hostBytes)
 	resolveStreams(b, a, weights)
 	resolveTokenBudget(b, a, cfg, weights)
+	measured := resolveMeasured(b, a, modelDir, max(desc.StateBytes(), a.stateBytes))
 	resolveFastPaths(b, a, cfg.ModelType)
 	resolveAffine8(b, st, cfg, weights)
 	if qwen35.HostMarks() || (a.relAttn && inkling2.HostMarks()) {
@@ -427,7 +428,9 @@ func Open(modelDir string) (*Engine, error) {
 		if bp, ok := b.(engine.BatchPeaker); ok {
 			peak = bp.BatchPeak()
 		}
-		if a.plain || a.hyper { // another's are its architecture's (resolveTokenBudget)
+		// Streams and a budget fitted to this checkpoint's own loads are
+		// not counted again from the constants.
+		if (a.plain || a.hyper) && !measured { // another's are its architecture's (resolveTokenBudget)
 			recountStreams(b, a, cfg, peak)
 		}
 	}

@@ -203,6 +203,11 @@ func (s *Server) runBatch(b Batcher) {
 	// (0: none did): nothing begins until fewer than that decode.
 	full := 0
 	defer func() { s.batch.decoding = 0; s.metrics.decoding.Store(0) }()
+	if db, ok := b.(interface{ DeviceBytes() (int64, int) }); ok {
+		total, n := db.DeviceBytes()
+		s.metrics.deviceBytes.Store(total)
+		s.metrics.devices.Store(int64(n))
+	}
 	if sp, ok := b.(interface {
 		StepPaths() (paths, notRecorded map[string]int64)
 	}); ok {

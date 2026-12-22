@@ -1440,6 +1440,22 @@ func (e *Engine) DeviceHeld() map[string]int64 {
 	return out
 }
 
+// DeviceBytes is the memory of the devices the model is on, together, as
+// the backend reads it, and how many they are; 0 with no such backend. A
+// plan's statistics are kept by it (PlanStats), so what measures a server
+// reads it from the server.
+func (e *Engine) DeviceBytes() (total int64, devices int) {
+	d, ok := e.bk.(interface{ DeviceTotal() int64 })
+	if !ok {
+		return 0, 0
+	}
+	devices = 1
+	if n, ok := e.bk.(interface{ Devices() int }); ok {
+		devices = n.Devices()
+	}
+	return d.DeviceTotal(), devices
+}
+
 // StepPaths is the batched decode steps since the model opened by how they
 // ran (replay, record, plain), and the steps not recorded since the
 // process began by why (engine.NotRecorded). A box whose steps are plain
