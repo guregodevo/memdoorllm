@@ -42,7 +42,7 @@ def one(i, out):
             finish = ch.get("finish_reason") or finish
     if counted is not None:
         toks = counted
-    out[i] = dict(ttft=(first or t0) - t0, toks=toks, rate=(toks - 1) / (last - first) if toks > 1 else 0,
+    out[i] = dict(ttft=(first or t0) - t0, e2e=(last or t0) - t0, toks=toks, rate=(toks - 1) / (last - first) if toks > 1 else 0,
                   start=first, end=last, finish=finish)
 
 
@@ -61,4 +61,5 @@ print(json.dumps(dict(n=n, wall=round(wall, 2), mean_stream=round(sum(rates) / n
                       overlap_s=round(both[1] - both[0], 1), max_ttft=round(max(o["ttft"] for o in out), 2),
                       finishes=sorted(set(str(o["finish"]) for o in out)),
                       box_tok_s=round(sum(o["toks"] for o in out) / wall, 1),
-                      ttfts=sorted(round(o["ttft"], 2) for o in out))))
+                      ttfts=sorted(round(o["ttft"], 2) for o in out),
+                      e2es=sorted(round(o["e2e"], 2) for o in out))))
