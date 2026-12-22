@@ -311,6 +311,20 @@ func (e *Engine) analyzeParams(s AnalyzeShape, n int, base int64, used func() in
 // from the load's start, the longest gap's p90, the steps by path.
 func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int64) (p MemPoint, cell PlanCell, said struct{ prompt, step string }, err error) {
 	p = MemPoint{Base: base, Peak: used()}
+	// Registered first, run last: a no-room panic from the load or from
+	// what its deferred reads do after it is caught.
+	defer func() {
+		if r := recover(); r != nil {
+			if !strings.Contains(fmt.Sprint(r), "no room") {
+				panic(r)
+			}
+			// Out of device memory inside a forward: the batch may be half
+			// moved, and only a reset (the caller's) clears it. The cell
+			// was made before: it is marked here.
+			p.NoRoom++
+			cell.NoRoom = p.NoRoom
+		}
+	}()
 	clocks := map[Reply]*replyClock{}
 	start := time.Now()
 	paths0, _ := e.StepPaths()
@@ -356,16 +370,6 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 		}
 		e.FinishChat(r)
 	}
-	defer func() {
-		if r := recover(); r != nil {
-			if !strings.Contains(fmt.Sprint(r), "no room") {
-				panic(r)
-			}
-			// Out of device memory inside a forward: the batch may be half
-			// moved, and only a reset (the caller's) clears it.
-			p.NoRoom++
-		}
-	}()
 	opts := Options{Temp: 0, MaxTokens: s.Reply}
 	step := func() {
 		e.StepChats(live)

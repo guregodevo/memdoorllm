@@ -2006,9 +2006,10 @@ func (b *Backend) AsyncEval(ts ...engine.Tensor) { b.flush() }
 
 // ---- the engine's lifetime protocol (engine.Sweeper) ----
 
-// ResetBatchPeak starts BatchPeak again (engine.BatchPeaker).
+// ResetBatchPeak starts BatchPeak again (engine.BatchPeaker). It runs
+// nothing recorded: what is pending counts in the next phase, and a
+// forward left half recorded by one out of room is not run again here.
 func (b *Backend) ResetBatchPeak() {
-	b.flush()
 	b.mu.Lock()
 	b.batchPeak, b.batchParts = 0, PeakParts{}
 	b.forwardSizes.recent.Reset()
