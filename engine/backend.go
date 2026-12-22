@@ -1041,6 +1041,12 @@ type KernelPlan struct {
 	US, GGMLUS float64
 }
 
+// BandwidthReader measures the bytes a second a device reads its memory
+// at, over a buffer of the bytes given: ANALYZE's ceiling of a step.
+type BandwidthReader interface {
+	ReadBandwidth(bytes int64) float64
+}
+
 // KernelTuner is a backend whose kernels are tuned on the card (the JIT):
 // JITTuneAll tunes what the forwards met, to the end, and gives every plan.
 type KernelTuner interface {

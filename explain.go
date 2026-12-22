@@ -388,7 +388,7 @@ func Explain(modelDir string, t Target) (Plan, error) {
 	// the devices it measured. Where it cannot (not on that card), or
 	// where none model the memory (Inkling 2's pool), a variable takes its
 	// default (defaults.go), and the plan says which (StreamsBy, MemWhy).
-	if _, why, fitted := stats.MemModel(a.tokenBytes, max(in.state, a.stateBytes)); !fitted && !a.relAttn && a.tokenBytes > 0 {
+	if _, why, fitted := stats.MemModel(a.tokenBytes, max(in.state, a.stateBytes)); !fitted && !a.relAttn && a.tokenBytes > 0 && !analyzing.Load() {
 		fmt.Fprintf(os.Stderr, "memdoorllm explain: no statistics of this checkpoint on this card (%s): analyzing it\n", why)
 		if measured, err := Analyze(modelDir, nil, os.Stderr); err != nil {
 			in.unmeasured = fmt.Sprintf("not measured on %d device(s) of %.1f GB, and not measurable here (%v): the defaults; memdoorllm analyze run on that card", max(t.Devices, 1), float64(t.DeviceBytes)/1e9, err)
@@ -399,6 +399,9 @@ func Explain(modelDir string, t Target) (Plan, error) {
 		}
 	}
 	in.stats = &stats
+	if in.Bandwidth == 0 {
+		in.Bandwidth = stats.Bandwidth // as ANALYZE measured it on the card
+	}
 	p := planWithin(a, cfg, in)
 	p.Affine8More, p.Affine8F16 = affine8AsF16(affine8Values(st, cfg), p.Device, p.Weights())
 	return p, nil

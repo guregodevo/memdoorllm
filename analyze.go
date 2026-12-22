@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/guregodevo/memdoorllm/engine"
@@ -79,6 +80,8 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 	parallel, tokenBudget = most, 0
 	defer func() { parallel, tokenBudget = keepParallel, keepBudget }()
 
+	analyzing.Store(true) // an Explain it asks for a ceiling does not analyze again
+	defer analyzing.Store(false)
 	e, err := Open(modelDir)
 	if err != nil {
 		return PlanStats{}, err
@@ -97,7 +100,7 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 	// What this run measures replaces what an earlier one did: the
 	// points, the kernels, and the bursts at main's settings. The
 	// parameters' cells stay.
-	stats.Model, stats.Points, stats.Kernels = modelDir, nil, nil
+	stats.Model, stats.Points, stats.Kernels, stats.Bandwidth = modelDir, nil, nil, 0
 	stats.Cells = slices.DeleteFunc(stats.Cells, func(c PlanCell) bool { return c.Param == "" && c.Load == "burst" })
 	// The smallest load first: ggml-cuda's pool of temporaries keeps what
 	// it grew to, so a load after a larger one would read the larger's
@@ -124,6 +127,16 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 		stats.Kernels = append(stats.Kernels, kt.JITTuneAll(analyzeTuneLimit)...)
 		if log != nil {
 			fmt.Fprintf(log, "analyze: the JIT tuned in %.1f s: %s\n", time.Since(t0).Seconds(), kernelsSaid(stats.Kernels))
+		}
+	}
+	// The card's read bandwidth, the ceiling's denominator (rule 5), over a
+	// buffer far past any L2.
+	for _, g := range e.groups() {
+		if br, ok := g.bk.(engine.BandwidthReader); ok && stats.Bandwidth == 0 {
+			stats.Bandwidth = int64(br.ReadBandwidth(512 << 20))
+			if log != nil {
+				fmt.Fprintf(log, "analyze: the card reads its memory at %.0f GB/s, measured\n", float64(stats.Bandwidth)/1e9)
+			}
 		}
 	}
 	// Each result's code named, for what a peak held: a stack read an op,
@@ -183,12 +196,46 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 			}
 		}
 	}
+	// What the loads measured is kept before the parameters are: a run
+	// that fails in them keeps the memory model and the speeds.
+	if err := stats.Save(modelDir); err != nil {
+		return stats, err
+	}
+	ceiling := e.ceilings(modelDir, total, devices)
+	for i, c := range stats.Cells {
+		if c.Param == "" && c.Load == "burst" {
+			stats.Cells[i].Ceiling = ceiling(c.Streams, c.PromptTokens+c.ReplyTokens)
+			if log != nil {
+				fmt.Fprintf(log, "analyze: %d streams of %d tokens: %.1f tok/s%s\n", c.Streams, c.PromptTokens, c.TokS, stats.Cells[i].share())
+			}
+		}
+	}
 	if at.Streams > 0 {
-		if err := e.analyzeParams(at, len(shapes), base, used, &stats, log); err != nil {
+		if err := e.analyzeParams(at, len(shapes), base, used, ceiling, &stats, log); err != nil {
 			return stats, err
 		}
 	}
 	return stats, stats.Save(modelDir)
+}
+
+// ceilings is the most tok/s a load of streams conversations of tokens
+// tokens allows: the bytes explain says its step reads, over the card's
+// measured bandwidth (Plan.Ceiling), from the statistics saved; 0 when the
+// plan has none.
+func (e *Engine) ceilings(modelDir string, total int64, devices int) func(streams, tokens int) float64 {
+	memo := map[[2]int]float64{}
+	return func(streams, tokens int) float64 {
+		k := [2]int{streams, tokens}
+		if c, ok := memo[k]; ok {
+			return c
+		}
+		p, err := Explain(modelDir, Target{DeviceBytes: total / int64(max(devices, 1)), Devices: max(devices, 1), Streams: streams, Context: tokens})
+		if err != nil {
+			return 0
+		}
+		memo[k] = p.Ceiling
+		return p.Ceiling
+	}
 }
 
 // analyzeParams measures each parameter the planner resolves (planParams)
@@ -202,7 +249,7 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 // changes the bits (no KL is measured here), or one that acts on sampling
 // keeps its default, said so. What it measured replaces an earlier run's
 // cells of these parameters.
-func (e *Engine) analyzeParams(s AnalyzeShape, n int, base int64, used func() int64, stats *PlanStats, log io.Writer) error {
+func (e *Engine) analyzeParams(s AnalyzeShape, n int, base int64, used func() int64, ceiling func(streams, tokens int) float64, stats *PlanStats, log io.Writer) error {
 	_, devices := e.DeviceBytes()
 	loads := []struct {
 		name string
@@ -230,10 +277,11 @@ func (e *Engine) analyzeParams(s AnalyzeShape, n int, base int64, used func() in
 				return err
 			}
 			cell.Param, cell.Value, cell.Load, cell.Round = param, value, l.name, r
+			cell.Ceiling = ceiling(cell.Streams, l.s.Tokens+l.s.Reply)
 			stats.Cells = append(stats.Cells, cell)
 			if log != nil {
-				fmt.Fprintf(log, "analyze: %s=%s run %d, %s of %d x %d tokens: %.1f tok/s, one stream %.1f, first token p50 %.2f s p90 %.2f, longest gap p90 %.2f s, %.2f -> %.2f GB%s\n",
-					param, value, r+1, l.name, l.s.Streams, l.s.Tokens, cell.TokS, cell.OneStream, cell.FirstP50, cell.FirstP90, cell.GapP90, float64(from)/1e9, float64(cell.Peak)/1e9, noRoomSaid(cell.NoRoom))
+				fmt.Fprintf(log, "analyze: %s=%s run %d, %s of %d x %d tokens: %.1f tok/s%s, one stream %.1f, first token p50 %.2f s p90 %.2f, longest gap p90 %.2f s, %.2f -> %.2f GB%s\n",
+					param, value, r+1, l.name, l.s.Streams, l.s.Tokens, cell.TokS, cell.share(), cell.OneStream, cell.FirstP50, cell.FirstP90, cell.GapP90, float64(from)/1e9, float64(cell.Peak)/1e9, noRoomSaid(cell.NoRoom))
 			}
 		}
 		if err := e.resetLoad(); err != nil {
@@ -548,6 +596,9 @@ func kernelsSaid(ks []engine.KernelPlan) string {
 	}
 	return fmt.Sprintf("%d sites, %d of %d buckets on a JIT kernel: %s", len(sites), len(parts), len(ks), strings.Join(parts, "; "))
 }
+
+// analyzing is set while Analyze runs on the GPU.
+var analyzing atomic.Bool
 
 // replyClock is a reply's times in a load: its arrival, its first token, its last, how
 // many it took, and the longest wait between two.

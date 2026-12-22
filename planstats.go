@@ -35,6 +35,10 @@ type PlanStats struct {
 	// at each bucket of tokens a call and its time against ggml's, tuned
 	// by Analyze before its loads (engine.KernelTuner).
 	Kernels []engine.KernelPlan `json:",omitempty"`
+	// Bandwidth is the bytes a second the card read its memory at, measured
+	// (engine.BandwidthReader): a step's ceiling is the bytes it reads
+	// over it (rule 5).
+	Bandwidth int64 `json:",omitempty"`
 }
 
 // jointParam names the cells of the chosen values measured together
@@ -96,6 +100,17 @@ type PlanCell struct {
 	// bytes in use at the load's peak.
 	Round int   `json:",omitempty"`
 	Peak  int64 `json:",omitempty"`
+	// Ceiling is the most tok/s the load's step allows: the bytes the plan
+	// says it reads, over the card's measured bandwidth (rule 5).
+	Ceiling float64 `json:",omitempty"`
+}
+
+// share is the cell's tok/s as a share of its ceiling, said, "" with none.
+func (c PlanCell) share() string {
+	if c.Ceiling <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(", %.0f%% of %.0f", 100*c.TokS/c.Ceiling, c.Ceiling)
 }
 
 // worseThan is how cell m, of load, is worse than b by more than spread,
