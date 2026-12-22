@@ -67,7 +67,10 @@ func TestAMemoryModelIsNotFittedToLoadsThatDoNotSayIt(t *testing.T) {
 	if _, _, ok := out.MemModel(tb, st); ok {
 		t.Error("a load out of device memory was fitted")
 	}
-	falling := PlanStats{Points: []MemPoint{{1, 400, 20e9, 24e9, 0}, {4, 1400, 20e9, 23e9, 0}, {8, 400, 20e9, 22.5e9, 0}, {16, 1400, 20e9, 21e9, 0}, {24, 700, 20e9, 20.5e9, 0}}}
+	pt := func(streams, tokens int, peak int64) MemPoint {
+		return MemPoint{Streams: streams, Tokens: tokens, Base: 20e9, Peak: peak}
+	}
+	falling := PlanStats{Points: []MemPoint{pt(1, 400, 24e9), pt(4, 1400, 23e9), pt(8, 400, 22.5e9), pt(16, 1400, 21e9), pt(24, 700, 20.5e9)}}
 	if _, why, ok := falling.MemModel(tb, st); ok || !strings.Contains(why, "negative") {
 		t.Errorf("peaks that fall as the load grows: fit %v, %q", ok, why)
 	}

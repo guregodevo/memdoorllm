@@ -5,7 +5,7 @@ How a model is served on a card is a plan: its streams, its token budget, its ca
 | SQL | memdoorllm |
 |---|---|
 | Schema | the model's description (`blocks.Model`, inferred from the checkpoint) |
-| `ANALYZE`, the statistics | `scripts/bench/analyze.sh MODEL`, kept by `memdoorllm analyze` beside the JIT's plans (`planstats-*.json`) |
+| `ANALYZE`, the statistics | `llm.Analyze`: loads run in the process on this machine's GPUs, called by the planner (`memdoorllm explain --analyze`) or `memdoorllm analyze run`; kept beside the JIT's plans (`planstats-*.json`). The parameters' cells are still measured by `scripts/bench/analyze.sh params` |
 | The query's `WHERE` | an SLA: `--load burst --max-first-token 2 --max-gap 0.3 --min-stream-tok-s 20 --max-kl 0.01`, and the limits `--fits`, `--recorded` |
 | The planner | `llm.planFor`: the memory model, each parameter's value, the streams |
 | A full scan and an index scan | a decode step computed as it comes and one recorded and replayed: the same tokens, 4.8 against 124.3 tok/s (Qwen4-35B, 2 streams, #498) |
@@ -40,7 +40,7 @@ A plan is refused, with why, when no measured cell holds the SLA, and when none 
 
 | Missing | Why it matters |
 |---|---|
-| A run of `analyze.sh` on a GPU | every statistic in a test is made up; the fit and the choices have met no real peak |
+| The parameters measured by `llm.Analyze` | they are still measured by a script against a server |
 | A server applying the parameters it chose | today they are exported by hand from `explain --env` |
 | Whether each parameter's values give the same bits | `docs/flags.md` says it in prose for about half of them |
 | The remaining sizes of `docs/flags.md` as parameters | each is a row to add with the measurement that showed it matters |

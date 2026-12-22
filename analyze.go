@@ -97,7 +97,7 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 		if slices.ContainsFunc(refused, func(r AnalyzeShape) bool { return s.Streams >= r.Streams && s.Tokens >= r.Tokens }) {
 			continue // no smaller than a load the device had no room for
 		}
-		p, peakHeld, err := e.analyzeLoad(s, i, base, used)
+		p, err := e.analyzeLoad(s, i, base, used)
 		// Every load from the same base: no conversation of one stays on
 		// the device for the next (dropIdle's way), and one that failed
 		// leaves nothing half done (a reset, as the server does after an
@@ -117,7 +117,8 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 		}
 		stats.Points = append(stats.Points, p)
 		if log != nil {
-			fmt.Fprintf(log, "analyze: %d streams of %d tokens: %.2f -> %.2f GB in use%s; held at the peak %s\n", p.Streams, p.Tokens, float64(p.Base)/1e9, float64(p.Peak)/1e9, noRoomSaid(p.NoRoom), heldSaid(peakHeld))
+			fmt.Fprintf(log, "analyze: %d streams of %d tokens: %.2f -> %.2f GB in use%s; the largest forward's results: prompts %.2f GB, steps %.2f; held at the peak %s\n",
+				p.Streams, p.Tokens, float64(p.Base)/1e9, float64(p.Peak)/1e9, noRoomSaid(p.NoRoom), float64(p.PromptBatch)/1e9, float64(p.StepBatch)/1e9, heldSaid(p.Held))
 		}
 		if p.NoRoom > 0 {
 			refused = append(refused, s)
@@ -127,15 +128,28 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 }
 
 // analyzeLoad runs shape s, the n-th load, on e: its point.
-func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int64) (p MemPoint, held map[string]int64, err error) {
+func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int64) (p MemPoint, err error) {
 	p = MemPoint{Base: base, Peak: used()}
 	// What the engine's buffers held when the device's use peaked, by what
 	// for: where the peak went.
 	seen := func() {
 		if u := used(); u > p.Peak {
-			p.Peak, held = u, e.DeviceHeld()
+			p.Peak, p.Held = u, e.DeviceHeld()
 		}
 	}
+	// The largest batch of results a forward laid out, by phase: the
+	// prompts' reads and the rows joining, then the steps.
+	bp, _ := e.bk.(engine.BatchPeaker)
+	phase := func(into *int64) {
+		if bp != nil {
+			*into = max(*into, bp.BatchPeak())
+			bp.ResetBatchPeak()
+		}
+	}
+	if bp != nil {
+		bp.ResetBatchPeak()
+	}
+	defer phase(&p.StepBatch)
 	var live []Reply
 	// Each reply is finished as soon as it is done, before the next step,
 	// as the server does: a done reply's row stays in the batch's stacks
@@ -165,10 +179,11 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 		r, err := e.BeginChat([]Message{{Role: "user", Content: analyzePrompt(n, i, s.Tokens)}}, opts, nil)
 		if errors.Is(err, ErrNoRoom) || errors.Is(err, ErrNoSlot) {
 			p.NoRoom++
-			return p, held, nil
+			phase(&p.PromptBatch)
+			return p, nil
 		}
 		if err != nil {
-			return p, held, err
+			return p, err
 		}
 		if r == nil {
 			continue
@@ -181,6 +196,7 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 		}
 		live = append(live, r)
 	}
+	phase(&p.PromptBatch)
 	for len(live) > 0 {
 		e.StepChats(live)
 		seen()
@@ -194,7 +210,7 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 		}
 		live = kept
 	}
-	return p, held, nil
+	return p, nil
 }
 
 // dropAllIdle drops every conversation of e's slots no reply holds, as

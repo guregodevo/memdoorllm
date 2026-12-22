@@ -40,6 +40,13 @@ type MemPoint struct {
 	Streams, Tokens int
 	Base, Peak      int64
 	NoRoom          int
+	// What Analyze found the peak made of: the largest batch of results a
+	// forward laid out while the load's prompts were begun (their reads,
+	// the rows joining) and while its replies stepped, and what the
+	// engine's buffers held at the peak, by what for (ggml's ledger). 0 and
+	// nil for a point measured by another engine than this one's.
+	PromptBatch, StepBatch int64            `json:",omitempty"`
+	Held                   map[string]int64 `json:",omitempty"`
 }
 
 // PlanCell is one load measured with Param at Value: the load's name

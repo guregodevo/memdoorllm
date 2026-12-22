@@ -878,7 +878,7 @@ func (p Plan) String() string {
 		row("plan", strings.Join(env, " "))
 	}
 	if p.TodoPoints > 0 || len(p.TodoCells) > 0 {
-		row("to measure", fmt.Sprintf("%d memory loads, %d parameter values (scripts/bench/analyze.sh)", p.TodoPoints, len(p.TodoCells)))
+		row("to measure", fmt.Sprintf("%d memory loads (memdoorllm explain --analyze), %d parameter values (scripts/bench/analyze.sh params)", p.TodoPoints, len(p.TodoCells)))
 	}
 	for _, n := range p.Notes {
 		fmt.Fprintf(&b, "note: %s\n", n)
