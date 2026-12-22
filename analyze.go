@@ -403,7 +403,9 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 				step()
 			}
 		}
-		arrived := time.Now()
+		// It arrived when the load sent it: a burst's at the start, a
+		// staggered one's at its turn, however long the others took.
+		arrived := start.Add(time.Duration(i) * s.Stagger)
 		r, err := e.BeginChat([]Message{{Role: "user", Content: analyzePrompt(n, i, s.Tokens)}}, opts, nil)
 		if errors.Is(err, ErrNoRoom) || errors.Is(err, ErrNoSlot) {
 			p.NoRoom++
