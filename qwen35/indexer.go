@@ -98,7 +98,12 @@ func (x *Indexer) Select(b engine.Backend, h engine.Tensor, st *qwen.KVCache, of
 	kt := b.Transpose(b.Cast(blocks, engine.F32), 0, 2, 1) // [1, Dim, nb]
 	s := b.MatMul(b.Reshape(q, 1, x.Heads*L, x.Dim), kt)   // [1, Heads*L, nb]
 	s = b.Add(s, b.ScalarMul(lo.Minimum(s, b.ScalarMul(s, 0)), -1))
-	s = b.ScalarMul(b.Mean(b.Reshape(s, x.Heads, L, nb), 0), float32(float64(x.Heads)/math.Sqrt(float64(x.Dim))))
+	// The heads' mean over [Heads, L*nb], the axis before the last: a
+	// backend's pooled mean of 2, 4 or 8 (ggml's MEMDOORLLM_GGML_MEAN_POOL,
+	// as the step's in SelectRows) where [Heads, L, nb] took a transpose
+	// and a row sum of 4 for each of L*nb rows, 1.03 s of a 32k prompt's
+	// 14.9 s of kernels on an RTX 3090 (2026-12-22).
+	s = b.ScalarMul(b.Reshape(b.Mean(b.Reshape(s, x.Heads, L*nb), 0), L, nb), float32(float64(x.Heads)/math.Sqrt(float64(x.Dim))))
 	k := min(x.Budget/r, nb)
 	if im, ok := b.(engine.IndexMasker); ok && indexMask() {
 		pos := make([]int, L)
