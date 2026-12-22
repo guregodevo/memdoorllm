@@ -103,6 +103,7 @@ func TestQwen4ASpeculatingConversationGivesItsOwnTokens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	b.PinAll()
 	tmpl := slices.IndexFunc(m.Blocks, func(l *Block) bool { return l.indexed != nil })
 	dir := t.TempDir()
 	writeDraft(t, src, dir, tmpl)
@@ -113,6 +114,7 @@ func TestQwen4ASpeculatingConversationGivesItsOwnTokens(t *testing.T) {
 		if ok, err := m.LoadDraft(b, dir, k); err != nil || !ok {
 			t.Fatalf("LoadDraft: %v, %v", ok, err)
 		}
+		b.PinAll()
 		s := m.NewSession()
 		m.Speculate(s)
 		got := s.Generate(b, prompt, n, qwen.SampleParams{})

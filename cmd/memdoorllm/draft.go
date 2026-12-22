@@ -133,7 +133,7 @@ func mtpLayout(src map[string]safetensors.Entry, gs, bits int) (map[string]safet
 		switch {
 		case strings.HasSuffix(n, "block_inject_weight.weight"):
 			continue // with its input_mix_weight_down
-		case strings.HasSuffix(n, "norm.weight") || strings.HasSuffix(n, "layernorm.weight"):
+		case strings.Contains(n, "norm") && len(e.Shape) == 1:
 			v, err := floats(e)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", n, err)
