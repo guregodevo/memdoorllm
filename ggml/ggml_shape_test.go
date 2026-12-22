@@ -886,7 +886,8 @@ func TestThePeakSaysWhatItHeld(t *testing.T) {
 	if live < 4<<20 || live > ops["buffer"] {
 		t.Errorf("%d bytes alive at the peak of a buffer of %d: want 4 MiB at least, within the buffer", live, ops["buffer"])
 	}
-	if !strings.Contains(said, "CONCAT at Concat <") {
+	// Called from inside the package, the code named is the test.
+	if !strings.Contains(said, "CONCAT at TestThePeakSaysWhatItHeld <") {
 		t.Errorf("the concatenation's code not named: %s", said)
 	}
 	if sizes := g.BatchSizes(); len(sizes) != 1 || sizes[0] != ops["buffer"] {
