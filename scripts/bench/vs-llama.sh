@@ -5,7 +5,9 @@
 # flags (default: every layer on the device, flash attention, the GGUF's chat template, 8 slots of 8,192 tokens: the
 # streams memdoorllm's planner gives a 24 GB card). CELLS the cell function of lib.sh (cells; long for long prompts).
 # Every reply runs to its max_tokens on both servers (ignore_eos): the same work.
-source "$(dirname "$0")/lib.sh"; BIN=$1; export IGNORE_EOS=1; CELLS=${CELLS:-cells}
+# Both servers on one card (CUDA_VISIBLE_DEVICES, default 0): llama-server splits its layers over every card it
+# sees (on 2x RTX 3090 its peak was 11.2 GB a card for a 20.5 GB model), memdoorllm takes one.
+source "$(dirname "$0")/lib.sh"; BIN=$1; export IGNORE_EOS=1 CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0}; CELLS=${CELLS:-cells}
 LLAMA=${LLAMA:-/root/llama.cpp/build/bin/llama-server}
 LLAMA_ARGS=${LLAMA_ARGS:--ngl 999 -fa on --jinja -np 8 -c 65536}; LLAMA_ARGS="$LLAMA_ARGS --metrics" # agents.py counts tokens from /metrics
 out=$L/vs-llama.out; rm -f "$out"

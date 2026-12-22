@@ -367,3 +367,40 @@ func TestQwen4AChunkSizesKLIsMeasuredAgainstAFloor(t *testing.T) {
 		t.Errorf("floor: %v", floor)
 	}
 }
+
+// A REPLY'S STATES ARE COUNTED WHEN IT DECODES, NOT FOR THE MOST STREAMS
+// THERE MAY BE: with a budget measured (stateTokens), a reply begins while
+// the tokens held, its own and the states of the replies decoding and its
+// own fit. Replies of 10 tokens, a budget of 40, states of 5 tokens: the
+// second fits (20 + 2 x 5), the third does not (30 + 3 x 5) and waits;
+// with the states in the budget already (0), the third fits.
+func TestQwen4ARepliesStatesAreCountedAsItBegins(t *testing.T) {
+	withParallel(t, 3)
+	oldBudget, oldState := tokenBudget, stateTokens
+	t.Cleanup(func() { tokenBudget, stateTokens = oldBudget, oldState })
+	for _, c := range []struct {
+		state int
+		third bool
+	}{{5, false}, {0, true}} {
+		tokenBudget, stateTokens = 40, c.state
+		e := qwen4Engine(t)
+		mlxComputeMu.Lock()
+		e.slotSessions()
+		var errs []error
+		for k := range 3 {
+			ids := make([]int32, 5)
+			for i := range ids {
+				ids[i] = int32(1 + (i*7+k*13)%100)
+			}
+			_, err := e.beginEncoded(encodedChat{ids: ids, maxTok: 5}, nil)
+			errs = append(errs, err)
+		}
+		mlxComputeMu.Unlock()
+		if errs[0] != nil || errs[1] != nil {
+			t.Fatalf("states of %d: the first two: %v", c.state, errs[:2])
+		}
+		if third := errs[2] == nil; third != c.third || (!third && !errors.Is(errs[2], ErrNoRoom)) {
+			t.Errorf("states of %d: the third began %v (%v), want %v", c.state, third, errs[2], c.third)
+		}
+	}
+}
