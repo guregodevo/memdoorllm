@@ -11,7 +11,8 @@ import (
 // EACH 8 QUERIES OVER THEIR OWN LIST OF KEYS GIVE THE DENSE KERNEL'S ATTENTION
 // UNDER THE MASK (sdpaRows, MEMDOORLLM_GGML_PROMPT_ROWS): an indexer's masks
 // (indexMaskRef) over random scores, a chunk not a multiple of 8, lists
-// shorter than the context and as long as it, 8 query heads a key head. Only
+// shorter than the context and as long as it, 8 query heads a key head, head
+// sizes ggml-cuda's flash kernel is built for. Only
 // the order of the sums differs.
 func TestEachGroupOfQueriesOverItsOwnKeysIsTheDenseMaskedAttention(t *testing.T) {
 	g := New()
@@ -19,8 +20,8 @@ func TestEachGroupOfQueriesOverItsOwnKeysIsTheDenseMaskedAttention(t *testing.T)
 	rng := rand.New(rand.NewSource(11))
 	for _, c := range []struct{ L, offset, r, k, H, Hk, D int }{
 		{37, 1463, 4, 8, 16, 2, 64}, // 8 x 35 keys: lists of 512 in a context of 1,500
-		{24, 216, 4, 8, 8, 1, 32},   // lists as long as the context
-		{9, 2000, 16, 4, 4, 2, 64},
+		{24, 216, 4, 8, 16, 2, 256}, // lists as long as the context, Qwen4's heads
+		{9, 2000, 16, 4, 16, 2, 128},
 	} {
 		T := c.offset + c.L
 		nb := T / c.r
