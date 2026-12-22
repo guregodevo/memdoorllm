@@ -3,6 +3,7 @@
 package ggml
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,7 +11,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
-	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -270,35 +271,6 @@ func jitPlanPath(s jitSite) string {
 	return filepath.Join(dir, "plan-"+hex.EncodeToString(h.Sum(nil))[:24]+".json")
 }
 
-// TuneMoE measures the JIT expert kernels against ggml's on an MoE layer's
-// own stacks (gate: [E, out, in] for x one a token; down: [E, in', out']
-// for x one a slot), K experts a token, at every bucket, unless the plan is
-// on disk; the plan then picks each step's kernel. It takes about a second
-// a site and bucket set on an RTX 5090; nothing without JIT kernels, with
-// MEMDOORLLM_GGML_JIT_MOE off, or MEMDOORLLM_GGML_JIT_TUNE=0 (the heuristic
-// of jitMoEPick then).
-func (b *Backend) TuneMoE(gw, gs, gb, dw, ds, db engine.Tensor, K, groupSize, bits int, logf func(string, ...any)) {
-	if !jitMoEOn() || !b.JITAvailable() || envvar.Getenv("MEMDOORLLM_GGML_JIT_TUNE") == "0" {
-		return
-	}
-	// A training run (profiling, no routings saved yet) runs the guessed
-	// variants untuned, so every bucket's route kernel records.
-	if envvar.Getenv("MEMDOORLLM_GGML_JIT_PROFILE") == "1" && jitRoutes(int(as(gw).shape[0]), K) == nil {
-		b.jitStartProfile()
-		logf("jit: profiling the routings; tuned at the next open")
-		return
-	}
-	for _, st := range []struct {
-		w, s, bi engine.Tensor
-		a1       bool
-	}{{gw, gs, gb, true}, {dw, ds, db, false}} {
-		tw := as(st.w)
-		E, out := tw.shape[0], tw.shape[1]
-		in := tw.shape[2] * 32 / bits
-		b.planSite(jitSite{In: in, Out: out, E: E, K: K, A1: st.a1}, st.w, st.s, st.bi, groupSize, bits, logf)
-	}
-}
-
 // jitLoadPlan reads site's plan from disk, if there: true when it did.
 func jitLoadPlan(site jitSite) bool {
 	path := jitPlanPath(site)
@@ -324,19 +296,6 @@ func jitTuningNow() bool {
 	jitPlanMu.Lock()
 	defer jitPlanMu.Unlock()
 	return jitTuning
-}
-
-// planSite gives site a plan: read from disk, or tuned on the weight (w,
-// sc, bi) and saved.
-func (b *Backend) planSite(site jitSite, w, sc, bi engine.Tensor, groupSize, bits int, logf func(string, ...any)) {
-	if jitLoadPlan(site) {
-		logf("jit: plan for %+v read from %s", site, jitPlanPath(site))
-		return
-	}
-	t := &siteTune{site: site, dw: jitSiteWeight{w, sc, bi, groupSize, bits}}
-	for !t.step(b) {
-	}
-	t.finish(logf)
 }
 
 // finish puts t's plan in and saves it beside the images.
@@ -374,10 +333,10 @@ func (t *siteTune) finish(logf func(string, ...any)) {
 }
 
 // The sites a model's steps meet, dense products and experts alike, each
-// with one of its weights: whatever the model, a site is planned the first
-// time a forward meets it, between two steps (JITProfileTick, a JVM's
-// compile of a method found hot), never while a step's graph is built. No
-// model or family names a site: its shapes do.
+// with one of its weights: whatever the model, a site a forward meets with
+// no plan is noted (jitNoteSite) and planned by the next ANALYZE
+// (JITTuneAll), never while a step's graph is built. No model or family
+// names a site: its shapes do.
 type jitSiteWeight struct {
 	w, sc, bi       engine.Tensor
 	groupSize, bits int
@@ -432,14 +391,11 @@ func jitForgetFreed() {
 // it runs, and waits for it: a fault is the last one named.
 var jitTuneTrace = envvar.Getenv("MEMDOORLLM_GGML_JIT_TUNE_TRACE") == "1"
 
-// jitTickBudget is the device time a tick gives the tuner: a step waits at
-// most this (and one timing past it) for the sites tuned beside it, where a
-// whole site's tune (6 to 160 s, compiles included) held it before
-// (finding 395).
-const jitTickBudget = 20 * time.Millisecond
-
 // jitNoteSite is called by a call whose site has no plan: the plan on
-// disk if there is one, else the site waits for the next tick.
+// disk if there is one, else the site waits, on its first guess, for the
+// next ANALYZE (JITTuneAll): a server runs plans and tunes none, as a
+// database's executor runs the planner's plan on the statistics ANALYZE
+// gathered.
 func jitNoteSite(site jitSite, dw jitSiteWeight) {
 	jitPendingMu.Lock()
 	if _, ok := jitPending[site]; ok || jitQueued[site] {
@@ -452,9 +408,6 @@ func jitNoteSite(site jitSite, dw jitSiteWeight) {
 	}
 	jitPending[site] = dw
 	jitPendingMu.Unlock()
-	if envvar.Getenv("MEMDOORLLM_GGML_JIT_TUNE") != "0" {
-		jitCompileSite(site)
-	}
 }
 
 // jitCompileSite compiles site's variants on workers (jitCompileAhead);
@@ -481,57 +434,49 @@ func jitCompileSite(site jitSite) <-chan struct{} {
 	return all
 }
 
-// jitTunePending tunes the sites met so far, a slice a tick: at most
-// jitTickBudget of timings (one at least), on the sites whose variants are
-// compiled (jitCompileSite), oldest first. A site runs its guess or ggml's
-// kernel until its plan is in. A training run (MEMDOORLLM_GGML_JIT_PROFILE=1)
-// leaves an expert site whose routings are not saved yet on the guessed
-// variants, which record them; the next open tunes on them.
-func (b *Backend) jitTunePending() {
+// jitTunePending tunes the sites met so far, each whole, on the sites whose
+// variants are compiled (jitCompileSite), oldest first; it returns the
+// sites left, still compiling. A training run
+// (MEMDOORLLM_GGML_JIT_PROFILE=1) leaves an expert site whose routings are
+// not saved yet on the guessed variants, which record them; the next
+// ANALYZE tunes on them.
+func (b *Backend) jitTunePending() (left int) {
 	if envvar.Getenv("MEMDOORLLM_GGML_JIT_TUNE") == "0" {
-		return
+		return 0
 	}
 	jitPendingMu.Lock()
 	sites := jitPending
 	jitPending = map[jitSite]jitSiteWeight{}
+	jitPendingMu.Unlock()
 	for site, dw := range sites {
 		if !site.Dense && envvar.Getenv("MEMDOORLLM_GGML_JIT_PROFILE") == "1" && jitRoutes(site.E, site.K) == nil {
 			defer b.jitStartProfile()
 			continue
 		}
-		jitQueue = append(jitQueue, &siteTune{site: site, dw: dw, ready: jitSiteCompiles[site]})
+		ready := jitCompileSite(site)
+		jitPendingMu.Lock()
+		jitQueue = append(jitQueue, &siteTune{site: site, dw: dw, ready: ready})
 		jitQueued[site] = true
+		jitPendingMu.Unlock()
 	}
+	jitPendingMu.Lock()
 	queue := append([]*siteTune(nil), jitQueue...)
 	jitPendingMu.Unlock()
-	start, steps := time.Now(), 0
 	for _, t := range queue {
-		if t.ready != nil {
-			select {
-			case <-t.ready:
-			default:
-				continue // still compiling
-			}
+		select {
+		case <-t.ready:
+		default:
+			left++
+			continue // still compiling
 		}
-		for steps == 0 || time.Since(start) < jitTickBudget {
-			steps++
-			if t.step(b) {
-				t.finish(func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) })
-				jitPendingMu.Lock()
-				for i, q := range jitQueue {
-					if q == t {
-						jitQueue = append(jitQueue[:i], jitQueue[i+1:]...)
-						break
-					}
-				}
-				jitPendingMu.Unlock()
-				break
-			}
+		for !t.step(b) {
 		}
-		if time.Since(start) >= jitTickBudget {
-			return
-		}
+		t.finish(func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) })
+		jitPendingMu.Lock()
+		jitQueue = slices.DeleteFunc(jitQueue, func(q *siteTune) bool { return q == t })
+		jitPendingMu.Unlock()
 	}
+	return left
 }
 
 // jitProbes are the buckets every variant is timed at; the jitKeep best of
@@ -641,15 +586,6 @@ func (t *siteTune) step(b *Backend) (done bool) {
 	return t.bucket == len(jitBuckets)
 }
 
-// tuneSite tunes s whole, at once (a test's tune, TuneMoE's).
-func (b *Backend) tuneSite(s jitSite, w, sc, bi engine.Tensor, groupSize, bits int) map[int]jitChoice {
-	t := &siteTune{site: s, dw: jitSiteWeight{w, sc, bi, groupSize, bits}}
-	for !t.step(b) {
-	}
-	t.st.close()
-	return t.plan
-}
-
 // siteTimer times a site's calls on the device: its inputs at each token
 // count (the saved routings where there are), and the buffer it evicts the
 // L2 with.
@@ -676,8 +612,8 @@ const jitTimedCalls = 40
 func (b *Backend) newSiteTimer(s jitSite, w, sc, bi engine.Tensor, groupSize, bits int) *siteTimer {
 	evict := b.FromFloats(make([]float32, jitEvictBytes/4), jitEvictBytes/4)
 	b.Eval(evict)
-	// Pinned, as the inputs (in): a site is tuned a slice a tick, and the
-	// engine's Sweep frees what a step left unpinned (finding 395).
+	// Pinned, as the inputs (in): the engine's Sweep frees what a step left
+	// unpinned (finding 395).
 	b.Pin(evict)
 	return &siteTimer{b: b, s: s, w: w, sc: sc, bi: bi, groupSize: groupSize, bits: bits,
 		samples: jitRoutes(s.E, s.K), r: rand.New(rand.NewSource(1)), made: map[int]siteInputs{}, evict: evict}
@@ -770,23 +706,28 @@ func (st *siteTimer) time(v *jitMoEVariant, T int, bound float64) float64 {
 	jitPlanMu.Unlock()
 	best := uint64(1 << 62)
 	for round := 0; round < 3; round++ {
-		ys := make([]engine.Tensor, jitTimedCalls)
+		// Only the clocks are held: a call's result is read by its clock
+		// alone, and the graph lays the next call's over it. Held, the 40
+		// results of the logits' matmul at 40 tokens were a batch of
+		// 1,516 MiB, all alive at its peak, at every step a site was tuned
+		// (Qwen4-35B: 248,320 logits a token; Analyze, RTX 3090).
 		c0, c1 := make([]engine.Tensor, jitTimedCalls), make([]engine.Tensor, jitTimedCalls)
-		for i := range ys {
+		for i := range c1 {
+			var y engine.Tensor
 			ev := b.JITEvict(st.evict)
 			c0[i] = b.JITClock(ev)
 			if st.few != nil {
-				y, err := b.JITFew(data.xs[i], st.w, st.sc, st.bi, st.groupSize, st.bits, *st.few)
+				few, err := b.JITFew(data.xs[i], st.w, st.sc, st.bi, st.groupSize, st.bits, *st.few)
 				if err != nil {
 					panic(err)
 				}
-				ys[i] = y
+				y = few
 			} else if s.Dense {
-				ys[i] = b.denseBase(data.xs[i], st.w, st.sc, st.bi, st.groupSize, st.bits, v == nil)
+				y = b.denseBase(data.xs[i], st.w, st.sc, st.bi, st.groupSize, st.bits, v == nil)
 			} else {
-				ys[i] = b.gatherBase(data.xs[i], st.w, st.sc, st.bi, data.ids[i], st.groupSize, st.bits, v == nil)
+				y = b.gatherBase(data.xs[i], st.w, st.sc, st.bi, data.ids[i], st.groupSize, st.bits, v == nil)
 			}
-			c1[i] = b.JITClock(ys[i])
+			c1[i] = b.JITClock(y)
 		}
 		if jitTuneTrace {
 			name := "ggml"
@@ -794,15 +735,12 @@ func (st *siteTimer) time(v *jitMoEVariant, T int, bound float64) float64 {
 				name = v.String()
 			}
 			fmt.Fprintf(os.Stderr, "jit: timing %+v %s at %d tokens, round %d\n", s, name, T, round)
-			b.Eval(ys...)
-			b.ClockNS(c1[len(c1)-1])
 		}
-		b.Eval(ys...)
+		b.Eval(c1...)
 		var d uint64
-		for i := range ys {
+		for i := range c1 {
 			d += b.ClockNS(c1[i]) - b.ClockNS(c0[i])
 		}
-		runtime.KeepAlive(ys)
 		if round == 0 {
 			continue // the first round compiles and lays out
 		}
@@ -882,7 +820,6 @@ var (
 // kernels (routes-E<e>-K<k>.json, a JVM's profile kept for the next run's
 // compiles) and profiling stops: the next model open tunes on them.
 func (b *Backend) JITProfileTick() {
-	b.jitTunePending()
 	if jitProfSaved.Load() || jitProfSteps.Add(1)%256 != 0 {
 		return
 	}
@@ -963,5 +900,34 @@ func (b *Backend) jitProfiled() []jitSample {
 		}
 		out = append(out, jitSample{T: T, K: K, E: E, IDs: append([]int32(nil), s[3:3+T*K]...)})
 	}
+	return out
+}
+
+// JITTuneAll tunes every site the forwards so far met that has no plan,
+// at most for limit, and returns the plan of every site this process holds
+// (engine.KernelTuner): the JIT's part of ANALYZE (llm.Analyze). A server
+// tunes nothing: it runs the plans.
+func (b *Backend) JITTuneAll(limit time.Duration) []engine.KernelPlan {
+	for start := time.Now(); time.Since(start) < limit; {
+		if b.jitTunePending() == 0 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond) // the sites left still compile
+	}
+	jitPlanMu.Lock()
+	defer jitPlanMu.Unlock()
+	var out []engine.KernelPlan
+	for site, plan := range jitPlans {
+		for bk, c := range plan {
+			kp := engine.KernelPlan{Site: fmt.Sprintf("%+v", site), Tokens: bk, Kernel: "ggml", US: c.Times["ggml"], GGMLUS: c.Times["ggml"]}
+			if c.V.PT != 0 && c.clears() {
+				kp.Kernel, kp.US = c.V.String(), c.Times[c.V.String()]
+			}
+			out = append(out, kp)
+		}
+	}
+	slices.SortFunc(out, func(a, c engine.KernelPlan) int {
+		return cmp.Or(cmp.Compare(a.Site, c.Site), cmp.Compare(a.Tokens, c.Tokens))
+	})
 	return out
 }

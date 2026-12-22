@@ -6,7 +6,9 @@ package llm
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"strconv"
 	"strings"
@@ -76,6 +78,10 @@ type Options struct {
 	// model's window (ContextLength). A model whose config names no window
 	// keeps the server's old default, 4096.
 	ToWindow bool
+	// IgnoreStops lets the reply run to MaxTokens past the model's end of
+	// turn, as vLLM's ignore_eos: a measurement's replies all of one
+	// length, so that arms compare the same work (ANALYZE).
+	IgnoreStops bool
 	// OnBudget, if set, is told the reply's token budget once the prompt is
 	// read: the client's max_tokens, or what ToWindow left.
 	OnBudget func(n int)
@@ -118,7 +124,9 @@ type sessionMaker interface {
 // Engine is a loaded model + tokenizer with a persistent prefix-reusing session.
 // It is safe for concurrent callers (generation is serialized internally).
 type Engine struct {
-	bk engine.Backend
+	// arch is what the planner reads of the model (defaults.go).
+	arch arch
+	bk   engine.Backend
 	// window is the model's context length from its config (0: not named).
 	window int
 	// session is the main conversational session (prefix-reused across an
@@ -241,7 +249,45 @@ type Engine struct {
 
 // Open loads the model from a local snapshot directory (config.json,
 // model.safetensors, tokenizer.json).
-func Open(modelDir string) (*Engine, error) {
+func Open(modelDir string) (*Engine, error) { return open(modelDir, false) }
+
+// ErrNoPlanStats is OpenPlanned's opening finding no statistics of the
+// checkpoint on this card: ANALYZE has not measured it here.
+var ErrNoPlanStats = errors.New("llm: no statistics of this checkpoint on this card")
+
+// stopsFor is the tokens that end opts' reply: none with IgnoreStops.
+func (e *Engine) stopsFor(opts Options) map[int32]bool {
+	if opts.IgnoreStops {
+		return nil
+	}
+	return e.stops
+}
+
+// OpenPlanned is Open as a server opens a model: its streams and token
+// budget come from the checkpoint's statistics on this card, as a
+// database's executor runs the plan its ANALYZE's statistics gave. With
+// none, it runs ANALYZE first (Analyze, its lines to log), then opens;
+// where ANALYZE fails, on the defaults, as what a planner cannot resolve
+// takes its default. A
+// model whose memory no statistics model (Inkling 2's relative attention,
+// a backend with no device memory to read), or one whose streams and
+// budget are both set (MEMDOORLLM_PARALLEL, MEMDOORLLM_TOKEN_BUDGET), or
+// MEMDOORLLM_PLAN_STATS=0, opens as Open does.
+func OpenPlanned(modelDir string, log io.Writer) (*Engine, error) {
+	e, err := open(modelDir, true)
+	if !errors.Is(err, ErrNoPlanStats) {
+		return e, err
+	}
+	fmt.Fprintf(log, "memdoorllm: %v: analyzing it before serving (memdoorllm analyze run)\n", err)
+	if _, err := Analyze(modelDir, nil, log); err != nil {
+		// What the planner cannot resolve takes its default.
+		fmt.Fprintf(log, "memdoorllm: analyze: %v: serving on the defaults (defaults.go)\n", err)
+		return open(modelDir, false)
+	}
+	return open(modelDir, true)
+}
+
+func open(modelDir string, planned bool) (*Engine, error) {
 	// Inkling 2's config nests under text_config in a layout of its own; the
 	// shared loader refuses it, so it is read first.
 	var cfg qwen.Config
@@ -269,18 +315,29 @@ func Open(modelDir string) (*Engine, error) {
 	e := &Engine{bk: bk, mtype: cfg.ModelType, stops: map[int32]bool{}, vocab: cfg.Vocab, modelDir: modelDir, window: ContextLength(modelDir)}
 	b := e.bk
 	a := archFor(cfg, desc, onDescription)
+	e.arch = a
 	st, err := safetensors.OpenModel(modelDir)
 	if err != nil {
 		return nil, err
 	}
 	var hostBytes int64 // the weights the device never holds
+	var host []string
 	if desc.NGram != nil {
-		hostBytes = qwen35.HostBytes(st, desc)
+		hostBytes, host = qwen35.HostBytes(st, desc), qwen35.HostTables(desc)
 	}
-	resolveStreams(b, a, modelDir, hostBytes)
-	resolveTokenBudget(b, a, cfg, modelDir)
+	weights := deviceWeightBytes(modelDir, st, cfg, host, hostBytes)
+	resolveStreams(b, a, weights)
+	resolveTokenBudget(b, a, cfg, weights)
+	measured, fitted := resolveMeasured(b, a, modelDir, max(desc.StateBytes(), a.stateBytes))
+	if planned && !fitted && statsModelled(b, a) && !bothSet() {
+		b.Close()
+		return nil, fmt.Errorf("%w (%s)", ErrNoPlanStats, modelDir)
+	}
 	resolveFastPaths(b, a, cfg.ModelType)
-	resolveAffine8(b, st, cfg, modelDir, hostBytes)
+	if fitted {
+		resolveChoices(b, a, modelDir)
+	}
+	resolveAffine8(b, st, cfg, weights)
 	if qwen35.HostMarks() || (a.relAttn && inkling2.HostMarks()) {
 		if p, ok := b.(interface{ PrepareHostCopies() }); ok {
 			p.PrepareHostCopies() // pinned memory for the marks' copies, before any request (finding 117)
@@ -312,7 +369,7 @@ func Open(modelDir string) (*Engine, error) {
 	switch family {
 	case "described":
 		if a.hyper {
-			resolveHyperBudget(b, modelDir, desc.TokenBytes(), hostBytes)
+			resolveHyperBudget(b, weights, desc.TokenBytes())
 		}
 		m, err := qwen35.LoadDescribed(b, st, cfg, desc)
 		if err != nil {
@@ -425,7 +482,9 @@ func Open(modelDir string) (*Engine, error) {
 		if bp, ok := b.(engine.BatchPeaker); ok {
 			peak = bp.BatchPeak()
 		}
-		if a.plain || a.hyper { // another's are its architecture's (resolveTokenBudget)
+		// Streams and a budget fitted to this checkpoint's own loads are
+		// not counted again from the constants.
+		if (a.plain || a.hyper) && !measured { // another's are its architecture's (resolveTokenBudget)
 			recountStreams(b, a, cfg, peak)
 		}
 	}
@@ -652,7 +711,7 @@ func (e *Engine) sampleParams(opts Options, onDelta func(string)) (qwen.SamplePa
 		penalty = opts.RepeatPenalty
 	}
 	p := qwen.SampleParams{
-		Temp: opts.Temp, TopP: topP, TopK: opts.TopK, Seed: opts.Seed, Stop: e.stops, Cancel: opts.Cancel, OnReused: opts.OnReused,
+		Temp: opts.Temp, TopP: topP, TopK: opts.TopK, Seed: opts.Seed, Stop: e.stopsFor(opts), Cancel: opts.Cancel, OnReused: opts.OnReused,
 		// Repetition penalty is on by default so a local model can't lock into a
 		// decode loop on free text (the classic "of of of" / echo-forever failure).
 		// Tunable via env; 1.0 disables. Skipped automatically during grammar-

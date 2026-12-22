@@ -23,6 +23,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"regexp"
 	"runtime"
 	"runtime/debug"
@@ -97,7 +98,7 @@ type Server struct {
 // New makes a server with the default loader. Name preloads that installed
 // model (""), the first request's model is loaded otherwise.
 func New(preload string) (*Server, error) {
-	s := NewWithLoader(func(dir string) (Generator, error) { return llm.Open(dir) })
+	s := NewWithLoader(func(dir string) (Generator, error) { return llm.OpenPlanned(dir, os.Stderr) })
 	if preload != "" {
 		var err error
 		s.onEngine(func() { err = s.ensure(preload) })

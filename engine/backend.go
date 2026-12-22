@@ -8,6 +8,8 @@
 // interface indirection free of per-op cost — the heavy work batches at eval.
 package engine
 
+import "time"
+
 // DType is the element type of a Tensor.
 type DType int
 
@@ -686,11 +688,33 @@ type RelAttention interface {
 	GateMixRows(h, messages Tensor, downT, forgetT, admitT []Tensor, eps float32) Tensor
 }
 
+// HeldReader is a backend that counts its device buffers by what they
+// hold (weights, caches, pools, results), with "device used" the device's
+// memory in use, so a run can set what it held against a plan.
+type HeldReader interface{ HeldBy() map[string]int64 }
+
 // BatchPeaker reports the largest batch of results a backend laid out since
 // ResetBatchPeak: the device memory one forward's intermediates took.
 type BatchPeaker interface {
 	ResetBatchPeak()
 	BatchPeak() int64
+}
+
+// PeakReader says what the largest batch of results held at its peak: the
+// bytes of the results alive together then, by the op that made them,
+// with "buffer" the batch's buffer (past their sum, its fragmentation).
+// BatchPeakOps is the largest since ResetBatchPeak, with a line naming its
+// largest results; ForwardPeak the largest since the backend opened.
+// ForwardSizes counts every batch since the backend opened by its
+// buffer's bytes (counts[i] at most bounds[i], the last past them all), and
+// BatchSizes is those since ResetBatchPeak in a sketch: their p50 and p99.
+// TraceSites names the code that recorded each result, for BatchPeakOps.
+type PeakReader interface {
+	BatchPeakOps() (map[string]int64, string)
+	ForwardPeak() map[string]int64
+	ForwardSizes() (bounds, counts []int64, sum int64)
+	BatchSizes() QuantileSketch
+	TraceSites(on bool)
 }
 
 // ExpertSummer sums a mixture's experts: the sum over k of y [1, L, K, D]
@@ -1005,4 +1029,26 @@ type RelRows interface {
 	// fills with f of the offsets of each run.
 	StepRowInts(offsets []int, f func(offsets []int) []int32, shape ...int) Tensor
 	StepRowFloats(offsets []int, f func(offsets []int) []float32, shape ...int) Tensor
+}
+
+// KernelPlan is a site's tuned kernel at a bucket of tokens a call: the
+// kernel a step runs there ("ggml" for ggml's own) and its time and
+// ggml's, in microseconds a call, as the tuner measured them on this card.
+type KernelPlan struct {
+	Site       string
+	Tokens     int
+	Kernel     string
+	US, GGMLUS float64
+}
+
+// BandwidthReader measures the bytes a second a device reads its memory
+// at, over a buffer of the bytes given: ANALYZE's ceiling of a step.
+type BandwidthReader interface {
+	ReadBandwidth(bytes int64) float64
+}
+
+// KernelTuner is a backend whose kernels are tuned on the card (the JIT):
+// JITTuneAll tunes what the forwards met, to the end, and gives every plan.
+type KernelTuner interface {
+	JITTuneAll(limit time.Duration) []KernelPlan
 }

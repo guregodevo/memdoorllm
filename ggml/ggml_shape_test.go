@@ -855,3 +855,53 @@ func TestAStridedViewHeldAcrossAFlushKeepsItsValues(t *testing.T) {
 		}
 	}
 }
+
+// TestThePeakSaysWhatItHeld: a forward's buffer is the results alive
+// together at its peak, and BatchPeakOps names them by op. Two results of
+// 1 MiB read by a concatenation of 2 MiB are alive together when it is laid
+// out: 4 MiB, 2 of them the concatenation's.
+func TestThePeakSaysWhatItHeld(t *testing.T) {
+	g := New()
+	defer g.Close()
+	x := g.FromFloats(rnd(512*512, 42), 512, 512) // 1 MiB
+	g.Eval()
+	g.ResetBatchPeak()
+	g.TraceSites(true)
+	_, before, _ := g.ForwardSizes()
+	y := g.SiLU(g.Concat(g.SiLU(x), g.Exp(x), 0))
+	if got := g.Floats(y); len(got) != 2*512*512 {
+		t.Fatalf("%d values", len(got))
+	}
+	ops, said := g.BatchPeakOps()
+	t.Logf("%s", said)
+	var live int64
+	for op, v := range ops {
+		if op != "buffer" {
+			live += v
+		}
+	}
+	if ops["CONCAT"] != 2<<20 {
+		t.Errorf("the concatenation's 2 MiB: %d bytes", ops["CONCAT"])
+	}
+	if live < 4<<20 || live > ops["buffer"] {
+		t.Errorf("%d bytes alive at the peak of a buffer of %d: want 4 MiB at least, within the buffer", live, ops["buffer"])
+	}
+	// Called from inside the package, the code named is the test.
+	if !strings.Contains(said, "CONCAT at TestThePeakSaysWhatItHeld <") {
+		t.Errorf("the concatenation's code not named: %s", said)
+	}
+	if sizes := g.BatchSizes(); sizes.N() != 1 || int64(sizes.Max()) != ops["buffer"] {
+		t.Errorf("the batches since the reset: %d, the largest %.0f, want one of %d", sizes.N(), sizes.Max(), ops["buffer"])
+	}
+	var n0, n1 int64
+	_, after, _ := g.ForwardSizes()
+	for i := range after {
+		n0, n1 = n0+before[i], n1+after[i]
+	}
+	if n1 != n0+1 {
+		t.Errorf("batches counted since the backend opened: %d then %d", n0, n1)
+	}
+	if fp := g.ForwardPeak(); fp["buffer"] < ops["buffer"] {
+		t.Errorf("the peak since the backend opened, %d, under the last one's, %d", fp["buffer"], ops["buffer"])
+	}
+}

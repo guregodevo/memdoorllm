@@ -275,6 +275,29 @@ func TestAPlanHeldToItsLimitsRefusesOrPlansTheStreamsThatPass(t *testing.T) {
 	}
 }
 
+// A LONG CONVERSATION PAST THE SHARE A STREAM WAS COUNTED AT STILL GETS THE
+// STREAMS THAT FIT: Qwen4-35B-A3B's conversation of 32,768 tokens holds
+// 821 MB by its config, past the 344 MB its architecture's default streams
+// are counted at. That holds at every stream count, so as a refusal it left
+// --fits with no plan past ~15k tokens (16 streams on an RTX 3090, 40 on an
+// RTX 5090, each refused); it is a note, and the budget and the room decide.
+func TestALongConversationGetsTheStreamsThatFitPastTheShare(t *testing.T) {
+	a := arch{hyper: true, tokenBytes: 23040, stateBytes: 66.2e6}
+	in := on5090(19.74e9)
+	in.state, in.Context, in.Fits = 66.2e6, 32768, true
+	p := planWithin(a, qwen.Config{ModelType: "qwen4_moe"}, in)
+	if len(p.Refused) != 0 || p.Streams < 1 || p.Streams*p.Context > p.TokenBudget || int64(p.Streams)*p.Cache > p.Room() {
+		t.Fatalf("32,768 tokens on an RTX 5090: %d streams in a budget of %d, refused %q", p.Streams, p.TokenBudget, p.Refused)
+	}
+	if !hasNote(p, "more than the share") || !strings.Contains(p.String(), "the most that hold the limits") {
+		t.Errorf("the share is not noted, or the streams not said to be the most that fit:\n%s", p)
+	}
+	in.Streams = p.Streams + 1
+	if q := planWithin(a, qwen.Config{ModelType: "qwen4_moe"}, in); len(q.Refused) == 0 {
+		t.Errorf("%d streams pass, the planner chose %d", in.Streams, p.Streams)
+	}
+}
+
 // A PLAN'S COST IS WHAT A STEP READS: the weights, of the experts only
 // those its rows can route to, and each conversation's cache; a device's
 // bandwidth over it is the steps a second at the most.

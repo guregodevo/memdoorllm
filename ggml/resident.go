@@ -155,6 +155,17 @@ func (b *Backend) Resident() Resident {
 	return r
 }
 
+// HeldBy is Resident's bytes by what for, with "device used" the device's
+// memory in use on a GPU (engine.HeldReader): what a run's /metrics gives
+// beside the plan's weights and caches.
+func (b *Backend) HeldBy() map[string]int64 {
+	r := b.Resident()
+	if r.DeviceUsed > 0 {
+		r.By["device used"] = r.DeviceUsed
+	}
+	return r.By
+}
+
 func (r Resident) String() string {
 	var ks []string
 	for k := range r.By {

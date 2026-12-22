@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
-	"os"
-	"sort"
 	"testing"
 
 	"github.com/guregodevo/memdoorllm/cpu"
@@ -140,56 +138,6 @@ func TestTheJITGatedPassIsTheTwoPasses(t *testing.T) {
 		t.Logf("T=%d: fused %.2g off the two passes (relative to the largest)", T, worst/scale)
 		if worst/scale > 1e-5 {
 			t.Errorf("T=%d: fused %.2g off", T, worst/scale)
-		}
-	}
-}
-
-// THE TUNER at a Qwen MoE's shapes (Qwen4-35B-A3B, Qwen3.5-35B-A3B: 256
-// experts, hidden 2048, 512 wide, 8 a token): every variant against ggml's
-// kernel at every bucket, printed; the plan written to a temporary cache.
-//
-//	JIT_TUNE_RUN=1 go test -tags ggml ./ggml -run TheTunerPicks -v
-func TestTheTunerPicksAKernelForEachBucket(t *testing.T) {
-	if os.Getenv("JIT_TUNE_RUN") != "1" {
-		t.Skip("JIT_TUNE_RUN=1 runs it")
-	}
-	g := New()
-	defer g.Close()
-	if !g.JITAvailable() {
-		t.Skip("needs ggml-cuda with jit.py and NVRTC")
-	}
-	t.Setenv("MEMDOORLLM_GGML_JIT_MOE", "1")
-	t.Setenv("MEMDOORLLM_JIT_CACHE", t.TempDir())
-	const E, K, H, I, gs, bits = 256, 8, 2048, 512, 64, 4
-	stack := func(out, in int, seed int64) (w, s, b engine.Tensor) {
-		P, G := in*bits/32, in/gs
-		sc, bi := rnd(E*out*G, seed+1), rnd(E*out*G, seed+2)
-		for i := range sc {
-			sc[i] *= 0.02
-			bi[i] *= 0.1
-		}
-		return g.FromRaw(engine.U32, rndPackedU32(E*out*P, seed), E, out, P), g.Cast(g.FromFloats(sc, E, out, G), engine.F16), g.Cast(g.FromFloats(bi, E, out, G), engine.F16)
-	}
-	gw, gsc, gbi := stack(I, H, 91)
-	dw, dsc, dbi := stack(H, I, 95)
-	g.TuneMoE(gw, gsc, gbi, dw, dsc, dbi, K, gs, bits, t.Logf)
-	jitPlanMu.Lock()
-	defer jitPlanMu.Unlock()
-	for s, p := range jitPlans {
-		for _, bk := range jitBuckets {
-			c := p[bk]
-			names := make([]string, 0, len(c.Times))
-			for n := range c.Times {
-				names = append(names, n)
-			}
-			sort.Strings(names)
-			line := ""
-			for _, n := range names {
-				line += fmt.Sprintf(" %s=%.1f", n, c.Times[n])
-			}
-			if s.A1 || bk == 16 || bk == 40 {
-				t.Logf("%dx%d T=%d: %s wins (us a call:%s)", s.In, s.Out, bk, c.V, line)
-			}
 		}
 	}
 }

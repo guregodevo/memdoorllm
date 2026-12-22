@@ -17,7 +17,7 @@ nsys stop --session=vl-$T
 for p in $(pgrep -f "bin/vllm serve"); do kill "$p"; done
 sleep 5
 for p in $(nvidia-smi --query-compute-apps=pid --format=csv,noheader); do kill "$p"; done
-for _ in $(seq 1 30); do [ "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits)" -lt 500 ] && break; sleep 2; done
+for _ in $(seq 1 30); do [ "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)" -lt 500 ] && break; sleep 2; done
 nsys export --type sqlite -o "$L/vl-$T.sqlite" "$L/vl-$T.nsys-rep" > /dev/null 2>&1
 rm -f "$L/vl-$T.nsys-rep"
 echo DONE

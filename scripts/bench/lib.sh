@@ -43,10 +43,10 @@ cells() {
   echo "$n 20 one every 1.0 s: $(STAGGER_SEED=$((sd+7)) python3 "$HERE/arrivals.py" $1 $2 20 1.0 1100 512 $u 2>&1 | python3 -c "$CELL_S")"
   echo "$n 8 agents: $(python3 "$HERE/agents.py" $1 $2 8 6 96 $((sd+8)) 2>&1 | tail -1)"
 }
-# stop BIN: kill the processes running BIN, by pid, then wait for the GPU's memory to come back.
+# stop BIN: kill the processes running BIN, by pid, then wait for every GPU's memory to come back.
 stop() {
   for p in $(ps -eo pid,comm | awk -v b="$(basename "$1" | cut -c1-15)" '$2==b{print $1}'); do kill "$p"; done
-  for _ in $(seq 1 30); do [ "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits)" -lt 500 ] && break; sleep 2; done
+  for _ in $(seq 1 30); do [ "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)" -lt 500 ] && break; sleep 2; done
 }
 # rate: the box's tok/s of the last JSON line streams.py printed.
 RATE='import json,sys; d=json.loads(sys.stdin.read().strip().splitlines()[-1]); print(d["box_tok_s"], end=" ")'

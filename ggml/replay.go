@@ -1302,6 +1302,9 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 		panic("ggml: no room on the device for a recorded decode step")
 	}
 	b.noteGalloc(galloc, heldSteps)
+	b.mu.Lock()
+	b.notePeak(g, galloc, nil)
+	b.mu.Unlock()
 	s := &step{b: b, be: b.be, rs: rs, ctx: ctx, g: g, galloc: galloc, ids: as(ids), logits: tl, vocab: numel(tl.shape)}
 	releaseGrps(rs.grps)
 	rs.grps = nil

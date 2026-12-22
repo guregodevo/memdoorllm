@@ -725,6 +725,78 @@ func affine8Values(st *safetensors.File, cfg qwen.Config) int64 {
 	return n
 }
 
+// heldSize is the bytes tensor name of st takes on a GPU once ggml's packed
+// has repacked it at its first use: an affine 4-bit weight in groups of a
+// multiple of 32 becomes Q4_1, 20 bytes a block of 32 (5 bits a value
+// against the checkpoint's 4 and a scale and a bias a group of 64: 4.5),
+// and its scales and biases are freed with its words (dropPacked); one of
+// other bits but 8 becomes f16, 2 bytes a value. An 8-bit weight keeps its
+// 8.5 bits, or is f16 by affine8AsF16, counted there; another mode (mxfp4)
+// its own; a weight whose rows are gathered (the embedding) keeps its words
+// beside a repack, not counted here. Qwen4-35B-A3B's 17.51 GB of 4-bit
+// words held 20,870.6 MiB as Q4_1 on an RTX 3090, the 21.88 GB this gives,
+// where its checkpoint's 19.74 GB was counted and 11 streams ran out of
+// memory (#502).
+func heldSize(st *safetensors.File, cfg qwen.Config, name string) int64 {
+	n := st.Size(name)
+	i := strings.LastIndexByte(name, '.')
+	if i < 0 {
+		return n
+	}
+	base, last := name[:i], name[i+1:]
+	if cfg.QuantModeFor(base) != "" {
+		return n
+	}
+	gs, bits := cfg.QuantFor(base)
+	if bits <= 0 || bits == 8 || st.Size(base+".scales") == 0 {
+		return n
+	}
+	dt, shape, err := st.Info(base + ".weight")
+	if err != nil || dt != "U32" {
+		return n
+	}
+	switch last {
+	case "scales", "biases":
+		return 0
+	case "weight":
+		values := int64(32 / bits)
+		for _, d := range shape {
+			values *= int64(d)
+		}
+		if bits == 4 && gs%32 == 0 {
+			return values / 32 * 20
+		}
+		return values * 2
+	}
+	return n
+}
+
+// repackBytes is what the model's weights the device holds take on a GPU
+// past their bytes in the checkpoint (heldSize); host is the prefixes of
+// the tensors the device never holds (qwen35.HostTables), skipped.
+func repackBytes(st *safetensors.File, cfg qwen.Config, host []string) int64 {
+	var n int64
+names:
+	for _, name := range st.Names() {
+		for _, h := range host {
+			if strings.HasPrefix(name, h) {
+				continue names
+			}
+		}
+		n += heldSize(st, cfg, name) - st.Size(name)
+	}
+	return n
+}
+
+// deviceWeightBytes is the bytes the model's weights take on a GPU: the
+// checkpoint's, less the n-gram tables read on the host (hostBytes, its
+// tables' prefixes host), repacked (repackBytes). The one count the
+// streams, the token budget, the 8-bit weights' form and a plan (Explain)
+// read.
+func deviceWeightBytes(modelDir string, st *safetensors.File, cfg qwen.Config, host []string, hostBytes int64) int64 {
+	return weightBytes(modelDir) - hostBytes + repackBytes(st, cfg, host)
+}
+
 // affine8AsF16 is whether the 8-bit weights, values of them, are kept as
 // f16: when the bytes f16 takes more than 8.5 bits are under affine8Share
 // of the device's room past the weights. The f16 product is one multiply
@@ -741,7 +813,7 @@ func affine8AsF16(values, device, weights int64) (more int64, f16 bool) {
 // has the room (affine8AsF16), before the model loads, on CUDA, when
 // MEMDOORLLM_GGML_AFFINE8 is not set; elsewhere each weight is decided by
 // the input it first multiplies (ggml's affine8Reads). It prints the choice.
-func resolveAffine8(b engine.Backend, st *safetensors.File, cfg qwen.Config, modelDir string, hostBytes int64) {
+func resolveAffine8(b engine.Backend, st *safetensors.File, cfg qwen.Config, weights int64) {
 	if _, set := envvar.Lookup("MEMDOORLLM_GGML_AFFINE8"); set {
 		return
 	}
@@ -751,7 +823,7 @@ func resolveAffine8(b engine.Backend, st *safetensors.File, cfg qwen.Config, mod
 	if !cuda || !c.IsCUDA() || !sized || !sets {
 		return
 	}
-	device, weights := d.DeviceTotal(), weightBytes(modelDir)-hostBytes
+	device := d.DeviceTotal()
 	more, f16 := affine8AsF16(affine8Values(st, cfg), device, weights)
 	if more == 0 {
 		return
@@ -793,12 +865,12 @@ func resolveFastPaths(b engine.Backend, a arch, modelType string) {
 
 // resolveStreams sets the replies decoded together, before the model loads,
 // when MEMDOORLLM_PARALLEL is not set (defaultStreams), and prints it.
-func resolveStreams(b engine.Backend, a arch, modelDir string, hostBytes int64) {
+func resolveStreams(b engine.Backend, a arch, weights int64) {
 	d, ok := b.(interface{ DeviceTotal() int64 })
 	if !ok {
 		return
 	}
-	device, weights := d.DeviceTotal(), weightBytes(modelDir)-hostBytes
+	device := d.DeviceTotal()
 	if _, set := envvar.Lookup("MEMDOORLLM_PARALLEL"); set {
 		if _, kept := envvar.Lookup("MEMDOORLLM_IDLE_KEEP"); !kept {
 			if n := defaultStreams(a, device, weights); n > 1 && n < parallel {
@@ -812,6 +884,110 @@ func resolveStreams(b engine.Backend, a arch, modelDir string, hostBytes int64) 
 		fmt.Fprintf(os.Stderr, "memdoorllm: %d streams by default (%.1f GB of device memory, %.1f GB of weights; MEMDOORLLM_PARALLEL=N sets them)\n",
 			n, float64(device)/1e9, float64(weights)/1e9)
 	}
+}
+
+// resolveMeasured sets the streams and the token budget from the memory
+// model fitted to this checkpoint's loads on these cards (PlanStats, kept by
+// memdoorllm analyze), where there is one and the environment sets neither:
+// the constants above are one model's figures on one card, and a card they
+// were not measured on got streams it could not hold (#488, #502). It
+// reports whether it did. Without statistics nothing changes.
+func resolveMeasured(b engine.Backend, a arch, modelDir string, stateBytes int64) (applied, fitted bool) {
+	if !statsModelled(b, a) {
+		return false, false
+	}
+	devices := 1
+	if n, ok := b.(interface{ Devices() int }); ok {
+		devices = n.Devices()
+	}
+	device := b.(interface{ DeviceTotal() int64 }).DeviceTotal()
+	m, _, ok := LoadPlanStats(modelDir, device, devices).MemModel(a.tokenBytes, stateBytes)
+	if !ok {
+		return false, false
+	}
+	_, streamsSet := envvar.Lookup("MEMDOORLLM_PARALLEL")
+	_, budgetSet := envvar.Lookup("MEMDOORLLM_TOKEN_BUDGET")
+	if !streamsSet {
+		parallel = m.streams(device, a.tokenBytes, stateBytes, plainStreamTokens)
+	}
+	if !budgetSet {
+		tokenBudget = m.tokenBudget(device, a.tokenBytes, stateBytes, parallel)
+		if _, set := envvar.Lookup("MEMDOORLLM_ROWS_IN_PLACE_TOKENS"); !set && rowsInPlaceTokens > 0 {
+			rowsInPlaceTokens = tokenBudget
+		}
+	}
+	fmt.Fprintf(os.Stderr, "memdoorllm: %d streams and %d tokens decoding together, from this checkpoint's %d loads measured on this card (%.2f GB working, %.1f states and %.1f caches a token a stream; memdoorllm analyze show; MEMDOORLLM_PLAN_STATS=0 for the constants)\n",
+		parallel, tokenBudget, m.Points, float64(m.Working)/1e9, m.StateCopies, m.TokenCopies)
+	return !streamsSet || !budgetSet, true
+}
+
+// setParam sets a planner's parameter k to v in this process, either way
+// (applyFastPath only turns one on), for ANALYZE to measure its values one
+// after another and the server to run the value chosen. false: k is read
+// once, at start (the cache's type, a package's switch read at init), or
+// not by the engine (a server's arrivals): one process cannot measure it.
+func setParam(k, v string) bool {
+	n, _ := strconv.Atoi(v)
+	switch k {
+	case "MEMDOORLLM_PREFILL_SLICE":
+		prefillSlice = n
+	case "MEMDOORLLM_PREFILL_ALL":
+		defaultPrefillAll = n
+	case "MEMDOORLLM_FIXED_ROWS":
+		fixedRows = v == "1"
+	case "MEMDOORLLM_GGML_TOPK":
+		candidatesNow = n
+		if ggmlFastPath != nil {
+			ggmlFastPath(k, true, n)
+		}
+	case "MEMDOORLLM_MMQ_FEW_ROWS", "MEMDOORLLM_GGML_JIT_FUSE":
+		if ggmlFastPath == nil {
+			return false
+		}
+		ggmlFastPath(k, v == "1", n)
+	default:
+		return false
+	}
+	os.Setenv(k, v)
+	return true
+}
+
+// resolveChoices runs, for each parameter the planner resolves and no env
+// var sets, the value this checkpoint's statistics on this card chose
+// (PlanStats.Choices); one they do not resolve keeps its default.
+func resolveChoices(b engine.Backend, a arch, modelDir string) {
+	devices := 1
+	if n, ok := b.(interface{ Devices() int }); ok {
+		devices = n.Devices()
+	}
+	device := b.(interface{ DeviceTotal() int64 }).DeviceTotal()
+	var on []string
+	for _, c := range LoadPlanStats(modelDir, device, devices).Choices(a, parallel, devices) {
+		if _, set := envvar.Lookup(c.Env); set || c.Chosen == c.Default {
+			continue
+		}
+		if setParam(c.Env, c.Chosen) {
+			on = append(on, c.Env+"="+c.Chosen+" ("+c.Why+")")
+		}
+	}
+	if len(on) > 0 {
+		fmt.Fprintf(os.Stderr, "memdoorllm: chosen from this checkpoint's statistics on this card (memdoorllm analyze show): %s\n", strings.Join(on, "; "))
+	}
+}
+
+// statsModelled reports whether statistics model a's memory on b: a
+// device whose memory is read, a cache a token, not Inkling 2's relative
+// attention (its pool is counted otherwise), and MEMDOORLLM_PLAN_STATS not 0.
+func statsModelled(b engine.Backend, a arch) bool {
+	d, ok := b.(interface{ DeviceTotal() int64 })
+	return ok && d.DeviceTotal() > 0 && !a.relAttn && a.tokenBytes > 0 && envvar.Getenv("MEMDOORLLM_PLAN_STATS") != "0"
+}
+
+// bothSet reports whether the streams and the budget are both set by hand.
+func bothSet() bool {
+	_, streams := envvar.Lookup("MEMDOORLLM_PARALLEL")
+	_, budget := envvar.Lookup("MEMDOORLLM_TOKEN_BUDGET")
+	return streams && budget
 }
 
 // idleKeep is the most conversations no reply holds that stay on the device
@@ -896,26 +1072,44 @@ const hyperStateCopies = 5
 
 // recountHyper counts a model on streams' default streams and token budget
 // from its config and the devices' memory in use after its self-check
-// (hyperStreams), lowering them when they come out fewer: an RTX 5090's
+// (hyperCounts), lowering them when they come out fewer: an RTX 5090's
 // share (streamBytes) gave one RTX 3090 16 streams, and a burst of 40
 // failed the engine (#488).
 func (a arch) recountHyper(total, used int64) {
-	if _, set := envvar.Lookup("MEMDOORLLM_PARALLEL"); !set && parallel > 1 {
-		if n := hyperStreams(a.tokenBytes, a.stateBytes, total, used); n < parallel {
-			parallel = n
-			fmt.Fprintf(os.Stderr, "memdoorllm: %d streams by default after the self-check (%.1f of %.1f GB in use; %.1f MB a stream: %d tokens' cache, %.1f states of %.1f MB; MEMDOORLLM_PARALLEL=N sets them)\n",
-				n, float64(used)/1e9, float64(total)/1e9, float64(a.tokenBytes*plainStreamTokens+a.stateBytes*hyperStateCopies/2)/1e6,
-				plainStreamTokens, float64(hyperStateCopies)/2, float64(a.stateBytes)/1e6)
-		}
+	_, streamsSet := envvar.Lookup("MEMDOORLLM_PARALLEL")
+	_, budgetSet := envvar.Lookup("MEMDOORLLM_TOKEN_BUDGET")
+	n, budget := a.hyperCounts(total, used, parallel, tokenBudget, streamsSet, budgetSet)
+	if n != parallel {
+		parallel = n
+		fmt.Fprintf(os.Stderr, "memdoorllm: %d streams by default after the self-check (%.1f of %.1f GB in use; %.1f MB a stream: %d tokens' cache, %.1f states of %.1f MB; MEMDOORLLM_PARALLEL=N sets them)\n",
+			n, float64(used)/1e9, float64(total)/1e9, float64(a.tokenBytes*plainStreamTokens+a.stateBytes*hyperStateCopies/2)/1e6,
+			plainStreamTokens, float64(hyperStateCopies)/2, float64(a.stateBytes)/1e6)
 	}
-	if _, set := envvar.Lookup("MEMDOORLLM_TOKEN_BUDGET"); !set && tokenBudget > 0 && a.tokenBytes > 0 {
+	if budget != tokenBudget {
+		tokenBudget = budget
+		fmt.Fprintf(os.Stderr, "memdoorllm: the replies decoding together hold up to %d tokens after the self-check\n", tokenBudget)
+	}
+}
+
+// hyperCounts is the streams and the token budget a model on streams keeps
+// once its self-check has run, total bytes on its devices and used of them
+// in use then: streams lowered to hyperStreams, and the budget lowered to
+// the tokens the room left holds once the streams' states are counted. The
+// opening's budget (resolveHyperBudget) counts a 4 GB working reserve, which
+// one RTX 3090 beside Qwen4-35B-A3B's 21.93 GB of weights never has: it is
+// 0 there, and this sets it (#502). Either count set by hand stays.
+func (a arch) hyperCounts(total, used int64, streams, budget int, streamsSet, budgetSet bool) (int, int) {
+	if !streamsSet && streams > 1 {
+		streams = min(streams, hyperStreams(a.tokenBytes, a.stateBytes, total, used))
+	}
+	if !budgetSet && a.tokenBytes > 0 {
 		// The streams' states first: the tokens share what is left.
-		left := total - used - int64(max(parallel, 1))*a.stateBytes*hyperStateCopies/2
-		if n := int(max(0, left) / a.tokenBytes); n < tokenBudget {
-			tokenBudget = max(n, plainStreamTokens)
-			fmt.Fprintf(os.Stderr, "memdoorllm: the replies decoding together hold up to %d tokens after the self-check\n", tokenBudget)
+		left := total - used - int64(max(streams, 1))*a.stateBytes*hyperStateCopies/2
+		if n := max(int(max(0, left)/a.tokenBytes), plainStreamTokens); budget == 0 || n < budget {
+			budget = n
 		}
 	}
+	return streams, budget
 }
 
 // tokenBudget is the most tokens the replies decoding together may hold, a
@@ -993,7 +1187,7 @@ func tokenBudgetFor(perToken, device, weights, reserve int64) int {
 // token are its description's (blocks.Model.TokenBytes), and the weights the device
 // holds are the checkpoint less hostBytes, the n-gram tables read from
 // disk.
-func resolveHyperBudget(b engine.Backend, modelDir string, perToken, hostBytes int64) {
+func resolveHyperBudget(b engine.Backend, weights, perToken int64) {
 	if v, set := envvar.Lookup("MEMDOORLLM_TOKEN_BUDGET"); set {
 		tokenBudget, _ = strconv.Atoi(v)
 		return
@@ -1002,7 +1196,7 @@ func resolveHyperBudget(b engine.Backend, modelDir string, perToken, hostBytes i
 	if !ok {
 		return
 	}
-	if n := tokenBudgetFor(perToken, d.DeviceTotal(), weightBytes(modelDir)-hostBytes, int64(workingBytes)); n > 0 {
+	if n := tokenBudgetFor(perToken, d.DeviceTotal(), weights, int64(workingBytes)); n > 0 {
 		tokenBudget = n
 		fmt.Fprintf(os.Stderr, "memdoorllm: the replies decoding together hold up to %d tokens, a prompt and its reply's room each (%d bytes of caches a token; MEMDOORLLM_TOKEN_BUDGET=N sets it, 0 turns it off)\n", n, perToken)
 	}
@@ -1071,7 +1265,7 @@ func resolveParkBudget() {
 
 // resolveTokenBudget sets tokenBudget when a model opens, unless
 // MEMDOORLLM_TOKEN_BUDGET sets it, and prints it.
-func resolveTokenBudget(b engine.Backend, a arch, cfg qwen.Config, modelDir string) {
+func resolveTokenBudget(b engine.Backend, a arch, cfg qwen.Config, weights int64) {
 	if v, set := envvar.Lookup("MEMDOORLLM_TOKEN_BUDGET"); set {
 		tokenBudget, _ = strconv.Atoi(v)
 		return
@@ -1080,7 +1274,7 @@ func resolveTokenBudget(b engine.Backend, a arch, cfg qwen.Config, modelDir stri
 	if !ok {
 		return
 	}
-	if n := defaultTokenBudget(a, cfg, d.DeviceTotal(), weightBytes(modelDir)); n > 0 {
+	if n := defaultTokenBudget(a, cfg, d.DeviceTotal(), weights); n > 0 {
 		tokenBudget = n
 		if v, set := envvar.Lookup("MEMDOORLLM_ROWS_IN_PLACE_TOKENS"); set {
 			rowsInPlaceTokens, _ = strconv.Atoi(v)

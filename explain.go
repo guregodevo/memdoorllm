@@ -2,6 +2,7 @@ package llm
 
 import (
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 
@@ -28,6 +29,9 @@ type Target struct {
 	// a planner's hint, to see the plan without one.
 	Off []string
 	Limits
+	// SLA is what the run must give its users: the plan is then chosen
+	// from what was measured (PlanStats), or refused.
+	SLA SLA
 }
 
 // Limits are what a run must give, a query's WHERE (#500): a plan that
@@ -67,6 +71,9 @@ type Plan struct {
 	Devices                        int
 	DeviceEach, Device             int64
 	Checkpoint, HostBytes, Reserve int64
+	// Repack is what the weights take on a GPU past the checkpoint's
+	// bytes, once repacked (heldSize: an affine 4-bit weight as Q4_1).
+	Repack int64
 
 	// TokenBytes and StateBytes are the description's cache a token and
 	// state a conversation (a delta net's, a convolution's tail), 0 where
@@ -146,6 +153,40 @@ type Plan struct {
 	// limit when these do not, 0 when none do.
 	Refused []string
 	Passing int
+
+	// Mem is the memory model the streams and the budget are counted from:
+	// fitted to this checkpoint's loads on these cards (Mem.Points of
+	// them), else the constants of defaults.go, with MemWhy saying why no
+	// fit. Choices is each parameter's value, by the statistics or main's;
+	// TodoPoints and TodoCells what ANALYZE has still to measure.
+	Mem    MemModel
+	MemWhy string
+	// StreamsBy is what the streams were counted from: "asked", "the
+	// constants", "the measured memory model" or "the SLA's cells".
+	StreamsBy  string
+	Choices    []ParamChoice
+	TodoPoints int
+	TodoCells  []string
+}
+
+// Env is what the plan sets that main does not: the streams and the budget
+// of a measured memory model, and each parameter the statistics chose
+// another value for, as NAME=value, sorted.
+func (p Plan) Env() []string {
+	var env []string
+	if p.StreamsBy == byMemory || p.StreamsBy == bySLA {
+		env = append(env, fmt.Sprintf("MEMDOORLLM_PARALLEL=%d", p.Streams))
+		if p.Mem.Points > 0 && p.TokenBudget > 0 {
+			env = append(env, fmt.Sprintf("MEMDOORLLM_TOKEN_BUDGET=%d", p.TokenBudget))
+		}
+	}
+	for _, c := range p.Choices {
+		if c.Chosen != c.Default {
+			env = append(env, c.Env+"="+c.Chosen)
+		}
+	}
+	sort.Strings(env)
+	return env
 }
 
 // DevicePlan is what one device of several holds: the layers First to Last,
@@ -169,7 +210,7 @@ func (d DevicePlan) held(streams, context int) int64 {
 }
 
 // Weights is the bytes of the checkpoint the devices hold.
-func (p Plan) Weights() int64 { return p.Checkpoint - p.HostBytes }
+func (p Plan) Weights() int64 { return p.Checkpoint + p.Repack - p.HostBytes }
 
 // Room is the device memory left beside the weights and the reserve.
 func (p Plan) Room() int64 { return p.Device - p.Weights() - p.Reserve }
@@ -186,7 +227,7 @@ type layerWeights struct {
 	other int64
 }
 
-func weightsByLayer(d blocks.Model, st *safetensors.File) layerWeights {
+func weightsByLayer(d blocks.Model, st *safetensors.File, cfg qwen.Config) layerWeights {
 	type owner struct {
 		prefix string
 		layer  int // -1: the embedding
@@ -213,7 +254,7 @@ names:
 				continue names
 			}
 		}
-		n := st.Size(name)
+		n := heldSize(st, cfg, name)
 		for _, o := range owners {
 			if name != o.prefix && !strings.HasPrefix(name, o.prefix+".") {
 				continue
@@ -323,19 +364,45 @@ func Explain(modelDir string, t Target) (Plan, error) {
 	}
 	defer st.Close()
 	in := planIn{Target: t, checkpoint: weightBytes(modelDir), described: onDescription}
+	var host []string
 	if onDescription {
 		in.desc = &desc
 		in.state = desc.StateBytes()
-		w := weightsByLayer(desc, st)
+		w := weightsByLayer(desc, st, cfg)
 		in.weights = &w
 		if desc.NGram != nil {
-			in.hostBytes = qwen35.HostBytes(st, desc)
+			in.hostBytes, host = qwen35.HostBytes(st, desc), qwen35.HostTables(desc)
 		}
 		if desc.Indexer != nil {
 			in.recordBudget = desc.Indexer.Budget
 		}
 	}
-	p := planWithin(archFor(cfg, desc, onDescription), cfg, in)
+	// What the device holds past the checkpoint's bytes, as the opening
+	// counts it (deviceWeightBytes).
+	in.repack = repackBytes(st, cfg, host)
+	a := archFor(cfg, desc, onDescription)
+	stats := LoadPlanStats(modelDir, int64(max(t.Devices, 1))*t.DeviceBytes, t.Devices)
+	// Each variable from statistics, as a database plans from what its
+	// ANALYZE measured: with none of this checkpoint on the card, the
+	// planner measures them (Analyze, on this machine's GPUs) and plans for
+	// the devices it measured. Where it cannot (not on that card), or
+	// where none model the memory (Inkling 2's pool), a variable takes its
+	// default (defaults.go), and the plan says which (StreamsBy, MemWhy).
+	if _, why, fitted := stats.MemModel(a.tokenBytes, max(in.state, a.stateBytes)); !fitted && !a.relAttn && a.tokenBytes > 0 && !analyzing.Load() {
+		fmt.Fprintf(os.Stderr, "memdoorllm explain: no statistics of this checkpoint on this card (%s): analyzing it\n", why)
+		if measured, err := Analyze(modelDir, nil, os.Stderr); err != nil {
+			in.unmeasured = fmt.Sprintf("not measured on %d device(s) of %.1f GB, and not measurable here (%v): the defaults; memdoorllm analyze run on that card", max(t.Devices, 1), float64(t.DeviceBytes)/1e9, err)
+		} else {
+			stats = measured
+			in.Devices = max(stats.Devices, 1)
+			in.DeviceBytes = stats.DeviceBytes / int64(in.Devices)
+		}
+	}
+	in.stats = &stats
+	if in.Bandwidth == 0 {
+		in.Bandwidth = stats.Bandwidth // as ANALYZE measured it on the card
+	}
+	p := planWithin(a, cfg, in)
 	p.Affine8More, p.Affine8F16 = affine8AsF16(affine8Values(st, cfg), p.Device, p.Weights())
 	return p, nil
 }
@@ -347,10 +414,15 @@ func Explain(modelDir string, t Target) (Plan, error) {
 type planIn struct {
 	Target
 	checkpoint, hostBytes, state int64
+	repack                       int64 // repackBytes
 	recordBudget                 int
-	described                    bool
-	desc                         *blocks.Model
-	weights                      *layerWeights
+	// unmeasured says why the statistics are missing and could not be
+	// measured here: the plan is the defaults'.
+	unmeasured string
+	described  bool
+	desc       *blocks.Model
+	weights    *layerWeights
+	stats      *PlanStats
 }
 
 // planFor is the plan of a model of architecture a and config cfg: Explain
@@ -364,7 +436,7 @@ func planFor(a arch, cfg qwen.Config, in planIn) Plan {
 		ModelType: cfg.ModelType, Arch: a.name(), Described: in.described,
 		Batched:    a.hyper || a.deltaNet || a.relAttn || a.plain,
 		DeviceEach: in.DeviceBytes, Devices: max(in.Devices, 1),
-		Checkpoint: in.checkpoint, HostBytes: in.hostBytes,
+		Checkpoint: in.checkpoint, HostBytes: in.hostBytes, Repack: in.repack,
 		Reserve: a.reserve(), TokenBytes: a.tokenBytes, StateBytes: max(in.state, a.stateBytes), Context: context,
 		RecordBudget: in.recordBudget, Experts: cfg.NumExperts, Routed: cfg.TopK,
 	}
@@ -405,6 +477,33 @@ func planFor(a arch, cfg qwen.Config, in planIn) Plan {
 		p.TokenBudget = tokenBudgetAt(a, cfg, p.Device, in.checkpoint, p.Streams)
 	}
 
+	// The statistics, where this checkpoint was measured on these cards:
+	// one memory model gives the streams and the budget, where the
+	// constants count them two ways.
+	p.Mem = constantsModel(a, weights)
+	p.StreamsBy = "the constants"
+	if p.StreamsSet {
+		p.StreamsBy = "asked"
+	}
+	p.MemWhy = "not measured on these cards"
+	if in.unmeasured != "" {
+		p.MemWhy = in.unmeasured
+	}
+	if in.stats != nil && !a.relAttn {
+		if m, why, ok := in.stats.MemModel(a.tokenBytes, p.StateBytes); ok {
+			p.Mem, p.MemWhy = m, ""
+			// The reserve as measured: what the device held loaded past
+			// the weights, the working memory and the fit's margin, in
+			// place of the constant (Room is then the model's room).
+			p.Reserve = m.Base - weights + m.Working + m.Margin
+			if !p.StreamsSet {
+				p.Streams, p.StreamsBy = m.streams(p.Device, a.tokenBytes, p.StateBytes, context), byMemory
+			}
+			p.TokenBudget = m.tokenBudget(p.Device, a.tokenBytes, p.StateBytes, p.Streams)
+		} else if len(in.stats.Points) > 0 {
+			p.MemWhy = why
+		}
+	}
 	if in.weights != nil {
 		p.ExpertBytes, p.OtherBytes = in.weights.experts, in.weights.other
 	}
@@ -441,9 +540,66 @@ func planFor(a arch, cfg qwen.Config, in planIn) Plan {
 		p.Ceiling = float64(p.Streams) * float64(in.Bandwidth) / float64(p.StepBytes)
 	}
 
+	if in.stats != nil {
+		p.plan(a, *in.stats, in.SLA)
+	}
 	p.Notes = append(notes, p.notes(a)...)
 	return p
 }
+
+// plan takes each parameter's value from the statistics: with an SLA the
+// fastest measured value that holds it, and the most streams that do
+// (refusing where none does); with none, a value that replaces main's by
+// rule 9 (planParam.choose).
+func (p *Plan) plan(a arch, stats PlanStats, sla SLA) {
+	defer func() { p.TodoPoints, p.TodoCells = stats.Todo(a, p.Streams, p.Devices, p.StateBytes) }()
+	if !sla.Asked() {
+		p.Choices = stats.Choices(a, p.Streams, p.Devices)
+		return
+	}
+	if sla.Load == "" {
+		sla.Load = "burst"
+	}
+	// Main's settings first: the most streams that held the SLA.
+	n, _, why := stats.streamsFor(sla, p.Context)
+	switch {
+	case n > 0 && !p.StreamsSet:
+		p.Streams, p.StreamsBy = n, bySLA
+	case n > 0 && p.Streams > n:
+		p.Refused = append(p.Refused, fmt.Sprintf("SLA: %d streams asked, %d is the most measured holding it", p.Streams, n))
+		p.Passing = n
+	}
+	// Then each parameter: a value that held it where main's did not is
+	// the plan's. Each value was measured with the others at main's, so
+	// two of them together are not a measurement.
+	fixed := 0
+	for _, par := range planParams {
+		if !par.Valid(a, p.Streams, p.Devices) {
+			continue
+		}
+		c, ok := par.meet(par.Default(a, p.Streams), stats.Cells, sla)
+		if ok && c.Chosen != c.Default && (fixed == 0 || c.Streams < fixed) {
+			fixed = c.Streams
+		}
+		p.Choices = append(p.Choices, c)
+	}
+	switch {
+	case n > 0:
+	case fixed == 0:
+		p.Refused = append(p.Refused, "SLA: "+why+"; no parameter's value measured holds it either")
+	case !p.StreamsSet:
+		// Promised at the streams it was measured at, no more.
+		p.Streams, p.StreamsBy = fixed, bySLA
+	case p.Streams > fixed:
+		p.Refused = append(p.Refused, fmt.Sprintf("SLA: %d streams asked, %d is the most measured holding it", p.Streams, fixed))
+		p.Passing = fixed
+	}
+}
+
+const (
+	byMemory = "the measured memory model"
+	bySLA    = "the SLA's cells"
+)
 
 // name is the architecture in words.
 func (a arch) name() string {
@@ -476,21 +632,39 @@ const indexMaskEnv = "MEMDOORLLM_GGML_INDEX_MASK"
 // at most: one for each route, and no more than there are.
 func (p Plan) expertsRead() int { return min(p.Experts, p.Streams*p.Routed) }
 
+// pastShare is a note when the model's conversation holds more than the
+// share its default streams were counted at: the share is a stream's part of
+// a peak measured at short prompts (caches, their copies while rows stack,
+// results), so the default's streams of that length do not fit. Not a
+// refusal of --fits: it holds at every stream count, and the counts of
+// unfit say how many do fit.
+func (p Plan) pastShare() []string {
+	if p.ByConfig || p.Share <= 0 || p.Cache <= p.Share {
+		return nil
+	}
+	return []string{fmt.Sprintf("a stream is counted at %s, a share measured on another model of this architecture; this model's conversation of %d tokens holds %s by its config, more than the share: %d streams of that length do not fit", gb(p.Share), p.Context, gb(p.Cache), p.Streams)}
+}
+
+// streamBytes is a conversation of the plan's context: as the measured
+// memory model counts it (its copies of the state and the cache), else
+// once by the config.
+func (p Plan) streamBytes() int64 {
+	if p.MemWhy == "" && p.Mem.Points > 0 {
+		return p.Mem.stream(p.TokenBytes, p.StateBytes, p.Context)
+	}
+	return p.Cache
+}
+
 // unfit is each of the plan's counts its streams' conversations pass.
 func (p Plan) unfit() []string {
 	var n []string
-	if !p.ByConfig && p.Share > 0 && p.Cache > p.Share {
-		// The share is a stream's part of a measured peak: caches, their
-		// copies while rows stack, results. A cache alone past it cannot fit.
-		n = append(n, fmt.Sprintf("a stream is counted at %s, a share measured on another model of this architecture; this model's conversation of %d tokens holds %s by its config, more than the share: %d streams of that length do not fit", gb(p.Share), p.Context, gb(p.Cache), p.Streams))
-	}
 	if p.TokenBudget > 0 {
 		if want := p.Streams * p.Context; want > p.TokenBudget {
 			n = append(n, fmt.Sprintf("%d streams of %d tokens are %d tokens, past the budget of %d: %d conversations of that length decode together, the others wait for a reply to end", p.Streams, p.Context, want, p.TokenBudget, p.TokenBudget/p.Context))
 		}
 	}
-	if p.Cache > 0 {
-		if all := int64(p.Streams) * p.Cache; all > p.Room() {
+	if per := p.streamBytes(); per > 0 {
+		if all := int64(p.Streams) * per; all > p.Room() {
 			n = append(n, fmt.Sprintf("%d conversations of %d tokens hold %s of caches, past the %s left beside the weights and the reserve", p.Streams, p.Context, gb(all), gb(p.Room())))
 		}
 	}
@@ -530,7 +704,8 @@ func (p Plan) refusals(l Limits) []string {
 // plan is the one of the most streams that pass, when the default's do not.
 func planWithin(a arch, cfg qwen.Config, in planIn) Plan {
 	p := planFor(a, cfg, in)
-	if p.Refused = p.refusals(in.Limits); len(p.Refused) == 0 {
+	sla := p.Refused // what the statistics refuse, whatever the streams
+	if p.Refused = append(p.refusals(in.Limits), sla...); len(p.Refused) == len(sla) {
 		return p
 	}
 	try := in
@@ -560,6 +735,7 @@ func (p Plan) notes(a arch) []string {
 	if p.Batched && !p.Recorded() {
 		n = append(n, fmt.Sprintf("a conversation of %d tokens is past the indexers' budget of %d: its decode step is not recorded, and each row of the batch is computed on its own (qwen35.RecordsAt; %s=1 keeps it recorded)", p.Context, p.RecordBudget, indexMaskEnv))
 	}
+	n = append(n, p.pastShare()...)
 	n = append(n, p.unfit()...)
 	if p.BestSplit > 0 {
 		n = append(n, fmt.Sprintf("the first %d layers on the first device would leave the two holding %s and %s (MEMDOORLLM_GGML_SPLIT=%d)", p.BestSplit, gb(p.BestHeld[0]), gb(p.BestHeld[1]), p.BestSplit))
@@ -602,13 +778,20 @@ func (p Plan) String() string {
 	}
 	if p.HostBytes > 0 {
 		row("weights", fmt.Sprintf("%s on the device (%s of the checkpoint stay on the host)", gb(p.Weights()), gb(p.HostBytes)))
+		if p.Repack != 0 {
+			row("", fmt.Sprintf("%s of them past the checkpoint's bytes: its affine weights repacked (4-bit as Q4_1)", gb(p.Repack)))
+		}
 	} else {
 		row("weights", gb(p.Weights()))
 	}
 	if p.OtherBytes > 0 {
 		row("", fmt.Sprintf("%s of them outside the text stack (a vision tower)", gb(p.OtherBytes)))
 	}
-	row("working reserve", gb(p.Reserve))
+	if p.MemWhy == "" && p.Mem.Points > 0 {
+		row("working reserve", gb(p.Reserve)+" (measured: the device loaded past the weights, the working memory, the fit's margin)")
+	} else {
+		row("working reserve", gb(p.Reserve))
+	}
 	row("room for caches", gb(max(0, p.Room())))
 	if p.TokenBytes > 0 {
 		row("cache a token", fmt.Sprintf("%d bytes (the description's)", p.TokenBytes))
@@ -622,10 +805,15 @@ func (p Plan) String() string {
 		row("a conversation", fmt.Sprintf("%s at %d tokens", gb(p.Cache), p.Context))
 	}
 	how := "the default"
-	if p.StreamsSet {
+	switch {
+	case p.StreamsSet:
 		how = "as asked"
+	case p.Passing == p.Streams:
+		how = "the most that hold the limits"
 	}
 	switch {
+	case p.StreamsBy == byMemory || p.StreamsBy == bySLA:
+		row("streams", fmt.Sprintf("%d (from %s)", p.Streams, p.StreamsBy))
 	case p.Share > 0 && p.ByConfig:
 		row("streams", fmt.Sprintf("%d (%s; a stream counted at %s, %d tokens of its config's cache and its state)", p.Streams, how, gb(p.Share), plainStreamTokens))
 	case p.Share > 0:
@@ -692,6 +880,25 @@ func (p Plan) String() string {
 		for _, f := range p.FastPaths {
 			fmt.Fprintf(&b, "%-22s   %s\n", "", f)
 		}
+	}
+	if p.Mem.Points > 0 {
+		row("memory model", fmt.Sprintf("measured, %d loads: %s working, %.1f states and %.1f caches a token a stream, %s of margin", p.Mem.Points, gb(p.Mem.Working), p.Mem.StateCopies, p.Mem.TokenCopies, gb(p.Mem.Margin)))
+	} else {
+		row("memory model", fmt.Sprintf("the constants of defaults.go (%s): %s working", p.MemWhy, gb(p.Mem.Working)))
+	}
+	for _, c := range p.Choices {
+		switch {
+		case c.Chosen != c.Default:
+			row("parameter", fmt.Sprintf("%s=%s, main's %s: %s", c.Env, c.Chosen, c.Default, c.Why))
+		case len(c.Measured) > 0:
+			row("parameter", fmt.Sprintf("%s=%s: %s", c.Env, c.Default, c.Why))
+		}
+	}
+	if env := p.Env(); len(env) > 0 {
+		row("plan", strings.Join(env, " "))
+	}
+	if p.TodoPoints > 0 || len(p.TodoCells) > 0 {
+		row("to measure", fmt.Sprintf("%d memory loads (memdoorllm analyze run, or explain on the card), %d parameter values (scripts/bench/analyze.sh params)", p.TodoPoints, len(p.TodoCells)))
 	}
 	for _, n := range p.Notes {
 		fmt.Fprintf(&b, "note: %s\n", n)

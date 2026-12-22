@@ -276,7 +276,20 @@ type Backend struct {
 	// many of its results were held: what a test of the reuse reads.
 	// batchPeak is the largest batch laid out since ResetBatchPeak
 	// (engine.BatchPeaker).
-	batchPeak C.size_t
+	batchPeak  C.size_t
+	batchParts PeakParts
+	// traceSites names the code that recorded each result (TraceSites),
+	// for what a peak held.
+	traceSites atomic.Bool
+	// forwardSizes counts every batch laid out by its buffer's bytes
+	// (ForwardSizes, BatchSizes).
+	forwardSizes sizeHist
+	// forwardPeak is the largest batch since the backend opened and what
+	// it held at its peak (ForwardPeak).
+	forwardPeak struct {
+		size  C.size_t
+		parts PeakParts
+	}
 	lastBatch struct {
 		bytes   C.size_t
 		results int
@@ -1295,7 +1308,7 @@ func (b *Backend) op(dt engine.DType, shape []int, inputs []*tensor, fn func(ctx
 	if check {
 		ref.strong = out
 	}
-	if prof {
+	if prof || b.traceSites.Load() {
 		ref.site = profSite()
 	}
 	b.pending = append(b.pending, ref)
@@ -1446,7 +1459,7 @@ func (b *Backend) flushLocked() {
 		checkFreedData(g)
 	}
 	b.lastBatch.bytes, b.lastBatch.results, b.lastBatch.held = C.ggml_gallocr_get_buffer_size(galloc, 0), len(pending), len(live)
-	b.batchPeak = max(b.batchPeak, b.lastBatch.bytes)
+	b.notePeak(g, galloc, pending)
 	if b.chunk.asked > 0 {
 		b.chunk.peak = max(b.chunk.peak, b.lastBatch.bytes)
 	}
@@ -1993,11 +2006,13 @@ func (b *Backend) AsyncEval(ts ...engine.Tensor) { b.flush() }
 
 // ---- the engine's lifetime protocol (engine.Sweeper) ----
 
-// ResetBatchPeak starts BatchPeak again (engine.BatchPeaker).
+// ResetBatchPeak starts BatchPeak again (engine.BatchPeaker). It runs
+// nothing recorded: what is pending counts in the next phase, and a
+// forward left half recorded by one out of room is not run again here.
 func (b *Backend) ResetBatchPeak() {
-	b.flush()
 	b.mu.Lock()
-	b.batchPeak = 0
+	b.batchPeak, b.batchParts = 0, PeakParts{}
+	b.forwardSizes.recent.Reset()
 	b.mu.Unlock()
 }
 
