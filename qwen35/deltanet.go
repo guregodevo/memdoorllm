@@ -181,6 +181,9 @@ func (m linearMark) at(b engine.Backend) (engine.Tensor, engine.Tensor) {
 
 func (c *LinearCache) Len() int { return c.steps }
 
+// Recurrent: its state is cut back only to a mark (qwen.Recurrent).
+func (c *LinearCache) Recurrent() bool { return true }
+
 func (c *LinearCache) CanTruncate(n int) bool {
 	if n == 0 || n >= c.steps {
 		return true

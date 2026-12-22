@@ -408,11 +408,17 @@ func cachedLen(caches []LayerCache) int {
 	return caches[0].Len()
 }
 
-// recurrent reports whether a cache holds a state that cannot be cut back
-// one step (a LinearCache): a run read past it returns to a mark.
+// Recurrent is a cache whose state cannot be cut back into what it read
+// but to a mark (qwen35's LinearCache): a speculated run is marked before.
+// Asking CanTruncate is not the same: a mark the session keeps one token
+// short of a prompt's end answers it, and without a mark of the run's own
+// a rejected draft reset Qwen4's delta nets to nothing.
+type Recurrent interface{ Recurrent() bool }
+
+// recurrent reports whether a cache is Recurrent.
 func recurrent(caches []LayerCache) bool {
 	for _, c := range caches {
-		if n := c.Len(); n > 1 && !c.CanTruncate(n-1) {
+		if r, ok := c.(Recurrent); ok && r.Recurrent() {
 			return true
 		}
 	}
