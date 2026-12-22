@@ -89,12 +89,15 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 	// What is in use with the model loaded and nothing served: one base for
 	// every load, as the fit reads it.
 	base := used()
-	var refused *AnalyzeShape
+	if log != nil {
+		fmt.Fprintf(log, "analyze: base %.2f GB in use, held %s\n", float64(base)/1e9, heldSaid(e.DeviceHeld()))
+	}
+	var refused []AnalyzeShape
 	for i, s := range shapes {
-		if refused != nil && s.Streams >= refused.Streams && s.Tokens >= refused.Tokens {
-			continue // a larger load than one the device had no room for
+		if slices.ContainsFunc(refused, func(r AnalyzeShape) bool { return s.Streams >= r.Streams && s.Tokens >= r.Tokens }) {
+			continue // no smaller than a load the device had no room for
 		}
-		p, err := e.analyzeLoad(s, i, base, used)
+		p, peakHeld, err := e.analyzeLoad(s, i, base, used)
 		// Every load from the same base: no conversation of one stays on
 		// the device for the next (dropIdle's way), and one that failed
 		// leaves nothing half done (a reset, as the server does after an
@@ -114,21 +117,23 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 		}
 		stats.Points = append(stats.Points, p)
 		if log != nil {
-			fmt.Fprintf(log, "analyze: %d streams of %d tokens: %.2f -> %.2f GB in use%s\n", p.Streams, p.Tokens, float64(p.Base)/1e9, float64(p.Peak)/1e9, noRoomSaid(p.NoRoom))
+			fmt.Fprintf(log, "analyze: %d streams of %d tokens: %.2f -> %.2f GB in use%s; held at the peak %s\n", p.Streams, p.Tokens, float64(p.Base)/1e9, float64(p.Peak)/1e9, noRoomSaid(p.NoRoom), heldSaid(peakHeld))
 		}
 		if p.NoRoom > 0 {
-			refused = &shapes[i]
+			refused = append(refused, s)
 		}
 	}
 	return stats, stats.Save(modelDir)
 }
 
 // analyzeLoad runs shape s, the n-th load, on e: its point.
-func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int64) (p MemPoint, err error) {
+func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int64) (p MemPoint, held map[string]int64, err error) {
 	p = MemPoint{Base: base, Peak: used()}
+	// What the engine's buffers held when the device's use peaked, by what
+	// for: where the peak went.
 	seen := func() {
 		if u := used(); u > p.Peak {
-			p.Peak = u
+			p.Peak, held = u, e.DeviceHeld()
 		}
 	}
 	var live []Reply
@@ -160,10 +165,10 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 		r, err := e.BeginChat([]Message{{Role: "user", Content: analyzePrompt(n, i, s.Tokens)}}, opts, nil)
 		if errors.Is(err, ErrNoRoom) || errors.Is(err, ErrNoSlot) {
 			p.NoRoom++
-			return p, nil
+			return p, held, nil
 		}
 		if err != nil {
-			return p, err
+			return p, held, err
 		}
 		if r == nil {
 			continue
@@ -189,7 +194,7 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 		}
 		live = kept
 	}
-	return p, nil
+	return p, held, nil
 }
 
 // dropAllIdle drops every conversation of e's slots no reply holds, as
@@ -253,6 +258,20 @@ func setForAnalyze(env map[string]string) func() {
 			}
 		}
 	}
+}
+
+// heldSaid is held by what for, the largest first, in GB.
+func heldSaid(held map[string]int64) string {
+	ks := make([]string, 0, len(held))
+	for k := range held {
+		ks = append(ks, k)
+	}
+	slices.SortFunc(ks, func(a, b string) int { return cmp.Compare(held[b], held[a]) })
+	var parts []string
+	for _, k := range ks {
+		parts = append(parts, fmt.Sprintf("%s %.2f", k, float64(held[k])/1e9))
+	}
+	return strings.Join(parts, ", ")
 }
 
 func noRoomSaid(n int) string {
