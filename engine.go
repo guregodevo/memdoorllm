@@ -140,6 +140,7 @@ type Engine struct {
 	session     *qwen.Session
 	utilSession *qwen.Session
 	tok         *tokenizer.Tokenizer
+	thinkMarks  thinkMarkIDs // the think markers' tokens, put back by decodeReply
 	mtype       string
 	stops       map[int32]bool
 	vocab       int
@@ -535,9 +536,46 @@ func open(modelDir string, planned bool) (*Engine, error) {
 // message of its own for Inkling 2, the <think> block for Qwen3.
 func (e *Engine) reply(ids []int32, opened bool) (text, reasoning string) {
 	if e.ink == nil {
-		return e.splitThinking(e.tok.Decode(ids), opened)
+		return e.splitThinking(e.decodeReply(ids), opened)
 	}
 	return chat.InklingReply(ids, *e.ink, e.tok.Decode)
+}
+
+// thinkMarkIDs is the tokens of <think> and </think>, each one token of the
+// vocabulary, found once.
+type thinkMarkIDs struct {
+	once sync.Once
+	text map[int32]string
+}
+
+// decodeReply is the text of a reply's tokens with its think markers kept:
+// Decode skips special tokens, and a tokenizer may mark them special
+// (Qwen4's </think> is 248069, special): the reply's thinking then never
+// closed (splitThinking), and every answer went out as reasoning_content
+// with no content (Qwen4-35B-A3B, 100 problems: 0 scored).
+func (e *Engine) decodeReply(ids []int32) string {
+	e.thinkMarks.once.Do(func() {
+		e.thinkMarks.text = map[int32]string{}
+		for _, m := range []string{"<think>", "</think>"} {
+			if t := e.tok.Encode(m); len(t) == 1 {
+				e.thinkMarks.text[t[0]] = m
+			}
+		}
+	})
+	var b strings.Builder
+	from := 0
+	for i, id := range ids {
+		if m, ok := e.thinkMarks.text[id]; ok {
+			b.WriteString(e.tok.Decode(ids[from:i]))
+			b.WriteString(m)
+			from = i + 1
+		}
+	}
+	if from == 0 {
+		return e.tok.Decode(ids)
+	}
+	b.WriteString(e.tok.Decode(ids[from:]))
+	return b.String()
 }
 
 // splitThinking parts a reply's text into the answer and the thinking;
@@ -747,7 +785,7 @@ func (e *Engine) sampleParams(opts Options, onDelta func(string)) (qwen.SamplePa
 	if onDelta != nil || opts.OnReasoning != nil {
 		var gen []int32
 		var emitted, thought string
-		tail := tailDecoder{decode: e.tok.Decode}
+		tail := tailDecoder{decode: e.decodeReply}
 		opened := e.opensThinking(opts)
 		var ink inklingTail
 		if e.ink != nil {
