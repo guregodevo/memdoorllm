@@ -397,3 +397,65 @@ func TestRequestsBegunTogetherOneWithNoRoomWaitsInItsPlace(t *testing.T) {
 		t.Errorf("the prompt that never fits: %v, want no room", pcs[0].err)
 	}
 }
+
+// readOnBatcher is a rowsRoomBatcher whose prompts are read in rounds
+// (MEMDOORLLM_PROMPT_ROUNDS): a request is read in part, llm.ErrReadOn, the
+// first rounds times it is given, and begun at the next.
+type readOnBatcher struct {
+	rowsRoomBatcher
+	rounds int
+	seen   map[string]int
+}
+
+func (f *readOnBatcher) BeginChats(reqs []llm.ChatRequest) ([]llm.Reply, []error) {
+	var call []string
+	rs, errs := make([]llm.Reply, len(reqs)), make([]error, len(reqs))
+	for i, r := range reqs {
+		q := r.Msgs[len(r.Msgs)-1].Content
+		call = append(call, q)
+		if f.seen[q]++; f.seen[q] <= f.rounds {
+			errs[i] = fmt.Errorf("%w: round %d", llm.ErrReadOn, f.seen[q])
+			continue
+		}
+		rs[i], errs[i] = f.roomBatcher.BeginChat(r.Msgs, r.Opts, r.OnDelta)
+	}
+	f.calls = append(f.calls, call)
+	return rs, errs
+}
+
+// A PROMPT READ IN PART IS READ ON WITH WHAT ARRIVED SINCE.
+//
+// With nothing decoding, a prompt read in part (llm.ErrReadOn) goes back to
+// the front of the queue and the next call reads it on, with a request that
+// came meanwhile: it is not begun alone, read whole, as a prompt with no
+// room is when nothing decodes.
+func TestAPromptReadInPartIsReadOnWithWhatArrivedSince(t *testing.T) {
+	eng := &readOnBatcher{rowsRoomBatcher: rowsRoomBatcher{roomBatcher: roomBatcher{fakeBatcher: fakeBatcher{slots: 8}}}, rounds: 2, seen: map[string]int{}}
+	s := &Server{logf: func(string, ...any) {}, metrics: newMetrics()}
+	pending := func(q string) *pendingChat {
+		return &pendingChat{ctx: context.Background(), msgs: []llm.Message{{Role: "user", Content: q}}, done: make(chan struct{})}
+	}
+	var replies []llm.Reply
+	var owners, starting []*pendingChat
+	first := pending("first")
+	if !s.startMany(eng, []*pendingChat{first}, &replies, &owners, &starting) {
+		t.Error("startMany waits for a reply to end, want the next round")
+	}
+	if len(replies) != 0 || len(s.batch.waiting) != 1 || s.batch.waiting[0] != first || len(eng.calls) != 1 {
+		t.Fatalf("%d replies, %d waiting, %d calls: want the first back at the front, not begun alone", len(replies), len(s.batch.waiting), len(eng.calls))
+	}
+	second := pending("arrived")
+	pcs := []*pendingChat{s.batch.waiting[0], second}
+	s.batch.waiting = nil
+	s.startMany(eng, pcs, &replies, &owners, &starting)
+	pcs, s.batch.waiting = s.batch.waiting, nil
+	if fmt.Sprint(eng.calls[1]) != "[first arrived]" || len(pcs) != 2 {
+		t.Fatalf("second round %v, %d back; want both read on together", eng.calls[1], len(pcs))
+	}
+	s.startMany(eng, pcs, &replies, &owners, &starting)
+	pcs, s.batch.waiting = s.batch.waiting, nil
+	s.startMany(eng, pcs, &replies, &owners, &starting)
+	if len(replies) != 2 || len(s.batch.waiting) != 0 {
+		t.Errorf("%d replies and %d waiting after the rounds, want both begun", len(replies), len(s.batch.waiting))
+	}
+}
