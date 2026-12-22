@@ -911,6 +911,7 @@ func resolveMeasured(b engine.Backend, a arch, modelDir string, stateBytes int64
 	if !streamsSet {
 		parallel = m.streams(device, a.tokenBytes, stateBytes, plainStreamTokens)
 	}
+	fittedWorking = m.Working + m.Margin
 	if !budgetSet {
 		// The room with no state taken: each reply decoding takes its own
 		// (stateTokens) when it begins. A budget less the most streams'
@@ -1226,7 +1227,25 @@ func resolveHyperBudget(b engine.Backend, weights, perToken int64) {
 // was being read is dropped.
 func deviceRoom(b engine.Backend, need int64) bool {
 	free := stackFree(b)
-	return free < 0 || need+int64(workingBytes) <= free
+	return free < 0 || need+workingRoom() <= free
+}
+
+// fittedWorking is the device memory a step and a prompt's chunk take
+// beside the weights and the caches as ANALYZE measured it on this card
+// (MemModel: Working and its Margin), set when the plan is fitted
+// (resolveMeasured); 0 for none.
+var fittedWorking int64
+
+// workingRoom is what deviceRoom keeps free beside a forward: the measured
+// working memory, else workingBytes. The constant is the 27B's on an RTX
+// 5090: on an RTX 3090 beside Qwen4-35B-A3B's 21.9 GB of weights it was
+// never free, and every group of prompts was refused, each read alone
+// (measured: 0.40 GB working, 0.59 GB margin).
+func workingRoom() int64 {
+	if fittedWorking > 0 {
+		return fittedWorking
+	}
+	return int64(workingBytes)
 }
 
 // resolvePoolBudget is the device memory Inkling 2's pools may take, read
