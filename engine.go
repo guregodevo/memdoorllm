@@ -252,7 +252,9 @@ var ErrNoPlanStats = errors.New("llm: no statistics of this checkpoint on this c
 // OpenPlanned is Open as a server opens a model: its streams and token
 // budget come from the checkpoint's statistics on this card, as a
 // database's executor runs the plan its ANALYZE's statistics gave. With
-// none, it runs ANALYZE first (Analyze, its lines to log), then opens. A
+// none, it runs ANALYZE first (Analyze, its lines to log), then opens;
+// where ANALYZE fails, on the defaults, as what a planner cannot resolve
+// takes its default. A
 // model whose memory no statistics model (Inkling 2's relative attention,
 // a backend with no device memory to read), or one whose streams and
 // budget are both set (MEMDOORLLM_PARALLEL, MEMDOORLLM_TOKEN_BUDGET), or
@@ -264,7 +266,9 @@ func OpenPlanned(modelDir string, log io.Writer) (*Engine, error) {
 	}
 	fmt.Fprintf(log, "memdoorllm: %v: analyzing it before serving (memdoorllm analyze run)\n", err)
 	if _, err := Analyze(modelDir, nil, log); err != nil {
-		return nil, fmt.Errorf("analyze: %w", err)
+		// What the planner cannot resolve takes its default.
+		fmt.Fprintf(log, "memdoorllm: analyze: %v: serving on the defaults (defaults.go)\n", err)
+		return open(modelDir, false)
 	}
 	return open(modelDir, true)
 }

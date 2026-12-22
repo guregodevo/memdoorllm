@@ -382,21 +382,21 @@ func Explain(modelDir string, t Target) (Plan, error) {
 	in.repack = repackBytes(st, cfg, host)
 	a := archFor(cfg, desc, onDescription)
 	stats := LoadPlanStats(modelDir, int64(max(t.Devices, 1))*t.DeviceBytes, t.Devices)
-	// No plan without statistics, as a database plans from what its
+	// Each variable from statistics, as a database plans from what its
 	// ANALYZE measured: with none of this checkpoint on the card, the
 	// planner measures them (Analyze, on this machine's GPUs) and plans for
-	// the devices it measured; where it cannot, it refuses. Inkling 2's
-	// relative attention is counted by its pool, which no memory model
-	// fits yet: its plan stays the constants'.
+	// the devices it measured. Where it cannot (not on that card), or
+	// where none model the memory (Inkling 2's pool), a variable takes its
+	// default (defaults.go), and the plan says which (StreamsBy, MemWhy).
 	if _, why, fitted := stats.MemModel(a.tokenBytes, max(in.state, a.stateBytes)); !fitted && !a.relAttn && a.tokenBytes > 0 {
 		fmt.Fprintf(os.Stderr, "memdoorllm explain: no statistics of this checkpoint on this card (%s): analyzing it\n", why)
-		measured, err := Analyze(modelDir, nil, os.Stderr)
-		if err != nil {
-			return Plan{}, fmt.Errorf("no statistics of this checkpoint on %d device(s) of %.1f GB, and none measured here (%w): run memdoorllm analyze run on that card", max(t.Devices, 1), float64(t.DeviceBytes)/1e9, err)
+		if measured, err := Analyze(modelDir, nil, os.Stderr); err != nil {
+			in.unmeasured = fmt.Sprintf("not measured on %d device(s) of %.1f GB, and not measurable here (%v): the defaults; memdoorllm analyze run on that card", max(t.Devices, 1), float64(t.DeviceBytes)/1e9, err)
+		} else {
+			stats = measured
+			in.Devices = max(stats.Devices, 1)
+			in.DeviceBytes = stats.DeviceBytes / int64(in.Devices)
 		}
-		stats = measured
-		in.Devices = max(stats.Devices, 1)
-		in.DeviceBytes = stats.DeviceBytes / int64(in.Devices)
 	}
 	in.stats = &stats
 	p := planWithin(a, cfg, in)
@@ -413,10 +413,13 @@ type planIn struct {
 	checkpoint, hostBytes, state int64
 	repack                       int64 // repackBytes
 	recordBudget                 int
-	described                    bool
-	desc                         *blocks.Model
-	weights                      *layerWeights
-	stats                        *PlanStats
+	// unmeasured says why the statistics are missing and could not be
+	// measured here: the plan is the defaults'.
+	unmeasured string
+	described  bool
+	desc       *blocks.Model
+	weights    *layerWeights
+	stats      *PlanStats
 }
 
 // planFor is the plan of a model of architecture a and config cfg: Explain
@@ -480,6 +483,9 @@ func planFor(a arch, cfg qwen.Config, in planIn) Plan {
 		p.StreamsBy = "asked"
 	}
 	p.MemWhy = "not measured on these cards"
+	if in.unmeasured != "" {
+		p.MemWhy = in.unmeasured
+	}
 	if in.stats != nil && !a.relAttn {
 		if m, why, ok := in.stats.MemModel(a.tokenBytes, p.StateBytes); ok {
 			p.Mem, p.MemWhy = m, ""
