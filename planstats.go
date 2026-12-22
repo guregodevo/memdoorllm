@@ -35,7 +35,19 @@ type PlanStats struct {
 	// at each bucket of tokens a call and its time against ggml's, tuned
 	// by Analyze before its loads (engine.KernelTuner).
 	Kernels []engine.KernelPlan `json:",omitempty"`
+	// Spread is how far two runs of one cell parted in ANALYZE (a
+	// parameter's default measured before and after its values): a gain
+	// under it is not one. 0 before any was measured: planSpread.
+	Spread float64 `json:",omitempty"`
 }
+
+// spread is the spread a gain must pass: the one measured, or planSpread.
+func (s PlanStats) spread() float64 { return max(planSpread, s.Spread) }
+
+// jointParam names the cells of the chosen values measured together
+// ("chosen") against every default ("defaults"): SCOOT's and
+// AIConfigurator's check of a configuration chosen a parameter at a time.
+const jointParam = "joint"
 
 // MemPoint is one load's memory: Streams conversations of Tokens tokens
 // each (a prompt and its reply) decoded together took the device from Base
@@ -86,6 +98,31 @@ type PlanCell struct {
 	Plain        int
 	NoRoom       int
 	KL           float64
+}
+
+// worseThan is how cell m, of load, is worse than b by more than spread,
+// "" when it is not: out of room more often, fewer tok/s, a later first
+// token or longest gap, more steps plain.
+func (m PlanCell) worseThan(b PlanCell, load string, spread float64) string {
+	switch {
+	case m.NoRoom > b.NoRoom:
+		return load + ": out of device memory"
+	case m.TokS < b.TokS*(1-spread):
+		return fmt.Sprintf("%s: %.1f against %.1f tok/s", load, m.TokS, b.TokS)
+	case b.FirstP50 > 0 && m.FirstP50 > b.FirstP50*(1+spread)+0.01:
+		return fmt.Sprintf("%s: first token %.2f against %.2f s", load, m.FirstP50, b.FirstP50)
+	case b.GapP90 > 0 && m.GapP90 > b.GapP90*(1+spread)+0.01:
+		return fmt.Sprintf("%s: longest gap %.2f against %.2f s", load, m.GapP90, b.GapP90)
+	case m.Plain > b.Plain+(b.Replay+b.Record+b.Plain)/50:
+		return fmt.Sprintf("%s: %d steps plain against %d", load, m.Plain, b.Plain)
+	}
+	return ""
+}
+
+// betterThan is whether m is better than b by more than spread: more
+// tok/s, an earlier first token, out of room less often.
+func (m PlanCell) betterThan(b PlanCell, spread float64) bool {
+	return (b.TokS > 0 && m.TokS > b.TokS*(1+spread)) || (b.FirstP50 > 0.05 && m.FirstP50 < b.FirstP50*(1-spread)-0.01) || b.NoRoom > m.NoRoom
 }
 
 // key is the load a cell measured: its name and its shape. Values are
@@ -439,11 +476,12 @@ type ParamChoice struct {
 
 // choose is AGENTS.md rule 9 made a function: a value replaces the default
 // when, in every load measured for both, it is no worse than the default by
-// more than planSpread (tok/s lower, the first token or the longest gap
+// more than spread (tok/s lower, the first token or the longest gap
 // later, more steps plain, out of room more often), in one of them better
 // by more, and it gives the same bits or its KL was measured. Among such
 // values the one with the largest mean gain in tok/s.
-func (p planParam) choose(def string, cells []PlanCell) ParamChoice {
+func (p planParam) choose(def string, cells []PlanCell, spread float64) ParamChoice {
+	spread = max(spread, planSpread)
 	c := ParamChoice{Env: p.Env, Default: def, Chosen: def}
 	by := map[string]map[string]PlanCell{} // value, load
 	for _, cell := range p.cells(def, cells) {
@@ -474,26 +512,13 @@ func (p planParam) choose(def string, cells []PlanCell) ParamChoice {
 			}
 			loads++
 			klKnown = klKnown || m.KL >= 0
-			switch {
-			case m.NoRoom > b.NoRoom:
-				worse = load + ": out of device memory"
-			case m.TokS < b.TokS*(1-planSpread):
-				worse = fmt.Sprintf("%s: %.1f against %.1f tok/s", load, m.TokS, b.TokS)
-			case b.FirstP50 > 0 && m.FirstP50 > b.FirstP50*(1+planSpread)+0.01:
-				worse = fmt.Sprintf("%s: first token %.2f against %.2f s", load, m.FirstP50, b.FirstP50)
-			case b.GapP90 > 0 && m.GapP90 > b.GapP90*(1+planSpread)+0.01:
-				worse = fmt.Sprintf("%s: longest gap %.2f against %.2f s", load, m.GapP90, b.GapP90)
-			case m.Plain > b.Plain+(b.Replay+b.Record+b.Plain)/50:
-				worse = fmt.Sprintf("%s: %d steps plain against %d", load, m.Plain, b.Plain)
-			}
-			if worse != "" {
+			if worse = m.worseThan(b, load, spread); worse != "" {
 				break
 			}
 			if b.TokS > 0 {
 				gain += m.TokS/b.TokS - 1
-				better = better || m.TokS > b.TokS*(1+planSpread)
 			}
-			better = better || (b.FirstP50 > 0.05 && m.FirstP50 < b.FirstP50*(1-planSpread)-0.01) || b.NoRoom > m.NoRoom
+			better = better || m.betterThan(b, spread)
 		}
 		switch {
 		case loads == 0:
@@ -526,7 +551,34 @@ func (s PlanStats) Choices(a arch, streams, devices int) []ParamChoice {
 		if !p.Valid(a, streams, devices) {
 			continue
 		}
-		out = append(out, p.choose(p.Default(a, streams), s.Cells))
+		out = append(out, p.choose(p.Default(a, streams), s.Cells, s.spread()))
+	}
+	// The chosen values together against every default: kept only when
+	// they are no worse in it and better by more than the spread.
+	var chosen, defaults *PlanCell
+	for i, c := range s.Cells {
+		switch {
+		case c.Param == jointParam && c.Value == "chosen":
+			chosen = &s.Cells[i]
+		case c.Param == jointParam && c.Value == "defaults":
+			defaults = &s.Cells[i]
+		}
+	}
+	if chosen == nil || defaults == nil {
+		return out
+	}
+	why := chosen.worseThan(*defaults, "together", s.spread())
+	if why == "" && !chosen.betterThan(*defaults, s.spread()) {
+		why = fmt.Sprintf("together: %.1f against %.1f tok/s, within the spread of %.1f%%", chosen.TokS, defaults.TokS, 100*s.spread())
+	}
+	if why == "" {
+		return out
+	}
+	for i := range out {
+		if out[i].Chosen != out[i].Default {
+			out[i].Why = fmt.Sprintf("main's value kept: %s=%s alone, but the values chosen %s", out[i].Env, out[i].Chosen, why)
+			out[i].Chosen = out[i].Default
+		}
 	}
 	return out
 }

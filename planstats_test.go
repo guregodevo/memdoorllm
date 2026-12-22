@@ -102,38 +102,38 @@ func paramOf(t *testing.T, env string) planParam {
 func TestAParametersValueIsChosenByRule9(t *testing.T) {
 	all := paramOf(t, "MEMDOORLLM_PREFILL_ALL") // the same bits
 	main := []PlanCell{cellOf("", "", "burst", 1000, 2.0, 0.2), cellOf("", "", "one", 150, 0.3, 0.05)}
-	if c := all.choose("20", nil); c.Chosen != "20" || !strings.Contains(c.Why, "not measured here") {
+	if c := all.choose("20", nil, 0); c.Chosen != "20" || !strings.Contains(c.Why, "not measured here") {
 		t.Errorf("nothing measured: %+v", c)
 	}
 	won := append(slices.Clone(main), cellOf(all.Env, "40", "burst", 1100, 1.8, 0.2), cellOf(all.Env, "40", "one", 151, 0.3, 0.05))
-	if c := all.choose("20", won); c.Chosen != "40" || !slices.Equal(c.Measured, []string{"20", "40"}) {
+	if c := all.choose("20", won, 0); c.Chosen != "40" || !slices.Equal(c.Measured, []string{"20", "40"}) {
 		t.Errorf("40 gains a burst and loses nothing: %+v", c)
 	}
 	lost := append(slices.Clone(main), cellOf(all.Env, "40", "burst", 1100, 1.8, 0.2), cellOf(all.Env, "40", "one", 140, 0.3, 0.05))
-	if c := all.choose("20", lost); c.Chosen != "20" || !strings.Contains(c.Why, "40 loses one") {
+	if c := all.choose("20", lost, 0); c.Chosen != "20" || !strings.Contains(c.Why, "40 loses one") {
 		t.Errorf("40 gains a burst and loses one stream by 7%%: %+v", c)
 	}
 	later := append(slices.Clone(main), cellOf(all.Env, "40", "burst", 1100, 2.6, 0.2))
-	if c := all.choose("20", later); c.Chosen != "20" || !strings.Contains(c.Why, "first token") {
+	if c := all.choose("20", later, 0); c.Chosen != "20" || !strings.Contains(c.Why, "first token") {
 		t.Errorf("40 gains tok/s and its first token comes 0.6 s later: %+v", c)
 	}
 	noise := append(slices.Clone(main), cellOf(all.Env, "40", "burst", 1010, 2.0, 0.2))
-	if c := all.choose("20", noise); c.Chosen != "20" || !strings.Contains(c.Why, "within the spread") {
+	if c := all.choose("20", noise, 0); c.Chosen != "20" || !strings.Contains(c.Why, "within the spread") {
 		t.Errorf("40 is 1%% faster: %+v", c)
 	}
 	room := append(slices.Clone(main), cellOf(all.Env, "40", "burst", 1200, 1.5, 0.2))
 	room[2].NoRoom = 3
-	if c := all.choose("20", room); c.Chosen != "20" || !strings.Contains(c.Why, "out of device memory") {
+	if c := all.choose("20", room, 0); c.Chosen != "20" || !strings.Contains(c.Why, "out of device memory") {
 		t.Errorf("40 is faster and ran out of memory: %+v", c)
 	}
 	// A value that changes bits is not chosen on speed alone.
 	kv := paramOf(t, "MEMDOORLLM_KV")
 	fast := append(slices.Clone(main), cellOf(kv.Env, "q8_0", "burst", 1150, 2.0, 0.2))
-	if c := kv.choose("f16", fast); c.Chosen != "f16" || !strings.Contains(c.Why, "KL was not measured") {
+	if c := kv.choose("f16", fast, 0); c.Chosen != "f16" || !strings.Contains(c.Why, "KL was not measured") {
 		t.Errorf("q8_0 gains with no KL: %+v", c)
 	}
 	fast[2].KL = 0.002
-	if c := kv.choose("f16", fast); c.Chosen != "q8_0" {
+	if c := kv.choose("f16", fast, 0); c.Chosen != "q8_0" {
 		t.Errorf("q8_0 gains with its KL measured: %+v", c)
 	}
 }

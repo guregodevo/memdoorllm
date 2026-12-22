@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/guregodevo/memdoorllm/envvar"
 	"io"
+	"math"
 	"os"
 	"slices"
 	"strconv"
@@ -142,13 +143,7 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 		// the device for the next (dropIdle's way), and one that failed
 		// leaves nothing half done (a reset, as the server does after an
 		// engine failure).
-		if p.NoRoom > 0 {
-			e.ResetSessions()
-		} else {
-			for _, g := range e.groups() {
-				g.dropAllIdle()
-			}
-		}
+		e.clearLoad(p.NoRoom)
 		if err != nil {
 			return stats, err
 		}
@@ -205,6 +200,7 @@ func (e *Engine) analyzeParams(s AnalyzeShape, n int, stats *PlanStats, log io.W
 			k()
 		}
 	}()
+	var chosen, defaults [][2]string
 	for _, par := range planParams {
 		if !par.Valid(e.arch, s.Streams, devices) {
 			continue
@@ -221,32 +217,65 @@ func (e *Engine) analyzeParams(s AnalyzeShape, n int, stats *PlanStats, log io.W
 		}
 		keep = append(keep, func() { setParam(par.Env, def); os.Unsetenv(par.Env) })
 		stats.Cells = slices.DeleteFunc(stats.Cells, func(c PlanCell) bool { return c.Param == par.Env })
+		// Its default first and again last: how far two runs of one cell
+		// part is the spread a gain must pass (stats.Spread).
 		values := append([]string{def}, slices.DeleteFunc(slices.Clone(par.Values), func(v string) bool { return v == def })...)
-		for _, v := range values {
+		values = append(values, def)
+		var first PlanCell
+		for i, v := range values {
 			setParam(par.Env, v)
 			p, cell, _, err := e.analyzeLoad(s, n, 0, func() int64 { return 0 })
 			n++
-			if p.NoRoom > 0 {
-				e.ResetSessions()
-			} else {
-				for _, g := range e.groups() {
-					g.dropAllIdle()
-				}
-			}
+			e.clearLoad(p.NoRoom)
 			if err != nil {
 				return err
 			}
 			cell.Param, cell.Value = par.Env, v
+			switch {
+			case i == 0:
+				first = cell
+			case i == len(values)-1 && first.TokS > 0 && cell.TokS > 0:
+				stats.Spread = max(stats.Spread, math.Abs(cell.TokS-first.TokS)/max(cell.TokS, first.TokS))
+			}
 			stats.Cells = append(stats.Cells, cell)
 			if log != nil {
 				fmt.Fprintf(log, "analyze: %s=%s, %d streams of %d tokens: %.1f tok/s, one stream %.1f, first token p90 %.2f s, longest gap p90 %.2f s%s\n",
 					par.Env, v, cell.Streams, s.Tokens, cell.TokS, cell.OneStream, cell.FirstP90, cell.GapP90, noRoomSaid(cell.NoRoom))
 			}
 		}
-		c := par.choose(def, stats.Cells)
+		c := par.choose(def, stats.Cells, stats.spread())
 		setParam(par.Env, c.Chosen)
+		if c.Chosen != def {
+			chosen = append(chosen, [2]string{par.Env, c.Chosen})
+			defaults = append(defaults, [2]string{par.Env, def})
+		}
 		if log != nil {
-			fmt.Fprintf(log, "analyze: %s: %s (%s)\n", par.Env, c.Chosen, c.Why)
+			fmt.Fprintf(log, "analyze: %s: %s (%s; spread %.1f%%)\n", par.Env, c.Chosen, c.Why, 100*stats.spread())
+		}
+	}
+	// The values chosen one at a time, together, against every default
+	// (Choices keeps them only when they win so).
+	stats.Cells = slices.DeleteFunc(stats.Cells, func(c PlanCell) bool { return c.Param == jointParam })
+	if len(chosen) == 0 {
+		return nil
+	}
+	for _, arm := range []struct {
+		name string
+		set  [][2]string
+	}{{"defaults", defaults}, {"chosen", chosen}} {
+		for _, kv := range arm.set {
+			setParam(kv[0], kv[1])
+		}
+		_, cell, _, err := e.analyzeLoad(s, n, 0, func() int64 { return 0 })
+		n++
+		e.clearLoad(cell.NoRoom)
+		if err != nil {
+			return err
+		}
+		cell.Param, cell.Value = jointParam, arm.name
+		stats.Cells = append(stats.Cells, cell)
+		if log != nil {
+			fmt.Fprintf(log, "analyze: %s together: %.1f tok/s, one stream %.1f, first token p90 %.2f s\n", arm.name, cell.TokS, cell.OneStream, cell.FirstP90)
 		}
 	}
 	return nil
@@ -516,4 +545,17 @@ func quantile(xs []float64, q float64) float64 {
 	s := slices.Clone(xs)
 	slices.Sort(s)
 	return s[min(len(s)-1, int(q*float64(len(s))))]
+}
+
+// clearLoad leaves nothing of a load on the device for the next: its idle
+// conversations dropped (dropIdle's way), or, after one out of room, the
+// sessions reset, as the server does after an engine failure.
+func (e *Engine) clearLoad(noRoom int) {
+	if noRoom > 0 {
+		e.ResetSessions()
+		return
+	}
+	for _, g := range e.groups() {
+		g.dropAllIdle()
+	}
 }

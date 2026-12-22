@@ -551,11 +551,7 @@ func planFor(a arch, cfg qwen.Config, in planIn) Plan {
 func (p *Plan) plan(a arch, stats PlanStats, sla SLA) {
 	defer func() { p.TodoPoints, p.TodoCells = stats.Todo(a, p.Streams, p.Devices, p.StateBytes) }()
 	if !sla.Asked() {
-		for _, par := range planParams {
-			if par.Valid(a, p.Streams, p.Devices) {
-				p.Choices = append(p.Choices, par.choose(par.Default(a, p.Streams), stats.Cells))
-			}
-		}
+		p.Choices = stats.Choices(a, p.Streams, p.Devices)
 		return
 	}
 	if sla.Load == "" {
