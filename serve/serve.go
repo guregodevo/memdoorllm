@@ -322,7 +322,11 @@ type chatRequest struct {
 	RepetitionPenalty   *float64        `json:"repetition_penalty"`
 	MaxTokens           int             `json:"max_tokens"`
 	MaxCompletionTokens int             `json:"max_completion_tokens"`
-	Seed                *uint64         `json:"seed"`
+	// IgnoreEOS runs the reply to its max_tokens past the model's end of
+	// turn, as vLLM's and llama.cpp's ignore_eos: a benchmark's replies of
+	// one length on every server. Without max_tokens it does nothing.
+	IgnoreEOS bool    `json:"ignore_eos"`
+	Seed      *uint64 `json:"seed"`
 	// ReasoningEffort is how much the model may think (none, minimal, low,
 	// medium, high, xhigh, max), for a family that takes it.
 	ReasoningEffort string `json:"reasoning_effort"`
@@ -484,6 +488,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		if grant != nil && grant.MaxTokens > 0 && (opts.ToWindow || opts.MaxTokens > grant.MaxTokens) {
 			opts.MaxTokens, opts.ToWindow = grant.MaxTokens, false
 		}
+		opts.IgnoreStops = req.IgnoreEOS && opts.MaxTokens > 0
 		if req.Seed != nil {
 			opts.Seed = *req.Seed
 		} else {

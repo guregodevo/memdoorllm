@@ -4,7 +4,7 @@ sent at i*INTERVAL s plus a seeded uniform(-JITTER, JITTER) s (0: periodic, as s
 Also: the gaps of 0.3 s or more a stream sees (mean a stream), and the p90 of the streams' longest gap. Per stream: time to first token and the gaps between its streamed chunks once
 it has begun. Prints one JSON line: wall, tokens, box tok/s, time to first token (median, max), the gaps' p50, p99
 and max, and the streams' longest gap (median, max): how long a running stream froze while others arrived."""
-import json, random, sys, threading, time, urllib.request
+import os, json, random, sys, threading, time, urllib.request
 
 port, model, n, interval = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), float(sys.argv[4])
 words = int(sys.argv[5]) if len(sys.argv) > 5 else 1100
@@ -23,7 +23,8 @@ def one(i, t_start, out):
     prompt = (f"Request {i}. Notes: " + " ".join(rng.choice(W) for _ in range(words))
               + "\n\nWrite a very long, detailed story about these notes. Do not stop early.")
     body = {"model": model, "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": max_tok, "temperature": 1.0, "stream": True}
+            "max_tokens": max_tok, "temperature": 1.0, "stream": True,
+            **({"ignore_eos": True} if os.environ.get("IGNORE_EOS") == "1" else {})}
     if usage:
         body["stream_options"] = {"include_usage": True}
     req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(body).encode(),
