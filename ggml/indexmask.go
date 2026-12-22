@@ -80,11 +80,12 @@ func (b *Backend) IndexMask(s engine.Tensor, positions []int, T, r, k int) engin
 			sel = C.ggml_mul(ctx, C.ggml_add(ctx, gt, take), valid)
 		}
 		if consecutive {
-			// A prompt's chunk: its queries' own unfinished block (done)
-			// marked with their picks, each block's r tokens, then the
-			// causal cut at each query, in place: 4 passes over [T, L]
-			// where the cut below made 15, 1.8 s of a 32k prompt's 10.1 s
-			// of kernels on an RTX 3090 (2026-12-22). The same 0 and -Inf.
+			// A prompt's chunk: each query's picks over its blocks' r
+			// tokens, plus its own unfinished block (done) up to itself,
+			// the first (p+1) - done*r of that block's r tokens. 5 passes
+			// over [T, L] where the cut below made 15, 1.8 s of a 32k
+			// prompt's 10.1 s of kernels on an RTX 3090 (2026-12-22). The
+			// same 0 and -Inf.
 			nbT := (T + r - 1) / r
 			if nbT > nb {
 				sel = C.ggml_concat(ctx, sel, C.ggml_fill(ctx, C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_F32, C.int64_t(nbT-nb), C.int64_t(L)), 0), 0)
@@ -92,13 +93,17 @@ func (b *Backend) IndexMask(s engine.Tensor, positions []int, T, r, k int) engin
 			nT := C.ggml_reshape_2d(ctx, C.ggml_arange(ctx, 0, C.float(nbT), 1), C.int64_t(nbT), 1)
 			d := C.ggml_sub(ctx, grid(td.t, sel), grid(nT, sel)) // done - n, whole numbers
 			own := C.ggml_sub(ctx, C.ggml_step(ctx, C.ggml_scale_bias(ctx, d, 1, 0.5)), C.ggml_step(ctx, C.ggml_scale_bias(ctx, d, 1, -0.5)))
-			keep := C.ggml_add(ctx, sel, own)
-			cells := C.ggml_repeat_4d(ctx, C.ggml_reshape_3d(ctx, keep, 1, C.int64_t(nbT), C.int64_t(L)), C.int64_t(r), C.int64_t(nbT), C.int64_t(L), 1)
+			// Token j of the own block is read while j < (p+1) - done*r.
+			j := C.ggml_reshape_3d(ctx, C.ggml_arange(ctx, 0, C.float(r), 1), C.int64_t(r), 1, 1)
+			m := C.ggml_reshape_3d(ctx, C.ggml_sub(ctx, tp.t, tdr.t), 1, 1, C.int64_t(L))
+			upTo := C.ggml_step(ctx, C.ggml_sub(ctx, C.ggml_repeat_4d(ctx, m, C.int64_t(r), 1, C.int64_t(L), 1), j)) // [r, 1, L]
+			cells := C.ggml_repeat_4d(ctx, C.ggml_reshape_3d(ctx, own, 1, C.int64_t(nbT), C.int64_t(L)), C.int64_t(r), C.int64_t(nbT), C.int64_t(L), 1)
+			cells = C.ggml_add(ctx, C.ggml_mul(ctx, cells, upTo), C.ggml_reshape_3d(ctx, sel, 1, C.int64_t(nbT), C.int64_t(L)))
 			cells = C.ggml_reshape_2d(ctx, cells, C.int64_t(nbT*r), C.int64_t(L))
 			if nbT*r != T {
 				cells = C.ggml_cont(ctx, C.ggml_view_2d(ctx, cells, C.int64_t(T), C.int64_t(L), cells.nb[1], 0))
 			}
-			return C.ggml_diag_mask_inf_inplace(ctx, C.ggml_log(ctx, cells), C.int(positions[0]))
+			return C.ggml_log(ctx, cells)
 		}
 		// Each block's r tokens, then zeros to T.
 		exp := C.ggml_repeat_4d(ctx, C.ggml_reshape_3d(ctx, sel, 1, C.int64_t(nb), C.int64_t(L)), C.int64_t(r), C.int64_t(nb), C.int64_t(L), 1)
