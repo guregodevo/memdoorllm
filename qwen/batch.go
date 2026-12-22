@@ -510,10 +510,17 @@ func candidatesFor(gens []*Gen) int {
 	for _, g := range gens {
 		p := g.p
 		if g.late || g.S.OnLogits != nil || len(g.gen) < len(g.S.Force) || p.Grammar != nil ||
-			p.Temp <= 0 || p.TopK <= 0 || (p.RepeatPenalty > 1 && p.RepeatLastN <= 0) {
+			(p.Temp > 0 && p.TopK <= 0) || (p.RepeatPenalty > 1 && p.RepeatLastN <= 0) {
 			return 0
 		}
 		n := p.TopK
+		if p.Temp <= 0 {
+			// Greedy: the top candidate, which the device draws at a
+			// temperature of zero, and sampleCandidates takes. Every logit
+			// read to the host was a megabyte a step of Qwen4's 248,320,
+			// and no step was launched ahead (engine.GPUPipe).
+			n = 1
+		}
 		if p.RepeatPenalty > 1 {
 			n += p.RepeatLastN
 		}
