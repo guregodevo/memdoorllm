@@ -34,33 +34,34 @@ func (m *Model) SetPooledKeys(b engine.Backend, on bool) bool {
 }
 
 // poolChunk is a chunk's raw keys raw [1, 1, L, Dim] at offset with each
-// block that ends in it keyed in its last slot (Indexer.Pooled), in the
-// cache's f16: the block's cells before the chunk from cache st. The
-// key is the one blocks makes from the same cells.
+// block that ends in it keyed in its last slot (Indexer.Pooled): the
+// block's cells before the chunk from cache st. The key is the one blocks
+// makes from the same cells. It is f32 of values the cache's f16 holds as
+// they are: a Concat of f16 along tokens is a cache append on ggml (a
+// buffer with room, 194 MiB a layer at 3k tokens).
 func (x *Indexer) poolChunk(b engine.Backend, raw engine.Tensor, st *qwen.KVCache, offset, L int, like engine.Tensor) engine.Tensor {
 	r := x.Ratio
 	T := offset + L
 	first, nc := offset/r, T/r
-	if rr, ok := b.(engine.RawReader); ok && rr.DTypeOf(raw) == engine.F32 {
-		raw = b.Cast(raw, engine.F16) // as the cache keeps it
-	}
 	if nc <= first {
 		return raw
 	}
+	half := func(t engine.Tensor) engine.Tensor { return b.Cast(b.Cast(t, engine.F16), engine.F32) }
+	raw = half(raw)          // as the cache keeps it
 	lead := offset - first*r // the first block's cells before the chunk
 	cells := b.Slice(raw, 2, 0, nc*r-offset)
 	if lead > 0 {
-		cells = b.Concat(b.Slice(st.K, 2, first*r, offset), cells, 2)
+		cells = b.Concat(b.Cast(b.Slice(st.K, 2, first*r, offset), engine.F32), cells, 2)
 	}
 	n := nc - first
 	rows := b.Reshape(cells, 1, n, r, x.Dim)
-	mean := b.Mean(b.Cast(rows, engine.F32), 2)
+	mean := b.Mean(rows, 2)
 	if rr, ok := b.(engine.RawReader); ok {
 		mean = b.Cast(mean, rr.DTypeOf(like))
 	}
 	keys := x.KNorm.Forward(b, mean)
 	keys = b.RoPE(b.Reshape(keys, 1, 1, n, x.Dim), x.RopeDims, false, x.RopeBase, float32(r), first)
-	keys = b.Reshape(b.Cast(keys, engine.F16), 1, n, 1, x.Dim)
+	keys = b.Reshape(half(keys), 1, n, 1, x.Dim)
 	out := b.Reshape(b.Concat(b.Slice(rows, 2, 0, r-1), keys, 2), 1, 1, n*r, x.Dim)
 	out = b.Slice(out, 2, lead, n*r)
 	if nc*r < T {
