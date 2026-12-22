@@ -613,7 +613,7 @@ func (b *Backend) jitMoEGather(tx, ti, q, up *tensor, sw jitSiteWeight, keep ...
 		return nil
 	}
 	if !planned && up == nil && sw.w != nil && !jitTuningNow() {
-		defer jitNoteSite(site, sw) // once its guess is built (jitdense.go)
+		defer jitNoteSite(site, sw) // once its guess is built, for ANALYZE (jitdense.go)
 	}
 	// The route kernel records the real routings the tuner will time on,
 	// while a training run profiles (jitProfile).

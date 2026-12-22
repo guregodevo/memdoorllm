@@ -48,8 +48,8 @@ func (b *Backend) jitDense(tx, q *tensor, w, sc, bi engine.Tensor, groupSize, bi
 		return nil
 	}
 	if !planned {
-		// Noted once its guess is built: the site's variants then compile
-		// on workers (jitCompileSite), the guess not queued behind them.
+		// Noted once its guess is built, for the next ANALYZE to tune
+		// (JITTuneAll).
 		if !jitTuningNow() {
 			defer jitNoteSite(site, jitSiteWeight{w, sc, bi, groupSize, bits})
 		}
