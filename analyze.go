@@ -60,8 +60,11 @@ const analyzeReply = 256
 // leaves it out. The planner calls it when it has no fit (Explain), and a
 // server opening with none (OpenPlanned);
 // so does memdoorllm analyze run. It measures a GPU: on the CPU it fails.
-// log, when not nil, gets a line a load.
+// log, when not nil, gets a line a load. Shapes given are a look, not
+// statistics: their loads are measured and said, nothing is saved and no
+// parameter is measured (memdoorllm analyze run --shapes).
 func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, error) {
+	look := shapes != nil
 	if len(shapes) == 0 {
 		shapes = analyzeShapes(ContextLength(modelDir))
 	}
@@ -198,8 +201,10 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 	}
 	// What the loads measured is kept before the parameters are: a run
 	// that fails in them keeps the memory model and the speeds.
-	if err := stats.Save(modelDir); err != nil {
-		return stats, err
+	if !look {
+		if err := stats.Save(modelDir); err != nil {
+			return stats, err
+		}
 	}
 	ceiling := e.ceilings(modelDir, total, devices)
 	for i, c := range stats.Cells {
@@ -209,6 +214,9 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 				fmt.Fprintf(log, "analyze: %d streams of %d tokens: %.1f tok/s%s\n", c.Streams, c.PromptTokens, c.TokS, stats.Cells[i].share())
 			}
 		}
+	}
+	if look {
+		return stats, nil
 	}
 	if at.Streams > 0 {
 		if err := e.analyzeParams(at, len(shapes), base, used, ceiling, &stats, log); err != nil {

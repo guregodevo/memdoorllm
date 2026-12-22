@@ -14,6 +14,7 @@ import (
 // its cards, kept beside the JIT's plans (llm.PlanStats).
 //
 //	analyze run   MODEL   measure them on this machine's GPUs (llm.Analyze, what explain and a server run with none)
+//	analyze run   MODEL --shapes 8x1459 [--reply 256]   those loads only, said, nothing saved
 //	analyze cell  MODEL --load L --streams N [--param NAME --value V] < a cell's JSON
 //	analyze show  MODEL
 //	analyze reset MODEL
@@ -32,9 +33,29 @@ func analyzeCmd(args []string, in io.Reader, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		stats, err := llm.Analyze(dir, nil, out)
+		// --shapes 8x1459,1x2048: those loads only, measured and said, a
+		// look that saves nothing (--reply tokens each).
+		fs := flag.NewFlagSet("analyze run", flag.ContinueOnError)
+		shapesArg := fs.String("shapes", "", "loads as STREAMSxTOKENS, comma-separated: measured and said, nothing saved")
+		reply := fs.Int("reply", 256, "with --shapes: the tokens each reply decodes")
+		if err := fs.Parse(args[2:]); err != nil {
+			return err
+		}
+		var shapes []llm.AnalyzeShape
+		for _, f := range strings.FieldsFunc(*shapesArg, func(r rune) bool { return r == ',' }) {
+			var sh llm.AnalyzeShape
+			if _, err := fmt.Sscanf(f, "%dx%d", &sh.Streams, &sh.Tokens); err != nil || sh.Streams < 1 || sh.Tokens < 1 {
+				return fmt.Errorf("--shapes: %q is not STREAMSxTOKENS", f)
+			}
+			sh.Reply = *reply
+			shapes = append(shapes, sh)
+		}
+		stats, err := llm.Analyze(dir, shapes, out)
 		if err != nil {
 			return err
+		}
+		if shapes != nil {
+			return nil
 		}
 		fmt.Fprintf(out, "%d loads kept for %s on %d device(s) of %.1f GB together\n", len(stats.Points), model, stats.Devices, float64(stats.DeviceBytes)/1e9)
 		return nil
