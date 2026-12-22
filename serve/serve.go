@@ -1292,10 +1292,14 @@ func cancelledError() map[string]any {
 	return errorBody(http.StatusServiceUnavailable, "cancelled: memdoorllm is stopping or the client left")
 }
 
-// chatErrorCode is the status a failed chat is answered with: 503 for a
-// prompt the device has no room for even alone (llm.ErrNoRoom), which a
-// client may send again later; 500 otherwise.
+// chatErrorCode is the status a failed chat is answered with: 400 for a
+// prompt longer than the device holds of one conversation (llm.ErrTooLong);
+// 503 for a prompt the device has no room for even alone (llm.ErrNoRoom),
+// which a client may send again later; 500 otherwise.
 func chatErrorCode(err error) int {
+	if errors.Is(err, llm.ErrTooLong) {
+		return http.StatusBadRequest // sent again, it finds no more room
+	}
 	if errors.Is(err, llm.ErrNoRoom) {
 		return http.StatusServiceUnavailable
 	}
