@@ -197,6 +197,34 @@ func (p *kvPool) Append(k, v engine.Tensor, at []int) {
 	b.mu.Unlock()
 }
 
+// WriteAt writes k [B, Hk, 1, D] at row j's slot idx[j] of the keys
+// (engine.PoolWriter), a node after the writes before it.
+func (p *kvPool) WriteAt(k, idx engine.Tensor) {
+	b := p.b
+	tk, ti := as(k), as(idx)
+	B := tk.shape[0]
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.rec == nil {
+		b.newRec()
+	}
+	ctx := b.rec
+	src := C.ggml_cont(ctx, f32(ctx, tk))
+	if p.k.kv8() {
+		src = C.ggml_cont(ctx, q8Source(ctx, tk))
+	}
+	base := p.k.grp.base
+	if B != p.rows {
+		base = C.ggml_view_4d(ctx, base, base.ne[0], base.ne[1], base.ne[2], C.int64_t(B), base.nb[1], base.nb[2], base.nb[3], 0)
+		C.ggml_backend_view_init(base)
+	}
+	i := C.ggml_reshape_3d(ctx, contig(ctx, ti.t), 1, 1, C.int64_t(B))
+	b.extra = append(b.extra, C.ggml_set_rows(ctx, base, src, i))
+	b.extraDeps = append(b.extraDeps, tk, ti)
+}
+
+var _ engine.PoolWriter = (*kvPool)(nil)
+
 // poolColsAt is the elements of each row's token at[j] in a transposed
 // value pool of room tokens, m elements a token a row.
 func poolColsAt(at []int, room, m int) []int32 {

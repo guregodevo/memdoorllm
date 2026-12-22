@@ -129,6 +129,13 @@ type KVAppender interface {
 	AppendKV(buf, view Tensor, n int, x Tensor) (newBuf, newView Tensor)
 }
 
+// PoolWriter is a pool that writes k [B, Hk, 1, D] at row j's slot idx[j]
+// (ints), after the writes before it in the step: where a step's own
+// results go other than at its tokens.
+type PoolWriter interface {
+	WriteAt(k, idx Tensor)
+}
+
 // RowGatherer is a backend that takes one row of each batch entry: x [B,
 // N, M] and idx [B] (ints) -> [B, 1, M], entry j's row idx[j], as f32.
 type RowGatherer interface {

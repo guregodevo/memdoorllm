@@ -186,9 +186,9 @@ func (a *IndexedAttention) ForwardBatch(b engine.Backend, x engine.Tensor, kvs, 
 	split := a.Idx.Heads * a.Idx.Dim
 	qk := a.Idx.QK.Forward(b, x)
 	raw := b.Slice(qk, 2, split, split+a.Idx.Dim) // [1, B, Dim]
-	var pooled func(engine.Pool, engine.Tensor) engine.Tensor
+	var pooled func(engine.Pool)
 	if a.Idx.Pooled {
-		pooled = func(p engine.Pool, k engine.Tensor) engine.Tensor { return a.Idx.poolStep(b, p, k, offsets, qk) }
+		pooled = func(p engine.Pool) { a.Idx.poolStep(b, p, offsets, qk) }
 	}
 	pool := AppendKeys(b, idxs, raw, offsets, a.Idx.Dim, pooled)
 	if !pastBudget(offsets, a.Idx.Budget) || pool == nil {

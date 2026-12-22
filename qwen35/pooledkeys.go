@@ -20,6 +20,8 @@ func (m *Model) SetPooledKeys(b engine.Backend, on bool) bool {
 	_, rg := b.(engine.RowGatherer)
 	_, rr := b.(engine.RelRows)
 	_, pr := b.(engine.PositionsRoPE)
+	// Its pools must write at a slot (engine.PoolWriter): ggml's, the
+	// one backend that pools.
 	_, kp := b.(engine.KVPooler)
 	on = on && rg && rr && pr && kp
 	for _, l := range m.Blocks {
@@ -79,43 +81,31 @@ func (x *Indexer) pooledBlocks(b engine.Backend, all engine.Tensor, nb int) engi
 	return b.Reshape(b.Slice(cells, 2, r-1, r), B, nb, x.Dim)
 }
 
-// poolStep is B rows' new raw keys k [B, 1, 1, Dim] with each row whose
-// token ends a block given the block's key instead (Indexer.Pooled): its
-// first Ratio-1 cells from pool, the row's own key last, as poolChunk
-// makes it.
-func (x *Indexer) poolStep(b engine.Backend, pool engine.Pool, k engine.Tensor, offsets []int, like engine.Tensor) engine.Tensor {
+// poolStep keys the block of each of B rows in its last slot of the pool
+// (Indexer.Pooled), once the step's raw keys are in: the mean of the
+// block's Ratio cells, as poolChunk makes it. A row whose token does not
+// end its block writes a slot past it, which its own raw key takes first
+// when it comes, and nothing reads before.
+func (x *Indexer) poolStep(b engine.Backend, pool engine.Pool, offsets []int, like engine.Tensor) {
 	r, B := x.Ratio, len(offsets)
 	rr := b.(engine.RelRows)
 	keys := b.Slice(pool.Tensors()[0], 0, 0, B) // [B, 1, room, Dim]
-	room := pool.Room()
-	blk := rr.StepRowInts(offsets, func(o []int) []int32 {
-		v := make([]int32, len(o))
-		for j, p := range o {
-			v[j] = int32(p / r)
-		}
-		return v
-	}, B)
-	cur := b.(engine.RowGatherer).RowsAt(b.Reshape(keys, B, room/r, r*x.Dim), blk) // [B, 1, r*Dim]
-	own := b.Cast(b.Cast(b.Reshape(k, B, 1, x.Dim), engine.F16), engine.F32)       // as the cache keeps it
-	cells := b.Concat(b.Slice(b.Reshape(cur, B, r, x.Dim), 1, 0, r-1), own, 1)     // [B, r, Dim]
-	mean := b.Reshape(b.Mean(b.Reshape(cells, B, 1, r, x.Dim), 2), B, 1, x.Dim)    // as poolChunk's
+	at := func(slot func(blk int) int) engine.Tensor {
+		return rr.StepRowInts(offsets, func(o []int) []int32 {
+			v := make([]int32, len(o))
+			for j, p := range o {
+				v[j] = int32(slot(p / r))
+			}
+			return v
+		}, B)
+	}
+	blk := at(func(n int) int { return n })
+	cells := b.(engine.RowGatherer).RowsAt(b.Reshape(keys, B, pool.Room()/r, r*x.Dim), blk) // [B, 1, r*Dim]
+	mean := b.Reshape(b.Mean(b.Reshape(cells, B, 1, r, x.Dim), 2), B, 1, x.Dim)
 	if rr2, ok := b.(engine.RawReader); ok {
 		mean = b.Cast(mean, rr2.DTypeOf(like))
 	}
 	key := x.KNorm.Forward(b, mean)
 	key = b.(engine.PositionsRoPE).RoPEAt(b.Reshape(key, 1, 1, B, x.Dim), x.RopeDims, false, x.RopeBase, float32(r), blk)
-	flag := func(end bool) engine.Tensor {
-		return rr.StepRowFloats(offsets, func(o []int) []float32 {
-			v := make([]float32, len(o))
-			for j, p := range o {
-				if ((p+1)%r == 0) == end {
-					v[j] = 1
-				}
-			}
-			return v
-		}, B, 1, 1, 1)
-	}
-	key = b.Reshape(b.Cast(b.Cast(key, engine.F16), engine.F32), B, 1, 1, x.Dim)
-	kk := b.Reshape(k, B, 1, 1, x.Dim)
-	return b.Add(b.Mul(key, flag(true)), b.Mul(kk, flag(false)))
+	pool.(engine.PoolWriter).WriteAt(b.Reshape(key, B, 1, 1, x.Dim), at(func(n int) int { return n*r + r - 1 }))
 }
