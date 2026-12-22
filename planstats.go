@@ -100,6 +100,10 @@ type PlanCell struct {
 	// bytes in use at the load's peak.
 	Round int   `json:",omitempty"`
 	Peak  int64 `json:",omitempty"`
+	// KLFloor is the KL two readings the model gives alike part by (two
+	// other chunkings of one prompt, playbook 7.8): a value's KL counts
+	// as the same quality within it.
+	KLFloor float64 `json:",omitempty"`
 	// Ceiling is the most tok/s the load's step allows: the bytes the plan
 	// says it reads, over the card's measured bandwidth (rule 5).
 	Ceiling float64 `json:",omitempty"`
@@ -383,7 +387,11 @@ type planParam struct {
 	// Sampling: it acts on the tokens drawn, not on a greedy decode's
 	// time: ANALYZE, decoding greedily, does not buy runs of it.
 	Sampling bool
-	Why      string
+	// Chunk: its value is the tokens a prompt is read in at a time (0 for
+	// whole): ANALYZE measures its KL as the same prompt read in those
+	// chunks, against a floor of two other chunkings (rule 9).
+	Chunk bool
+	Why   string
 }
 
 func fixed(v string) func(arch, int) string { return func(arch, int) string { return v } }
@@ -397,7 +405,7 @@ func anyArch(arch, int, int) bool { return true }
 var planParams = []planParam{
 	{Env: "MEMDOORLLM_KV", Values: []string{"f16", "q8_0"}, Default: fixed("f16"), Valid: anyArch,
 		Why: "the keys' cache in 8 bits: half the bytes a step reads of them and room for more streams; Inkling 2 at 8 streams 196 -> 162 tok/s, 12 fit where 8 did (rule 12)"},
-	{Env: "MEMDOORLLM_PREFILL_SLICE", Values: []string{"0", "256", "512", "1024"}, Valid: func(a arch, streams, _ int) bool { return streams >= 2 },
+	{Env: "MEMDOORLLM_PREFILL_SLICE", Values: []string{"0", "256", "512", "1024"}, Chunk: true, Valid: func(a arch, streams, _ int) bool { return streams >= 2 },
 		Default: func(a arch, streams int) string {
 			if streams >= 2 && (a.deltaNet || a.plain || a.relAttn) {
 				return "512"
@@ -575,14 +583,22 @@ func (p planParam) choose(def string, cells []PlanCell) ParamChoice {
 			continue
 		}
 		gain, loads, better, worse, few := 0.0, 0, false, "", false
-		klKnown := p.SameBits
+		klHeld, klSaid := p.SameBits, "its KL was not measured"
 		for load, b := range base {
 			m, ok := by[v][load]
 			if !ok {
 				continue
 			}
 			loads++
-			klKnown = klKnown || slices.ContainsFunc(m, func(c PlanCell) bool { return c.KL >= 0 })
+			for _, c := range m {
+				switch {
+				case c.KL < 0:
+				case c.KL <= c.KLFloor:
+					klHeld = true
+				default:
+					klSaid = fmt.Sprintf("its next token's KL %.4f is past the floor of %.4f", c.KL, c.KLFloor)
+				}
+			}
 			if len(m) < planRounds || len(b) < planRounds {
 				few = true
 				continue
@@ -608,8 +624,8 @@ func (p planParam) choose(def string, cells []PlanCell) ParamChoice {
 			lost = append(lost, fmt.Sprintf("%s has a load of fewer than %d runs a value: one run each proves nothing (rule 18)", v, planRounds))
 		case !better:
 			lost = append(lost, v+" is within the spread of its runs")
-		case !klKnown:
-			lost = append(lost, v+" gains but changes bits and its KL was not measured")
+		case !klHeld:
+			lost = append(lost, v+" gains but changes bits and "+klSaid)
 		case gain/float64(loads) > best:
 			best, c.Chosen = gain/float64(loads), v
 			c.Why = fmt.Sprintf("%s: no load of %d worse in %d runs each, one better in every run, tok/s %+.1f%% on average", v, loads, planRounds, 100*gain/float64(loads))

@@ -2,7 +2,7 @@
 """streams.py PORT MODEL N [PROMPT_WORDS] [MAX_TOKENS] [usage|nousage] [SEED]: N streamed requests at once, each its own
 prompt of PROMPT_WORDS words, temperature 1. With "usage" the stream's usage
 (vLLM) counts the tokens, not the chunks."""
-import json, random, sys, threading, time, urllib.request
+import os, json, random, sys, threading, time, urllib.request
 
 port, model, n = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])
 words = int(sys.argv[4]) if len(sys.argv) > 4 else 1100
@@ -18,7 +18,8 @@ def one(i, out):
     prompt = (f"{rng.choice(W)} {seed} request {i}. Notes: " + " ".join(rng.choice(W) for _ in range(words))
               + "\n\nWrite a very long, detailed story about these notes. Do not stop early.")
     req_body = {"model": model, "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": max_tok, "temperature": 1.0, "stream": True}
+                "max_tokens": max_tok, "temperature": 1.0, "stream": True,
+            **({"ignore_eos": True} if os.environ.get("IGNORE_EOS") == "1" else {})}
     if usage:
         req_body["stream_options"] = {"include_usage": True}
     body = json.dumps(req_body).encode()

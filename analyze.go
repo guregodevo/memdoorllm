@@ -60,8 +60,27 @@ const analyzeReply = 256
 // leaves it out. The planner calls it when it has no fit (Explain), and a
 // server opening with none (OpenPlanned);
 // so does memdoorllm analyze run. It measures a GPU: on the CPU it fails.
-// log, when not nil, gets a line a load.
+// log, when not nil, gets a line a load. Shapes given are a look, not
+// statistics: their loads are measured and said, nothing is saved and no
+// parameter is measured (memdoorllm analyze run --shapes).
 func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, error) {
+	return analyze(modelDir, shapes, nil, log)
+}
+
+// AnalyzeParams is Analyze for the parameters named alone: no memory load
+// is run again, and the points, the kernels' plans and the bandwidth saved
+// are kept; the parameters are measured at the shape the saved loads give
+// (the most streams of 2,048 tokens that fit). For a parameter added or
+// changed, without the hour of loads.
+func AnalyzeParams(modelDir string, names []string, log io.Writer) (PlanStats, error) {
+	if len(names) == 0 {
+		return PlanStats{}, errors.New("llm: analyze: no parameter named")
+	}
+	return analyze(modelDir, nil, names, log)
+}
+
+func analyze(modelDir string, shapes []AnalyzeShape, params []string, log io.Writer) (PlanStats, error) {
+	look := shapes != nil
 	if len(shapes) == 0 {
 		shapes = analyzeShapes(ContextLength(modelDir))
 	}
@@ -100,8 +119,22 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 	// What this run measures replaces what an earlier one did: the
 	// points, the kernels, and the bursts at main's settings. The
 	// parameters' cells stay.
-	stats.Model, stats.Points, stats.Kernels, stats.Bandwidth = modelDir, nil, nil, 0
-	stats.Cells = slices.DeleteFunc(stats.Cells, func(c PlanCell) bool { return c.Param == "" && c.Load == "burst" })
+	var at AnalyzeShape // the most streams of 2,048 tokens that fit: where the parameters are measured
+	if params != nil {
+		// The saved loads stay: the shape is theirs.
+		for _, c := range stats.Cells {
+			if c.Param == "" && c.Load == "burst" && c.PromptTokens == 2048 && c.NoRoom == 0 && c.Streams > at.Streams {
+				at = AnalyzeShape{Streams: c.Streams, Tokens: c.PromptTokens, Reply: c.ReplyTokens}
+			}
+		}
+		if at.Streams == 0 {
+			return stats, errors.New("llm: analyze: no load of 2,048 tokens saved to measure the parameters at: memdoorllm analyze run first")
+		}
+		shapes = nil
+	} else {
+		stats.Model, stats.Points, stats.Kernels, stats.Bandwidth = modelDir, nil, nil, 0
+		stats.Cells = slices.DeleteFunc(stats.Cells, func(c PlanCell) bool { return c.Param == "" && c.Load == "burst" })
+	}
 	// The smallest load first: ggml-cuda's pool of temporaries keeps what
 	// it grew to, so a load after a larger one would read the larger's
 	// peak; in this order what an earlier load left is no more than the
@@ -124,7 +157,9 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 		}
 		seen[g.bk] = true
 		t0 := time.Now()
-		stats.Kernels = append(stats.Kernels, kt.JITTuneAll(analyzeTuneLimit)...)
+		if ks := kt.JITTuneAll(analyzeTuneLimit); params == nil {
+			stats.Kernels = append(stats.Kernels, ks...)
+		}
 		if log != nil {
 			fmt.Fprintf(log, "analyze: the JIT tuned in %.1f s: %s\n", time.Since(t0).Seconds(), kernelsSaid(stats.Kernels))
 		}
@@ -139,10 +174,12 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 			}
 		}
 	}
-	// Each result's code named, for what a peak held: a stack read an op,
-	// which a measuring run affords.
+	// Each result's code named, for what a peak held, with
+	// MEMDOORLLM_ANALYZE_SITES=1: a stack read an op, which cost a burst of
+	// 8 x 1,459 tokens 0.25 s of its first token (3.05, 3.12 against 2.82,
+	// 2.84 s alternated). The peak's ops are named without it.
 	for _, g := range e.groups() {
-		if r, ok := g.bk.(engine.PeakReader); ok {
+		if r, ok := g.bk.(engine.PeakReader); ok && envvar.Getenv("MEMDOORLLM_ANALYZE_SITES") == "1" {
 			r.TraceSites(true)
 		}
 	}
@@ -151,7 +188,6 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 		fmt.Fprintf(log, "analyze: base %.2f GB in use, held %s\n", float64(base)/1e9, heldSaid(e.MemoryMetrics().Held))
 	}
 	var refused []AnalyzeShape
-	var at AnalyzeShape // the most streams of 2,048 tokens that fit: where the parameters are measured
 	for i, s := range shapes {
 		if slices.ContainsFunc(refused, func(r AnalyzeShape) bool { return s.Streams >= r.Streams && s.Tokens >= r.Tokens }) {
 			continue // no smaller than a load the device had no room for
@@ -198,8 +234,10 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 	}
 	// What the loads measured is kept before the parameters are: a run
 	// that fails in them keeps the memory model and the speeds.
-	if err := stats.Save(modelDir); err != nil {
-		return stats, err
+	if !look {
+		if err := stats.Save(modelDir); err != nil {
+			return stats, err
+		}
 	}
 	ceiling := e.ceilings(modelDir, total, devices)
 	for i, c := range stats.Cells {
@@ -210,8 +248,11 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 			}
 		}
 	}
+	if look {
+		return stats, nil
+	}
 	if at.Streams > 0 {
-		if err := e.analyzeParams(at, len(shapes), base, used, ceiling, &stats, log); err != nil {
+		if err := e.analyzeParams(at, len(shapes), base, used, ceiling, params, &stats, log); err != nil {
 			return stats, err
 		}
 	}
@@ -249,7 +290,7 @@ func (e *Engine) ceilings(modelDir string, total int64, devices int) func(stream
 // changes the bits (no KL is measured here), or one that acts on sampling
 // keeps its default, said so. What it measured replaces an earlier run's
 // cells of these parameters.
-func (e *Engine) analyzeParams(s AnalyzeShape, n int, base int64, used func() int64, ceiling func(streams, tokens int) float64, stats *PlanStats, log io.Writer) error {
+func (e *Engine) analyzeParams(s AnalyzeShape, n int, base int64, used func() int64, ceiling func(streams, tokens int) float64, only []string, stats *PlanStats, log io.Writer) error {
 	_, devices := e.DeviceBytes()
 	loads := []struct {
 		name string
@@ -297,7 +338,7 @@ func (e *Engine) analyzeParams(s AnalyzeShape, n int, base int64, used func() in
 	}()
 	var chosen, defaults [][2]string
 	for _, par := range planParams {
-		if !par.Valid(e.arch, s.Streams, devices) {
+		if !par.Valid(e.arch, s.Streams, devices) || (only != nil && !slices.Contains(only, par.Env)) {
 			continue
 		}
 		def := par.Default(e.arch, s.Streams)
@@ -308,8 +349,8 @@ func (e *Engine) analyzeParams(s AnalyzeShape, n int, base int64, used func() in
 		switch {
 		case par.Sampling:
 			why = "acts on the tokens drawn, and ANALYZE decodes greedily"
-		case !par.SameBits:
-			why = "changes the bits, and ANALYZE measures no KL"
+		case !par.SameBits && !par.Chunk:
+			why = "changes the bits, and ANALYZE measures its KL only for a chunk size"
 		case !setParam(par.Env, def):
 			why = "read once at start"
 		}
@@ -322,11 +363,27 @@ func (e *Engine) analyzeParams(s AnalyzeShape, n int, base int64, used func() in
 		keep = append(keep, func() { setParam(par.Env, def); os.Unsetenv(par.Env) })
 		stats.Cells = slices.DeleteFunc(stats.Cells, func(c PlanCell) bool { return c.Param == par.Env })
 		values := append([]string{def}, slices.DeleteFunc(slices.Clone(par.Values), func(v string) bool { return v == def })...)
+		// A chunk size's KL: the prompt read in its chunks against the
+		// default's, and the floor of two other chunkings (rule 9,
+		// playbook 7.8).
+		kl, floor := map[string]float64{}, 0.0
+		if par.Chunk && !par.SameBits {
+			kl, floor = e.chunkKL(e.tok.Encode(analyzePrompt(0, 0, 2048)), def, values, klChunks)
+			if log != nil {
+				fmt.Fprintf(log, "analyze: %s: the next token's KL against %s, a 2,048-token prompt read in chunks: %v; the floor (%d against %d): %.5f\n", par.Env, def, kl, klChunks[0], klChunks[1], floor)
+			}
+		}
 		for r := 0; r < planRounds; r++ {
 			for _, v := range values {
 				setParam(par.Env, v)
+				from := len(stats.Cells)
 				if err := run(par.Env, v, r); err != nil {
 					return err
+				}
+				if k, ok := kl[v]; ok {
+					for i := from; i < len(stats.Cells); i++ {
+						stats.Cells[i].KL, stats.Cells[i].KLFloor = k, floor
+					}
 				}
 			}
 		}
@@ -431,6 +488,7 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 	// Every reply runs to s.Reply tokens: a reply that ended at the
 	// model's end of turn made a load's tok/s vary 2x with its prompts.
 	opts := Options{Temp: 0, MaxTokens: s.Reply, IgnoreStops: true}
+	steps := 0
 	step := func() {
 		e.StepChats(live)
 		now := time.Now()
@@ -441,7 +499,16 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 				c.last = now
 			}
 		}
-		seen()
+		// The device's use read after the first step (it is recorded) and
+		// after the last (the caches longest, before a reply is finished),
+		// not after each: a read waits on the device, and read every step
+		// it cost a burst of 8 x 1,459 tokens 5-8% (199.9, 196.7 against
+		// 207.4, 216.0 tok/s alternated). Between them nothing is given
+		// back: ggml's pool keeps what it grew to, a graph's buffer its
+		// largest, and every reply runs to one length.
+		if steps++; steps == 1 || slices.ContainsFunc(live, func(r Reply) bool { return r.Done() }) {
+			seen()
+		}
 		kept := live[:0]
 		for _, r := range live {
 			if r.Done() {
@@ -686,4 +753,56 @@ func (e *Engine) clearLoad(noRoom int) {
 	for _, g := range e.groups() {
 		g.dropAllIdle()
 	}
+}
+
+// klChunks are the two chunkings whose KL against each other is a chunk
+// size's floor (playbook 7.8: two other orders against each other).
+var klChunks = [2]int{384, 768}
+
+// chunkKL is, for each of values (chunk sizes, "0" whole), the next
+// token's KL of prompt ids read in those chunks against them read in
+// def's, over the scalesSteps tokens after it read a step at a time; and
+// the floor: the KL between the prompt read in floorChunks' two sizes.
+func (e *Engine) chunkKL(ids []int32, def string, values []string, floorChunks [2]int) (kl map[string]float64, floor float64) {
+	from := max(1, len(ids)-scalesSteps)
+	atoi := func(v string) int { n, _ := strconv.Atoi(v); return n }
+	ref := e.chunkLogits(ids, from, atoi(def))
+	vocab := len(ref) / (len(ids) - from)
+	kl = map[string]float64{}
+	for _, v := range values {
+		if v == def {
+			kl[v] = 0
+			continue
+		}
+		kl[v], _ = nextTokenKL(ref, e.chunkLogits(ids, from, atoi(v)), vocab)
+	}
+	floor, _ = nextTokenKL(e.chunkLogits(ids, from, floorChunks[0]), e.chunkLogits(ids, from, floorChunks[1]), vocab)
+	return kl, floor
+}
+
+// chunkLogits reads ids[:from] on a session of its own in chunks of chunk
+// tokens (0: whole), then the rest a token a step, and gives the logits of
+// those steps end to end.
+func (e *Engine) chunkLogits(ids []int32, from, chunk int) []float32 {
+	s := e.sm.NewSession()
+	defer func() { // its caches given back, as dropAllIdle gives an idle slot's
+		ts := s.GiveUp()
+		if sw, ok := e.bk.(engine.Sweeper); ok {
+			sw.Unpin(ts...)
+		}
+		if fr, ok := e.bk.(engine.Freer); ok {
+			fr.Free(ts...)
+		}
+	}()
+	if chunk > 0 {
+		for k := chunk; k < from; k += chunk {
+			s.Prefill(e.bk, ids[:k], nil)
+		}
+	}
+	s.Prefill(e.bk, ids[:from], nil)
+	var out []float32
+	for i := from; i < len(ids); i++ {
+		out = append(out, s.Prefill(e.bk, ids[:i+1], nil)...)
+	}
+	return out
 }

@@ -126,7 +126,10 @@ type sessionMaker interface {
 type Engine struct {
 	// arch is what the planner reads of the model (defaults.go).
 	arch arch
-	bk   engine.Backend
+	// sm makes a session of the model's own, apart from the slots: what
+	// ANALYZE reads a prompt in chunks on (Engine.chunkLogits).
+	sm sessionMaker
+	bk engine.Backend
 	// window is the model's context length from its config (0: not named).
 	window int
 	// session is the main conversational session (prefix-reused across an
@@ -441,6 +444,7 @@ func open(modelDir string, planned bool) (*Engine, error) {
 	if w, ok := sm.(interface{ WarmRows(tokens int) }); ok {
 		w.WarmRows(promptRowsTokens)
 	}
+	e.sm = sm
 	e.session = sm.NewSession()
 	e.utilSession = sm.NewSession()
 	e.decideSession = sm.NewSession()
