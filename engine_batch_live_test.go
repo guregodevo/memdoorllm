@@ -744,6 +744,11 @@ func TestMovingRowsTheOtherRepliesStepOnWhenOneEndsBetweenSlices(t *testing.T) {
 	if !rc.Done() && gotC <= gotA+1 {
 		t.Errorf("the long reply got %d tokens while the prompt was read, the short one %d: no step ran after it ended", gotC, gotA)
 	}
+	after := e.SlicesBetween()
+	t.Logf("the prompt's slices: %v", after)
+	if after["stepped"] == 0 || after["a reply ended and waits for the prompt"] > 0 {
+		t.Errorf("the prompt's slices by what followed them: %v, want steps and none waiting for an ended reply", after)
+	}
 	out := map[Reply]string{ra: e.FinishChat(ra)}
 	live := []Reply{rc, rb}
 	for len(live) > 0 {

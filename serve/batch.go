@@ -209,6 +209,10 @@ func (s *Server) runBatch(b Batcher) {
 		read := sp.StepPaths
 		s.metrics.stepPaths.Store(&read)
 	}
+	if sb, ok := b.(interface{ SlicesBetween() map[string]int64 }); ok {
+		read := sb.SlicesBetween
+		s.metrics.slicesBetween.Store(&read)
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			s.engineFailed(b, r, append(append(owners, starting), startingMany...))
