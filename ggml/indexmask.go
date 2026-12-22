@@ -126,3 +126,16 @@ func (b *Backend) IndexMask(s engine.Tensor, positions []int, T, r, k int) engin
 func (b *Backend) RoPEAt(x engine.Tensor, dims int, traditional bool, base, scale float32, pos engine.Tensor) engine.Tensor {
 	return b.ropeAt(as(x), dims, traditional, base, scale, as(pos), nil)
 }
+
+// RowsAt is entry j's row idx[j] of x [B, N, M] -> [B, 1, M] in f32
+// (engine.RowGatherer): one batched get_rows, read where x lies.
+func (b *Backend) RowsAt(x, idx engine.Tensor) engine.Tensor {
+	tx, ti := as(x), as(idx)
+	B, M := tx.shape[0], tx.shape[2]
+	return b.op(engine.F32, []int{B, 1, M}, []*tensor{tx, ti}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		i := C.ggml_reshape_2d(ctx, contig(ctx, ti.t), 1, C.int64_t(B))
+		return C.ggml_get_rows(ctx, tx.t, i) // ne (M, 1, B)
+	})
+}
+
+var _ engine.RowGatherer = (*Backend)(nil)

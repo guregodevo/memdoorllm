@@ -467,6 +467,14 @@ func open(modelDir string, planned bool) (*Engine, error) {
 	if w, ok := sm.(interface{ Warm() }); ok {
 		w.Warm()
 	}
+	if e.q35 != nil && e.Slots() > 1 && qwen35.PooledKeysWanted() {
+		// Before any conversation is read: a cache's slots mean one thing
+		// for its life. Only where every step is batched (a step of one
+		// conversation being recorded cannot key a block at its position).
+		if !e.q35.SetPooledKeys(b, true) {
+			log.Printf("memdoorllm: MEMDOORLLM_POOLED_KEYS=1: this backend cannot keep the indexers' blocks keyed")
+		}
+	}
 	if w, ok := sm.(interface{ WarmRows(tokens int) }); ok {
 		w.WarmRows(promptRowsTokens)
 	}

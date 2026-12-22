@@ -23,6 +23,11 @@ type Indexer struct {
 	Budget, Ratio int
 	RopeDims      int
 	RopeBase      float32
+	// Pooled (SetPooledKeys): the raw key in the last slot of each block
+	// is replaced by the block's key, its mean normed and rotated, made
+	// once when the block ends; a step reads the blocks' keys from every
+	// Ratio-th slot where it made every block's again.
+	Pooled bool
 }
 
 func loadIndexer(b engine.Backend, st *safetensors.File, prefix string, d *blocks.IndexerDims, cfg qwen.Config) (*Indexer, error) {
@@ -78,6 +83,9 @@ func (x *Indexer) Select(b engine.Backend, h engine.Tensor, st *qwen.KVCache, of
 	qk := x.QK.Forward(b, h)
 	split := x.Heads * x.Dim
 	raw := b.Reshape(b.Slice(qk, 2, split, split+x.Dim), 1, 1, L, x.Dim)
+	if x.Pooled {
+		raw = x.poolChunk(b, raw, st, offset, L, qk)
+	}
 	all := st.UpdateKeys(b, raw)
 	T := offset + L
 	if T <= x.Budget {
@@ -91,7 +99,12 @@ func (x *Indexer) Select(b engine.Backend, h engine.Tensor, st *qwen.KVCache, of
 		panic("qwen35: the backend has no Minimum (engine.LoopOps)")
 	}
 	nb := T / r
-	blocks := x.blocks(b, all, nb, qk)
+	var blocks engine.Tensor
+	if x.Pooled {
+		blocks = x.pooledBlocks(b, all, nb)
+	} else {
+		blocks = x.blocks(b, all, nb, qk)
+	}
 	q := b.Reshape(b.Slice(qk, 2, 0, split), 1, L, x.Heads, x.Dim)
 	q = b.Transpose(x.QNorm.Forward(b, q), 0, 2, 1, 3) // [1, Heads, L, Dim]
 	q = b.Cast(b.RoPE(q, x.RopeDims, false, x.RopeBase, 1.0, offset), engine.F32)
@@ -173,7 +186,11 @@ func (a *IndexedAttention) ForwardBatch(b engine.Backend, x engine.Tensor, kvs, 
 	split := a.Idx.Heads * a.Idx.Dim
 	qk := a.Idx.QK.Forward(b, x)
 	raw := b.Slice(qk, 2, split, split+a.Idx.Dim) // [1, B, Dim]
-	pool := AppendKeys(b, idxs, raw, offsets, a.Idx.Dim)
+	var pooled func(engine.Pool, engine.Tensor) engine.Tensor
+	if a.Idx.Pooled {
+		pooled = func(p engine.Pool, k engine.Tensor) engine.Tensor { return a.Idx.poolStep(b, p, k, offsets, qk) }
+	}
+	pool := AppendKeys(b, idxs, raw, offsets, a.Idx.Dim, pooled)
 	if !pastBudget(offsets, a.Idx.Budget) || pool == nil {
 		if sl, ok := b.(engine.StepLimiter); ok {
 			sl.StepLimit(a.Idx.Budget) // past it the step is the masked one
@@ -216,27 +233,32 @@ func (x *Indexer) SelectRows(b engine.Backend, qk engine.Tensor, pool engine.Poo
 	// The step's rows are the pool's first B: it can hold more, spare
 	// rows for replies that join (poolOf).
 	keys := b.Slice(pool.Tensors()[0], 0, 0, B) // [B, 1, room, Dim]
-	rows := b.Reshape(b.Slice(keys, 2, 0, nb*r), B, nb, r, x.Dim)
-	mean := b.Mean(b.Cast(rows, engine.F32), 2) // [B, nb, Dim]
-	if sh := mean.Shape(); len(sh) != 3 || sh[0] != B || sh[1] != nb || sh[2] != x.Dim {
-		panic(fmt.Sprintf("qwen35: the indexer's block means %v, want [%d %d %d]: keys %v, pool of %d rows, room %d", sh, B, nb, x.Dim, pool.Tensors()[0].Shape(), pool.Rows(), room))
-	}
-	if rr, ok := b.(engine.RawReader); ok {
-		mean = b.Cast(mean, rr.DTypeOf(qk))
-	}
-	blocks := x.KNorm.Forward(b, mean)
-	// Block n rotated at n (scaled by r): the same positions at every step,
-	// an input a recorded step fills with them (a RoPE of nb tokens at 0
-	// would end the recording).
-	at := b.(engine.RelRows).StepRowInts(offsets, func([]int) []int32 {
-		p := make([]int32, nb)
-		for n := range p {
-			p[n] = int32(n)
+	var kt engine.Tensor
+	if x.Pooled {
+		kt = b.Transpose(b.Cast(x.pooledBlocks(b, keys, nb), engine.F32), 0, 2, 1) // [B, Dim, nb]
+	} else {
+		rows := b.Reshape(b.Slice(keys, 2, 0, nb*r), B, nb, r, x.Dim)
+		mean := b.Mean(b.Cast(rows, engine.F32), 2) // [B, nb, Dim]
+		if sh := mean.Shape(); len(sh) != 3 || sh[0] != B || sh[1] != nb || sh[2] != x.Dim {
+			panic(fmt.Sprintf("qwen35: the indexer's block means %v, want [%d %d %d]: keys %v, pool of %d rows, room %d", sh, B, nb, x.Dim, pool.Tensors()[0].Shape(), pool.Rows(), room))
 		}
-		return p
-	}, nb)
-	blocks = b.(engine.PositionsRoPE).RoPEAt(b.Reshape(blocks, 1, B, nb, x.Dim), x.RopeDims, false, x.RopeBase, float32(r), at)
-	kt := b.Transpose(b.Reshape(b.Cast(blocks, engine.F32), B, nb, x.Dim), 0, 2, 1) // [B, Dim, nb]
+		if rr, ok := b.(engine.RawReader); ok {
+			mean = b.Cast(mean, rr.DTypeOf(qk))
+		}
+		blocks := x.KNorm.Forward(b, mean)
+		// Block n rotated at n (scaled by r): the same positions at every step,
+		// an input a recorded step fills with them (a RoPE of nb tokens at 0
+		// would end the recording).
+		at := b.(engine.RelRows).StepRowInts(offsets, func([]int) []int32 {
+			p := make([]int32, nb)
+			for n := range p {
+				p[n] = int32(n)
+			}
+			return p
+		}, nb)
+		blocks = b.(engine.PositionsRoPE).RoPEAt(b.Reshape(blocks, 1, B, nb, x.Dim), x.RopeDims, false, x.RopeBase, float32(r), at)
+		kt = b.Transpose(b.Reshape(b.Cast(blocks, engine.F32), B, nb, x.Dim), 0, 2, 1) // [B, Dim, nb]
+	}
 	split := x.Heads * x.Dim
 	q := b.Reshape(b.Slice(qk, 2, 0, split), 1, B, x.Heads, x.Dim)
 	q = b.Transpose(x.QNorm.Forward(b, q), 0, 2, 1, 3) // [1, Heads, B, Dim]

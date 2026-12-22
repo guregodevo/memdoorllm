@@ -129,6 +129,12 @@ type KVAppender interface {
 	AppendKV(buf, view Tensor, n int, x Tensor) (newBuf, newView Tensor)
 }
 
+// RowGatherer is a backend that takes one row of each batch entry: x [B,
+// N, M] and idx [B] (ints) -> [B, 1, M], entry j's row idx[j], as f32.
+type RowGatherer interface {
+	RowsAt(x, idx Tensor) Tensor
+}
+
 // MaskedAttention is a prompt chunk's attention under a mask of the keys
 // each query reads (an indexer's pick), in one op that holds no scores:
 // q [1, H, L, D] over k, v [1, Hk, T, D] and mask [L, T] of 0 and -Inf ->

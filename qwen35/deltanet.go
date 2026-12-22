@@ -858,8 +858,9 @@ func TailLayer(n, c int) *GatedDeltaNet {
 // (engine.KVPooler), as a batched attention writes its own; cache by cache
 // on a backend that pools nothing. The values kept beside them are the
 // keys again. Qwen4's indexer keeps each token's key this way. It returns
-// the pool written, nil when the backend pools nothing.
-func AppendKeys(b engine.Backend, caches []*qwen.KVCache, k engine.Tensor, offsets []int, d int) engine.Pool {
+// the pool written, nil when the backend pools nothing. row, when not nil,
+// gives the rows written from the pool and k (Indexer.Pooled).
+func AppendKeys(b engine.Backend, caches []*qwen.KVCache, k engine.Tensor, offsets []int, d int, row func(engine.Pool, engine.Tensor) engine.Tensor) engine.Pool {
 	B := len(caches)
 	kp, pools := b.(engine.KVPooler)
 	if _, ok := b.(engine.RowAttention); !ok {
@@ -868,11 +869,17 @@ func AppendKeys(b engine.Backend, caches []*qwen.KVCache, k engine.Tensor, offse
 	if pools {
 		rows := b.Reshape(k, B, 1, 1, d)
 		pool := poolOf(kp, caches, offsets, 0, 1, d, 0)
+		if row != nil {
+			rows = row(pool, rows)
+		}
 		pool.Append(rows, nil, offsets)
 		for j, c := range caches {
 			c.Grow(offsets[j] + 1)
 		}
 		return pool
+	}
+	if row != nil {
+		panic("qwen35: pooled indexer keys on a backend that pools nothing")
 	}
 	ra, _ := b.(engine.BatchStepReplayer)
 	for j, c := range caches {
