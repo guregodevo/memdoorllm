@@ -90,7 +90,9 @@ func (o oracle) Propose(_ engine.Backend, tok int32, _ []qwen.LayerCache) []int3
 // projections, whose drafts are mostly wrong) and with an oracle whose
 // drafts are all right, 1 and 3 a proposal, the reply is the same tokens:
 // a rejected draft's run is cut back, its delta nets to their marks, and
-// an accepted one's logits are the step's own (AGENTS.md rule 1).
+// an accepted one's logits are the step's own (AGENTS.md rule 1), but for
+// the rounding of a run read in one forward: a reply may part from the
+// plain one at a near tie (rule 16), never elsewhere.
 func TestQwen4ASpeculatingConversationGivesItsOwnTokens(t *testing.T) {
 	src := filepath.Join("testdata", "qwen4", "tiny-f32")
 	b := ggml.New()
@@ -109,27 +111,58 @@ func TestQwen4ASpeculatingConversationGivesItsOwnTokens(t *testing.T) {
 	writeDraft(t, src, dir, tmpl)
 	prompt := []int32{3, 17, 42, 9, 77, 5, 101, 64, 12, 33, 90, 7}
 	const n = 40
-	plain := m.NewSession().Generate(b, prompt, n, qwen.SampleParams{})
+	var plainL [][]float32
+	ps := m.NewSession()
+	ps.OnLogits = func(f []float32) { plainL = append(plainL, slices.Clone(f)) }
+	plain := ps.Generate(b, prompt, n, qwen.SampleParams{})
+	// same: got is plain, or parts from it at a near tie (AGENTS.md rule
+	// 16): a run of several tokens is read in one forward, whose rounding
+	// (the delta nets' chunked scan) is not the steps'. At the first token
+	// they part, the plain step's best two logits must stand closer than
+	// the two runs' logits there differ.
+	same := func(label string, got []int32, gotL [][]float32) {
+		j := 0
+		for j < len(got) && j < len(plain) && got[j] == plain[j] {
+			j++
+		}
+		if j == len(plain) && len(got) == len(plain) {
+			return
+		}
+		off := len(plain) - len(plainL)
+		if j >= len(got) || j-off < 0 || j-off >= len(gotL) {
+			t.Errorf("%s: %v, alone %v", label, got, plain)
+			return
+		}
+		a, g := plainL[j-off], gotL[j-off]
+		diff, _ := maxDiff(g, a)
+		best := slices.Index(a, slices.Max(a))
+		gap := a[best] - a[got[j]]
+		if float64(gap) > diff {
+			t.Errorf("%s parts at token %d: %d, alone %d, %.3g apart where the runs' logits differ by %.3g", label, j, got[j], plain[j], gap, diff)
+			return
+		}
+		t.Logf("%s parts at token %d at a near tie: alone the best two %.3g apart, the runs' logits %.3g", label, j, gap, diff)
+	}
 	for _, k := range []int{1, 3} {
 		if ok, err := m.LoadDraft(b, dir, k); err != nil || !ok {
 			t.Fatalf("LoadDraft: %v, %v", ok, err)
 		}
 		b.PinAll()
+		var gotL [][]float32
 		s := m.NewSession()
 		m.Speculate(s)
+		s.OnLogits = func(f []float32) { gotL = append(gotL, slices.Clone(f)) }
 		got := s.Generate(b, prompt, n, qwen.SampleParams{})
 		t.Logf("draft layer, %d a proposal: %d drafted, %d accepted", k, s.Drafted, s.Accepted)
-		if !slices.Equal(got, plain) {
-			t.Errorf("draft layer, %d a proposal: %v, alone %v", k, got, plain)
-		}
+		same(fmt.Sprintf("draft layer, %d a proposal", k), got, gotL)
+		var oL [][]float32
 		o := m.NewSession()
 		m.Speculate(o)
 		o.Speculator = oracle{reply: plain, k: k, at: func() int { return o.Caches[0].Len() - len(prompt) }}
+		o.OnLogits = func(f []float32) { oL = append(oL, slices.Clone(f)) }
 		got = o.Generate(b, prompt, n, qwen.SampleParams{})
 		t.Logf("oracle, %d a proposal: %d drafted, %d accepted", k, o.Drafted, o.Accepted)
-		if !slices.Equal(got, plain) {
-			t.Errorf("oracle, %d a proposal: %v, alone %v", k, got, plain)
-		}
+		same(fmt.Sprintf("oracle, %d a proposal", k), got, oL)
 		if o.Accepted == 0 {
 			t.Errorf("oracle, %d a proposal: no draft accepted", k)
 		}
