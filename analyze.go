@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/guregodevo/memdoorllm/engine"
 )
@@ -88,6 +89,22 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 	})
 	// What is in use with the model loaded and nothing served: one base for
 	// every load, as the fit reads it.
+	// The JIT's tuning first, to the end: the loads then meet the kernels
+	// a tuned server runs, and no step of theirs tunes a site (a timing
+	// round's batch was the largest of every step it ran in).
+	seen := map[engine.Backend]bool{}
+	for _, g := range e.groups() {
+		kt, ok := g.bk.(engine.KernelTuner)
+		if !ok || seen[g.bk] {
+			continue
+		}
+		seen[g.bk] = true
+		t0 := time.Now()
+		stats.Kernels = append(stats.Kernels, kt.JITTuneAll(analyzeTuneLimit)...)
+		if log != nil {
+			fmt.Fprintf(log, "analyze: the JIT tuned in %.1f s: %s\n", time.Since(t0).Seconds(), kernelsSaid(stats.Kernels))
+		}
+	}
 	// Each result's code named, for what a peak held: a stack read an op,
 	// which a measuring run affords.
 	for _, g := range e.groups() {
@@ -320,4 +337,22 @@ func noRoomSaid(n int) string {
 		return ""
 	}
 	return fmt.Sprintf(", out of device memory %d times", n)
+}
+
+// analyzeTuneLimit bounds the JIT's tuning in Analyze: a fresh Qwen4-35B
+// tuned ~48 variants a site in about 7 minutes (finding 395).
+const analyzeTuneLimit = 15 * time.Minute
+
+// kernelsSaid is the kernels' plans in a line: the sites, and the buckets
+// a JIT kernel runs at and by how much it beats ggml's.
+func kernelsSaid(ks []engine.KernelPlan) string {
+	sites := map[string]bool{}
+	var parts []string
+	for _, k := range ks {
+		sites[k.Site] = true
+		if k.Kernel != "ggml" && k.GGMLUS > 0 {
+			parts = append(parts, fmt.Sprintf("%s at %d tokens %.0f/%.0f us", k.Kernel, k.Tokens, k.US, k.GGMLUS))
+		}
+	}
+	return fmt.Sprintf("%d sites, %d of %d buckets on a JIT kernel: %s", len(sites), len(parts), len(ks), strings.Join(parts, "; "))
 }

@@ -3,6 +3,7 @@
 package ggml
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -964,5 +966,43 @@ func (b *Backend) jitProfiled() []jitSample {
 		}
 		out = append(out, jitSample{T: T, K: K, E: E, IDs: append([]int32(nil), s[3:3+T*K]...)})
 	}
+	return out
+}
+
+// JITTuneAll tunes, to the end, every site the forwards so far met that
+// has no plan, at most for limit, and returns the plan of every site this
+// process holds (engine.KernelTuner): what a step tunes a slice of at a
+// time (JITProfileTick), done before a measuring run (llm.Analyze) so that
+// its loads meet the kernels a server tuned runs.
+func (b *Backend) JITTuneAll(limit time.Duration) []engine.KernelPlan {
+	start := time.Now()
+	for time.Since(start) < limit {
+		jitPendingMu.Lock()
+		left := len(jitPending) + len(jitQueue)
+		jitPendingMu.Unlock()
+		if left == 0 {
+			break
+		}
+		t0 := time.Now()
+		b.jitTunePending()
+		if time.Since(t0) < time.Millisecond {
+			time.Sleep(20 * time.Millisecond) // the sites still compile
+		}
+	}
+	jitPlanMu.Lock()
+	defer jitPlanMu.Unlock()
+	var out []engine.KernelPlan
+	for site, plan := range jitPlans {
+		for bk, c := range plan {
+			kp := engine.KernelPlan{Site: fmt.Sprintf("%+v", site), Tokens: bk, Kernel: "ggml", US: c.Times["ggml"], GGMLUS: c.Times["ggml"]}
+			if c.V.PT != 0 && c.clears() {
+				kp.Kernel, kp.US = c.V.String(), c.Times[c.V.String()]
+			}
+			out = append(out, kp)
+		}
+	}
+	slices.SortFunc(out, func(a, c engine.KernelPlan) int {
+		return cmp.Or(cmp.Compare(a.Site, c.Site), cmp.Compare(a.Tokens, c.Tokens))
+	})
 	return out
 }

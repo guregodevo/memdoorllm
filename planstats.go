@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"github.com/guregodevo/memdoorllm/engine"
 	"math"
 	"os"
 	"path/filepath"
@@ -29,6 +30,10 @@ type PlanStats struct {
 	Points []MemPoint
 	// Cells are loads measured with a parameter at a value (planParams).
 	Cells []PlanCell
+	// Kernels are the JIT's tuned kernels on this card: each site's kernel
+	// at each bucket of tokens a call and its time against ggml's, tuned
+	// by Analyze before its loads (engine.KernelTuner).
+	Kernels []engine.KernelPlan `json:",omitempty"`
 }
 
 // MemPoint is one load's memory: Streams conversations of Tokens tokens
@@ -50,9 +55,9 @@ type MemPoint struct {
 }
 
 // ForwardStats is a phase's forwards by the bytes of their batch of
-// results (the graph allocator's buffer): how many, their p50, p99 and
-// largest, and what the largest held at its peak by op ("buffer" its
-// buffer; engine.PeakReader).
+// results (the graph allocator's buffer): how many, their p50 and p99
+// (within 1%: engine.QuantileSketch) and largest, and what the largest
+// held at its peak by op ("buffer" its buffer; engine.PeakReader).
 type ForwardStats struct {
 	N             int
 	P50, P99, Max int64

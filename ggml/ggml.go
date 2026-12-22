@@ -2011,7 +2011,7 @@ func (b *Backend) ResetBatchPeak() {
 	b.flush()
 	b.mu.Lock()
 	b.batchPeak, b.batchParts = 0, PeakParts{}
-	b.forwardSizes.recent = b.forwardSizes.recent[:0]
+	b.forwardSizes.recent.Reset()
 	b.mu.Unlock()
 }
 

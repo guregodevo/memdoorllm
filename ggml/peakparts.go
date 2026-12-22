@@ -13,6 +13,8 @@ import (
 	"slices"
 	"strings"
 	"unsafe"
+
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // PeakPart is one result alive when a forward's results took the most
@@ -244,15 +246,13 @@ var forwardBounds = func() []int64 {
 }()
 
 // sizeHist counts the batches of results a backend laid out by their
-// buffer's bytes: since it opened, by bucket (ForwardSizes), and each since
-// ResetBatchPeak (BatchSizes), at most recentCap of them.
+// buffer's bytes: since it opened, by bucket (ForwardSizes), and since
+// ResetBatchPeak in a sketch of fixed size (BatchSizes).
 type sizeHist struct {
 	counts []int64 // len(forwardBounds)+1
 	sum    int64
-	recent []int64
+	recent engine.QuantileSketch
 }
-
-const recentCap = 1 << 16
 
 func (h *sizeHist) observe(v int64) {
 	if h.counts == nil {
@@ -261,9 +261,7 @@ func (h *sizeHist) observe(v int64) {
 	i, _ := slices.BinarySearch(forwardBounds, v)
 	h.counts[i]++
 	h.sum += v
-	if len(h.recent) < recentCap {
-		h.recent = append(h.recent, v)
-	}
+	h.recent.Add(float64(v))
 }
 
 // ForwardSizes is every batch of results laid out since the backend
@@ -279,10 +277,11 @@ func (b *Backend) ForwardSizes() (bounds, counts []int64, sum int64) {
 }
 
 // BatchSizes is the batches laid out since ResetBatchPeak by their
-// buffer's bytes, in order (engine.PeakReader).
-func (b *Backend) BatchSizes() []int64 {
+// buffer's bytes: their count, quantiles within 1% and largest
+// (engine.PeakReader).
+func (b *Backend) BatchSizes() engine.QuantileSketch {
 	b.flush()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return append([]int64(nil), b.forwardSizes.recent...)
+	return b.forwardSizes.recent.Clone()
 }

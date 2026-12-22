@@ -1,8 +1,6 @@
 package llm
 
 import (
-	"slices"
-
 	"github.com/guregodevo/memdoorllm/engine"
 )
 
@@ -93,13 +91,8 @@ func (e *Engine) MemoryMetrics() MemoryMetrics {
 	return m
 }
 
-// forwardStats is sizes' count, p50, p99 and largest.
-func forwardStats(sizes []int64) ForwardStats {
-	if len(sizes) == 0 {
-		return ForwardStats{}
-	}
-	s := slices.Clone(sizes)
-	slices.Sort(s)
-	at := func(q float64) int64 { return s[min(len(s)-1, int(q*float64(len(s))))] }
-	return ForwardStats{N: len(s), P50: at(0.50), P99: at(0.99), Max: s[len(s)-1]}
+// forwardStats is a phase's forwards from their sizes' sketch: count, p50
+// and p99 within 1%, largest.
+func forwardStats(s engine.QuantileSketch) ForwardStats {
+	return ForwardStats{N: int(s.N()), P50: int64(s.Quantile(0.50)), P99: int64(s.Quantile(0.99)), Max: int64(s.Max())}
 }

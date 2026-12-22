@@ -8,6 +8,8 @@
 // interface indirection free of per-op cost — the heavy work batches at eval.
 package engine
 
+import "time"
+
 // DType is the element type of a Tensor.
 type DType int
 
@@ -705,13 +707,13 @@ type BatchPeaker interface {
 // largest results; ForwardPeak the largest since the backend opened.
 // ForwardSizes counts every batch since the backend opened by its
 // buffer's bytes (counts[i] at most bounds[i], the last past them all), and
-// BatchSizes is each since ResetBatchPeak: their p50 and p99.
+// BatchSizes is those since ResetBatchPeak in a sketch: their p50 and p99.
 // TraceSites names the code that recorded each result, for BatchPeakOps.
 type PeakReader interface {
 	BatchPeakOps() (map[string]int64, string)
 	ForwardPeak() map[string]int64
 	ForwardSizes() (bounds, counts []int64, sum int64)
-	BatchSizes() []int64
+	BatchSizes() QuantileSketch
 	TraceSites(on bool)
 }
 
@@ -1027,4 +1029,20 @@ type RelRows interface {
 	// fills with f of the offsets of each run.
 	StepRowInts(offsets []int, f func(offsets []int) []int32, shape ...int) Tensor
 	StepRowFloats(offsets []int, f func(offsets []int) []float32, shape ...int) Tensor
+}
+
+// KernelPlan is a site's tuned kernel at a bucket of tokens a call: the
+// kernel a step runs there ("ggml" for ggml's own) and its time and
+// ggml's, in microseconds a call, as the tuner measured them on this card.
+type KernelPlan struct {
+	Site       string
+	Tokens     int
+	Kernel     string
+	US, GGMLUS float64
+}
+
+// KernelTuner is a backend whose kernels are tuned on the card (the JIT):
+// JITTuneAll tunes what the forwards met, to the end, and gives every plan.
+type KernelTuner interface {
+	JITTuneAll(limit time.Duration) []KernelPlan
 }
