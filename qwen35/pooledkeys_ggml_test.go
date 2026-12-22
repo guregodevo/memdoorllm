@@ -3,6 +3,7 @@
 package qwen35
 
 import (
+	"runtime"
 	"testing"
 
 	"github.com/guregodevo/memdoorllm/engine"
@@ -29,6 +30,10 @@ func TestGGMLKeptBlockKeysAreTheBlocksKeys(t *testing.T) {
 	}
 	b.PinAll()
 	ids := wantInts(t, want, "tokens")
+	// The decoders live to the end: their pools, freed when collected,
+	// are what the caches' copies out of them read at the next flush.
+	var decoders []*BatchDecoder
+	defer func() { runtime.KeepAlive(decoders) }()
 	run := func(m *Model) [][]qwen.LayerCache {
 		s0, s1 := m.NewSession(), m.NewSession()
 		s0.Prefill(b, ids[:6], nil)
@@ -41,6 +46,7 @@ func TestGGMLKeptBlockKeysAreTheBlocksKeys(t *testing.T) {
 			}
 		}
 		d := m.NewBatchDecoder()
+		decoders = append(decoders, d)
 		offsets := []int{9, 11}
 		for n := range 4 { // 9..12 and 11..14: blocks 2 end at 11 in both
 			d.Step(b, []int32{ids[20+n], ids[30+n]}, append([]int(nil), offsets...), caches)
