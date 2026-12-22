@@ -86,3 +86,51 @@ func TestTheIndexMaskIsTheHostsPick(t *testing.T) {
 		}
 	}
 }
+
+// THE PICKED MASK IS THE HOST'S PICK: a decode step's rows, each at its own
+// position, with scores of no ties, picked by PickBlocks and masked by the
+// pool's attention (pickedMask, ggml_top_k_mask over the pool's own mask),
+// give the host's mask: each row's k highest blocks wholly in its past and
+// its own unfinished block up to itself. With ties the order is not set.
+func TestThePickedMaskIsTheHostsPick(t *testing.T) {
+	g := New()
+	defer g.Close()
+	rng := rand.New(rand.NewSource(11))
+	for _, c := range []struct {
+		L, r, k int
+		pos     []int
+	}{
+		{256, 4, 8, []int{70, 101, 255}},
+		{4096, 4, 512, []int{4000, 2100}},
+		{256, 4, 8, []int{10, 33}}, // fewer blocks done than k
+	} {
+		B, nb := len(c.pos), c.L/c.r
+		s := make([]float32, B*nb)
+		for i := range s {
+			s[i] = rng.Float32() + 0.001*float32(i%nb) // no two equal in a row
+		}
+		k := min(c.k, nb)
+		picks, scores := g.PickBlocks(g.FromFloats(s, B, nb), c.pos, c.r, k)
+		lens := make([]int, B)
+		for j, p := range c.pos {
+			lens[j] = p + 1
+		}
+		lm := as(g.FromFloats(poolMaskAt(lens, c.L, 0), B, 1, 1, c.L))
+		got := g.Floats(g.pickedMask(lm, lens, c.L, &pickArgs{as(picks), as(scores), c.r}))
+		bad := 0
+		for j, p := range c.pos {
+			want := indexMaskRef(s[j*nb:(j+1)*nb], 1, nb, p, c.L, c.r, k)
+			for i := range want {
+				if math.IsInf(float64(got[j*c.L+i]), -1) != math.IsInf(float64(want[i]), -1) {
+					if bad < 5 {
+						t.Errorf("L %d, row %d at %d: token %d: %v, want %v", c.L, j, p, i, got[j*c.L+i], want[i])
+					}
+					bad++
+				}
+			}
+		}
+		if bad > 0 {
+			t.Errorf("L %d, rows at %v: %d values differ", c.L, c.pos, bad)
+		}
+	}
+}

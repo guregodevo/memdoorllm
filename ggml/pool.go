@@ -10,6 +10,8 @@ package ggml
 import "C"
 
 import (
+	"fmt"
+
 	"github.com/guregodevo/memdoorllm/envvar"
 
 	"github.com/guregodevo/memdoorllm/engine"
@@ -225,6 +227,37 @@ func (p *kvPool) WriteAt(k, idx engine.Tensor) {
 
 var _ engine.PoolWriter = (*kvPool)(nil)
 
+// pickedMask is the pool mask lm [B, 1, 1, L] of rows lens with every cell
+// but those of each row's live picks' blocks and its own unfinished block
+// -Inf (kvPool.AttendPicked), by ggml_top_k_mask in one pass.
+func (b *Backend) pickedMask(lm *tensor, lens []int, L int, pick *pickArgs) *tensor {
+	B, r := len(lens), pick.r
+	if L%r != 0 {
+		panic(fmt.Sprintf("ggml: picked attention over %d keys, not whole blocks of %d", L, r))
+	}
+	offs := make([]int, B)
+	for j, n := range lens {
+		offs[j] = n - 1
+	}
+	// Each row's own unfinished block: its cells past the row are the
+	// pool mask's -Inf already.
+	own := as(b.StepRowInts(offs, func(o []int) []int32 {
+		v := make([]int32, 0, len(o)*r)
+		for _, q := range o {
+			for j := range r {
+				v = append(v, int32((q+1)/r*r+j))
+			}
+		}
+		return v
+	}, B, r))
+	return as(b.op(engine.F32, []int{B, 1, 1, L}, []*tensor{lm, pick.picks, pick.scores, own}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		base := C.ggml_reshape_2d(ctx, contig(ctx, lm.t), C.int64_t(L), C.int64_t(B))
+		cells := C.ggml_cast(ctx, C.ggml_reshape_2d(ctx, C.ggml_arange(ctx, 0, C.float(L), 1), C.int64_t(r), C.int64_t(L/r)), C.GGML_TYPE_I32)
+		res := C.ggml_top_k_mask(ctx, base, contig(ctx, pick.picks.t), contig(ctx, pick.scores.t), cells, contig(ctx, own.t)) // ne (L, B)
+		return C.ggml_reshape_4d(ctx, res, C.int64_t(L), 1, 1, C.int64_t(B))
+	}))
+}
+
 // poolColsAt is the elements of each row's token at[j] in a transposed
 // value pool of room tokens, m elements a token a row.
 func poolColsAt(at []int, room, m int) []int32 {
@@ -254,7 +287,7 @@ func (p *kvPool) AttendWindow(q engine.Tensor, lens []int, w int, scale float32)
 // first keys, n at least the keys read (engine.MaskedPool): an indexer's
 // pick of the keys each row reads.
 func (p *kvPool) AttendMasked(q engine.Tensor, lens []int, scale float32, extra engine.Tensor) engine.Tensor {
-	return p.attendExtra(q, lens, scale, 0, as(extra), 0)
+	return p.attendExtra(q, lens, scale, 0, as(extra), 0, nil)
 }
 
 // AttendKept is AttendMasked told keep (engine.KeptPool): a pool whose
@@ -262,11 +295,27 @@ func (p *kvPool) AttendMasked(q engine.Tensor, lens []int, scale float32, extra 
 // flash attention told it, which on CUDA gathers the keys each row's mask
 // leaves when that pays (fattn.cu) and reads only those.
 func (p *kvPool) AttendKept(q engine.Tensor, lens []int, scale float32, extra engine.Tensor, keep int) engine.Tensor {
-	return p.attendExtra(q, lens, scale, 0, as(extra), keep)
+	return p.attendExtra(q, lens, scale, 0, as(extra), keep, nil)
 }
 
+// pickArgs are a step's block picks for AttendPicked.
+type pickArgs struct {
+	picks, scores *tensor
+	r             int
+}
+
+// AttendPicked is attention over each row's keys its picks leave
+// (engine.PickedPool): the mask is the pool's own with every cell but
+// those of the live picks' blocks and of the row's own unfinished block
+// -Inf, made by ggml_top_k_mask in one pass.
+func (p *kvPool) AttendPicked(q engine.Tensor, lens []int, scale float32, picks, scores engine.Tensor, r, keep int) engine.Tensor {
+	return p.attendExtra(q, lens, scale, 0, nil, keep, &pickArgs{as(picks), as(scores), r})
+}
+
+var _ engine.PickedPool = (*kvPool)(nil)
+
 func (p *kvPool) attend(q engine.Tensor, lens []int, scale float32, w int) engine.Tensor {
-	return p.attendExtra(q, lens, scale, w, nil, 0)
+	return p.attendExtra(q, lens, scale, w, nil, 0, nil)
 }
 
 // sparseDecode is MEMDOORLLM_GGML_SPARSE_DECODE=1: pools keep their values
@@ -277,7 +326,7 @@ func (p *kvPool) attend(q engine.Tensor, lens []int, scale float32, w int) engin
 // (2026-12-22).
 var sparseDecode = envvar.Getenv("MEMDOORLLM_GGML_SPARSE_DECODE") == "1"
 
-func (p *kvPool) attendExtra(q engine.Tensor, lens []int, scale float32, w int, extra *tensor, keep int) engine.Tensor {
+func (p *kvPool) attendExtra(q engine.Tensor, lens []int, scale float32, w int, extra *tensor, keep int, pick *pickArgs) engine.Tensor {
 	b := p.b
 	tq := as(q)
 	B, H := tq.shape[0], tq.shape[1]
@@ -313,6 +362,9 @@ func (p *kvPool) attendExtra(q engine.Tensor, lens []int, scale float32, w int, 
 			L = min(p.room, (longest-1+replayBucket)/replayBucket*replayBucket)
 		}
 		mask = as(b.FromFloats(poolMaskAt(lens, L, w), B, 1, 1, L))
+	}
+	if pick != nil {
+		mask = b.pickedMask(mask, lens, L, pick)
 	}
 	if extra != nil {
 		lm := mask

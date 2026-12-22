@@ -284,6 +284,24 @@ type MaskedPool interface {
 	AttendMasked(q Tensor, lens []int, scale float32, extra Tensor) Tensor
 }
 
+// BlockPicker is a backend that picks, of B rows' block scores s [B, nb],
+// row j at positions[j], the k highest of its blocks wholly in its past
+// (done = (positions[j]+1)/r of them): picks [B, k] (ints) and their
+// scores [B, k], -Inf for a pick of no block. The order among equal scores
+// is not set, as an IndexMasker's is. PicksBlocks reports whether a step
+// should take this way (PickedPool).
+type BlockPicker interface {
+	PicksBlocks() bool
+	PickBlocks(s Tensor, positions []int, r, k int) (picks, scores Tensor)
+}
+
+// PickedPool is a pool whose attention reads, of each row's first lens[j]
+// keys, the r of each of its live picks (BlockPicker) and its own
+// unfinished block; keep is the most keys a row reads.
+type PickedPool interface {
+	AttendPicked(q Tensor, lens []int, scale float32, picks, scores Tensor, r, keep int) Tensor
+}
+
 // KeptPool is a MaskedPool told keep, the most keys a row's mask leaves:
 // an attention that reads only those can be asked to.
 type KeptPool interface {

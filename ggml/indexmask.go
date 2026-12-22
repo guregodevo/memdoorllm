@@ -139,3 +139,41 @@ func (b *Backend) RowsAt(x, idx engine.Tensor) engine.Tensor {
 }
 
 var _ engine.RowGatherer = (*Backend)(nil)
+
+// PicksBlocks reports whether a step's indexer picks blocks for a pool's
+// attention to mask itself (engine.BlockPicker): with sparseDecode.
+func (b *Backend) PicksBlocks() bool { return sparseDecode && !b.cpu }
+
+// PickBlocks is the k highest of each row's blocks wholly in its past
+// (engine.BlockPicker): ggml_top_k over the scores, those of the blocks
+// not yet done -Inf, and the scores of its picks. One radix select where
+// IndexMask sorts every row and makes a mask of every token: ~45 kernels a
+// layer at 32k tokens.
+func (b *Backend) PickBlocks(s engine.Tensor, positions []int, r, k int) (engine.Tensor, engine.Tensor) {
+	ts := as(s)
+	L, nb := ts.shape[0], ts.shape[1]
+	k = min(k, nb)
+	td := as(b.StepRowFloats(positions, func(ps []int) []float32 {
+		out := make([]float32, len(ps))
+		for l, p := range ps {
+			out[l] = float32((p + 1) / r)
+		}
+		return out
+	}, L, 1))
+	sv := as(b.op(engine.F32, []int{L, nb}, []*tensor{ts, td}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		v := contig(ctx, f32(ctx, ts)) // ne (nb, L)
+		n := C.ggml_reshape_2d(ctx, C.ggml_arange(ctx, 0, C.float(nb), 1), C.int64_t(nb), 1)
+		valid := C.ggml_step(ctx, C.ggml_sub(ctx, C.ggml_repeat(ctx, td.t, v), C.ggml_repeat(ctx, n, v)))
+		return C.ggml_add(ctx, v, C.ggml_log(ctx, valid)) // -Inf where not done
+	}))
+	picks := as(b.op(engine.I32, []int{L, k}, []*tensor{sv}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		return C.ggml_top_k(ctx, sv.t, C.int(k)) // ne (k, L)
+	}))
+	scores := b.op(engine.F32, []int{L, k}, []*tensor{sv, picks}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		rows := C.ggml_reshape_3d(ctx, sv.t, 1, C.int64_t(nb), C.int64_t(L))
+		return C.ggml_reshape_2d(ctx, C.ggml_get_rows(ctx, rows, picks.t), C.int64_t(k), C.int64_t(L))
+	})
+	return picks, scores
+}
+
+var _ engine.BlockPicker = (*Backend)(nil)

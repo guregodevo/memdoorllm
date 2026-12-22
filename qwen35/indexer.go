@@ -197,6 +197,10 @@ func (a *IndexedAttention) ForwardBatch(b engine.Backend, x engine.Tensor, kvs, 
 		}
 		return a.Base.ForwardBatch(b, x, kvs, offsets)
 	}
+	if bp, ok := b.(engine.BlockPicker); ok && bp.PicksBlocks() {
+		picks, scores := a.Idx.PickRows(b, qk, pool, offsets)
+		return a.Base.forwardBatchMask(b, x, kvs, offsets, poolMask{picks: picks, scores: scores, r: a.Idx.Ratio})
+	}
 	return a.Base.ForwardBatchMasked(b, x, kvs, offsets, a.Idx.SelectRows(b, qk, pool, offsets))
 }
 
@@ -227,6 +231,19 @@ func RowsPastBudget(b engine.Backend) bool {
 // reads, [B, room] of 0 and -Inf, every row's blocks scored in one product.
 // A row under the budget reads all of its keys.
 func (x *Indexer) SelectRows(b engine.Backend, qk engine.Tensor, pool engine.Pool, offsets []int) engine.Tensor {
+	s, nb := x.rowScores(b, qk, pool, offsets)
+	return b.(engine.IndexMasker).IndexMask(s, offsets, pool.Room(), x.Ratio, min(x.Budget/x.Ratio, nb))
+}
+
+// PickRows is SelectRows' picks (engine.BlockPicker): each row's k blocks,
+// for its attention's pool to mask itself with.
+func (x *Indexer) PickRows(b engine.Backend, qk engine.Tensor, pool engine.Pool, offsets []int) (picks, scores engine.Tensor) {
+	s, nb := x.rowScores(b, qk, pool, offsets)
+	return b.(engine.BlockPicker).PickBlocks(s, offsets, x.Ratio, min(x.Budget/x.Ratio, nb))
+}
+
+// rowScores are B rows' scores of the pool's blocks, [B, nb].
+func (x *Indexer) rowScores(b engine.Backend, qk engine.Tensor, pool engine.Pool, offsets []int) (engine.Tensor, int) {
 	B, r := len(offsets), x.Ratio
 	room := pool.Room()
 	nb := room / r
@@ -268,7 +285,7 @@ func (x *Indexer) SelectRows(b engine.Backend, qk engine.Tensor, pool engine.Poo
 	s := b.MatMul(q, kt) // [B, Heads, nb]
 	s = b.Add(s, b.ScalarMul(lo.Minimum(s, b.ScalarMul(s, 0)), -1))
 	s = b.ScalarMul(b.Mean(s, 1), float32(float64(x.Heads)/math.Sqrt(float64(x.Dim))))
-	return b.(engine.IndexMasker).IndexMask(s, offsets, room, r, min(x.Budget/r, nb))
+	return s, nb
 }
 
 // topBlocks appends to order the indices of the k highest scores of row
