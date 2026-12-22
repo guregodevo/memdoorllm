@@ -476,14 +476,22 @@ const indexMaskEnv = "MEMDOORLLM_GGML_INDEX_MASK"
 // at most: one for each route, and no more than there are.
 func (p Plan) expertsRead() int { return min(p.Experts, p.Streams*p.Routed) }
 
+// pastShare is a note when the model's conversation holds more than the
+// share its default streams were counted at: the share is a stream's part of
+// a peak measured at short prompts (caches, their copies while rows stack,
+// results), so the default's streams of that length do not fit. Not a
+// refusal of --fits: it holds at every stream count, and the counts of
+// unfit say how many do fit.
+func (p Plan) pastShare() []string {
+	if p.ByConfig || p.Share <= 0 || p.Cache <= p.Share {
+		return nil
+	}
+	return []string{fmt.Sprintf("a stream is counted at %s, a share measured on another model of this architecture; this model's conversation of %d tokens holds %s by its config, more than the share: %d streams of that length do not fit", gb(p.Share), p.Context, gb(p.Cache), p.Streams)}
+}
+
 // unfit is each of the plan's counts its streams' conversations pass.
 func (p Plan) unfit() []string {
 	var n []string
-	if !p.ByConfig && p.Share > 0 && p.Cache > p.Share {
-		// The share is a stream's part of a measured peak: caches, their
-		// copies while rows stack, results. A cache alone past it cannot fit.
-		n = append(n, fmt.Sprintf("a stream is counted at %s, a share measured on another model of this architecture; this model's conversation of %d tokens holds %s by its config, more than the share: %d streams of that length do not fit", gb(p.Share), p.Context, gb(p.Cache), p.Streams))
-	}
 	if p.TokenBudget > 0 {
 		if want := p.Streams * p.Context; want > p.TokenBudget {
 			n = append(n, fmt.Sprintf("%d streams of %d tokens are %d tokens, past the budget of %d: %d conversations of that length decode together, the others wait for a reply to end", p.Streams, p.Context, want, p.TokenBudget, p.TokenBudget/p.Context))
@@ -560,6 +568,7 @@ func (p Plan) notes(a arch) []string {
 	if p.Batched && !p.Recorded() {
 		n = append(n, fmt.Sprintf("a conversation of %d tokens is past the indexers' budget of %d: its decode step is not recorded, and each row of the batch is computed on its own (qwen35.RecordsAt; %s=1 keeps it recorded)", p.Context, p.RecordBudget, indexMaskEnv))
 	}
+	n = append(n, p.pastShare()...)
 	n = append(n, p.unfit()...)
 	if p.BestSplit > 0 {
 		n = append(n, fmt.Sprintf("the first %d layers on the first device would leave the two holding %s and %s (MEMDOORLLM_GGML_SPLIT=%d)", p.BestSplit, gb(p.BestHeld[0]), gb(p.BestHeld[1]), p.BestSplit))
@@ -622,8 +631,11 @@ func (p Plan) String() string {
 		row("a conversation", fmt.Sprintf("%s at %d tokens", gb(p.Cache), p.Context))
 	}
 	how := "the default"
-	if p.StreamsSet {
+	switch {
+	case p.StreamsSet:
 		how = "as asked"
+	case p.Passing == p.Streams:
+		how = "the most that hold the limits"
 	}
 	switch {
 	case p.Share > 0 && p.ByConfig:
