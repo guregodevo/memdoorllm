@@ -200,6 +200,15 @@ func RowsPastBudget(b engine.Backend) bool {
 	return indexMask() && im && ra && kp && rr && pr
 }
 
+// PromptKeysOnDevice reports whether a prompt read past the indexers'
+// budget picks its keys on b's device (Select: IndexMask), with no scores
+// read back: several prompts can then be read in one forward past it
+// (Model.PrefillRows). Else each indexed layer reads the scores to the host.
+func PromptKeysOnDevice(b engine.Backend) bool {
+	_, im := b.(engine.IndexMasker)
+	return im && indexMask()
+}
+
 // SelectRows is Select for B rows of one token each, row j at offsets[j],
 // their indexer keys in pool (written this step): the mask of the keys each
 // reads, [B, room] of 0 and -Inf, every row's blocks scored in one product.

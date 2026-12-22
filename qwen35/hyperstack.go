@@ -267,8 +267,8 @@ func (m *Model) hyperBatch(b engine.Backend, idsT engine.Tensor, offsets []int, 
 // as its own forward runs them. A prompt of 100 tokens read alone is 3,600
 // kernels and a graph built for it, 50 ms where its kernels' work is under
 // 10: 40 of them took 2.0 s (Qwen4-35B-A3B, RTX 5090). False, nothing
-// read, on one stream, or with a prompt that passes the indexers' budget,
-// whose keys are picked on the host.
+// read, on one stream, or with a prompt that passes the indexers' budget
+// where its keys are picked on the host (PromptKeysOnDevice).
 func (m *Model) PrefillRows(b engine.Backend, caches [][]qwen.LayerCache, prompts [][]int32) bool {
 	if m.hc == nil {
 		return false
@@ -278,7 +278,7 @@ func (m *Model) PrefillRows(b engine.Backend, caches [][]qwen.LayerCache, prompt
 	var ids []int32
 	for j, p := range prompts {
 		lens[j], offs[j] = len(p), caches[j][0].Len()
-		if len(p) == 0 || m.hc.budget > 0 && offs[j]+len(p) > m.hc.budget {
+		if len(p) == 0 || m.hc.budget > 0 && offs[j]+len(p) > m.hc.budget && !PromptKeysOnDevice(b) {
 			return false
 		}
 		ids = append(ids, p...)

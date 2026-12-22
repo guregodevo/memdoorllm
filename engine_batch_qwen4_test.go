@@ -3,6 +3,7 @@ package llm
 import (
 	"errors"
 	"math"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -435,6 +436,15 @@ func TestQwen4ReadsThePromptsWaitingInRounds(t *testing.T) {
 		{ids: promptOf(7, 8), maxTok: 6},
 		{ids: promptOf(10, 9), maxTok: 5},
 	}
+	if os.Getenv("MEMDOORLLM_GGML_INDEX_MASK") == "1" {
+		// Past the tiny model's indexer budget of 16, the keys picked on the
+		// device (qwen35.PromptKeysOnDevice): prompts read in rows past it.
+		qs = []encodedChat{
+			{ids: promptOf(30, 7), maxTok: 3},
+			{ids: promptOf(21, 8), maxTok: 6},
+			{ids: promptOf(26, 9), maxTok: 5},
+		}
+	}
 	decode := func(budget int, alone bool) (got [][]int32, calls, readOn int) {
 		t.Setenv("MEMDOORLLM_PROMPT_ROUNDS", "1")
 		promptRowsTokens = budget
@@ -447,7 +457,7 @@ func TestQwen4ReadsThePromptsWaitingInRounds(t *testing.T) {
 		at := map[Reply]int{}
 		pending := []int{0, 1, 2}
 		for steps := 0; len(live) > 0 || len(pending) > 0; steps++ {
-			if steps > 200 {
+			if steps > 400 {
 				t.Fatal("the replies do not end")
 			}
 			if len(pending) > 0 {

@@ -308,7 +308,7 @@ func (g *promptGroup) takes(e *Engine, slot int, ids []int32, maxTok int) bool {
 	if len(ids) < 3 || maxTok < 1 || read > g.budget || g.full(read) || e.slots[slot].Parked() {
 		return false
 	}
-	if m := e.endToEnd(); m != nil && m.KeysBudget() > 0 && len(ids)-1 > m.KeysBudget() {
+	if m := e.endToEnd(); m != nil && m.KeysBudget() > 0 && len(ids)-1 > m.KeysBudget() && !qwen35.PromptKeysOnDevice(e.bk) {
 		return false // past the indexer's budget PrefillRows reads nothing, and the whole group is read one at a time
 	}
 	if g.endToEnd && g.share == 0 && 2*whole > g.budget {
