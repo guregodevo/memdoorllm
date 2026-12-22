@@ -686,16 +686,26 @@ type RelAttention interface {
 	GateMixRows(h, messages Tensor, downT, forgetT, admitT []Tensor, eps float32) Tensor
 }
 
-// BatchPeaker reports the largest batch of results a backend laid out since
-// ResetBatchPeak: the device memory one forward's intermediates took.
 // HeldReader is a backend that counts its device buffers by what they
 // hold (weights, caches, pools, results), with "device used" the device's
 // memory in use, so a run can set what it held against a plan.
 type HeldReader interface{ HeldBy() map[string]int64 }
 
+// BatchPeaker reports the largest batch of results a backend laid out since
+// ResetBatchPeak: the device memory one forward's intermediates took.
 type BatchPeaker interface {
 	ResetBatchPeak()
 	BatchPeak() int64
+}
+
+// PeakReader says what the largest batch of results held at its peak: the
+// bytes of the results alive together then, by the op that made them,
+// with "buffer" the batch's buffer (past their sum, its fragmentation).
+// BatchPeakOps is the largest since ResetBatchPeak, with a line naming its
+// largest results; ForwardPeak the largest since the backend opened.
+type PeakReader interface {
+	BatchPeakOps() (map[string]int64, string)
+	ForwardPeak() map[string]int64
 }
 
 // ExpertSummer sums a mixture's experts: the sum over k of y [1, L, K, D]

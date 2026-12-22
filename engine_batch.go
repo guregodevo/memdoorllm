@@ -1440,6 +1440,25 @@ func (e *Engine) DeviceHeld() map[string]int64 {
 	return out
 }
 
+// ForwardPeak is the largest batch of results a forward laid out since the
+// model opened, by the op of the results alive at its peak, "buffer" its
+// buffer, the largest of e's backends (engine.PeakReader); nil with none.
+func (e *Engine) ForwardPeak() map[string]int64 {
+	var out map[string]int64
+	seen := map[engine.PeakReader]bool{}
+	for _, g := range e.groups() {
+		r, ok := g.bk.(engine.PeakReader)
+		if !ok || seen[r] {
+			continue
+		}
+		seen[r] = true
+		if p := r.ForwardPeak(); p["buffer"] > out["buffer"] {
+			out = p
+		}
+	}
+	return out
+}
+
 // DeviceBytes is the memory of the devices the model is on, together, as
 // the backend reads it, and how many they are; 0 with no such backend. A
 // plan's statistics are kept by it (PlanStats), so what measures a server

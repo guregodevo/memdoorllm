@@ -47,6 +47,10 @@ type MemPoint struct {
 	// nil for a point measured by another engine than this one's.
 	PromptBatch, StepBatch int64            `json:",omitempty"`
 	Held                   map[string]int64 `json:",omitempty"`
+	// PromptOps and StepOps are those two batches' results alive at their
+	// peak, by the op that made them, "buffer" the batch's buffer
+	// (engine.PeakReader).
+	PromptOps, StepOps map[string]int64 `json:",omitempty"`
 }
 
 // PlanCell is one load measured with Param at Value: the load's name

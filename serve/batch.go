@@ -218,6 +218,10 @@ func (s *Server) runBatch(b Batcher) {
 		read := dh.DeviceHeld
 		s.metrics.deviceHeld.Store(&read)
 	}
+	if fp, ok := b.(interface{ ForwardPeak() map[string]int64 }); ok {
+		read := fp.ForwardPeak
+		s.metrics.forwardPeak.Store(&read)
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			s.engineFailed(b, r, append(append(owners, starting), startingMany...))

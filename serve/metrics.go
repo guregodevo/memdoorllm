@@ -37,6 +37,9 @@ type metrics struct {
 	// deviceHeld reads the backends' device bytes by what they hold
 	// (llm.Engine.DeviceHeld); nil with no such engine.
 	deviceHeld atomic.Pointer[func() map[string]int64]
+	// forwardPeak reads the largest forward's results at their peak by op
+	// (llm.Engine.ForwardPeak); nil with no such engine.
+	forwardPeak atomic.Pointer[func() map[string]int64]
 	// deviceBytes and devices are the engine's devices' memory together and
 	// their count (llm.Engine.DeviceBytes), 0 with none.
 	deviceBytes, devices atomic.Int64
@@ -262,19 +265,26 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	hist("memdoorllm_time_per_output_token_seconds", "A reply's mean time a token after its first.", m.perToken)
 	hist("memdoorllm_request_seconds", "From a chat request's arrival to the end of its reply.", m.request)
 	sample("memdoorllm_decode_steps_total", "counter", "Batched decode steps.", float64(m.steps.Load()))
-	if read := m.deviceHeld.Load(); read != nil {
-		if by := (*read)(); len(by) > 0 {
-			keys := make([]string, 0, len(by))
-			for k := range by {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			fmt.Fprintf(&b, "# HELP memdoorllm_device_held_bytes Device memory the engine holds, by what for (weights repacked, leaves, caches, pools, results), and the device's memory in use.\n# TYPE memdoorllm_device_held_bytes gauge\n")
-			for _, k := range keys {
-				fmt.Fprintf(&b, "memdoorllm_device_held_bytes{held=\"%s\"} %d\n", escapeLabel(k), by[k])
-			}
+	byLabel := func(read *func() map[string]int64, name, label, help string) {
+		if read == nil {
+			return
+		}
+		by := (*read)()
+		if len(by) == 0 {
+			return
+		}
+		keys := make([]string, 0, len(by))
+		for k := range by {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s gauge\n", name, help, name)
+		for _, k := range keys {
+			fmt.Fprintf(&b, "%s{%s=\"%s\"} %d\n", name, label, escapeLabel(k), by[k])
 		}
 	}
+	byLabel(m.deviceHeld.Load(), "memdoorllm_device_held_bytes", "held", "Device memory the engine holds, by what for (weights repacked, leaves, caches, pools, results), and the device's memory in use.")
+	byLabel(m.forwardPeak.Load(), "memdoorllm_forward_peak_bytes", "op", "The largest batch of results one forward laid out since the model opened: the results alive together at its peak, by the op that made them, and the batch's buffer (op=\"buffer\"; past their sum, fragmentation).")
 	if n := m.deviceBytes.Load(); n > 0 {
 		sample("memdoorllm_device_bytes", "gauge", "The memory of the devices the model is on, together, as the backend reads it: what a plan's statistics are kept by.", float64(n))
 		sample("memdoorllm_devices", "gauge", "The devices the model is split over.", float64(m.devices.Load()))

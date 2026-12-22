@@ -97,7 +97,7 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 		if slices.ContainsFunc(refused, func(r AnalyzeShape) bool { return s.Streams >= r.Streams && s.Tokens >= r.Tokens }) {
 			continue // no smaller than a load the device had no room for
 		}
-		p, err := e.analyzeLoad(s, i, base, used)
+		p, said, err := e.analyzeLoad(s, i, base, used)
 		// Every load from the same base: no conversation of one stays on
 		// the device for the next (dropIdle's way), and one that failed
 		// leaves nothing half done (a reset, as the server does after an
@@ -119,6 +119,12 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 		if log != nil {
 			fmt.Fprintf(log, "analyze: %d streams of %d tokens: %.2f -> %.2f GB in use%s; the largest forward's results: prompts %.2f GB, steps %.2f; held at the peak %s\n",
 				p.Streams, p.Tokens, float64(p.Base)/1e9, float64(p.Peak)/1e9, noRoomSaid(p.NoRoom), float64(p.PromptBatch)/1e9, float64(p.StepBatch)/1e9, heldSaid(p.Held))
+			if said.prompt != "" {
+				fmt.Fprintf(log, "analyze:   prompts' largest forward: %s\n", said.prompt)
+			}
+			if said.step != "" {
+				fmt.Fprintf(log, "analyze:   steps' largest forward: %s\n", said.step)
+			}
 		}
 		if p.NoRoom > 0 {
 			refused = append(refused, s)
@@ -128,7 +134,8 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 }
 
 // analyzeLoad runs shape s, the n-th load, on e: its point.
-func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int64) (p MemPoint, err error) {
+// said names the largest results of the largest forward of each phase.
+func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int64) (p MemPoint, said struct{ prompt, step string }, err error) {
 	p = MemPoint{Base: base, Peak: used()}
 	// What the engine's buffers held when the device's use peaked, by what
 	// for: where the peak went.
@@ -137,19 +144,27 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 			p.Peak, p.Held = u, e.DeviceHeld()
 		}
 	}
-	// The largest batch of results a forward laid out, by phase: the
-	// prompts' reads and the rows joining, then the steps.
+	// The largest batch of results a forward laid out, by phase (the
+	// prompts' reads and the rows joining, then the steps), and what it
+	// held at its peak by op, with a line naming its largest results.
 	bp, _ := e.bk.(engine.BatchPeaker)
-	phase := func(into *int64) {
-		if bp != nil {
-			*into = max(*into, bp.BatchPeak())
-			bp.ResetBatchPeak()
+	pr, _ := e.bk.(engine.PeakReader)
+	phase := func(into *int64, ops *map[string]int64, line *string) {
+		if bp == nil {
+			return
 		}
+		if b := bp.BatchPeak(); b > *into {
+			*into = b
+			if pr != nil {
+				*ops, *line = pr.BatchPeakOps()
+			}
+		}
+		bp.ResetBatchPeak()
 	}
 	if bp != nil {
 		bp.ResetBatchPeak()
 	}
-	defer phase(&p.StepBatch)
+	defer phase(&p.StepBatch, &p.StepOps, &said.step)
 	var live []Reply
 	// Each reply is finished as soon as it is done, before the next step,
 	// as the server does: a done reply's row stays in the batch's stacks
@@ -179,11 +194,11 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 		r, err := e.BeginChat([]Message{{Role: "user", Content: analyzePrompt(n, i, s.Tokens)}}, opts, nil)
 		if errors.Is(err, ErrNoRoom) || errors.Is(err, ErrNoSlot) {
 			p.NoRoom++
-			phase(&p.PromptBatch)
-			return p, nil
+			phase(&p.PromptBatch, &p.PromptOps, &said.prompt)
+			return p, said, nil
 		}
 		if err != nil {
-			return p, err
+			return p, said, err
 		}
 		if r == nil {
 			continue
@@ -196,7 +211,7 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 		}
 		live = append(live, r)
 	}
-	phase(&p.PromptBatch)
+	phase(&p.PromptBatch, &p.PromptOps, &said.prompt)
 	for len(live) > 0 {
 		e.StepChats(live)
 		seen()
@@ -210,7 +225,7 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 		}
 		live = kept
 	}
-	return p, nil
+	return p, said, nil
 }
 
 // dropAllIdle drops every conversation of e's slots no reply holds, as

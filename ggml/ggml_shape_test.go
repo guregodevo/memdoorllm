@@ -855,3 +855,36 @@ func TestAStridedViewHeldAcrossAFlushKeepsItsValues(t *testing.T) {
 		}
 	}
 }
+
+// TestThePeakSaysWhatItHeld: a forward's buffer is the results alive
+// together at its peak, and BatchPeakOps names them by op. Two results of
+// 1 MiB read by a concatenation of 2 MiB are alive together when it is laid
+// out: 4 MiB, 2 of them the concatenation's.
+func TestThePeakSaysWhatItHeld(t *testing.T) {
+	g := New()
+	defer g.Close()
+	x := g.FromFloats(rnd(512*512, 42), 512, 512) // 1 MiB
+	g.Eval()
+	g.ResetBatchPeak()
+	y := g.SiLU(g.Concat(g.SiLU(x), g.Exp(x), 0))
+	if got := g.Floats(y); len(got) != 2*512*512 {
+		t.Fatalf("%d values", len(got))
+	}
+	ops, said := g.BatchPeakOps()
+	t.Logf("%s", said)
+	var live int64
+	for op, v := range ops {
+		if op != "buffer" {
+			live += v
+		}
+	}
+	if ops["CONCAT"] != 2<<20 {
+		t.Errorf("the concatenation's 2 MiB: %d bytes", ops["CONCAT"])
+	}
+	if live < 4<<20 || live > ops["buffer"] {
+		t.Errorf("%d bytes alive at the peak of a buffer of %d: want 4 MiB at least, within the buffer", live, ops["buffer"])
+	}
+	if fp := g.ForwardPeak(); fp["buffer"] < ops["buffer"] {
+		t.Errorf("the peak since the backend opened, %d, under the last one's, %d", fp["buffer"], ops["buffer"])
+	}
+}
