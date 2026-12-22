@@ -241,8 +241,11 @@ type Backend struct {
 	// shorter; it filled first and moved, and a step read keys and values
 	// of two lengths (an abort at 11,168 tokens, 2026-11-27).
 	reservedFree int64
-	name         string
-	mu           sync.Mutex
+	// cacheTokenBytes is a conversation's cache bytes a token, all its
+	// caches together (SetCacheTokenBytes); 0 when not given.
+	cacheTokenBytes int64
+	name            string
+	mu              sync.Mutex
 
 	rec     *C.struct_ggml_context // the recording context: nodes not yet computed
 	pending []pendingRef           // their results, in order, held weakly
@@ -2908,7 +2911,7 @@ func (b *Backend) newCacheBuffer(shape []int, axis int, vt bool, off int) *batch
 	// MEMDOORLLM_KV=q8_0 without flash attention the keys are Q8_0 and the
 	// values f16 (TestALayersKeysAndValuesGetTheSameRoom).
 	need := shape[axis]
-	return b.newCacheBufferSpare(shape, axis, vt, off, reservedSpare(need, b.reserved, numel(shape)/need*2, b.reservedFree))
+	return b.newCacheBufferSpare(shape, axis, vt, off, reservedSpare(need, b.reserved, numel(shape)/need*2, b.reservedFree, b.cacheTokenBytes))
 }
 
 // newCacheBufferSpare is newCacheBuffer with spare tokens of room past
@@ -3019,25 +3022,49 @@ func (b *Backend) poolBuffer(shape []int, vt bool, typ C.enum_ggml_type) *tensor
 
 // reservedSpare is the spare room, in tokens, of a cache buffer that holds
 // need tokens at perToken bytes each when the request reserved room for
-// reserved tokens: the reservation, unless it is more than a 256th of the
-// device's free memory, then what that holds, and never less than
-// cacheSpare. A model has many caches (Inkling 2 Mini: 96, 196 KB a token
-// between them) and each reserved the whole request: one with max_tokens
-// 120,000 asked for 23 GB and was refused ("no room on the device for the
-// cache", RTX 5000 Ada 32 GB, 2026-11-27) before it had written a token. A
-// cache past its room moves to a larger buffer, as one with no reservation.
-func reservedSpare(need, reserved, perToken int, free int64) int {
+// reserved tokens: the reservation, no more than the tokens the device's
+// free memory holds for every cache of a conversation (total bytes a token
+// between them, the model's config: SetCacheTokenBytes), and never less
+// than cacheSpare; a buffer grown with no reservation grows no further
+// than that either. A model has many caches (Inkling 2 Mini: 96, 196 KB a
+// token between them) and each reserved the whole request: one with
+// max_tokens 120,000 asked for 23 GB and was refused ("no room on the
+// device for the cache", RTX 5000 Ada 32 GB, 2026-11-27) before it had
+// written a token. Bounded instead by a 256th of the free memory a cache,
+// Qwen4-35B-A3B's ~30 caches reserved ~6k tokens on a 24 GB card, grew by
+// half again past them, and a 64k prompt found no room for a copy at
+// 53,504 tokens, 43.7 KB a token held against 22.5 (RTX 3090, finding
+// 443). Without the total, a 256th of the free memory a cache.
+func reservedSpare(need, reserved, perToken int, free, total int64) int {
 	spare := cacheSpare(need)
+	fits := -1
+	switch {
+	case total > 0 && free > 0:
+		fits = int(free / total)
+	case perToken > 0 && free > 0:
+		fits = int(free / 256 / int64(perToken))
+	}
+	if total > 0 && fits >= 0 && need+spare > fits {
+		spare = max(cacheGrow, fits-need)
+	}
 	want := reserved - need
 	if want <= spare {
 		return spare
 	}
-	if perToken > 0 && free > 0 {
-		if fits := int(free / 256 / int64(perToken)); fits < need+want {
-			want = fits - need
-		}
+	if fits >= 0 && fits < need+want {
+		want = fits - need
 	}
 	return max(spare, want)
+}
+
+// SetCacheTokenBytes sets the bytes a token of a conversation's caches
+// take between them, from the model's config (rule 7): what a cache's
+// reservation and growth are bounded by (reservedSpare); 0 for a 256th of
+// the free memory a cache.
+func (b *Backend) SetCacheTokenBytes(n int64) {
+	b.mu.Lock()
+	b.cacheTokenBytes = n
+	b.mu.Unlock()
 }
 
 // cacheGrow is the least spare room a cache buffer is made with, in tokens.

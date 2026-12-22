@@ -75,7 +75,7 @@ func (s *Session) Begin(b engine.Backend, newIDs []int32, nGen int, p SamplePara
 		return nil
 	}
 	if r, ok := b.(engine.CacheReserver); ok {
-		r.ReserveCache(len(newIDs) + nGen)
+		reserve(r, len(newIDs)+nGen)
 	}
 	floats, ok := s.prefill(b, newIDs, p.Cancel, true) // the prompt-end mark, as Generate
 	if !ok {
@@ -101,7 +101,7 @@ func (s *Session) BeginLate(b engine.Backend, newIDs []int32, nGen int, p Sample
 		return s.Begin(b, newIDs, nGen, p)
 	}
 	if r, ok := b.(engine.CacheReserver); ok {
-		r.ReserveCache(n + nGen)
+		reserve(r, n+nGen)
 	}
 	// The pass is not cut back into: its span is dropped below. The
 	// caches are told to keep none of it but its length.
@@ -263,7 +263,7 @@ func BeginLateRows(b engine.Backend, pf RowsPrefiller, ss []*Session, prompts []
 		most = max(most, len(prompts[j])+nGen[j])
 	}
 	if r, ok := b.(engine.CacheReserver); ok {
-		r.ReserveCache(most)
+		reserve(r, most)
 	}
 	heads := make([][]int32, len(ss))
 	caches := make([][]LayerCache, len(ss))

@@ -333,6 +333,19 @@ func open(modelDir string, planned bool) (*Engine, error) {
 	resolveStreams(b, a, weights)
 	resolveTokenBudget(b, a, cfg, weights)
 	measured, fitted := resolveMeasured(b, a, modelDir, max(desc.StateBytes(), a.stateBytes))
+	if cs, ok := b.(interface{ SetCacheTokenBytes(int64) }); ok && a.tokenBytes > 0 {
+		cs.SetCacheTokenBytes(a.tokenBytes) // a cache's reservation and growth, by the config's bytes a token
+	}
+	// A conversation's caches are sized for no more than the token budget
+	// leaves beside the replies decoding and their states (beginEncoded's
+	// own count): a reply's max_tokens is not reserved whole.
+	qwen.ReserveLimit = func() int {
+		if tokenBudget <= 0 {
+			return 0
+		}
+		held, replies := e.held()
+		return max(tokenBudget-held-(replies+1)*stateTokens, 1)
+	}
 	if planned && !fitted && statsModelled(b, a) && !bothSet() {
 		b.Close()
 		return nil, fmt.Errorf("%w (%s)", ErrNoPlanStats, modelDir)

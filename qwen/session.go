@@ -353,6 +353,23 @@ func (s *Session) keepMark(n int, end bool) {
 	}
 }
 
+// ReserveLimit, when set, is the most tokens a conversation's caches are
+// sized for as it begins (engine.CacheReserver): what the engine's token
+// budget leaves beside the conversations it holds. A reply's max_tokens
+// reserved whole would take the room the budget gives the others.
+var ReserveLimit func() int
+
+// reserve sizes the caches made from now on for n tokens, no more than
+// ReserveLimit.
+func reserve(r engine.CacheReserver, n int) {
+	if ReserveLimit != nil {
+		if l := ReserveLimit(); l > 0 {
+			n = min(n, l)
+		}
+	}
+	r.ReserveCache(n)
+}
+
 // Speculator drafts tokens for a session to verify.
 type Speculator interface {
 	// Propose returns the tokens expected after tok, which the session has
@@ -639,7 +656,7 @@ func (s *Session) Prefill(b engine.Backend, newIDs []int32, cancel func() bool) 
 		return nil
 	}
 	if r, ok := b.(engine.CacheReserver); ok {
-		r.ReserveCache(len(newIDs))
+		reserve(r, len(newIDs))
 	}
 	floats, ok := s.prefill(b, newIDs, cancel, false)
 	if !ok {
@@ -658,7 +675,7 @@ func (s *Session) Generate(b engine.Backend, newIDs []int32, nGen int, p SampleP
 	rng := rand.New(rand.NewSource(int64(p.Seed)))
 	sw, _ := b.(engine.Sweeper)
 	if r, ok := b.(engine.CacheReserver); ok {
-		r.ReserveCache(len(newIDs) + nGen)
+		reserve(r, len(newIDs)+nGen)
 	}
 	floats, ok := s.prefill(b, newIDs, p.Cancel, true)
 	if !ok {
