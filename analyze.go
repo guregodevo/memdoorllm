@@ -131,7 +131,20 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 			p.Peak = u
 		}
 	}
-	var live, all []Reply
+	var live []Reply
+	// Each reply is finished as soon as it is done, before the next step,
+	// as the server does: a done reply's row stays in the batch's stacks
+	// until it is finished, and a step of the others alone rebuilt them
+	// without it (finding 113; a freed pool read in Release here).
+	finish := func(r Reply) {
+		if c, ok := r.(*chatGen); ok {
+			// The conversation's tokens: its prompt and its reply.
+			if g := c.group(e); c.slot < len(g.slots) && g.slots[c.slot] != nil {
+				p.Tokens = max(p.Tokens, len(g.slots[c.slot].IDs))
+			}
+		}
+		e.FinishChat(r)
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			if !strings.Contains(fmt.Sprint(r), "no room") {
@@ -140,16 +153,6 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 			// Out of device memory inside a forward: the batch may be half
 			// moved, and only a reset (the caller's) clears it.
 			p.NoRoom++
-			return
-		}
-		for _, r := range all {
-			if c, ok := r.(*chatGen); ok {
-				// The conversation's tokens: its prompt and its reply.
-				if g := c.group(e); c.slot < len(g.slots) && g.slots[c.slot] != nil {
-					p.Tokens = max(p.Tokens, len(g.slots[c.slot].IDs))
-				}
-			}
-			e.FinishChat(r)
 		}
 	}()
 	opts := Options{Temp: 0, MaxTokens: s.Reply}
@@ -167,14 +170,20 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 		}
 		seen()
 		p.Streams++
-		live, all = append(live, r), append(all, r)
+		if r.Done() {
+			finish(r)
+			continue
+		}
+		live = append(live, r)
 	}
 	for len(live) > 0 {
 		e.StepChats(live)
 		seen()
 		kept := live[:0]
 		for _, r := range live {
-			if !r.Done() {
+			if r.Done() {
+				finish(r)
+			} else {
 				kept = append(kept, r)
 			}
 		}
