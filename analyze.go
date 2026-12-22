@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // AnalyzeShape is one load Analyze runs: Streams conversations decoded
@@ -94,9 +96,16 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 		}
 		p, err := e.analyzeLoad(s, i, base, used)
 		// Every load from the same base: no conversation of one stays on
-		// the device for the next, and one that failed leaves nothing
-		// half done (what the server does after an engine failure).
-		e.ResetSessions()
+		// the device for the next (dropIdle's way), and one that failed
+		// leaves nothing half done (a reset, as the server does after an
+		// engine failure).
+		if p.NoRoom > 0 {
+			e.ResetSessions()
+		} else {
+			for _, g := range e.groups() {
+				g.dropAllIdle()
+			}
+		}
 		if err != nil {
 			return stats, err
 		}
@@ -172,6 +181,28 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 		live = kept
 	}
 	return p, nil
+}
+
+// dropAllIdle drops every conversation of e's slots no reply holds, as
+// dropIdle drops those past idleKeep: what a load left on the device.
+func (e *Engine) dropAllIdle() {
+	sw, ok := e.bk.(engine.Sweeper)
+	fr, ok2 := e.bk.(engine.Freer)
+	if !ok || !ok2 {
+		return
+	}
+	for i, s := range e.slots {
+		if e.slotBusy[i] || i == e.beginning || s == nil || s.Caches == nil || s.Parked() || s == e.startsFrom {
+			continue
+		}
+		ts := s.GiveUp()
+		if len(ts) == 0 {
+			continue // a row of a stack: left as it is
+		}
+		sw.Unpin(ts...)
+		fr.Free(ts...)
+		e.slotFirst[i] = 0
+	}
 }
 
 // analyzePrompt is the prompt of conversation i of load n, about tokens
