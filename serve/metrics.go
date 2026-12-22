@@ -34,6 +34,9 @@ type metrics struct {
 	// stepPaths reads the engine's decode steps by how they ran and those
 	// not recorded by why (llm.Engine.StepPaths); nil with no such engine.
 	stepPaths atomic.Pointer[func() (paths, notRecorded map[string]int64)]
+	// deviceBytes and devices are the engine's devices' memory together and
+	// their count (llm.Engine.DeviceBytes), 0 with none.
+	deviceBytes, devices atomic.Int64
 
 	mu       sync.Mutex
 	finished map[string]int64 // chat requests by how they ended
@@ -256,6 +259,10 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	hist("memdoorllm_time_per_output_token_seconds", "A reply's mean time a token after its first.", m.perToken)
 	hist("memdoorllm_request_seconds", "From a chat request's arrival to the end of its reply.", m.request)
 	sample("memdoorllm_decode_steps_total", "counter", "Batched decode steps.", float64(m.steps.Load()))
+	if n := m.deviceBytes.Load(); n > 0 {
+		sample("memdoorllm_device_bytes", "gauge", "The memory of the devices the model is on, together, as the backend reads it: what a plan's statistics are kept by.", float64(n))
+		sample("memdoorllm_devices", "gauge", "The devices the model is split over.", float64(m.devices.Load()))
+	}
 	if read := m.stepPaths.Load(); read != nil {
 		labelled := func(name, help, label string, by map[string]int64) {
 			fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s counter\n", name, help, name)

@@ -33,6 +33,12 @@ func explainCmd(args []string, out io.Writer) error {
 	fits := fs.Bool("fits", false, "a limit: refuse a plan whose streams of --context tokens pass the token budget, the room or a device; with no --streams, plan the most that fit")
 	gbPerS := fs.Float64("gb-per-s", 0, "the GB a second the GPU reads its memory at (an RTX 5090: 1792, an RTX 3090: 936), for the plan's cost in tok/s")
 	off := fs.String("off", "", "fast paths turned off, as NAME=0 in the environment does, comma separated (MEMDOORLLM_GGML_INDEX_MASK)")
+	load := fs.String("load", "", "the load an SLA is for, as analyze names its cells: one, burst, short, staggered, agents (burst)")
+	maxFirst := fs.Float64("max-first-token", 0, "an SLA: the most seconds to a request's first token, p90")
+	maxGap := fs.Float64("max-gap", 0, "an SLA: the most seconds between two tokens of a reply, p90 of the longest")
+	minStream := fs.Float64("min-stream-tok-s", 0, "an SLA: the fewest tokens a second one stream decodes at")
+	maxKL := fs.Float64("max-kl", 0, "an SLA: the most nats the next token may part from the default's")
+	envOnly := fs.Bool("env", false, "print only what the plan sets that main does not, as NAME=value, for a shell to export")
 	asJSON := fs.Bool("json", false, "the plan as one line of JSON, for a script to check a run against (scripts/bench/planloop.sh)")
 	// The model may come before or after the flags.
 	var model string
@@ -53,7 +59,8 @@ func explainCmd(args []string, out io.Writer) error {
 		return err
 	}
 	p, err := llm.Explain(dir, llm.Target{DeviceBytes: int64(*deviceGB * 1e9), Devices: *devices, Streams: *streams, Context: *context, Split: *split, Bandwidth: int64(*gbPerS * 1e9), Off: offList(*off),
-		Limits: llm.Limits{Recorded: *recorded, Fits: *fits}})
+		Limits: llm.Limits{Recorded: *recorded, Fits: *fits},
+		SLA:    llm.SLA{Load: *load, FirstToken: *maxFirst, Gap: *maxGap, StreamTokS: *minStream, KL: *maxKL}})
 	if err != nil {
 		return err
 	}
@@ -64,6 +71,14 @@ func explainCmd(args []string, out io.Writer) error {
 			llm.Plan
 			Recorded bool
 		}{p, p.Recorded()})
+	}
+	if *envOnly {
+		// Nothing is printed for a refused plan: a shell would export it.
+		if len(p.Refused) > 0 {
+			return fmt.Errorf("the plan is refused: %s", strings.Join(p.Refused, "; "))
+		}
+		_, err = io.WriteString(out, strings.Join(p.Env(), " ")+"\n")
+		return err
 	}
 	if _, err = io.WriteString(out, p.String()); err != nil {
 		return err

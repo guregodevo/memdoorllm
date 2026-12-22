@@ -814,6 +814,42 @@ func resolveStreams(b engine.Backend, a arch, modelDir string, hostBytes int64) 
 	}
 }
 
+// resolveMeasured sets the streams and the token budget from the memory
+// model fitted to this checkpoint's loads on these cards (PlanStats, kept by
+// memdoorllm analyze), where there is one and the environment sets neither:
+// the constants above are one model's figures on one card, and a card they
+// were not measured on got streams it could not hold (#488, #502). It
+// reports whether it did. Without statistics nothing changes.
+func resolveMeasured(b engine.Backend, a arch, modelDir string, stateBytes int64) bool {
+	d, ok := b.(interface{ DeviceTotal() int64 })
+	if !ok || a.relAttn || a.tokenBytes <= 0 || envvar.Getenv("MEMDOORLLM_PLAN_STATS") == "0" {
+		return false
+	}
+	devices := 1
+	if n, ok := b.(interface{ Devices() int }); ok {
+		devices = n.Devices()
+	}
+	device := d.DeviceTotal()
+	m, _, ok := LoadPlanStats(modelDir, device, devices).MemModel(a.tokenBytes, stateBytes)
+	if !ok {
+		return false
+	}
+	_, streamsSet := envvar.Lookup("MEMDOORLLM_PARALLEL")
+	_, budgetSet := envvar.Lookup("MEMDOORLLM_TOKEN_BUDGET")
+	if !streamsSet {
+		parallel = m.streams(device, a.tokenBytes, stateBytes, plainStreamTokens)
+	}
+	if !budgetSet {
+		tokenBudget = m.tokenBudget(device, a.tokenBytes, stateBytes, parallel)
+		if _, set := envvar.Lookup("MEMDOORLLM_ROWS_IN_PLACE_TOKENS"); !set && rowsInPlaceTokens > 0 {
+			rowsInPlaceTokens = tokenBudget
+		}
+	}
+	fmt.Fprintf(os.Stderr, "memdoorllm: %d streams and %d tokens decoding together, from this checkpoint's %d loads measured on this card (%.2f GB working, %.1f states and %.1f caches a token a stream; memdoorllm analyze show; MEMDOORLLM_PLAN_STATS=0 for the constants)\n",
+		parallel, tokenBudget, m.Points, float64(m.Working)/1e9, m.StateCopies, m.TokenCopies)
+	return !streamsSet || !budgetSet
+}
+
 // idleKeep is the most conversations no reply holds that stay on the device
 // when more streams are set than the formula gives (defaultStreams): the
 // least recently used past it are dropped before prompts begin, and read
