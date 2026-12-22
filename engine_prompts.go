@@ -302,14 +302,24 @@ func (g *promptGroup) full(n int) bool {
 // conversation that begins (the slot holds another, or none, and nothing
 // marked is shared with any slot), on the device, within the budget.
 func (g *promptGroup) takes(e *Engine, slot int, ids []int32, maxTok int) bool {
+	why := g.refuses(e, slot, ids, maxTok)
+	if why != "" {
+		e.slotStats.add("rows refused: "+why, 0)
+	}
+	return why == ""
+}
+
+// refuses is why takes refuses the prompt for slot, "" when it takes it:
+// counted with MEMDOORLLM_BATCH_STATS=1.
+func (g *promptGroup) refuses(e *Engine, slot int, ids []int32, maxTok int) string {
 	read, on := e.leftToRead(slot, ids)
 	whole := read
 	read = g.slice(read)
 	if len(ids) < 3 || maxTok < 1 || read > g.budget || g.full(read) || e.slots[slot].Parked() {
-		return false
+		return "short, no reply, past the budget, the group full or parked"
 	}
 	if m := e.endToEnd(); m != nil && m.KeysBudget() > 0 && len(ids)-1 > m.KeysBudget() && !qwen35.PromptKeysOnDevice(e.bk) {
-		return false // past the indexer's budget PrefillRows reads nothing, and the whole group is read one at a time
+		return "past the indexers' budget" // past the indexer's budget PrefillRows reads nothing, and the whole group is read one at a time
 	}
 	if g.endToEnd && g.share == 0 && 2*whole > g.budget {
 		// A prompt that leaves no room for a second is read as one is read
@@ -317,19 +327,22 @@ func (g *promptGroup) takes(e *Engine, slot int, ids []int32, maxTok int) bool {
 		// 1,213 tokens was a group of one, its slot taken back from the
 		// batch first, and 17 to 51 of them found no room on the device
 		// (Qwen4-35B-A3B, RTX 5090: first token p50 2.9 s to 4.1 s).
-		return false
+		return "no room for a second"
 	}
 	if !e.promptRoom(g.tokens() + read) {
-		return false // read after the group, alone, where a prompt asks for its own room
+		return "no room on the device" // read after the group, alone, where a prompt asks for its own room
 	}
 	if len(g.replies) > 0 && g.on != on && !g.endToEnd {
-		return false // padded to the longest: whole prompts and what is left of others are not read together
+		return "padded to the longest" // padded to the longest: whole prompts and what is left of others are not read together
 	}
 	if len(g.replies) > 0 && on && g.inPlace != e.readsInPlace(slot) {
-		return false // one forward reads on the batch's cells, or on caches of their own
+		return "in place and not" // one forward reads on the batch's cells, or on caches of their own
 	}
 	if on {
-		return e.roomToGoOn(g, slot, len(ids))
+		if !e.roomToGoOn(g, slot, len(ids)) {
+			return "no room to go on"
+		}
+		return ""
 	}
 	least := qwen.MarkMinTokens()
 	for i, s := range e.slots {
@@ -341,10 +354,10 @@ func (g *promptGroup) takes(e *Engine, slot int, ids []int32, maxTok int) bool {
 			have = e.slotPrompt[i]
 		}
 		if sharedPrefix(have, ids) >= least {
-			return false // a prefix the prefill reads from, or marks
+			return "a shared prefix" // a prefix the prefill reads from, or marks
 		}
 	}
-	return true
+	return ""
 }
 
 // add sets a prompt aside, read of its tokens left to read; on is whether
