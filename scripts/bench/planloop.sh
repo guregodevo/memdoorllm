@@ -42,6 +42,8 @@ stop "$BIN"
 MEMDOORLLM_PARALLEL=$N "$BIN" serve --host 127.0.0.1 --port "$PORT" --model "$MODEL" > "$L/planloop-serve.log" 2>&1 &
 up "$PORT" || { echo "THE SERVER DID NOT COME UP"; tail -30 "$L/planloop-serve.log"; exit 1; }
 warm "$PORT" "$MODEL" nousage "$L/planloop-serve.log"
+# What the device holds once warm, by what for (memdoorllm_device_bytes), against the plan's weights.
+curl -s "http://127.0.0.1:$PORT/metrics" | grep '^memdoorllm_device_bytes' > "$L/planloop-held.txt"
 
 echo "== 4 check"
 # ~0.8 words a token of streams.py's prompts; the line below gives the tokens they were.
@@ -50,9 +52,20 @@ WORDS=$(( (CONTEXT - MAXTOK) * 8 / 10 ))
 python3 "$HERE/cellmetrics.py" "$PORT" "${BILLED:-0}" "$MODEL $N streams" -- python3 "$HERE/streams.py" "$PORT" "$MODEL" "$N" "$WORDS" "$MAXTOK" nousage 7 | tee "$L/planloop-cell.log"
 # Out of device memory is recovered by the server and fails only the requests it took: counted here.
 NOROOM=$(grep -ac "no room on the device" "$L/planloop-serve.log")
-python3 - "$L/planloop-plan.json" "$L/planloop-cell.log" "$NOROOM" <<'PY'
+python3 - "$L/planloop-plan.json" "$L/planloop-cell.log" "$NOROOM" "$L/planloop-held.txt" <<'PY'
 import json, re, sys
 plan, cell, noroom = json.load(open(sys.argv[1])), open(sys.argv[2]).read(), int(sys.argv[3])
+held = {m.group(1): int(m.group(2)) for m in re.finditer(r'held="([^"]+)"\} (\d+)', open(sys.argv[4]).read())}
+wrong = []
+if held:
+    # The weights as the device holds them: their repacked copies and the leaves made from the host.
+    dev = held.get("weights, repacked", 0) + held.get("leaves", 0)
+    want = plan["Checkpoint"] - plan["HostBytes"]
+    print(f"plan: weights {want / 1e9:.2f} GB on the device; run, warm: weights repacked "
+          f"{held.get('weights, repacked', 0) / 1e9:.2f} GB, leaves {held.get('leaves', 0) / 1e9:.2f}, "
+          f"in all {dev / 1e9:.2f} ({(dev - want) / want * 100:+.0f}%); device used {held.get('device used', 0) / 1e9:.2f} of {plan['Device'] / 1e9:.2f} GB")
+    if dev > want * 1.05:
+        wrong.append(f"the device holds {dev / 1e9:.2f} GB of weights, the plan counted {want / 1e9:.2f}")
 if noroom:
     # The plan's streams fit by its own counts (explain --fits refused otherwise).
     sys.exit(f"DISAGREE: the plan gave {plan['Streams']} streams of {plan['Context']} tokens room "
@@ -62,6 +75,13 @@ done = re.search(r": (\d+) requests in", cell)
 if not done or int(done.group(1)) == 0:
     sys.exit("DISAGREE: no request of the load was answered")
 m = re.search(r"steps replay (\d+), record (\d+), plain (\d+)", cell)
+if not m and plan["Streams"] == 1:
+    # One stream decodes alone, with no batched step to count.
+    if wrong:
+        sys.exit("DISAGREE: " + "; ".join(wrong))
+    print("plan: one stream, decoded alone; run: answered, with room")
+    print("AGREE")
+    sys.exit(0)
 if not m:
     sys.exit("DISAGREE: the server gave no steps by path (no batched step ran, or an older server)")
 replay, record, plain = map(int, m.groups())
@@ -77,7 +97,9 @@ if box and plan.get("Ceiling"):
     print(f"plan: at most {plan['Ceiling']:.0f} tok/s (a step reads {plan['StepBytes'] / 1e9:.2f} GB); "
           f"run: {float(box.group(1)):.1f} tok/s, {float(box.group(1)) / plan['Ceiling'] * 100:.0f}% of it")
 if (said == "replayed") != (ran == "replayed"):
-    sys.exit("DISAGREE: the plan and the run part on the decode step's path")
+    wrong.append("the plan and the run part on the decode step's path")
+if wrong:
+    sys.exit("DISAGREE: " + "; ".join(wrong))
 print("AGREE")
 PY
 rc=$?

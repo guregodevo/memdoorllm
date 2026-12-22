@@ -1419,6 +1419,27 @@ func (e *Engine) ranStep(rows int, d time.Duration) {
 	e.slotStats.flush()
 }
 
+// DeviceHeld is what the backends of the engine's row groups hold, by what
+// for (engine.HeldReader), nil where none counts it. Any thread may call it.
+func (e *Engine) DeviceHeld() map[string]int64 {
+	var out map[string]int64
+	seen := map[engine.HeldReader]bool{}
+	for _, g := range e.groups() {
+		h, ok := g.bk.(engine.HeldReader)
+		if !ok || seen[h] {
+			continue
+		}
+		seen[h] = true
+		if out == nil {
+			out = map[string]int64{}
+		}
+		for k, v := range h.HeldBy() {
+			out[k] += v
+		}
+	}
+	return out
+}
+
 // StepPaths is the batched decode steps since the model opened by how they
 // ran (replay, record, plain), and the steps not recorded since the
 // process began by why (engine.NotRecorded). A box whose steps are plain

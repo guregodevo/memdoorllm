@@ -209,6 +209,10 @@ func (s *Server) runBatch(b Batcher) {
 		read := sp.StepPaths
 		s.metrics.stepPaths.Store(&read)
 	}
+	if dh, ok := b.(interface{ DeviceHeld() map[string]int64 }); ok {
+		read := dh.DeviceHeld
+		s.metrics.deviceHeld.Store(&read)
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			s.engineFailed(b, r, append(append(owners, starting), startingMany...))

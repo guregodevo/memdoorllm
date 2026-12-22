@@ -688,6 +688,11 @@ type RelAttention interface {
 
 // BatchPeaker reports the largest batch of results a backend laid out since
 // ResetBatchPeak: the device memory one forward's intermediates took.
+// HeldReader is a backend that counts its device buffers by what they
+// hold (weights, caches, pools, results), with "device used" the device's
+// memory in use, so a run can set what it held against a plan.
+type HeldReader interface{ HeldBy() map[string]int64 }
+
 type BatchPeaker interface {
 	ResetBatchPeak()
 	BatchPeak() int64
