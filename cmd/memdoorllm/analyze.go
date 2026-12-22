@@ -15,6 +15,7 @@ import (
 //
 //	analyze run   MODEL   measure them on this machine's GPUs (llm.Analyze, what explain and a server run with none)
 //	analyze run   MODEL --shapes 8x1459 [--reply 256]   those loads only, said, nothing saved
+//	analyze run   MODEL --params NAME,...   those parameters only, the saved loads kept
 //	analyze cell  MODEL --load L --streams N [--param NAME --value V] < a cell's JSON
 //	analyze show  MODEL
 //	analyze reset MODEL
@@ -38,7 +39,12 @@ func analyzeCmd(args []string, in io.Reader, out io.Writer) error {
 		fs := flag.NewFlagSet("analyze run", flag.ContinueOnError)
 		shapesArg := fs.String("shapes", "", "loads as STREAMSxTOKENS, comma-separated: measured and said, nothing saved")
 		reply := fs.Int("reply", 256, "with --shapes: the tokens each reply decodes")
+		params := fs.String("params", "", "only these parameters, comma-separated (MEMDOORLLM_PREFILL_SLICE,...), the saved loads kept")
 		if err := fs.Parse(args[2:]); err != nil {
+			return err
+		}
+		if *params != "" {
+			_, err := llm.AnalyzeParams(dir, strings.Split(*params, ","), out)
 			return err
 		}
 		var shapes []llm.AnalyzeShape

@@ -64,6 +64,22 @@ const analyzeReply = 256
 // statistics: their loads are measured and said, nothing is saved and no
 // parameter is measured (memdoorllm analyze run --shapes).
 func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, error) {
+	return analyze(modelDir, shapes, nil, log)
+}
+
+// AnalyzeParams is Analyze for the parameters named alone: no memory load
+// is run again, and the points, the kernels' plans and the bandwidth saved
+// are kept; the parameters are measured at the shape the saved loads give
+// (the most streams of 2,048 tokens that fit). For a parameter added or
+// changed, without the hour of loads.
+func AnalyzeParams(modelDir string, names []string, log io.Writer) (PlanStats, error) {
+	if len(names) == 0 {
+		return PlanStats{}, errors.New("llm: analyze: no parameter named")
+	}
+	return analyze(modelDir, nil, names, log)
+}
+
+func analyze(modelDir string, shapes []AnalyzeShape, params []string, log io.Writer) (PlanStats, error) {
 	look := shapes != nil
 	if len(shapes) == 0 {
 		shapes = analyzeShapes(ContextLength(modelDir))
@@ -103,8 +119,22 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 	// What this run measures replaces what an earlier one did: the
 	// points, the kernels, and the bursts at main's settings. The
 	// parameters' cells stay.
-	stats.Model, stats.Points, stats.Kernels, stats.Bandwidth = modelDir, nil, nil, 0
-	stats.Cells = slices.DeleteFunc(stats.Cells, func(c PlanCell) bool { return c.Param == "" && c.Load == "burst" })
+	var at AnalyzeShape // the most streams of 2,048 tokens that fit: where the parameters are measured
+	if params != nil {
+		// The saved loads stay: the shape is theirs.
+		for _, c := range stats.Cells {
+			if c.Param == "" && c.Load == "burst" && c.PromptTokens == 2048 && c.NoRoom == 0 && c.Streams > at.Streams {
+				at = AnalyzeShape{Streams: c.Streams, Tokens: c.PromptTokens, Reply: c.ReplyTokens}
+			}
+		}
+		if at.Streams == 0 {
+			return stats, errors.New("llm: analyze: no load of 2,048 tokens saved to measure the parameters at: memdoorllm analyze run first")
+		}
+		shapes = nil
+	} else {
+		stats.Model, stats.Points, stats.Kernels, stats.Bandwidth = modelDir, nil, nil, 0
+		stats.Cells = slices.DeleteFunc(stats.Cells, func(c PlanCell) bool { return c.Param == "" && c.Load == "burst" })
+	}
 	// The smallest load first: ggml-cuda's pool of temporaries keeps what
 	// it grew to, so a load after a larger one would read the larger's
 	// peak; in this order what an earlier load left is no more than the
@@ -127,7 +157,9 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 		}
 		seen[g.bk] = true
 		t0 := time.Now()
-		stats.Kernels = append(stats.Kernels, kt.JITTuneAll(analyzeTuneLimit)...)
+		if ks := kt.JITTuneAll(analyzeTuneLimit); params == nil {
+			stats.Kernels = append(stats.Kernels, ks...)
+		}
 		if log != nil {
 			fmt.Fprintf(log, "analyze: the JIT tuned in %.1f s: %s\n", time.Since(t0).Seconds(), kernelsSaid(stats.Kernels))
 		}
@@ -156,7 +188,6 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 		fmt.Fprintf(log, "analyze: base %.2f GB in use, held %s\n", float64(base)/1e9, heldSaid(e.MemoryMetrics().Held))
 	}
 	var refused []AnalyzeShape
-	var at AnalyzeShape // the most streams of 2,048 tokens that fit: where the parameters are measured
 	for i, s := range shapes {
 		if slices.ContainsFunc(refused, func(r AnalyzeShape) bool { return s.Streams >= r.Streams && s.Tokens >= r.Tokens }) {
 			continue // no smaller than a load the device had no room for
@@ -221,7 +252,7 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 		return stats, nil
 	}
 	if at.Streams > 0 {
-		if err := e.analyzeParams(at, len(shapes), base, used, ceiling, &stats, log); err != nil {
+		if err := e.analyzeParams(at, len(shapes), base, used, ceiling, params, &stats, log); err != nil {
 			return stats, err
 		}
 	}
@@ -259,7 +290,7 @@ func (e *Engine) ceilings(modelDir string, total int64, devices int) func(stream
 // changes the bits (no KL is measured here), or one that acts on sampling
 // keeps its default, said so. What it measured replaces an earlier run's
 // cells of these parameters.
-func (e *Engine) analyzeParams(s AnalyzeShape, n int, base int64, used func() int64, ceiling func(streams, tokens int) float64, stats *PlanStats, log io.Writer) error {
+func (e *Engine) analyzeParams(s AnalyzeShape, n int, base int64, used func() int64, ceiling func(streams, tokens int) float64, only []string, stats *PlanStats, log io.Writer) error {
 	_, devices := e.DeviceBytes()
 	loads := []struct {
 		name string
@@ -307,7 +338,7 @@ func (e *Engine) analyzeParams(s AnalyzeShape, n int, base int64, used func() in
 	}()
 	var chosen, defaults [][2]string
 	for _, par := range planParams {
-		if !par.Valid(e.arch, s.Streams, devices) {
+		if !par.Valid(e.arch, s.Streams, devices) || (only != nil && !slices.Contains(only, par.Env)) {
 			continue
 		}
 		def := par.Default(e.arch, s.Streams)
