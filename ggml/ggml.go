@@ -302,10 +302,12 @@ type Backend struct {
 	// of the chunk asked for, the largest batch laid out since, and what a
 	// token took in the largest chunk measured (its tokens and bytes).
 	chunk struct {
-		asked    int
-		peak     C.size_t
-		seenAt   int
-		perToken int64
+		asked, askedCtx int
+		peak            int64
+		// lo and hi are what a token took in the prompts of the fewest
+		// and the most tokens measured: their line is what a context
+		// token adds (chunkFit).
+		lo, hi chunkPoint
 	}
 	// Small constants every layer re-asks for: the RoPE positions of a step
 	// and the causal mask of a shape. Uploaded once, pinned.
@@ -1464,7 +1466,7 @@ func (b *Backend) flushLocked() {
 	b.lastBatch.bytes, b.lastBatch.results, b.lastBatch.held = C.ggml_gallocr_get_buffer_size(galloc, 0), len(pending), len(live)
 	b.notePeak(g, galloc, pending)
 	if b.chunk.asked > 0 {
-		b.chunk.peak = max(b.chunk.peak, b.lastBatch.bytes)
+		b.chunk.peak = max(b.chunk.peak, int64(b.lastBatch.bytes))
 	}
 	b.noteGalloc(galloc, heldBatches)
 	b.logResident()

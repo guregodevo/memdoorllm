@@ -23,7 +23,7 @@ func TestPrefillChunkFollowsFreeMemory(t *testing.T) {
 		{"nothing free", 0, 1000, 256},
 		{"a device that names no memory", -1, 1000, 256},
 	} {
-		if got := prefillChunkFor(tc.free, 0, 0, 0, tc.tokens); got != tc.want {
+		if got := prefillChunkFor(tc.free, 0, 0, 0, tc.tokens, -1); got != tc.want {
 			t.Errorf("%s: %d tokens a forward, want %d", tc.name, got, tc.want)
 		}
 	}
@@ -47,8 +47,37 @@ func TestPrefillChunkFollowsWhatAChunkTook(t *testing.T) {
 		{"nothing free", 0, 0, 1 * mb, 1151, 1151, 256},
 		{"room for all", 20 * gb, 0, 1 * mb, 2048, 2048, 2048},
 	} {
-		if got := prefillChunkFor(tc.free, tc.kept, tc.per, tc.at, tc.tokens); got != tc.want {
+		if got := prefillChunkFor(tc.free, tc.kept, tc.per, tc.at, tc.tokens, -1); got != tc.want {
 			t.Errorf("%s: %d tokens a forward, want %d", tc.name, got, tc.want)
 		}
+	}
+}
+
+// A LONG PROMPT'S CHUNK FOLLOWS WHAT A CONTEXT TOKEN WAS MEASURED TO ADD.
+//
+// Two prompts measured, of 2,048 and 32,050 tokens, give the line of what
+// a chunk's token takes by the prompt's length: with 16 bytes a context
+// token measured (masked flash attention holds no scores) a 32k prompt on
+// 1.6 GB free is read in chunks of 1,024, where the prior's 256 bytes kept
+// it to 256. A prompt measured at one length only keeps the prior.
+func TestALongPromptsChunkFollowsWhatAContextTokenWasMeasuredToAdd(t *testing.T) {
+	const mb = int64(1) << 20
+	b := &Backend{}
+	for _, m := range []struct {
+		n, ctx int
+		peak   int64
+	}{{512, 2048, 512 * (mb / 2)}, {256, 32050, 256 * (mb/2 + 16*30002)}} {
+		b.chunk.asked, b.chunk.askedCtx, b.chunk.peak = m.n, m.ctx, m.peak
+		b.measureChunk()
+	}
+	per, at, slope := b.chunkFit()
+	if at != 2048 || per != mb/2 || slope != 16 {
+		t.Fatalf("fit %d bytes at %d, %d a context token; want %d at 2048, 16", per, at, slope, mb/2)
+	}
+	if got := prefillChunkFor(1600*mb, 0, per, at, 32050, slope); got != 1024 {
+		t.Errorf("a 32k prompt on 1.6 GB free: chunks of %d, want 1024", got)
+	}
+	if got := prefillChunkFor(1600*mb, 0, per, at, 32050, -1); got != 256 {
+		t.Errorf("the prior: chunks of %d, want 256", got)
 	}
 }
