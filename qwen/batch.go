@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"os"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -235,7 +236,18 @@ type InPlaceReader interface {
 // with or marks where the next prompt parts, a prompt BeginLate would read
 // whole, a prefiller that cannot.
 func BeginLateRows(b engine.Backend, pf RowsPrefiller, ss []*Session, prompts [][]int32, nGen []int, ps []SampleParams) []*Gen {
-	if len(ss) == 1 {
+	return ReadLateRows(b, pf, ss, prompts, nGen, ps, nil)
+}
+
+// ReadLateRows is BeginLateRows reading at most take[j] tokens of what
+// session j has left (nil, or 0: all of it), as llama.cpp's server fills a
+// batch of 2,048 tokens with slices of every prompt in progress. A session
+// with more left than that reads its slice and holds the prompt's tokens
+// read so far as its conversation (IDs, caches), with no reply: its Gen is
+// nil, and a later call goes on from there. One session is read this way
+// too where take is given.
+func ReadLateRows(b engine.Backend, pf RowsPrefiller, ss []*Session, prompts [][]int32, nGen []int, ps []SampleParams, take []int) []*Gen {
+	if len(ss) == 1 && take == nil {
 		// One conversation is read this way only where it is read in
 		// place, with no copy of its keys and values (InPlaceReader).
 		if ip, ok := pf.(InPlaceReader); !ok || !ip.ReadsInPlace(ss[0].Caches) {
@@ -268,8 +280,15 @@ func BeginLateRows(b engine.Backend, pf RowsPrefiller, ss []*Session, prompts []
 	heads := make([][]int32, len(ss))
 	caches := make([][]LayerCache, len(ss))
 	var old []engine.Tensor
+	ends := make([]int, len(ss)) // where each session's read ends this call
+	for j := range ss {
+		ends[j] = len(prompts[j]) - 1
+		if take != nil && take[j] > 0 {
+			ends[j] = min(ends[j], held[j]+take[j])
+		}
+	}
 	for j, s := range ss {
-		heads[j] = prompts[j][held[j] : len(prompts[j])-1]
+		heads[j] = prompts[j][held[j]:ends[j]]
 		if held[j] > 0 {
 			old = append(old, cacheTensors(s.Caches)...)
 			if held[j] < cachedLen(s.Caches) {
@@ -302,6 +321,15 @@ func BeginLateRows(b engine.Backend, pf RowsPrefiller, ss []*Session, prompts []
 		if sw != nil {
 			pinCaches(sw, s.Caches)
 			kept = append(kept, cacheTensors(s.Caches)...)
+		}
+		if ends[j] < n-1 {
+			// Read in part: the conversation is the prompt so far, and a
+			// later call reads on from its end.
+			s.IDs = slices.Clone(prompts[j][:ends[j]])
+			if held[j] > 0 {
+				dropSpans(s.Caches)
+			}
+			continue
 		}
 		s.told(ps[j])
 		s.hintLength(n + nGen[j])

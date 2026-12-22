@@ -339,11 +339,15 @@ func (s *Server) startMany(b rowsBatcher, pcs []*pendingChat, replies *[]llm.Rep
 	rs, errs := b.BeginChats(reqs)
 	var back []*pendingChat
 	untilStep := false // the first prompt with no room has room after the next step
+	readOn := true     // every prompt sent back was read in part (llm.ErrReadOn)
 	for i, pc := range pcs {
 		pc.begun = time.Now()
 		r, err := rs[i], errs[i]
 		if len(back) == 0 && errors.Is(err, llm.ErrNoRoomUntilStep) {
 			untilStep = true
+		}
+		if (errors.Is(err, llm.ErrNotBegun) || errors.Is(err, llm.ErrNoRoom)) && !errors.Is(err, llm.ErrReadOn) {
+			readOn = false
 		}
 		switch {
 		case errors.Is(err, llm.ErrNotBegun) || errors.Is(err, llm.ErrNoRoom):
@@ -368,6 +372,15 @@ func (s *Server) startMany(b rowsBatcher, pcs []*pendingChat, replies *[]llm.Rep
 	*starting = nil // each one answered, decoding, or going back to the queue
 	s.batch.sentBack = len(back)
 	if len(back) == 0 {
+		return true
+	}
+	if readOn {
+		// Read in part: first in line again, read on at the next round
+		// with whatever arrived since, after a step of the replies
+		// decoding if any (MEMDOORLLM_PROMPT_ROUNDS).
+		s.batch.mu.Lock()
+		s.batch.waiting = append(back, s.batch.waiting...)
+		s.batch.mu.Unlock()
 		return true
 	}
 	if len(*replies) == 0 {

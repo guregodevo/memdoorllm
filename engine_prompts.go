@@ -44,10 +44,27 @@ func (e *Engine) promptBudget() int {
 // on CUDA (defaults.go).
 func (e *Engine) promptRowsOn() bool {
 	if e.endToEnd() != nil {
-		return e.Slots() > 1 && promptRows()
+		return e.Slots() > 1 && (promptRows() || promptRounds())
 	}
 	return e.ink2 != nil && e.fixedRowsOn() && envvar.Getenv("MEMDOORLLM_INKLING_PROMPT_ROWS") == "1"
 }
+
+// promptRounds is MEMDOORLLM_PROMPT_ROUNDS=1, opt-in until measured: on a
+// model whose forward lays prompts end to end (Qwen4), the prompts waiting
+// are read as llama.cpp's server reads them, a round of at most the budget
+// (MEMDOORLLM_PROMPT_ROWS_TOKENS, 2,048) at each BeginChats, shared equally
+// by its prompts, a step of the replies decoding between rounds. A prompt
+// with more left than its share reads its share and goes back to the
+// server's queue (ErrReadOn), and a prompt that arrives meanwhile shares the
+// next round. Read whole, a prompt of 5,051 tokens that came a moment after
+// another waited the other's 2.6 s read before its own (first tokens 2.58
+// and 5.14 s; llama.cpp 3.7 and 3.7, RTX 3090, Qwen4-35B-A3B).
+func promptRounds() bool { return envvar.Getenv("MEMDOORLLM_PROMPT_ROUNDS") == "1" }
+
+// ErrReadOn is BeginChats' answer for a prompt read in part
+// (MEMDOORLLM_PROMPT_ROUNDS): it goes back to the server's queue and is read
+// on, from where it stopped, after the next step.
+var ErrReadOn = fmt.Errorf("%w: a prompt read in part, read on", ErrNoRoomUntilStep)
 
 // promptRows is MEMDOORLLM_PROMPT_ROWS=1, opt-in for a model on streams
 // (Qwen4: slower on 8 agents, docs/performance.md finding 370): the prompts
@@ -145,9 +162,20 @@ func (e *Engine) beginAll(qs []encodedChat, errs []error) ([]Reply, []error) {
 	at := map[*chatGen]int{}
 	if e.promptRowsOn() {
 		grp = &promptGroup{budget: e.promptBudget(), endToEnd: e.endToEnd() != nil}
+		if grp.endToEnd && promptRounds() {
+			// Each prompt's share of the round: the budget over the
+			// prompts given, as llama.cpp's equal split of a batch.
+			n := 0
+			for _, err := range errs {
+				if err == nil {
+					n++
+				}
+			}
+			grp.share = max(grp.budget/max(n, 1), 1)
+		}
 		grp.flush = func() {
 			noRoom := e.beginGroup(grp, rs, errs, at) || grp.noRoom
-			*grp = promptGroup{budget: e.promptBudget(), endToEnd: grp.endToEnd, flush: grp.flush, noRoom: noRoom}
+			*grp = promptGroup{budget: e.promptBudget(), endToEnd: grp.endToEnd, share: grp.share, flush: grp.flush, noRoom: noRoom}
 		}
 	}
 	// The server counts the whole group among the prompts waiting
@@ -229,6 +257,18 @@ type promptGroup struct {
 	prompts  [][]int32
 	nGen     []int
 	ps       []qwen.SampleParams
+	// share is each prompt's tokens a round (MEMDOORLLM_PROMPT_ROUNDS), 0
+	// for whole prompts; take is what each prompt set aside reads.
+	share int
+	take  []int
+}
+
+// slice is the tokens a prompt of read left to read reads with the group.
+func (g *promptGroup) slice(read int) int {
+	if g.share > 0 {
+		return min(read, g.share)
+	}
+	return read
 }
 
 // tokens is the tokens of the prompts set aside, not read yet; 0 for nil.
@@ -237,6 +277,12 @@ func (g *promptGroup) tokens() int {
 		return 0
 	}
 	n := 0
+	if g.share > 0 {
+		for _, t := range g.take {
+			n += t
+		}
+		return n
+	}
 	for _, p := range g.prompts {
 		n += len(p)
 	}
@@ -257,13 +303,15 @@ func (g *promptGroup) full(n int) bool {
 // marked is shared with any slot), on the device, within the budget.
 func (g *promptGroup) takes(e *Engine, slot int, ids []int32, maxTok int) bool {
 	read, on := e.leftToRead(slot, ids)
+	whole := read
+	read = g.slice(read)
 	if len(ids) < 3 || maxTok < 1 || read > g.budget || g.full(read) || e.slots[slot].Parked() {
 		return false
 	}
 	if m := e.endToEnd(); m != nil && m.KeysBudget() > 0 && len(ids)-1 > m.KeysBudget() {
 		return false // past the indexer's budget PrefillRows reads nothing, and the whole group is read one at a time
 	}
-	if g.endToEnd && 2*read > g.budget {
+	if g.endToEnd && g.share == 0 && 2*whole > g.budget {
 		// A prompt that leaves no room for a second is read as one is read
 		// alone (beginSlot): set aside, each of a burst of 40 prompts of
 		// 1,213 tokens was a group of one, its slot taken back from the
@@ -274,7 +322,7 @@ func (g *promptGroup) takes(e *Engine, slot int, ids []int32, maxTok int) bool {
 	if !e.promptRoom(g.tokens() + read) {
 		return false // read after the group, alone, where a prompt asks for its own room
 	}
-	if len(g.replies) > 0 && g.on != on {
+	if len(g.replies) > 0 && g.on != on && !g.endToEnd {
 		return false // padded to the longest: whole prompts and what is left of others are not read together
 	}
 	if len(g.replies) > 0 && on && g.inPlace != e.readsInPlace(slot) {
@@ -306,6 +354,7 @@ func (g *promptGroup) add(c *chatGen, ids []int32, maxTok int, p qwen.SamplePara
 	g.prompts = append(g.prompts, ids)
 	g.nGen = append(g.nGen, maxTok)
 	g.ps = append(g.ps, p)
+	g.take = append(g.take, g.slice(read))
 	g.longest = max(g.longest, read)
 	g.on = on
 }
@@ -469,6 +518,19 @@ func (e *Engine) beginGroup(g *promptGroup, rs []Reply, errs []error, at map[*ch
 			rs[i], errs[i] = nil, err
 			continue
 		}
+		if gens[j] == nil {
+			// Read in part: the slot holds the prompt so far, free for the
+			// request's return. A first prompt keeps its slot as the same
+			// conversation (sameConversation) by a first token just past
+			// what is read, its own length again once read whole.
+			read := len(e.slots[c.slot].IDs)
+			if e.slotFirst[c.slot] == len(g.prompts[j]) {
+				e.slotFirst[c.slot] = read + 1
+			}
+			e.slotBusy[c.slot], e.slotTokens[c.slot], e.slotPrompt[c.slot] = false, 0, nil
+			rs[i], errs[i] = nil, fmt.Errorf("%w: %d of %d tokens", ErrReadOn, read, len(g.prompts[j]))
+			continue
+		}
 		e.joinSlot(c.slot, len(g.prompts[j]))
 		e.markBegun(c.slot)
 		c.g = gens[j]
@@ -490,7 +552,11 @@ func (e *Engine) lateRowsOrNoRoom(sessions []*qwen.Session, g *promptGroup) (gen
 		}
 		gens, together, err = nil, false, errors.Join(ErrNoRoom, errors.New(r.(string)))
 	}()
-	if len(sessions) > 1 || e.readsInPlace(g.replies[0].slot) {
+	if g.share > 0 {
+		if gens = qwen.ReadLateRows(e.bk, e.rowsPrefiller(), sessions, g.prompts, g.nGen, g.ps, g.take); gens != nil {
+			return gens, true, nil
+		}
+	} else if len(sessions) > 1 || e.readsInPlace(g.replies[0].slot) {
 		if gens = qwen.BeginLateRows(e.bk, e.rowsPrefiller(), sessions, g.prompts, g.nGen, g.ps); gens != nil {
 			return gens, true, nil
 		}

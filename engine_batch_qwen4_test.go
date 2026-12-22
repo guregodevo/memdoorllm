@@ -404,3 +404,94 @@ func TestQwen4ARepliesStatesAreCountedAsItBegins(t *testing.T) {
 		}
 	}
 }
+
+// QWEN4 READS THE PROMPTS WAITING IN ROUNDS, AS LLAMA.CPP'S SERVER DOES.
+//
+// With MEMDOORLLM_PROMPT_ROUNDS=1 a call of BeginChats reads at most the
+// budget's tokens, shared equally by its prompts: a prompt with more left
+// reads its share and comes back with ErrReadOn, and the next call, after a
+// step of the replies begun, reads on from where it stopped, with the
+// prompts still waiting. Three prompts of 12, 7 and 10 tokens on a budget
+// of 8: rounds of 2 tokens each until each is read, its reply then begun.
+// The replies are the ones the prompts read one at a time give.
+func TestQwen4ReadsThePromptsWaitingInRounds(t *testing.T) {
+	t.Setenv("MEMDOORLLM_GGML_JIT_TUNE", "0")
+	withParallel(t, 3)
+	oldLate, oldBudget := beginLate, promptRowsTokens
+	beginLate, promptRowsTokens = true, 8
+	t.Cleanup(func() { beginLate, promptRowsTokens = oldLate, oldBudget })
+	promptOf := func(n, seed int) []int32 {
+		ids := make([]int32, n)
+		for i := range ids {
+			ids[i] = int32((i*seed + 3) % 120)
+		}
+		return ids
+	}
+	qs := []encodedChat{
+		{ids: promptOf(12, 7), maxTok: 3},
+		{ids: promptOf(7, 8), maxTok: 6},
+		{ids: promptOf(10, 9), maxTok: 5},
+	}
+	decode := func(rounds string) (got [][]int32, calls, readOn int) {
+		t.Setenv("MEMDOORLLM_PROMPT_ROUNDS", rounds)
+		e := qwen4Engine(t) // each run on caches of its own: nothing read by the other is reused
+		mlxComputeMu.Lock()
+		e.slotSessions()
+		mlxComputeMu.Unlock()
+		got = make([][]int32, len(qs))
+		var live []Reply
+		at := map[Reply]int{}
+		pending := []int{0, 1, 2}
+		for steps := 0; len(live) > 0 || len(pending) > 0; steps++ {
+			if steps > 200 {
+				t.Fatal("the replies do not end")
+			}
+			if len(pending) > 0 {
+				var batch []encodedChat
+				for _, i := range pending {
+					batch = append(batch, qs[i])
+				}
+				mlxComputeMu.Lock()
+				rs, errs := e.beginAll(batch, make([]error, len(batch)))
+				mlxComputeMu.Unlock()
+				calls++
+				var still []int
+				for k, i := range pending {
+					switch {
+					case errors.Is(errs[k], ErrReadOn):
+						still = append(still, i)
+						readOn++
+					case errs[k] != nil:
+						t.Fatalf("rounds %s, request %d: %v", rounds, i, errs[k])
+					case rs[k] != nil:
+						live = append(live, rs[k])
+						at[rs[k]] = i
+					}
+				}
+				pending = still
+			}
+			if len(live) == 0 {
+				continue
+			}
+			e.StepChats(live)
+			for i := len(live) - 1; i >= 0; i-- {
+				if c := live[i].(*chatGen); c.Done() {
+					got[at[live[i]]] = e.finishSlot(c)
+					live = append(live[:i], live[i+1:]...)
+				}
+			}
+		}
+		return got, calls, readOn
+	}
+	want, _, _ := decode("0")
+	got, calls, readOn := decode("1")
+	t.Logf("rounds: %d calls, %d prompts read in part", calls, readOn)
+	if readOn == 0 || calls < 3 {
+		t.Errorf("rounds of 8 tokens: %d calls, %d read in part; want the prompts read in parts", calls, readOn)
+	}
+	for i := range qs {
+		if !slices.Equal(got[i], want[i]) {
+			t.Errorf("request %d: read in rounds %v, read one at a time %v", i, got[i], want[i])
+		}
+	}
+}
