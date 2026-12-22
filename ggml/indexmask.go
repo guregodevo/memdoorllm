@@ -4,6 +4,7 @@ package ggml
 
 /*
 #include "ggml.h"
+#include "ggml-backend.h"
 */
 import "C"
 
