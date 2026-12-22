@@ -229,7 +229,8 @@ var _ engine.PoolWriter = (*kvPool)(nil)
 
 // pickedMask is the pool mask lm [B, 1, 1, L] of rows lens with every cell
 // but those of each row's live picks' blocks and its own unfinished block
-// -Inf (kvPool.AttendPicked), by ggml_top_k_mask in one pass.
+// -Inf (kvPool.AttendPicked), by ggml_top_k_mask in one pass; a pick is
+// live while its block's score, of pick.scores [B, nb], is not -Inf.
 func (b *Backend) pickedMask(lm *tensor, lens []int, L int, pick *pickArgs) *tensor {
 	B, r := len(lens), pick.r
 	if L%r != 0 {
@@ -252,7 +253,10 @@ func (b *Backend) pickedMask(lm *tensor, lens []int, L int, pick *pickArgs) *ten
 	}, B, r))
 	return as(b.op(engine.F32, []int{B, 1, 1, L}, []*tensor{lm, pick.picks, pick.scores, own}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		base := C.ggml_reshape_2d(ctx, contig(ctx, lm.t), C.int64_t(L), C.int64_t(B))
-		cells := C.ggml_cast(ctx, C.ggml_reshape_2d(ctx, C.ggml_arange(ctx, 0, C.float(L), 1), C.int64_t(r), C.int64_t(L/r)), C.GGML_TYPE_I32)
+		// Block n's cells n*r.. for each of the scores' blocks; those past
+		// L are out of the mask's range, which ggml_top_k_mask skips.
+		nb := pick.scores.shape[1]
+		cells := C.ggml_cast(ctx, C.ggml_reshape_2d(ctx, C.ggml_arange(ctx, 0, C.float(nb*r), 1), C.int64_t(r), C.int64_t(nb)), C.GGML_TYPE_I32)
 		res := C.ggml_top_k_mask(ctx, base, contig(ctx, pick.picks.t), contig(ctx, pick.scores.t), cells, contig(ctx, own.t)) // ne (L, B)
 		return C.ggml_reshape_4d(ctx, res, C.int64_t(L), 1, 1, C.int64_t(B))
 	}))

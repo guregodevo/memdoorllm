@@ -286,8 +286,9 @@ type MaskedPool interface {
 
 // BlockPicker is a backend that picks, of B rows' block scores s [B, nb],
 // row j at positions[j], the k highest of its blocks wholly in its past
-// (done = (positions[j]+1)/r of them): picks [B, k] (ints) and their
-// scores [B, k], -Inf for a pick of no block. The order among equal scores
+// (done = (positions[j]+1)/r of them): picks [B, k] (ints) and the
+// blocks' scores [B, nb], -Inf for a block not done (a pick of one is
+// none). The order among equal scores
 // is not set, as an IndexMasker's is. PicksBlocks reports whether a step
 // should take this way (PickedPool).
 type BlockPicker interface {
