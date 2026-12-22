@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/guregodevo/memdoorllm/engine"
@@ -193,6 +194,12 @@ func (e *Engine) stepBetween() {
 // stepBetweenOwn is stepBetween of this row group's replies.
 func (e *Engine) stepBetweenOwn() {
 	var live []Reply
+	why := ""
+	defer func() {
+		if why != "" && e.decodingBetween() {
+			e.slicesBetween.add(why)
+		}
+	}()
 	if e.fixedRowsOn() {
 		byslot := make([]*qwen.Gen, len(e.slots))
 		for _, r := range e.stepReplies {
@@ -210,12 +217,16 @@ func (e *Engine) stepBetweenOwn() {
 		// 20 prompts of 3,000 tokens, 2026-12-07).
 		rows := e.rowsInUse()
 		if rs, ok := e.slotDecoder.(qwen.RowStepper); !rowsBetweenAny && (!ok || !qwen.RowsWouldReplay(rs, rows, byslot[:len(rows)])) {
+			why = "the rows' step is not the recorded one"
 			return
 		}
 	} else {
 		live = e.replaysBetween()
 		if live == nil && e.settleEndedBetween() {
 			live = e.leftBetween()
+		}
+		if live == nil {
+			why = e.whyNoStepBetween()
 		}
 		defer func() {
 			if r := recover(); r != nil {
@@ -226,12 +237,74 @@ func (e *Engine) stepBetweenOwn() {
 	if len(live) == 0 {
 		return
 	}
+	why = "stepped"
 	t := time.Now()
 	e.stepChats(live)
 	// A step launched ahead (engine.GPUPipe) is collected before the prompt
 	// goes on: nothing but StepChats runs beside a step in flight.
 	e.drainSteps()
 	e.stepsBetween += time.Since(t)
+}
+
+// decodingBetween reports whether any reply of this row group decodes
+// beside the prompt being read: a slice with none has no step to miss.
+func (e *Engine) decodingBetween() bool {
+	for i, b := range e.slotBusy {
+		if b && !e.endedBetween[i] {
+			return true
+		}
+	}
+	return false
+}
+
+// whyNoStepBetween is why no step ran after a slice on moving rows, in
+// repliesBetween's and replaysBetween's order of checks: a reason with no
+// number in it, so one cause is one count.
+func (e *Engine) whyNoStepBetween() string {
+	for _, r := range e.stepReplies {
+		c, isChat := r.(*chatGen)
+		if !isChat {
+			return "a reply that is not a chat's"
+		}
+		if e.slotBusy[c.slot] && !e.endedBetween[c.slot] && r.Done() {
+			return "a reply ended and waits for the prompt" // #369, roomToLeave said no
+		}
+	}
+	if _, _, ok := e.repliesBetween(); !ok {
+		return "a reply begun since the last step"
+	}
+	return "the step is not the recorded one"
+}
+
+// sliceCounts counts a prompt's slices by what followed them (SlicesBetween).
+type sliceCounts struct {
+	mu sync.Mutex
+	n  map[string]int64
+}
+
+func (c *sliceCounts) add(why string) {
+	c.mu.Lock()
+	if c.n == nil {
+		c.n = map[string]int64{}
+	}
+	c.n[why]++
+	c.mu.Unlock()
+}
+
+// SlicesBetween is a prompt's slices read beside decoding replies since the
+// model opened, by what followed each: "stepped" when the replies stepped,
+// else why they did not. A slice with no step is a gap in every decoding
+// stream as long as the slice (#369). Any thread may call it.
+func (e *Engine) SlicesBetween() map[string]int64 {
+	out := map[string]int64{}
+	for _, g := range e.groups() {
+		g.slicesBetween.mu.Lock()
+		for k, v := range g.slicesBetween.n {
+			out[k] += v
+		}
+		g.slicesBetween.mu.Unlock()
+	}
+	return out
 }
 
 // settleEndedBetween takes back, on moving rows, the rows of the last

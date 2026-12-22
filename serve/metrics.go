@@ -41,6 +41,9 @@ type metrics struct {
 	// deviceBytes and devices are the engine's devices' memory together and
 	// their count (llm.Engine.DeviceBytes), 0 with none.
 	deviceBytes, devices atomic.Int64
+	// slicesBetween reads the engine's prompt slices by what followed them
+	// (llm.Engine.SlicesBetween); nil with no such engine.
+	slicesBetween atomic.Pointer[func() map[string]int64]
 
 	mu       sync.Mutex
 	finished map[string]int64 // chat requests by how they ended
@@ -297,18 +300,21 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 		sample("memdoorllm_device_bytes", "gauge", "The memory of the devices the model is on, together, as the backend reads it: what a plan's statistics are kept by.", float64(n))
 		sample("memdoorllm_devices", "gauge", "The devices the model is split over.", float64(m.devices.Load()))
 	}
-	if read := m.stepPaths.Load(); read != nil {
-		labelled := func(name, help, label string, by map[string]int64) {
-			fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s counter\n", name, help, name)
-			keys := make([]string, 0, len(by))
-			for k := range by {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			for _, k := range keys {
-				fmt.Fprintf(&b, "%s{%s=\"%s\"} %d\n", name, label, escapeLabel(k), by[k])
-			}
+	labelled := func(name, help, label string, by map[string]int64) {
+		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s counter\n", name, help, name)
+		keys := make([]string, 0, len(by))
+		for k := range by {
+			keys = append(keys, k)
 		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(&b, "%s{%s=\"%s\"} %d\n", name, label, escapeLabel(k), by[k])
+		}
+	}
+	if read := m.slicesBetween.Load(); read != nil {
+		labelled("memdoorllm_prompt_slices_total", "A prompt's slices read beside decoding replies, by what followed: stepped, or why the replies did not step (a gap in each stream as long as the slice).", "after", (*read)())
+	}
+	if read := m.stepPaths.Load(); read != nil {
 		paths, why := (*read)()
 		labelled("memdoorllm_decode_steps_by_path_total", "Batched decode steps by how they ran: replayed from a recording, recorded, or plain (computed as they came, many times slower).", "path", paths)
 		labelled("memdoorllm_steps_not_recorded_total", "Steps computed as they came rather than recorded, by why.", "reason", why)

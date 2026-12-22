@@ -218,6 +218,10 @@ func (s *Server) runBatch(b Batcher) {
 		read := mm.MemoryMetrics
 		s.metrics.memory.Store(&read)
 	}
+	if sb, ok := b.(interface{ SlicesBetween() map[string]int64 }); ok {
+		read := sb.SlicesBetween
+		s.metrics.slicesBetween.Store(&read)
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			s.engineFailed(b, r, append(append(owners, starting), startingMany...))

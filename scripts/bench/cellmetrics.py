@@ -78,6 +78,9 @@ def steps_line(before, after):
     why = labelled(before, after, "memdoorllm_steps_not_recorded_total")
     if why:
         line += "; not recorded: " + ", ".join(f"{int(n)}x {r}" for n, r in why)
+    sl = labelled(before, after, "memdoorllm_prompt_slices_total")
+    if sl:
+        line += "; prompt slices: " + ", ".join(f"{int(n)} {r}" for n, r in sl)
     return line
 
 

@@ -242,6 +242,9 @@ type Engine struct {
 	// stepPaths counts the batched decode steps by how they ran, in
 	// stepPathNames' order (StepPaths).
 	stepPaths [3]atomic.Int64
+	// slicesBetween counts a prompt's slices by whether the replies
+	// decoding stepped after them, and when not, why (SlicesBetween).
+	slicesBetween sliceCounts
 	// ink2 is the loaded Inkling 2 text stack (nil for other families).
 	ink2 *inkling2.Model
 	// vision is set for a model with a vision tower (nil otherwise).
