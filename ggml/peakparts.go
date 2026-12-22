@@ -203,7 +203,6 @@ func (b *Backend) notePeak(g *C.struct_ggml_cgraph, galloc C.ggml_gallocr_t, pen
 // BatchPeakOps is what the largest batch since ResetBatchPeak held at its
 // peak, by op, and a line naming its largest results (engine.PeakReader).
 func (b *Backend) BatchPeakOps() (map[string]int64, string) {
-	b.flush()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.batchParts.byOp(), b.batchParts.String()
@@ -278,9 +277,10 @@ func (b *Backend) ForwardSizes() (bounds, counts []int64, sum int64) {
 
 // BatchSizes is the batches laid out since ResetBatchPeak by their
 // buffer's bytes: their count, quantiles within 1% and largest
-// (engine.PeakReader).
+// (engine.PeakReader). Like every counter it reads what was run and runs
+// nothing: a flush here ran a half-recorded forward left by one out of
+// room, out of room again, outside the caller's recover.
 func (b *Backend) BatchSizes() engine.QuantileSketch {
-	b.flush()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.forwardSizes.recent.Clone()
