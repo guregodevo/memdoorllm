@@ -218,6 +218,7 @@ func loadLayer(b engine.Backend, st *safetensors.File, prefix string, d blocks.M
 			return nil, err
 		}
 		bl.indexed = &IndexedAttention{Base: bl.Attn, Idx: idx}
+		bl.Attn.Keep = idx.Budget + idx.Ratio - 1
 	}
 	if a := bl.Attn; a != nil {
 		if d.AttnScale > 0 {

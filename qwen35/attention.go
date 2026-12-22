@@ -31,6 +31,9 @@ type Attention struct {
 	NHeads, NKVHeads, HeadDim int
 	RopeDims                  int
 	RopeBase, Scale           float32
+	// Keep is the most keys an indexer's mask leaves a query, 0 for a
+	// layer with no indexer (engine.KeptPool).
+	Keep int
 	// Gated: q_proj also gives a sigmoid gate on the output (Qwen3.5's
 	// gated attention); plain attention otherwise (blocks.Attention).
 	Gated bool
@@ -588,6 +591,9 @@ func (a *Attention) poolAttend(pool engine.Pool, q engine.Tensor, lens []int, ex
 	if extra != nil {
 		if a.Window > 0 {
 			panic("qwen35: an indexer's mask on a sliding window")
+		}
+		if kp, ok := pool.(engine.KeptPool); ok && a.Keep > 0 {
+			return kp.AttendKept(q, lens, a.Scale, extra, a.Keep)
 		}
 		return pool.(engine.MaskedPool).AttendMasked(q, lens, a.Scale, extra)
 	}

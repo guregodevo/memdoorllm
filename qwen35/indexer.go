@@ -173,7 +173,7 @@ func (a *IndexedAttention) Forward(b engine.Backend, x engine.Tensor, kv, idx *q
 	if mask == nil {
 		return a.Base.Forward(b, x, kv, offset)
 	}
-	return a.Base.ForwardMasked(b, x, kv, offset, mask, a.Idx.Budget+a.Idx.Ratio-1)
+	return a.Base.ForwardMasked(b, x, kv, offset, mask, a.Base.Keep)
 }
 
 // ForwardBatch runs B conversations' next tokens x [1, B, hidden], row j

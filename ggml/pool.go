@@ -49,7 +49,7 @@ func (b *Backend) PoolKV(ks, vs []engine.Tensor, hk, d, dv, room int) engine.Poo
 	kShape := []int{B, hk, room, d}
 	p.k = b.poolBuffer(kShape, false, b.cacheType(kShape, false))
 	if dv > 0 { // none for a pool of keys alone
-		p.v = b.poolBuffer([]int{B, hk, room, dv}, !b.flash, C.GGML_TYPE_F16)
+		p.v = b.poolBuffer([]int{B, hk, room, dv}, !b.flash && !sparseDecode, C.GGML_TYPE_F16)
 	}
 	b.mu.Lock()
 	if b.rec0 != nil {
@@ -254,14 +254,30 @@ func (p *kvPool) AttendWindow(q engine.Tensor, lens []int, w int, scale float32)
 // first keys, n at least the keys read (engine.MaskedPool): an indexer's
 // pick of the keys each row reads.
 func (p *kvPool) AttendMasked(q engine.Tensor, lens []int, scale float32, extra engine.Tensor) engine.Tensor {
-	return p.attendExtra(q, lens, scale, 0, as(extra))
+	return p.attendExtra(q, lens, scale, 0, as(extra), 0)
+}
+
+// AttendKept is AttendMasked told keep (engine.KeptPool): a pool whose
+// values lie as flash attention reads them (sparseDecode) is read by
+// flash attention told it, which on CUDA gathers the keys each row's mask
+// leaves when that pays (fattn.cu) and reads only those.
+func (p *kvPool) AttendKept(q engine.Tensor, lens []int, scale float32, extra engine.Tensor, keep int) engine.Tensor {
+	return p.attendExtra(q, lens, scale, 0, as(extra), keep)
 }
 
 func (p *kvPool) attend(q engine.Tensor, lens []int, scale float32, w int) engine.Tensor {
-	return p.attendExtra(q, lens, scale, w, nil)
+	return p.attendExtra(q, lens, scale, w, nil, 0)
 }
 
-func (p *kvPool) attendExtra(q engine.Tensor, lens []int, scale float32, w int, extra *tensor) engine.Tensor {
+// sparseDecode is MEMDOORLLM_GGML_SPARSE_DECODE=1: pools keep their values
+// as flash attention reads them, tokens outermost, and a step's masked
+// attention over one is flash attention told the most keys a row keeps
+// (kvPool.AttendKept). A 32k conversation of Qwen4-35B-A3B on an RTX 3090
+// read all of it at each of 10 layers: ~1.9 ms of a 13.1 ms step
+// (2026-12-22).
+var sparseDecode = envvar.Getenv("MEMDOORLLM_GGML_SPARSE_DECODE") == "1"
+
+func (p *kvPool) attendExtra(q engine.Tensor, lens []int, scale float32, w int, extra *tensor, keep int) engine.Tensor {
 	b := p.b
 	tq := as(q)
 	B, H := tq.shape[0], tq.shape[1]
@@ -308,6 +324,21 @@ func (p *kvPool) attendExtra(q engine.Tensor, lens []int, scale float32, w int, 
 	}
 	kShape, vShape := []int{B, p.hk, L, p.d}, []int{B, p.hk, L, p.dv}
 	sk := b.sinks
+	if sparseDecode && !p.v.grp.vt && sk == nil && b.softcap == 0 {
+		// Flash attention over the pool, read where it lies.
+		return b.op(engine.F32, []int{B, H, 1, p.dv}, []*tensor{tq, p.k, p.v, mask}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+			kk := cachePrefix(ctx, p.k.grp, kShape) // ne (D, L, Hk, B)
+			vv := cachePrefix(ctx, p.v.grp, vShape) // ne (Dv, L, Hk, B)
+			m := C.ggml_cast(ctx, C.ggml_reshape_4d(ctx, contig(ctx, mask.t), C.int64_t(L), 1, 1, C.int64_t(B)), C.GGML_TYPE_F16)
+			qq := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tq)), C.int64_t(p.d), 1, C.int64_t(H), C.int64_t(B))
+			r := C.ggml_flash_attn_ext(ctx, qq, kk, vv, m, C.float(scale), 0, 0) // ne (Dv, H, 1, B)
+			C.ggml_prec_set_acc(r, C.GGML_PREC_F32)
+			if keep > 0 && keep < L {
+				C.ggml_flash_attn_ext_set_n_kv_max(r, C.int32_t(keep))
+			}
+			return C.ggml_reshape_4d(ctx, r, C.int64_t(p.dv), 1, C.int64_t(H), C.int64_t(B))
+		})
+	}
 	if rep := H / p.hk; gqaRows && rep > 1 && H%p.hk == 0 {
 		// The rep query heads that share a key head are the rows of one
 		// matmul against it (MEMDOORLLM_GGML_GQA_ROWS=1), so each key and value

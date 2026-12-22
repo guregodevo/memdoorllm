@@ -284,6 +284,12 @@ type MaskedPool interface {
 	AttendMasked(q Tensor, lens []int, scale float32, extra Tensor) Tensor
 }
 
+// KeptPool is a MaskedPool told keep, the most keys a row's mask leaves:
+// an attention that reads only those can be asked to.
+type KeptPool interface {
+	AttendKept(q Tensor, lens []int, scale float32, extra Tensor, keep int) Tensor
+}
+
 // BatchStepReplayer records a decode step of B conversations, one token
 // each, once, and runs the same graph again while the conversations and
 // their order stay: StepReplayer's contract with a row per conversation.
