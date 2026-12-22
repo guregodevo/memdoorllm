@@ -2,6 +2,7 @@ package llm
 
 import (
 	"errors"
+	"math"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -339,5 +340,30 @@ func TestQwen4OnFixedRowsRepliesJoinAndLeaveInPlace(t *testing.T) {
 		if !slices.Equal(got[i], want[i]) {
 			t.Errorf("reply %d: %v on fixed rows, %v on moving rows", i, got[i], want[i])
 		}
+	}
+}
+
+// A CHUNK SIZE'S KL IS THE PROMPT READ IN ITS CHUNKS AGAINST THE DEFAULT'S
+// (ANALYZE, rule 9): the default against itself and a chunk as long as the
+// prompt (read whole) are 0, and every KL and the floor are numbers.
+func TestQwen4AChunkSizesKLIsMeasuredAgainstAFloor(t *testing.T) {
+	e := qwen4Engine(t)
+	e.sm = e.q35
+	ids := make([]int32, 96)
+	for i := range ids {
+		ids[i] = int32(1 + (i*7)%50)
+	}
+	kl, floor := e.chunkKL(ids, "0", []string{"0", "16", "32", "4096"}, [2]int{24, 40})
+	t.Logf("KL %v, floor %.6f", kl, floor)
+	if kl["0"] != 0 || kl["4096"] != 0 {
+		t.Errorf("the default and a chunk past the prompt read it whole: %v", kl)
+	}
+	for v, k := range kl {
+		if math.IsNaN(k) || k < -1e-9 {
+			t.Errorf("KL of %s: %v", v, k)
+		}
+	}
+	if math.IsNaN(floor) || floor < -1e-9 {
+		t.Errorf("floor: %v", floor)
 	}
 }

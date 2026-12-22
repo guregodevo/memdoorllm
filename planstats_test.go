@@ -156,11 +156,19 @@ func TestAParametersValueIsChosenByRule9(t *testing.T) {
 	}
 	for i := range fast {
 		if fast[i].Param == kv.Env {
-			fast[i].KL = 0.002
+			fast[i].KL, fast[i].KLFloor = 0.002, 0.001
+		}
+	}
+	if c := kv.choose("f16", fast); c.Chosen != "f16" || !strings.Contains(c.Why, "past the floor") {
+		t.Errorf("q8_0 gains with its KL past the floor: %+v", c)
+	}
+	for i := range fast {
+		if fast[i].Param == kv.Env {
+			fast[i].KLFloor = 0.003
 		}
 	}
 	if c := kv.choose("f16", fast); c.Chosen != "q8_0" {
-		t.Errorf("q8_0 gains with its KL measured: %+v", c)
+		t.Errorf("q8_0 gains with its KL within the floor: %+v", c)
 	}
 	// Together, the values chosen one at a time must win again.
 	stats := PlanStats{Cells: append(slices.Clone(won),

@@ -318,8 +318,8 @@ func (e *Engine) analyzeParams(s AnalyzeShape, n int, base int64, used func() in
 		switch {
 		case par.Sampling:
 			why = "acts on the tokens drawn, and ANALYZE decodes greedily"
-		case !par.SameBits:
-			why = "changes the bits, and ANALYZE measures no KL"
+		case !par.SameBits && !par.Chunk:
+			why = "changes the bits, and ANALYZE measures its KL only for a chunk size"
 		case !setParam(par.Env, def):
 			why = "read once at start"
 		}
@@ -332,11 +332,27 @@ func (e *Engine) analyzeParams(s AnalyzeShape, n int, base int64, used func() in
 		keep = append(keep, func() { setParam(par.Env, def); os.Unsetenv(par.Env) })
 		stats.Cells = slices.DeleteFunc(stats.Cells, func(c PlanCell) bool { return c.Param == par.Env })
 		values := append([]string{def}, slices.DeleteFunc(slices.Clone(par.Values), func(v string) bool { return v == def })...)
+		// A chunk size's KL: the prompt read in its chunks against the
+		// default's, and the floor of two other chunkings (rule 9,
+		// playbook 7.8).
+		kl, floor := map[string]float64{}, 0.0
+		if par.Chunk && !par.SameBits {
+			kl, floor = e.chunkKL(e.tok.Encode(analyzePrompt(0, 0, 2048)), def, values, klChunks)
+			if log != nil {
+				fmt.Fprintf(log, "analyze: %s: the next token's KL against %s, a 2,048-token prompt read in chunks: %v; the floor (%d against %d): %.5f\n", par.Env, def, kl, klChunks[0], klChunks[1], floor)
+			}
+		}
 		for r := 0; r < planRounds; r++ {
 			for _, v := range values {
 				setParam(par.Env, v)
+				from := len(stats.Cells)
 				if err := run(par.Env, v, r); err != nil {
 					return err
+				}
+				if k, ok := kl[v]; ok {
+					for i := from; i < len(stats.Cells); i++ {
+						stats.Cells[i].KL, stats.Cells[i].KLFloor = k, floor
+					}
 				}
 			}
 		}
@@ -706,4 +722,56 @@ func (e *Engine) clearLoad(noRoom int) {
 	for _, g := range e.groups() {
 		g.dropAllIdle()
 	}
+}
+
+// klChunks are the two chunkings whose KL against each other is a chunk
+// size's floor (playbook 7.8: two other orders against each other).
+var klChunks = [2]int{384, 768}
+
+// chunkKL is, for each of values (chunk sizes, "0" whole), the next
+// token's KL of prompt ids read in those chunks against them read in
+// def's, over the scalesSteps tokens after it read a step at a time; and
+// the floor: the KL between the prompt read in floorChunks' two sizes.
+func (e *Engine) chunkKL(ids []int32, def string, values []string, floorChunks [2]int) (kl map[string]float64, floor float64) {
+	from := max(1, len(ids)-scalesSteps)
+	atoi := func(v string) int { n, _ := strconv.Atoi(v); return n }
+	ref := e.chunkLogits(ids, from, atoi(def))
+	vocab := len(ref) / (len(ids) - from)
+	kl = map[string]float64{}
+	for _, v := range values {
+		if v == def {
+			kl[v] = 0
+			continue
+		}
+		kl[v], _ = nextTokenKL(ref, e.chunkLogits(ids, from, atoi(v)), vocab)
+	}
+	floor, _ = nextTokenKL(e.chunkLogits(ids, from, floorChunks[0]), e.chunkLogits(ids, from, floorChunks[1]), vocab)
+	return kl, floor
+}
+
+// chunkLogits reads ids[:from] on a session of its own in chunks of chunk
+// tokens (0: whole), then the rest a token a step, and gives the logits of
+// those steps end to end.
+func (e *Engine) chunkLogits(ids []int32, from, chunk int) []float32 {
+	s := e.sm.NewSession()
+	defer func() { // its caches given back, as dropAllIdle gives an idle slot's
+		ts := s.GiveUp()
+		if sw, ok := e.bk.(engine.Sweeper); ok {
+			sw.Unpin(ts...)
+		}
+		if fr, ok := e.bk.(engine.Freer); ok {
+			fr.Free(ts...)
+		}
+	}()
+	if chunk > 0 {
+		for k := chunk; k < from; k += chunk {
+			s.Prefill(e.bk, ids[:k], nil)
+		}
+	}
+	s.Prefill(e.bk, ids[:from], nil)
+	var out []float32
+	for i := from; i < len(ids); i++ {
+		out = append(out, s.Prefill(e.bk, ids[:i+1], nil)...)
+	}
+	return out
 }
