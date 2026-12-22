@@ -2,6 +2,7 @@ package llm
 
 import (
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 
@@ -31,6 +32,10 @@ type Target struct {
 	// SLA is what the run must give its users: the plan is then chosen
 	// from what was measured (PlanStats), or refused.
 	SLA SLA
+	// Analyze: with no memory model for the checkpoint on the card, the
+	// planner measures one first (Analyze, on this machine's GPUs), and
+	// plans for the devices it measured.
+	Analyze bool
 }
 
 // Limits are what a run must give, a query's WHERE (#500): a plan that
@@ -379,9 +384,25 @@ func Explain(modelDir string, t Target) (Plan, error) {
 	// What the device holds past the checkpoint's bytes, as the opening
 	// counts it (deviceWeightBytes).
 	in.repack = repackBytes(st, cfg, host)
+	a := archFor(cfg, desc, onDescription)
 	stats := LoadPlanStats(modelDir, int64(max(t.Devices, 1))*t.DeviceBytes, t.Devices)
+	if t.Analyze {
+		if _, why, fitted := stats.MemModel(a.tokenBytes, max(in.state, a.stateBytes)); !fitted {
+			// No statistics say this checkpoint's memory on this card: the
+			// planner measures it (ANALYZE), and plans for the devices it
+			// measured on.
+			fmt.Fprintf(os.Stderr, "memdoorllm explain: no memory model for this checkpoint on this card (%s): analyzing it\n", why)
+			measured, err := Analyze(modelDir, nil, os.Stderr)
+			if err != nil {
+				return Plan{}, fmt.Errorf("analyze: %w", err)
+			}
+			stats = measured
+			in.Devices = max(stats.Devices, 1)
+			in.DeviceBytes = stats.DeviceBytes / int64(in.Devices)
+		}
+	}
 	in.stats = &stats
-	p := planWithin(archFor(cfg, desc, onDescription), cfg, in)
+	p := planWithin(a, cfg, in)
 	p.Affine8More, p.Affine8F16 = affine8AsF16(affine8Values(st, cfg), p.Device, p.Weights())
 	return p, nil
 }

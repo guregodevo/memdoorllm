@@ -1,0 +1,202 @@
+package llm
+
+import (
+	"cmp"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// AnalyzeShape is one load Analyze runs: Streams conversations decoded
+// together, each a prompt of about Tokens tokens and a reply of Reply.
+type AnalyzeShape struct{ Streams, Tokens, Reply int }
+
+// analyzeShapes are the loads Analyze runs when it is given none: streams
+// and lengths chosen so that neither grows alone, as the memory model's fit
+// needs both to vary (PlanStats.MemModel), with short replies.
+var analyzeShapes = []AnalyzeShape{
+	{1, 128, 64}, {4, 1024, 64}, {8, 128, 64}, {8, 2048, 64}, {16, 1024, 64}, {24, 512, 64},
+}
+
+// Analyze measures what a plan is made from, as a database's ANALYZE
+// (#500): it opens the model in modelDir with as many slots as the largest
+// of shapes (analyzeShapes for none), runs each load in this process (its
+// prompts begun, its replies stepped together to their end, then
+// finished), reads the devices' memory in use from the backend before the
+// load and after each prompt and step, and keeps a point a load (MemPoint)
+// in the checkpoint's statistics for this card (PlanStats.Save), where a
+// server's opening (resolveMeasured) and a plan (Explain) read them. A load
+// the device has no room for is kept as such, and ends the run: the fit
+// leaves it out. The planner calls it when it has no fit (Target.Analyze);
+// so does memdoorllm analyze run. It measures a GPU: on the CPU it fails.
+// log, when not nil, gets a line a load.
+func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, error) {
+	if len(shapes) == 0 {
+		shapes = analyzeShapes
+	}
+	most := 0
+	for _, s := range shapes {
+		most = max(most, s.Streams)
+	}
+	// The slots the loads need, no budget and the constants: what is
+	// measured is the memory, not a plan's limits on it.
+	defer setForAnalyze(map[string]string{
+		"MEMDOORLLM_PARALLEL":     strconv.Itoa(most),
+		"MEMDOORLLM_TOKEN_BUDGET": "0",
+		"MEMDOORLLM_PLAN_STATS":   "0",
+	})()
+	keepParallel, keepBudget := parallel, tokenBudget
+	parallel, tokenBudget = most, 0
+	defer func() { parallel, tokenBudget = keepParallel, keepBudget }()
+
+	e, err := Open(modelDir)
+	if err != nil {
+		return PlanStats{}, err
+	}
+	defer e.Close()
+	d, ok := e.bk.(interface {
+		DeviceTotal() int64
+		DeviceFree() int64
+	})
+	if !ok || d.DeviceTotal() <= 0 {
+		return PlanStats{}, errors.New("llm: analyze measures a GPU's memory, and this backend has none")
+	}
+	total, devices := e.DeviceBytes()
+	used := func() int64 { return total - d.DeviceFree() }
+	stats := LoadPlanStats(modelDir, total, devices)
+	stats.Model, stats.Points = modelDir, nil
+	// The smallest load first: ggml-cuda's pool of temporaries keeps what
+	// it grew to, so a load after a larger one would read the larger's
+	// peak; in this order what an earlier load left is no more than the
+	// next needs. A load the device has no room for ends the run having
+	// measured the rest.
+	shapes = slices.Clone(shapes)
+	slices.SortStableFunc(shapes, func(a, b AnalyzeShape) int {
+		return cmp.Compare(a.Streams*(a.Tokens+a.Reply), b.Streams*(b.Tokens+b.Reply))
+	})
+	// What is in use with the model loaded and nothing served: one base for
+	// every load, as the fit reads it.
+	base := used()
+	for i, s := range shapes {
+		p, err := e.analyzeLoad(s, i, base, used)
+		stats.Points = append(stats.Points, p)
+		if log != nil {
+			fmt.Fprintf(log, "analyze: %d streams of %d tokens: %.2f -> %.2f GB in use%s\n", p.Streams, p.Tokens, float64(p.Base)/1e9, float64(p.Peak)/1e9, noRoomSaid(p.NoRoom))
+		}
+		if err != nil || p.NoRoom > 0 {
+			// A failed load may leave the batch half moved: what follows it
+			// would measure that, not a load.
+			if err != nil && log != nil {
+				fmt.Fprintf(log, "analyze: stopped: %v\n", err)
+			}
+			break
+		}
+	}
+	return stats, stats.Save(modelDir)
+}
+
+// analyzeLoad runs shape s, the n-th load, on e: its point.
+func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int64) (p MemPoint, err error) {
+	p = MemPoint{Base: base, Peak: used()}
+	seen := func() {
+		if u := used(); u > p.Peak {
+			p.Peak = u
+		}
+	}
+	var live, all []Reply
+	defer func() {
+		if r := recover(); r != nil {
+			if !strings.Contains(fmt.Sprint(r), "no room") {
+				panic(r)
+			}
+			p.NoRoom++
+		}
+		for _, r := range all {
+			if c, ok := r.(*chatGen); ok {
+				p.Tokens = max(p.Tokens, c.g.Len())
+			}
+			e.FinishChat(r)
+		}
+	}()
+	opts := Options{Temp: 0, MaxTokens: s.Reply}
+	for i := 0; i < s.Streams; i++ {
+		r, err := e.BeginChat([]Message{{Role: "user", Content: analyzePrompt(n, i, s.Tokens)}}, opts, nil)
+		if errors.Is(err, ErrNoRoom) {
+			p.NoRoom++
+			break
+		}
+		if err != nil {
+			return p, err
+		}
+		if r == nil {
+			continue
+		}
+		seen()
+		p.Streams++
+		live, all = append(live, r), append(all, r)
+	}
+	for len(live) > 0 {
+		e.StepChats(live)
+		seen()
+		kept := live[:0]
+		for _, r := range live {
+			if !r.Done() {
+				kept = append(kept, r)
+			}
+		}
+		live = kept
+	}
+	return p, nil
+}
+
+// analyzePrompt is the prompt of conversation i of load n, about tokens
+// long: a line that names it first, so no prompt shares a prefix with
+// another (a shared prefix is read once and held once), then plain prose.
+func analyzePrompt(n, i, tokens int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Load %d, conversation %d. Summarize the following notes in one sentence.\n", n, i)
+	words := strings.Fields("the river ran past seven old mills where workers counted grain sacks each morning before the market opened and traders argued about prices weather roads and the cost of salt")
+	// About 1.3 tokens a word of plain English.
+	for k := 0; k < tokens*3/4; k++ {
+		b.WriteString(words[(k*7+i)%len(words)])
+		if k%15 == 14 {
+			b.WriteString(".\n")
+		} else {
+			b.WriteByte(' ')
+		}
+	}
+	return b.String()
+}
+
+// setForAnalyze sets env for Analyze's opening and gives what puts it back.
+func setForAnalyze(env map[string]string) func() {
+	old := map[string]*string{}
+	for k, v := range env {
+		if o, set := os.LookupEnv(k); set {
+			old[k] = &o
+		} else {
+			old[k] = nil
+		}
+		os.Setenv(k, v)
+	}
+	return func() {
+		for k, o := range old {
+			if o == nil {
+				os.Unsetenv(k)
+			} else {
+				os.Setenv(k, *o)
+			}
+		}
+	}
+}
+
+func noRoomSaid(n int) string {
+	if n == 0 {
+		return ""
+	}
+	return fmt.Sprintf(", out of device memory %d times", n)
+}

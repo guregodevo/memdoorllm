@@ -21,11 +21,25 @@ import (
 //
 // each with --device-gb and --devices, the cards the statistics are of.
 func analyzeCmd(args []string, in io.Reader, out io.Writer) error {
-	usage := fmt.Errorf("usage: memdoorllm analyze point|cell|show|reset MODEL [--device-gb 33.7] [--devices 1] ...")
+	usage := fmt.Errorf("usage: memdoorllm analyze run|point|cell|show|reset MODEL [--device-gb 33.7] [--devices 1] ...")
 	if len(args) < 2 {
 		return usage
 	}
 	verb, model := args[0], args[1]
+	if verb == "run" {
+		// The loads in this process, on this machine's GPUs (llm.Analyze):
+		// what the planner runs itself when it has no memory model.
+		dir, err := modelDirOf(model)
+		if err != nil {
+			return err
+		}
+		stats, err := llm.Analyze(dir, nil, out)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "%d loads kept for %s on %d device(s) of %.1f GB together\n", len(stats.Points), model, stats.Devices, float64(stats.DeviceBytes)/1e9)
+		return nil
+	}
 	fs := flag.NewFlagSet("analyze", flag.ContinueOnError)
 	deviceGB := fs.Float64("device-gb", rtx5090GB, "one GPU's memory in GB")
 	deviceBytes := fs.Int64("device-bytes", 0, "the devices' memory together in bytes, as the server's /metrics gives it (memdoorllm_device_bytes); in place of --device-gb")
