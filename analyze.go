@@ -142,10 +142,12 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 			}
 		}
 	}
-	// Each result's code named, for what a peak held: a stack read an op,
-	// which a measuring run affords.
+	// Each result's code named, for what a peak held, with
+	// MEMDOORLLM_ANALYZE_SITES=1: a stack read an op, which cost a burst of
+	// 8 x 1,459 tokens 0.25 s of its first token (3.05, 3.12 against 2.82,
+	// 2.84 s alternated). The peak's ops are named without it.
 	for _, g := range e.groups() {
-		if r, ok := g.bk.(engine.PeakReader); ok && envvar.Getenv("MEMDOORLLM_ANALYZE_SITES") != "0" {
+		if r, ok := g.bk.(engine.PeakReader); ok && envvar.Getenv("MEMDOORLLM_ANALYZE_SITES") == "1" {
 			r.TraceSites(true)
 		}
 	}
@@ -439,6 +441,7 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 	// Every reply runs to s.Reply tokens: a reply that ended at the
 	// model's end of turn made a load's tok/s vary 2x with its prompts.
 	opts := Options{Temp: 0, MaxTokens: s.Reply, IgnoreStops: true}
+	steps := 0
 	step := func() {
 		e.StepChats(live)
 		now := time.Now()
@@ -449,7 +452,14 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 				c.last = now
 			}
 		}
-		if stepMem {
+		// The device's use read after the first step (it is recorded) and
+		// after the last (the caches longest, before a reply is finished),
+		// not after each: a read waits on the device, and read every step
+		// it cost a burst of 8 x 1,459 tokens 5-8% (199.9, 196.7 against
+		// 207.4, 216.0 tok/s alternated). Between them nothing is given
+		// back: ggml's pool keeps what it grew to, a graph's buffer its
+		// largest, and every reply runs to one length.
+		if steps++; steps == 1 || slices.ContainsFunc(live, func(r Reply) bool { return r.Done() }) {
 			seen()
 		}
 		kept := live[:0]
@@ -606,10 +616,6 @@ func kernelsSaid(ks []engine.KernelPlan) string {
 	}
 	return fmt.Sprintf("%d sites, %d of %d buckets on a JIT kernel: %s", len(sites), len(parts), len(ks), strings.Join(parts, "; "))
 }
-
-// stepMem reads the device's use after every step (MEMDOORLLM_ANALYZE_STEP_MEM=0
-// not): to measure what reading it costs a step.
-var stepMem = envvar.Getenv("MEMDOORLLM_ANALYZE_STEP_MEM") != "0"
 
 // analyzing is set while Analyze runs on the GPU.
 var analyzing atomic.Bool
