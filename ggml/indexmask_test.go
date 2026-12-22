@@ -164,11 +164,15 @@ func TestStridedScoresAreTheScoresOfTheRows(t *testing.T) {
 		kh := g.Floats(ks[j]) // the f16 keys as the pool holds them
 		for h := range H {
 			for m := range n {
-				want := 0.0
+				want, mag := 0.0, 0.0
 				for d := range D {
-					want += float64(qv[(j*H+h)*D+d]) * float64(kh[(m*r+r-1)*D+d])
+					x := float64(qv[(j*H+h)*D+d]) * float64(kh[(m*r+r-1)*D+d])
+					want += x
+					mag += math.Abs(x)
 				}
-				if v := float64(got[(j*H+h)*n+m]); math.Abs(v-want) > 1e-3*(1+math.Abs(want)) {
+				// A GPU's matmul rounds q to 10 bits (f16, or cuBLAS's TF32
+				// as the f32 copies of the keys were), the CPU's not.
+				if v := float64(got[(j*H+h)*n+m]); math.Abs(v-want) > mag/1024+1e-5 {
 					t.Fatalf("row %d head %d block %d: %v, want %v", j, h, m, v, want)
 				}
 			}

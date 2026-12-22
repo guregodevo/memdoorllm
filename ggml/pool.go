@@ -389,6 +389,13 @@ func (p *kvPool) attendExtra(q engine.Tensor, lens []int, scale float32, w int, 
 			qq := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tq)), C.int64_t(p.d), 1, C.int64_t(H), C.int64_t(B))
 			r := C.ggml_flash_attn_ext(ctx, qq, kk, vv, m, C.float(scale), 0, 0) // ne (Dv, H, 1, B)
 			C.ggml_prec_set_acc(r, C.GGML_PREC_F32)
+			if !bool(C.ggml_backend_supports_op(b.be, r)) {
+				// No flash kernel for these heads on this backend (ggml-cuda
+				// has none for a head of 16): the masked attention.
+				kq := b.scores(C.ggml_mul_mat(ctx, kk, f32(ctx, tq))) // ne (L, 1, H, B)
+				pr := b.softmax(ctx, kq, mask.t, scale, nil)
+				return C.ggml_mul_mat(ctx, valuesT(ctx, vv, p.v.kv8()), pr) // ne (Dv, 1, H, B)
+			}
 			if keep > 0 && keep < L {
 				C.ggml_flash_attn_ext_set_n_kv_max(r, C.int32_t(keep))
 			}
