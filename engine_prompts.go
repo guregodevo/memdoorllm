@@ -377,10 +377,23 @@ func (e *Engine) leftToRead(slot int, ids []int32) (int, bool) {
 		return len(ids), false
 	}
 	n := sharedPrefix(s.IDs, ids)
+	if e.readInPart(slot) && n == len(s.IDs) && n <= len(ids)-2 {
+		// A prompt read in part (ErrReadOn) goes on at the end of what it
+		// read, its caches' own end: no mark is brought back, however
+		// short.
+		return len(ids) - n, true
+	}
 	if n < qwen.MarkMinTokens() || n > len(ids)-2 || !e.sameConversation(slot, n) {
 		return len(ids), false
 	}
 	return len(ids) - n + 2, true // from the mark below where they part
+}
+
+// readInPart reports whether slot holds a first prompt read in part
+// (ErrReadOn): its first token just past what it holds (beginGroup).
+func (e *Engine) readInPart(slot int) bool {
+	s := e.slots[slot]
+	return s != nil && len(s.IDs) > 0 && e.slotFirst[slot] == len(s.IDs)+1
 }
 
 // roomToGoOn reports whether the device has room to read a prompt of n

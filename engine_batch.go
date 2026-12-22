@@ -1019,7 +1019,7 @@ func (e *Engine) beginEncoded(q encodedChat, grp *promptGroup) (Reply, error) {
 	} else if grp != nil {
 		c := &chatGen{grp: e, slot: slot, opened: e.opensThinking(opts)}
 		read, on := e.leftToRead(slot, ids)
-		if on && e.slotFirst[slot] == len(e.slots[slot].IDs)+1 {
+		if on && e.readInPart(slot) {
 			// A first prompt read in part before (ErrReadOn): the
 			// conversation's first prompt is this one.
 			began = true
