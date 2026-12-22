@@ -8,20 +8,20 @@ import (
 	"testing"
 )
 
-// EACH 8 QUERIES OVER THEIR OWN LIST OF KEYS GIVE THE DENSE KERNEL'S ATTENTION
-// UNDER THE MASK (sdpaRows, MEMDOORLLM_GGML_PROMPT_ROWS): an indexer's masks
-// (indexMaskRef) over random scores, a chunk not a multiple of 8, lists
-// shorter than the context and as long as it, 8 query heads a key head, head
-// sizes ggml-cuda's flash kernel is built for. Only
-// the order of the sums differs.
-func TestEachGroupOfQueriesOverItsOwnKeysIsTheDenseMaskedAttention(t *testing.T) {
+// THE FLASH KERNEL TOLD THE MOST KEYS A QUERY KEEPS GIVES ITS ATTENTION UNDER
+// THE MASK (MEMDOORLLM_GGML_PROMPT_SPARSE): an indexer's masks
+// (indexMaskRef) over random scores, contexts past twice 8 queries' keys
+// (where ggml-cuda reads only the kept ones) and under, 8 query heads a key
+// head, head sizes ggml-cuda's flash kernel is built for. Only the order of
+// the sums differs.
+func TestTheFlashKernelToldTheKeysAQueryKeepsIsTheMaskedAttention(t *testing.T) {
 	g := New()
 	defer g.Close()
 	rng := rand.New(rand.NewSource(11))
 	for _, c := range []struct{ L, offset, r, k, H, Hk, D int }{
-		{37, 1463, 4, 8, 16, 2, 64}, // 8 x 35 keys: lists of 512 in a context of 1,500
-		{24, 216, 4, 8, 16, 2, 256}, // lists as long as the context, Qwen4's heads
-		{9, 2000, 16, 4, 16, 2, 128},
+		{40, 6000, 4, 8, 16, 2, 256}, // 35 keys a query in a context of 6,040: sparse on a GPU
+		{24, 216, 4, 8, 16, 2, 256},  // under: dense
+		{9, 4200, 16, 4, 16, 2, 128},
 	} {
 		T := c.offset + c.L
 		nb := T / c.r
@@ -52,7 +52,7 @@ func TestEachGroupOfQueriesOverItsOwnKeysIsTheDenseMaskedAttention(t *testing.T)
 			}
 			worst = math.Max(worst, math.Abs(float64(dense[i]-rows[i])))
 		}
-		t.Logf("%+v: lists of %d keys for a context of %d, largest difference %.3g", c, min(T, 8*keep), T, worst)
+		t.Logf("%+v: %d keys a query in a context of %d, largest difference %.3g", c, keep, T, worst)
 		if worst > 1e-3 {
 			t.Errorf("%+v: largest difference %.3g from the dense kernel", c, worst)
 		}

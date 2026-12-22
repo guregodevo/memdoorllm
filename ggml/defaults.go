@@ -43,8 +43,8 @@ func SetFastPath(name string, on bool, n int) {
 		gdnPromptWanted = on
 	case "MEMDOORLLM_GGML_FLASH_PROMPT":
 		freshFlash = on
-	case "MEMDOORLLM_GGML_PROMPT_ROWS":
-		promptRows = on
+	case "MEMDOORLLM_GGML_PROMPT_SPARSE":
+		promptSparse = on
 	case "MEMDOORLLM_PARALLEL_SAMPLE":
 		keepRowLogits = on
 	case "MEMDOORLLM_MMQ_FEW":
