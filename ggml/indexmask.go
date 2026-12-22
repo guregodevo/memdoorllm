@@ -174,3 +174,26 @@ func (b *Backend) PickBlocks(s engine.Tensor, positions []int, r, k int) (engine
 }
 
 var _ engine.BlockPicker = (*Backend)(nil)
+
+// StridedScores is q [B, H, D] against rows off, off+r, ... (n of them) of
+// the first B rows of the pool keys x [rows, 1, room, D]
+// (engine.StridedScorer): one matmul over a strided view of the pool, no
+// copy of the rows. A step of Qwen4 at 32k tokens copied its 8,000 block
+// keys three times at each indexed layer (a slice made whole, a cast, a
+// transpose).
+func (b *Backend) StridedScores(q, x engine.Tensor, r, off, n int) engine.Tensor {
+	tq, tx := as(q), as(x)
+	B, H, D := tq.shape[0], tq.shape[1], tq.shape[2]
+	if tx.grp == nil || tx.grp.base == nil || tx.grp.vt {
+		panic("ggml: strided scores of a tensor that is not a pool's keys")
+	}
+	return b.op(engine.F32, []int{B, H, n}, []*tensor{tq, tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		base := tx.grp.base // ne (D, room, 1, rows)
+		rows := C.ggml_view_3d(ctx, base, C.int64_t(D), C.int64_t(n), C.int64_t(B), C.size_t(r)*base.nb[1], base.nb[3], C.size_t(off)*base.nb[1])
+		C.ggml_backend_view_init(rows)
+		qq := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tq)), C.int64_t(D), C.int64_t(H), C.int64_t(B))
+		return C.ggml_mul_mat(ctx, rows, qq) // ne (n, H, B)
+	})
+}
+
+var _ engine.StridedScorer = (*Backend)(nil)

@@ -284,6 +284,15 @@ type MaskedPool interface {
 	AttendMasked(q Tensor, lens []int, scale float32, extra Tensor) Tensor
 }
 
+// StridedScorer is a backend that scores q [B, H, D] against rows off,
+// off+r, ... (n of them) of each of the first B rows of a pool's keys x
+// [rows, 1, room, D], read where they lie: [B, H, n] in f32. An indexer's
+// blocks kept in their last slot (qwen35's Indexer.Pooled) scored with no
+// copy of them.
+type StridedScorer interface {
+	StridedScores(q, x Tensor, r, off, n int) Tensor
+}
+
 // BlockPicker is a backend that picks, of B rows' block scores s [B, nb],
 // row j at positions[j], the k highest of its blocks wholly in its past
 // (done = (positions[j]+1)/r of them): picks [B, k] (ints) and the

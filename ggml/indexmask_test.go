@@ -7,6 +7,8 @@ import (
 	"math/rand"
 	"sort"
 	"testing"
+
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // indexMaskRef is the host's mask (qwen35's Select): each query's k highest
@@ -131,6 +133,45 @@ func TestThePickedMaskIsTheHostsPick(t *testing.T) {
 		}
 		if bad > 0 {
 			t.Errorf("L %d, rows at %v: %d values differ", c.L, c.pos, bad)
+		}
+	}
+}
+
+// STRIDED SCORES ARE THE SCORES OF THE ROWS: q against every r-th key of a
+// pool's rows, read where they lie, is q times those keys taken out.
+func TestStridedScoresAreTheScoresOfTheRows(t *testing.T) {
+	g := New()
+	defer g.Close()
+	rng := rand.New(rand.NewSource(13))
+	const B, H, D, L, r = 3, 4, 128, 200, 4
+	ks := make([]engine.Tensor, B)
+	host := make([][]float32, B)
+	for j := range ks {
+		host[j] = make([]float32, L*D)
+		for i := range host[j] {
+			host[j][i] = rng.Float32()*2 - 1
+		}
+		ks[j] = g.Cast(g.FromFloats(host[j], 1, 1, L, D), engine.F16)
+	}
+	pool := g.PoolKV(ks, nil, 1, D, 0, L)
+	qv := make([]float32, B*H*D)
+	for i := range qv {
+		qv[i] = rng.Float32()*2 - 1
+	}
+	n := L / r
+	got := g.Floats(g.StridedScores(g.FromFloats(qv, B, H, D), pool.Tensors()[0], r, r-1, n))
+	for j := range B {
+		kh := g.Floats(ks[j]) // the f16 keys as the pool holds them
+		for h := range H {
+			for m := range n {
+				want := 0.0
+				for d := range D {
+					want += float64(qv[(j*H+h)*D+d]) * float64(kh[(m*r+r-1)*D+d])
+				}
+				if v := float64(got[(j*H+h)*n+m]); math.Abs(v-want) > 1e-3*(1+math.Abs(want)) {
+					t.Fatalf("row %d head %d block %d: %v, want %v", j, h, m, v, want)
+				}
+			}
 		}
 	}
 }

@@ -251,7 +251,11 @@ func (x *Indexer) rowScores(b engine.Backend, qk engine.Tensor, pool engine.Pool
 	// rows for replies that join (poolOf).
 	keys := b.Slice(pool.Tensors()[0], 0, 0, B) // [B, 1, room, Dim]
 	var kt engine.Tensor
-	if x.Pooled {
+	ss, strided := b.(engine.StridedScorer)
+	strided = strided && x.Pooled
+	if strided {
+		// The blocks' keys read in the pool, every r-th slot (StridedScores).
+	} else if x.Pooled {
 		kt = b.Transpose(b.Cast(x.pooledBlocks(b, keys, nb), engine.F32), 0, 2, 1) // [B, Dim, nb]
 	} else {
 		rows := b.Reshape(b.Slice(keys, 2, 0, nb*r), B, nb, r, x.Dim)
@@ -282,7 +286,12 @@ func (x *Indexer) rowScores(b engine.Backend, qk engine.Tensor, pool engine.Pool
 	q = b.(engine.RowAttention).RoPEPositions(q, x.RopeDims, false, x.RopeBase, 1.0, offsets)
 	q = b.Reshape(b.Transpose(b.Cast(q, engine.F32), 2, 1, 0, 3), B, x.Heads, x.Dim)
 	lo := b.(engine.LoopOps)
-	s := b.MatMul(q, kt) // [B, Heads, nb]
+	var s engine.Tensor
+	if strided {
+		s = ss.StridedScores(q, pool.Tensors()[0], r, r-1, nb) // [B, Heads, nb]
+	} else {
+		s = b.MatMul(q, kt) // [B, Heads, nb]
+	}
 	s = b.Add(s, b.ScalarMul(lo.Minimum(s, b.ScalarMul(s, 0)), -1))
 	s = b.ScalarMul(b.Mean(s, 1), float32(float64(x.Heads)/math.Sqrt(float64(x.Dim))))
 	return s, nb
