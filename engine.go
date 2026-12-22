@@ -78,6 +78,10 @@ type Options struct {
 	// model's window (ContextLength). A model whose config names no window
 	// keeps the server's old default, 4096.
 	ToWindow bool
+	// IgnoreStops lets the reply run to MaxTokens past the model's end of
+	// turn, as vLLM's ignore_eos: a measurement's replies all of one
+	// length, so that arms compare the same work (ANALYZE).
+	IgnoreStops bool
 	// OnBudget, if set, is told the reply's token budget once the prompt is
 	// read: the client's max_tokens, or what ToWindow left.
 	OnBudget func(n int)
@@ -250,6 +254,14 @@ func Open(modelDir string) (*Engine, error) { return open(modelDir, false) }
 // ErrNoPlanStats is OpenPlanned's opening finding no statistics of the
 // checkpoint on this card: ANALYZE has not measured it here.
 var ErrNoPlanStats = errors.New("llm: no statistics of this checkpoint on this card")
+
+// stopsFor is the tokens that end opts' reply: none with IgnoreStops.
+func (e *Engine) stopsFor(opts Options) map[int32]bool {
+	if opts.IgnoreStops {
+		return nil
+	}
+	return e.stops
+}
 
 // OpenPlanned is Open as a server opens a model: its streams and token
 // budget come from the checkpoint's statistics on this card, as a
@@ -699,7 +711,7 @@ func (e *Engine) sampleParams(opts Options, onDelta func(string)) (qwen.SamplePa
 		penalty = opts.RepeatPenalty
 	}
 	p := qwen.SampleParams{
-		Temp: opts.Temp, TopP: topP, TopK: opts.TopK, Seed: opts.Seed, Stop: e.stops, Cancel: opts.Cancel, OnReused: opts.OnReused,
+		Temp: opts.Temp, TopP: topP, TopK: opts.TopK, Seed: opts.Seed, Stop: e.stopsFor(opts), Cancel: opts.Cancel, OnReused: opts.OnReused,
 		// Repetition penalty is on by default so a local model can't lock into a
 		// decode loop on free text (the classic "of of of" / echo-forever failure).
 		// Tunable via env; 1.0 disables. Skipped automatically during grammar-

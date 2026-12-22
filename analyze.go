@@ -215,16 +215,17 @@ func (e *Engine) analyzeParams(s AnalyzeShape, n int, base int64, used func() in
 	// run measures every load once with the values set, as cells of
 	// param=value, round r.
 	run := func(param, value string, r int) error {
-		for _, l := range loads {
+		for k, l := range loads {
 			// Every run from the same state, as arms compared must be
 			// (rule 14): the sessions reset, rows a value of another kept
 			// in their stacks freed (FIXED_ROWS=0's left 129 MiB free).
 			if err := e.resetLoad(); err != nil {
 				return err
 			}
+			// The same prompts in every run of a comparison: load k's
+			// (the sessions reset between, nothing is reused).
 			from := used()
-			_, cell, _, err := e.analyzeLoad(l.s, n, base, used)
-			n++
+			_, cell, _, err := e.analyzeLoad(l.s, n+k, base, used)
 			if err != nil {
 				return err
 			}
@@ -379,7 +380,9 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 		}
 		e.FinishChat(r)
 	}
-	opts := Options{Temp: 0, MaxTokens: s.Reply}
+	// Every reply runs to s.Reply tokens: a reply that ended at the
+	// model's end of turn made a load's tok/s vary 2x with its prompts.
+	opts := Options{Temp: 0, MaxTokens: s.Reply, IgnoreStops: true}
 	step := func() {
 		e.StepChats(live)
 		now := time.Now()
