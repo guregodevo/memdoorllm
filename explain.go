@@ -486,6 +486,10 @@ func planFor(a arch, cfg qwen.Config, in planIn) Plan {
 	if in.stats != nil && !a.relAttn {
 		if m, why, ok := in.stats.MemModel(a.tokenBytes, p.StateBytes); ok {
 			p.Mem, p.MemWhy = m, ""
+			// The reserve as measured: what the device held loaded past
+			// the weights, the working memory and the fit's margin, in
+			// place of the constant (Room is then the model's room).
+			p.Reserve = m.Base - weights + m.Working + m.Margin
 			if !p.StreamsSet {
 				p.Streams, p.StreamsBy = m.streams(p.Device, a.tokenBytes, p.StateBytes, context), byMemory
 			}
@@ -639,6 +643,16 @@ func (p Plan) pastShare() []string {
 	return []string{fmt.Sprintf("a stream is counted at %s, a share measured on another model of this architecture; this model's conversation of %d tokens holds %s by its config, more than the share: %d streams of that length do not fit", gb(p.Share), p.Context, gb(p.Cache), p.Streams)}
 }
 
+// streamBytes is a conversation of the plan's context: as the measured
+// memory model counts it (its copies of the state and the cache), else
+// once by the config.
+func (p Plan) streamBytes() int64 {
+	if p.MemWhy == "" && p.Mem.Points > 0 {
+		return p.Mem.stream(p.TokenBytes, p.StateBytes, p.Context)
+	}
+	return p.Cache
+}
+
 // unfit is each of the plan's counts its streams' conversations pass.
 func (p Plan) unfit() []string {
 	var n []string
@@ -647,8 +661,8 @@ func (p Plan) unfit() []string {
 			n = append(n, fmt.Sprintf("%d streams of %d tokens are %d tokens, past the budget of %d: %d conversations of that length decode together, the others wait for a reply to end", p.Streams, p.Context, want, p.TokenBudget, p.TokenBudget/p.Context))
 		}
 	}
-	if p.Cache > 0 {
-		if all := int64(p.Streams) * p.Cache; all > p.Room() {
+	if per := p.streamBytes(); per > 0 {
+		if all := int64(p.Streams) * per; all > p.Room() {
 			n = append(n, fmt.Sprintf("%d conversations of %d tokens hold %s of caches, past the %s left beside the weights and the reserve", p.Streams, p.Context, gb(all), gb(p.Room())))
 		}
 	}
@@ -771,7 +785,11 @@ func (p Plan) String() string {
 	if p.OtherBytes > 0 {
 		row("", fmt.Sprintf("%s of them outside the text stack (a vision tower)", gb(p.OtherBytes)))
 	}
-	row("working reserve", gb(p.Reserve))
+	if p.MemWhy == "" && p.Mem.Points > 0 {
+		row("working reserve", gb(p.Reserve)+" (measured: the device loaded past the weights, the working memory, the fit's margin)")
+	} else {
+		row("working reserve", gb(p.Reserve))
+	}
 	row("room for caches", gb(max(0, p.Room())))
 	if p.TokenBytes > 0 {
 		row("cache a token", fmt.Sprintf("%d bytes (the description's)", p.TokenBytes))
