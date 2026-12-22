@@ -9,8 +9,9 @@ import (
 // in its points, and a plan is set against it.
 type MemoryMetrics struct {
 	// Held is the backends' device bytes by what for (weights repacked,
-	// leaves, caches, pools, batches, recorded steps), "device used" the
-	// devices' memory in use (engine.HeldReader).
+	// leaves, caches, pools, batches, recorded steps, survivors), "device
+	// used" the devices' memory in use (engine.HeldReader), and "outside the
+	// engine's buffers" what is in use past them all.
 	Held map[string]int64
 	// Forwards is every forward's batch of results since the model opened
 	// by its buffer's bytes: their p50 and p99.
@@ -88,8 +89,25 @@ func (e *Engine) MemoryMetrics() MemoryMetrics {
 		}
 		m.Forwards.Sum += s
 	}
+	// The device's memory in use past every buffer the engine counts: the
+	// CUDA context, ggml-cuda's pool of temporaries (which keeps what it
+	// grew to, finding 47), another process's.
+	if used, ok := m.Held[deviceUsed]; ok {
+		var mine int64
+		for k, v := range m.Held {
+			if k != deviceUsed {
+				mine += v
+			}
+		}
+		m.Held[outsideBuffers] = max(0, used-mine)
+	}
 	return m
 }
+
+const (
+	deviceUsed     = "device used"
+	outsideBuffers = "outside the engine's buffers"
+)
 
 // forwardStats is a phase's forwards from their sizes' sketch: count, p50
 // and p99 within 1%, largest.

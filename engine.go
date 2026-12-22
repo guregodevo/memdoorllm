@@ -6,7 +6,9 @@ package llm
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"strconv"
 	"strings"
@@ -241,7 +243,33 @@ type Engine struct {
 
 // Open loads the model from a local snapshot directory (config.json,
 // model.safetensors, tokenizer.json).
-func Open(modelDir string) (*Engine, error) {
+func Open(modelDir string) (*Engine, error) { return open(modelDir, false) }
+
+// ErrNoPlanStats is OpenPlanned's opening finding no statistics of the
+// checkpoint on this card: ANALYZE has not measured it here.
+var ErrNoPlanStats = errors.New("llm: no statistics of this checkpoint on this card")
+
+// OpenPlanned is Open as a server opens a model: its streams and token
+// budget come from the checkpoint's statistics on this card, as a
+// database's executor runs the plan its ANALYZE's statistics gave. With
+// none, it runs ANALYZE first (Analyze, its lines to log), then opens. A
+// model whose memory no statistics model (Inkling 2's relative attention,
+// a backend with no device memory to read), or one whose streams and
+// budget are both set (MEMDOORLLM_PARALLEL, MEMDOORLLM_TOKEN_BUDGET), or
+// MEMDOORLLM_PLAN_STATS=0, opens as Open does.
+func OpenPlanned(modelDir string, log io.Writer) (*Engine, error) {
+	e, err := open(modelDir, true)
+	if !errors.Is(err, ErrNoPlanStats) {
+		return e, err
+	}
+	fmt.Fprintf(log, "memdoorllm: %v: analyzing it before serving (memdoorllm analyze run)\n", err)
+	if _, err := Analyze(modelDir, nil, log); err != nil {
+		return nil, fmt.Errorf("analyze: %w", err)
+	}
+	return open(modelDir, true)
+}
+
+func open(modelDir string, planned bool) (*Engine, error) {
 	// Inkling 2's config nests under text_config in a layout of its own; the
 	// shared loader refuses it, so it is read first.
 	var cfg qwen.Config
@@ -281,7 +309,11 @@ func Open(modelDir string) (*Engine, error) {
 	weights := deviceWeightBytes(modelDir, st, cfg, host, hostBytes)
 	resolveStreams(b, a, weights)
 	resolveTokenBudget(b, a, cfg, weights)
-	measured := resolveMeasured(b, a, modelDir, max(desc.StateBytes(), a.stateBytes))
+	measured, fitted := resolveMeasured(b, a, modelDir, max(desc.StateBytes(), a.stateBytes))
+	if planned && !fitted && statsModelled(b, a) && !bothSet() {
+		b.Close()
+		return nil, fmt.Errorf("%w (%s)", ErrNoPlanStats, modelDir)
+	}
 	resolveFastPaths(b, a, cfg.ModelType)
 	resolveAffine8(b, st, cfg, weights)
 	if qwen35.HostMarks() || (a.relAttn && inkling2.HostMarks()) {

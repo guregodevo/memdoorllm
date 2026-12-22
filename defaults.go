@@ -892,19 +892,18 @@ func resolveStreams(b engine.Backend, a arch, weights int64) {
 // the constants above are one model's figures on one card, and a card they
 // were not measured on got streams it could not hold (#488, #502). It
 // reports whether it did. Without statistics nothing changes.
-func resolveMeasured(b engine.Backend, a arch, modelDir string, stateBytes int64) bool {
-	d, ok := b.(interface{ DeviceTotal() int64 })
-	if !ok || a.relAttn || a.tokenBytes <= 0 || envvar.Getenv("MEMDOORLLM_PLAN_STATS") == "0" {
-		return false
+func resolveMeasured(b engine.Backend, a arch, modelDir string, stateBytes int64) (applied, fitted bool) {
+	if !statsModelled(b, a) {
+		return false, false
 	}
 	devices := 1
 	if n, ok := b.(interface{ Devices() int }); ok {
 		devices = n.Devices()
 	}
-	device := d.DeviceTotal()
+	device := b.(interface{ DeviceTotal() int64 }).DeviceTotal()
 	m, _, ok := LoadPlanStats(modelDir, device, devices).MemModel(a.tokenBytes, stateBytes)
 	if !ok {
-		return false
+		return false, false
 	}
 	_, streamsSet := envvar.Lookup("MEMDOORLLM_PARALLEL")
 	_, budgetSet := envvar.Lookup("MEMDOORLLM_TOKEN_BUDGET")
@@ -919,7 +918,22 @@ func resolveMeasured(b engine.Backend, a arch, modelDir string, stateBytes int64
 	}
 	fmt.Fprintf(os.Stderr, "memdoorllm: %d streams and %d tokens decoding together, from this checkpoint's %d loads measured on this card (%.2f GB working, %.1f states and %.1f caches a token a stream; memdoorllm analyze show; MEMDOORLLM_PLAN_STATS=0 for the constants)\n",
 		parallel, tokenBudget, m.Points, float64(m.Working)/1e9, m.StateCopies, m.TokenCopies)
-	return !streamsSet || !budgetSet
+	return !streamsSet || !budgetSet, true
+}
+
+// statsModelled reports whether statistics model a's memory on b: a
+// device whose memory is read, a cache a token, not Inkling 2's relative
+// attention (its pool is counted otherwise), and MEMDOORLLM_PLAN_STATS not 0.
+func statsModelled(b engine.Backend, a arch) bool {
+	d, ok := b.(interface{ DeviceTotal() int64 })
+	return ok && d.DeviceTotal() > 0 && !a.relAttn && a.tokenBytes > 0 && envvar.Getenv("MEMDOORLLM_PLAN_STATS") != "0"
+}
+
+// bothSet reports whether the streams and the budget are both set by hand.
+func bothSet() bool {
+	_, streams := envvar.Lookup("MEMDOORLLM_PARALLEL")
+	_, budget := envvar.Lookup("MEMDOORLLM_TOKEN_BUDGET")
+	return streams && budget
 }
 
 // idleKeep is the most conversations no reply holds that stay on the device

@@ -1,6 +1,6 @@
 #!/bin/bash
 # analyze.sh MODEL [params]: measure each parameter's values against a server (#500). The memory
-# model's loads are measured by memdoorllm itself (llm.Analyze: memdoorllm explain --analyze, or
+# model's loads are measured by memdoorllm itself (llm.Analyze: memdoorllm explain or serve with none, or
 # memdoorllm analyze run); the parameters move there next, and this script goes.
 # params  each parameter's values (memdoorllm explain's "to measure") on the loads of LOADS
 #         (one burst short), one server a value, every value's round after the others' (rule 14,

@@ -90,7 +90,7 @@ func usage() {
        memdoorllm eval compare [--alpha 0.05] BASE.json [CONTROL.json...] EDITED.json
        memdoorllm eval failures [--each 10] [--chars 600] SCORE.json
        memdoorllm eval curve [--budgets 2048,4096] SCORE.json
-       memdoorllm explain MODEL [--device-gb 33.7] [--devices 1] [--split K] [--streams N] [--context 2048] [--gb-per-s G] [--recorded] [--fits] [--analyze] [--json]
+       memdoorllm explain MODEL [--device-gb 33.7] [--devices 1] [--split K] [--streams N] [--context 2048] [--gb-per-s G] [--recorded] [--fits] [--json]
                           [--load L] [--max-first-token S] [--max-gap S] [--min-stream-tok-s T] [--max-kl K] [--env]
        memdoorllm analyze run|cell|show|reset MODEL [--device-gb 33.7] [--devices 1] ...
        memdoorllm weights shift --match REGEXP --by DELTA [--url URL]

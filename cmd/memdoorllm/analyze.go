@@ -13,7 +13,7 @@ import (
 // analyzeCmd is memdoorllm analyze: a planner's statistics for a model on
 // its cards, kept beside the JIT's plans (llm.PlanStats).
 //
-//	analyze run   MODEL   measure them on this machine's GPUs (llm.Analyze, what explain --analyze runs)
+//	analyze run   MODEL   measure them on this machine's GPUs (llm.Analyze, what explain and a server run with none)
 //	analyze cell  MODEL --load L --streams N [--param NAME --value V] < a cell's JSON
 //	analyze show  MODEL
 //	analyze reset MODEL

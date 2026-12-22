@@ -5,7 +5,7 @@ How a model is served on a card is a plan: its streams, its token budget, its ca
 | SQL | memdoorllm |
 |---|---|
 | Schema | the model's description (`blocks.Model`, inferred from the checkpoint) |
-| `ANALYZE`, the statistics | `llm.Analyze`: loads run in the process on this machine's GPUs, called by the planner (`memdoorllm explain --analyze`) or `memdoorllm analyze run`; kept beside the JIT's plans (`planstats-*.json`). The parameters' cells are still measured by `scripts/bench/analyze.sh params` |
+| `ANALYZE`, the statistics | `llm.Analyze`: loads run in the process on this machine's GPUs, called by the planner (`memdoorllm explain`) and a server opening (`llm.OpenPlanned`) when they find no statistics, or by `memdoorllm analyze run`; kept beside the JIT's plans (`planstats-*.json`). The parameters' cells are still measured by `scripts/bench/analyze.sh params` |
 | The query's `WHERE` | an SLA: `--load burst --max-first-token 2 --max-gap 0.3 --min-stream-tok-s 20 --max-kl 0.01`, and the limits `--fits`, `--recorded` |
 | The planner | `llm.planFor`: the memory model, each parameter's value, the streams |
 | A full scan and an index scan | a decode step computed as it comes and one recorded and replayed: the same tokens, 4.8 against 124.3 tok/s (Qwen4-35B, 2 streams, #498) |

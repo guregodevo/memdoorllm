@@ -30,7 +30,6 @@ func explainCmd(args []string, out io.Writer) error {
 	devices := fs.Int("devices", 1, "the GPUs the model is split over, each of --device-gb, as MEMDOORLLM_GGML_DEVICES sets them")
 	split := fs.Int("split", 0, "over two GPUs, the layers on the first, as MEMDOORLLM_GGML_SPLIT sets them (0: as many on each)")
 	recorded := fs.Bool("recorded", false, "a limit: refuse a plan whose decode step is not recorded and replayed at --context")
-	analyze := fs.Bool("analyze", false, "with no memory model for the checkpoint on this machine's GPUs, measure one first (memdoorllm analyze run), and plan for those GPUs")
 	fits := fs.Bool("fits", false, "a limit: refuse a plan whose streams of --context tokens pass the token budget, the room or a device; with no --streams, plan the most that fit")
 	gbPerS := fs.Float64("gb-per-s", 0, "the GB a second the GPU reads its memory at (an RTX 5090: 1792, an RTX 3090: 936), for the plan's cost in tok/s")
 	off := fs.String("off", "", "fast paths turned off, as NAME=0 in the environment does, comma separated (MEMDOORLLM_GGML_INDEX_MASK)")
@@ -60,9 +59,8 @@ func explainCmd(args []string, out io.Writer) error {
 		return err
 	}
 	p, err := llm.Explain(dir, llm.Target{DeviceBytes: int64(*deviceGB * 1e9), Devices: *devices, Streams: *streams, Context: *context, Split: *split, Bandwidth: int64(*gbPerS * 1e9), Off: offList(*off),
-		Limits:  llm.Limits{Recorded: *recorded, Fits: *fits},
-		SLA:     llm.SLA{Load: *load, FirstToken: *maxFirst, Gap: *maxGap, StreamTokS: *minStream, KL: *maxKL},
-		Analyze: *analyze})
+		Limits: llm.Limits{Recorded: *recorded, Fits: *fits},
+		SLA:    llm.SLA{Load: *load, FirstToken: *maxFirst, Gap: *maxGap, StreamTokS: *minStream, KL: *maxKL}})
 	if err != nil {
 		return err
 	}

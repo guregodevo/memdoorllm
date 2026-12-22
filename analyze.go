@@ -19,17 +19,26 @@ import (
 type AnalyzeShape struct{ Streams, Tokens, Reply int }
 
 // analyzeShapes are the loads Analyze runs when it is given none: each
-// number of streams at a short and at a long conversation, so that neither
-// grows alone, as the memory model's fit needs both to vary
-// (PlanStats.MemModel), with short replies. Run from the smallest; once
-// one has no room, none larger is tried.
-var analyzeShapes = func() []AnalyzeShape {
+// number of streams at each length from a short conversation to the
+// model's window (those past it left out), so that the memory model's fit
+// sees streams and tokens vary apart (PlanStats.MemModel) and a plan for a
+// long context is read from loads, not drawn out of short ones. Short
+// replies. Run from the smallest; none at least as large as one the device
+// had no room for is tried.
+func analyzeShapes(window int) []AnalyzeShape {
 	var s []AnalyzeShape
 	for _, n := range []int{1, 2, 4, 8, 16, 24, 32} {
-		s = append(s, AnalyzeShape{n, 256, 32}, AnalyzeShape{n, 2048, 32})
+		for _, t := range []int{256, 2048, 8192, 32768, 131072} {
+			if window <= 0 || t+analyzeReply <= window {
+				s = append(s, AnalyzeShape{n, t, analyzeReply})
+			}
+		}
 	}
 	return s
-}()
+}
+
+// analyzeReply is the tokens a load's replies decode.
+const analyzeReply = 32
 
 // Analyze measures what a plan is made from, as a database's ANALYZE
 // (#500): it opens the model in modelDir with as many slots as the largest
@@ -40,12 +49,13 @@ var analyzeShapes = func() []AnalyzeShape {
 // in the checkpoint's statistics for this card (PlanStats.Save), where a
 // server's opening (resolveMeasured) and a plan (Explain) read them. A load
 // the device has no room for is kept as such, and ends the run: the fit
-// leaves it out. The planner calls it when it has no fit (Target.Analyze);
+// leaves it out. The planner calls it when it has no fit (Explain), and a
+// server opening with none (OpenPlanned);
 // so does memdoorllm analyze run. It measures a GPU: on the CPU it fails.
 // log, when not nil, gets a line a load.
 func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, error) {
 	if len(shapes) == 0 {
-		shapes = analyzeShapes
+		shapes = analyzeShapes(ContextLength(modelDir))
 	}
 	most := 0
 	for _, s := range shapes {

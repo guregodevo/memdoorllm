@@ -32,10 +32,6 @@ type Target struct {
 	// SLA is what the run must give its users: the plan is then chosen
 	// from what was measured (PlanStats), or refused.
 	SLA SLA
-	// Analyze: with no memory model for the checkpoint on the card, the
-	// planner measures one first (Analyze, on this machine's GPUs), and
-	// plans for the devices it measured.
-	Analyze bool
 }
 
 // Limits are what a run must give, a query's WHERE (#500): a plan that
@@ -386,20 +382,21 @@ func Explain(modelDir string, t Target) (Plan, error) {
 	in.repack = repackBytes(st, cfg, host)
 	a := archFor(cfg, desc, onDescription)
 	stats := LoadPlanStats(modelDir, int64(max(t.Devices, 1))*t.DeviceBytes, t.Devices)
-	if t.Analyze {
-		if _, why, fitted := stats.MemModel(a.tokenBytes, max(in.state, a.stateBytes)); !fitted {
-			// No statistics say this checkpoint's memory on this card: the
-			// planner measures it (ANALYZE), and plans for the devices it
-			// measured on.
-			fmt.Fprintf(os.Stderr, "memdoorllm explain: no memory model for this checkpoint on this card (%s): analyzing it\n", why)
-			measured, err := Analyze(modelDir, nil, os.Stderr)
-			if err != nil {
-				return Plan{}, fmt.Errorf("analyze: %w", err)
-			}
-			stats = measured
-			in.Devices = max(stats.Devices, 1)
-			in.DeviceBytes = stats.DeviceBytes / int64(in.Devices)
+	// No plan without statistics, as a database plans from what its
+	// ANALYZE measured: with none of this checkpoint on the card, the
+	// planner measures them (Analyze, on this machine's GPUs) and plans for
+	// the devices it measured; where it cannot, it refuses. Inkling 2's
+	// relative attention is counted by its pool, which no memory model
+	// fits yet: its plan stays the constants'.
+	if _, why, fitted := stats.MemModel(a.tokenBytes, max(in.state, a.stateBytes)); !fitted && !a.relAttn && a.tokenBytes > 0 {
+		fmt.Fprintf(os.Stderr, "memdoorllm explain: no statistics of this checkpoint on this card (%s): analyzing it\n", why)
+		measured, err := Analyze(modelDir, nil, os.Stderr)
+		if err != nil {
+			return Plan{}, fmt.Errorf("no statistics of this checkpoint on %d device(s) of %.1f GB, and none measured here (%w): run memdoorllm analyze run on that card", max(t.Devices, 1), float64(t.DeviceBytes)/1e9, err)
 		}
+		stats = measured
+		in.Devices = max(stats.Devices, 1)
+		in.DeviceBytes = stats.DeviceBytes / int64(in.Devices)
 	}
 	in.stats = &stats
 	p := planWithin(a, cfg, in)
@@ -896,7 +893,7 @@ func (p Plan) String() string {
 		row("plan", strings.Join(env, " "))
 	}
 	if p.TodoPoints > 0 || len(p.TodoCells) > 0 {
-		row("to measure", fmt.Sprintf("%d memory loads (memdoorllm explain --analyze), %d parameter values (scripts/bench/analyze.sh params)", p.TodoPoints, len(p.TodoCells)))
+		row("to measure", fmt.Sprintf("%d memory loads (memdoorllm analyze run, or explain on the card), %d parameter values (scripts/bench/analyze.sh params)", p.TodoPoints, len(p.TodoCells)))
 	}
 	for _, n := range p.Notes {
 		fmt.Fprintf(&b, "note: %s\n", n)
