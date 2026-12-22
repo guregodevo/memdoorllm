@@ -15,12 +15,18 @@ import (
 // together, each a prompt of about Tokens tokens and a reply of Reply.
 type AnalyzeShape struct{ Streams, Tokens, Reply int }
 
-// analyzeShapes are the loads Analyze runs when it is given none: streams
-// and lengths chosen so that neither grows alone, as the memory model's fit
-// needs both to vary (PlanStats.MemModel), with short replies.
-var analyzeShapes = []AnalyzeShape{
-	{1, 128, 64}, {4, 1024, 64}, {8, 128, 64}, {8, 2048, 64}, {16, 1024, 64}, {24, 512, 64},
-}
+// analyzeShapes are the loads Analyze runs when it is given none: each
+// number of streams at a short and at a long conversation, so that neither
+// grows alone, as the memory model's fit needs both to vary
+// (PlanStats.MemModel), with short replies. Run from the smallest; once
+// one has no room, none larger is tried.
+var analyzeShapes = func() []AnalyzeShape {
+	var s []AnalyzeShape
+	for _, n := range []int{1, 2, 4, 8, 16, 24, 32} {
+		s = append(s, AnalyzeShape{n, 256, 32}, AnalyzeShape{n, 2048, 32})
+	}
+	return s
+}()
 
 // Analyze measures what a plan is made from, as a database's ANALYZE
 // (#500): it opens the model in modelDir with as many slots as the largest
@@ -81,19 +87,28 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 	// What is in use with the model loaded and nothing served: one base for
 	// every load, as the fit reads it.
 	base := used()
+	var refused *AnalyzeShape
 	for i, s := range shapes {
+		if refused != nil && s.Streams >= refused.Streams && s.Tokens >= refused.Tokens {
+			continue // a larger load than one the device had no room for
+		}
 		p, err := e.analyzeLoad(s, i, base, used)
+		// Every load from the same base: no conversation of one stays on
+		// the device for the next, and one that failed leaves nothing
+		// half done (what the server does after an engine failure).
+		e.ResetSessions()
+		if err != nil {
+			return stats, err
+		}
+		if p.Tokens == 0 {
+			p.Tokens = s.Tokens + s.Reply // none finished: the load asked for
+		}
 		stats.Points = append(stats.Points, p)
 		if log != nil {
 			fmt.Fprintf(log, "analyze: %d streams of %d tokens: %.2f -> %.2f GB in use%s\n", p.Streams, p.Tokens, float64(p.Base)/1e9, float64(p.Peak)/1e9, noRoomSaid(p.NoRoom))
 		}
-		if err != nil || p.NoRoom > 0 {
-			// A failed load may leave the batch half moved: what follows it
-			// would measure that, not a load.
-			if err != nil && log != nil {
-				fmt.Fprintf(log, "analyze: stopped: %v\n", err)
-			}
-			break
+		if p.NoRoom > 0 {
+			refused = &shapes[i]
 		}
 	}
 	return stats, stats.Save(modelDir)
@@ -113,11 +128,17 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 			if !strings.Contains(fmt.Sprint(r), "no room") {
 				panic(r)
 			}
+			// Out of device memory inside a forward: the batch may be half
+			// moved, and only a reset (the caller's) clears it.
 			p.NoRoom++
+			return
 		}
 		for _, r := range all {
 			if c, ok := r.(*chatGen); ok {
-				p.Tokens = max(p.Tokens, c.g.Len())
+				// The conversation's tokens: its prompt and its reply.
+				if g := c.group(e); c.slot < len(g.slots) && g.slots[c.slot] != nil {
+					p.Tokens = max(p.Tokens, len(g.slots[c.slot].IDs))
+				}
 			}
 			e.FinishChat(r)
 		}
@@ -125,9 +146,9 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 	opts := Options{Temp: 0, MaxTokens: s.Reply}
 	for i := 0; i < s.Streams; i++ {
 		r, err := e.BeginChat([]Message{{Role: "user", Content: analyzePrompt(n, i, s.Tokens)}}, opts, nil)
-		if errors.Is(err, ErrNoRoom) {
+		if errors.Is(err, ErrNoRoom) || errors.Is(err, ErrNoSlot) {
 			p.NoRoom++
-			break
+			return p, nil
 		}
 		if err != nil {
 			return p, err
