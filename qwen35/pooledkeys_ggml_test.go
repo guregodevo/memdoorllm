@@ -79,8 +79,11 @@ func TestGGMLKeptBlockKeysAreTheBlocksKeys(t *testing.T) {
 			wantK := b.Floats(b.Cast(x.blocks(b, raw, nb, like), engine.F32))
 			gotK := b.Floats(b.Cast(x.pooledBlocks(b, kept, nb), engine.F32))
 			diff, scale := maxDiff(gotK, wantK)
-			if diff > 2e-3*scale {
-				t.Errorf("layer %d, conversation %d: the %d blocks' keys kept are off by %.3g of %.3g", i, j, nb, diff, scale)
+			for n := range nb {
+				d, sc := maxDiff(gotK[n*x.Dim:(n+1)*x.Dim], wantK[n*x.Dim:(n+1)*x.Dim])
+				if d > 2e-3*sc {
+					t.Errorf("layer %d, conversation %d: block %d of %d kept off by %.3g of %.3g", i, j, n, nb, d, sc)
+				}
 			}
 			rw, kw := b.Floats(b.Cast(raw, engine.F32)), b.Floats(b.Cast(kept, engine.F32))
 			for p := range T {
