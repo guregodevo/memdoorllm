@@ -21,20 +21,23 @@ import (
 // makes the keys a step made before. They must agree to the cache's f16,
 // and every other slot must be the raw key.
 func TestGGMLKeptBlockKeysAreTheBlocksKeys(t *testing.T) {
-	b := ggml.New()
+	// A backend each: a recorded step of one model is not the other's.
+	b, kb := ggml.New(), ggml.New()
 	defer b.Close()
+	defer kb.Close()
 	plain, want := loadTiny(t, b, "f32")
-	pooled, _ := loadTiny(t, b, "f32")
-	if !pooled.SetPooledKeys(b, true) {
+	pooled, _ := loadTiny(t, kb, "f32")
+	if !pooled.SetPooledKeys(kb, true) {
 		t.Skip("the backend cannot keep the blocks' keys")
 	}
 	b.PinAll()
+	kb.PinAll()
 	ids := wantInts(t, want, "tokens")
 	// The decoders live to the end: their pools, freed when collected,
 	// are what the caches' copies out of them read at the next flush.
 	var decoders []*BatchDecoder
 	defer func() { runtime.KeepAlive(decoders) }()
-	run := func(m *Model) [][]qwen.LayerCache {
+	run := func(b *ggml.Backend, m *Model) [][]qwen.LayerCache {
 		s0, s1 := m.NewSession(), m.NewSession()
 		s0.Prefill(b, ids[:6], nil)
 		s0.Prefill(b, ids[:9], nil) // offset 6: two cells of block 1 before the chunk
@@ -66,7 +69,7 @@ func TestGGMLKeptBlockKeysAreTheBlocksKeys(t *testing.T) {
 		}
 		return caches
 	}
-	pc, kc := run(plain), run(pooled)
+	pc, kc := run(b, plain), run(kb, pooled)
 	like := b.FromFloats([]float32{0}, 1)
 	checked := 0
 	for i, l := range plain.Blocks {
@@ -83,7 +86,7 @@ func TestGGMLKeptBlockKeysAreTheBlocksKeys(t *testing.T) {
 			}
 			nb := T / r
 			wantK := b.Floats(b.Cast(x.blocks(b, raw, nb, like), engine.F32))
-			gotK := b.Floats(b.Cast(x.pooledBlocks(b, kept, nb), engine.F32))
+			gotK := kb.Floats(kb.Cast(x.pooledBlocks(kb, kept, nb), engine.F32))
 			diff, scale := maxDiff(gotK, wantK)
 			for n := range nb {
 				d, sc := maxDiff(gotK[n*x.Dim:(n+1)*x.Dim], wantK[n*x.Dim:(n+1)*x.Dim])
@@ -91,7 +94,7 @@ func TestGGMLKeptBlockKeysAreTheBlocksKeys(t *testing.T) {
 					t.Errorf("layer %d, conversation %d: block %d of %d kept off by %.3g of %.3g", i, j, n, nb, d, sc)
 				}
 			}
-			rw, kw := b.Floats(b.Cast(raw, engine.F32)), b.Floats(b.Cast(kept, engine.F32))
+			rw, kw := b.Floats(b.Cast(raw, engine.F32)), kb.Floats(kb.Cast(kept, engine.F32))
 			for p := range T {
 				if p%r == r-1 && p/r < nb {
 					continue
