@@ -449,7 +449,9 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 				c.last = now
 			}
 		}
-		seen()
+		if stepMem {
+			seen()
+		}
 		kept := live[:0]
 		for _, r := range live {
 			if r.Done() {
@@ -604,6 +606,10 @@ func kernelsSaid(ks []engine.KernelPlan) string {
 	}
 	return fmt.Sprintf("%d sites, %d of %d buckets on a JIT kernel: %s", len(sites), len(parts), len(ks), strings.Join(parts, "; "))
 }
+
+// stepMem reads the device's use after every step (MEMDOORLLM_ANALYZE_STEP_MEM=0
+// not): to measure what reading it costs a step.
+var stepMem = envvar.Getenv("MEMDOORLLM_ANALYZE_STEP_MEM") != "0"
 
 // analyzing is set while Analyze runs on the GPU.
 var analyzing atomic.Bool
