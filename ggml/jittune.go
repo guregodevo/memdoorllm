@@ -10,7 +10,6 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"sync"
@@ -770,23 +769,28 @@ func (st *siteTimer) time(v *jitMoEVariant, T int, bound float64) float64 {
 	jitPlanMu.Unlock()
 	best := uint64(1 << 62)
 	for round := 0; round < 3; round++ {
-		ys := make([]engine.Tensor, jitTimedCalls)
+		// Only the clocks are held: a call's result is read by its clock
+		// alone, and the graph lays the next call's over it. Held, the 40
+		// results of the logits' matmul at 40 tokens were a batch of
+		// 1,516 MiB, all alive at its peak, at every step a site was tuned
+		// (Qwen4-35B: 248,320 logits a token; Analyze, RTX 3090).
 		c0, c1 := make([]engine.Tensor, jitTimedCalls), make([]engine.Tensor, jitTimedCalls)
-		for i := range ys {
+		for i := range c1 {
+			var y engine.Tensor
 			ev := b.JITEvict(st.evict)
 			c0[i] = b.JITClock(ev)
 			if st.few != nil {
-				y, err := b.JITFew(data.xs[i], st.w, st.sc, st.bi, st.groupSize, st.bits, *st.few)
+				few, err := b.JITFew(data.xs[i], st.w, st.sc, st.bi, st.groupSize, st.bits, *st.few)
 				if err != nil {
 					panic(err)
 				}
-				ys[i] = y
+				y = few
 			} else if s.Dense {
-				ys[i] = b.denseBase(data.xs[i], st.w, st.sc, st.bi, st.groupSize, st.bits, v == nil)
+				y = b.denseBase(data.xs[i], st.w, st.sc, st.bi, st.groupSize, st.bits, v == nil)
 			} else {
-				ys[i] = b.gatherBase(data.xs[i], st.w, st.sc, st.bi, data.ids[i], st.groupSize, st.bits, v == nil)
+				y = b.gatherBase(data.xs[i], st.w, st.sc, st.bi, data.ids[i], st.groupSize, st.bits, v == nil)
 			}
-			c1[i] = b.JITClock(ys[i])
+			c1[i] = b.JITClock(y)
 		}
 		if jitTuneTrace {
 			name := "ggml"
@@ -794,15 +798,12 @@ func (st *siteTimer) time(v *jitMoEVariant, T int, bound float64) float64 {
 				name = v.String()
 			}
 			fmt.Fprintf(os.Stderr, "jit: timing %+v %s at %d tokens, round %d\n", s, name, T, round)
-			b.Eval(ys...)
-			b.ClockNS(c1[len(c1)-1])
 		}
-		b.Eval(ys...)
+		b.Eval(c1...)
 		var d uint64
-		for i := range ys {
+		for i := range c1 {
 			d += b.ClockNS(c1[i]) - b.ClockNS(c0[i])
 		}
-		runtime.KeepAlive(ys)
 		if round == 0 {
 			continue // the first round compiles and lays out
 		}
