@@ -408,6 +408,17 @@ func cachedLen(caches []LayerCache) int {
 	return caches[0].Len()
 }
 
+// recurrent reports whether a cache holds a state that cannot be cut back
+// one step (a LinearCache): a run read past it returns to a mark.
+func recurrent(caches []LayerCache) bool {
+	for _, c := range caches {
+		if n := c.Len(); n > 1 && !c.CanTruncate(n-1) {
+			return true
+		}
+	}
+	return false
+}
+
 // canTruncate reports whether every cache can be cut back to n.
 func canTruncate(caches []LayerCache, n int) bool {
 	for _, c := range caches {
@@ -792,20 +803,27 @@ func (s *Session) Generate(b engine.Backend, newIDs []int32, nGen int, p SampleP
 		} else {
 			cut()
 			block = []int32{tok}
+			mark := false
 			if s.Speculator != nil && s.ForwardAll != nil {
 				drafts = s.Speculator.Propose(b, tok, s.Caches)
 				s.Drafted += len(drafts)
 				block = append(block, drafts...)
+				// A recurrent state cannot be cut back into the run: it is
+				// marked before it (Qwen4's delta net layers).
+				mark = len(drafts) > 0 && recurrent(s.Caches)
 			}
 			if len(found) > 0 {
 				drafts = found
 				s.Drafted += len(drafts)
 				block = append(block, drafts...)
+				quiet, rp.failed = lookupQuiet, 0
+				mark = true
+			}
+			if mark {
 				// The recorded step holds the caches: they are read at valid
 				// again, and marked, before the run reads past it.
 				rp.settle(s, valid)
 				base = valid
-				quiet, rp.failed = lookupQuiet, 0
 				kept = slices.ContainsFunc(s.marks, func(m sessionMark) bool { return m.at == base })
 				for _, c := range s.Caches {
 					c.Mark()

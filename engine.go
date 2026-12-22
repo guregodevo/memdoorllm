@@ -392,6 +392,18 @@ func open(modelDir string, planned bool) (*Engine, error) {
 		if err != nil {
 			return nil, err
 		}
+		// The multi-token prediction layer, when asked for and written
+		// beside the model (memdoorllm draft): one conversation alone
+		// speculates with it (Speculate, below).
+		if envvar.Getenv("MEMDOORLLM_DRAFT") == "1" {
+			ok, err := m.LoadDraft(b, modelDir, envInt("MEMDOORLLM_DRAFT_TOKENS", 1))
+			if err != nil {
+				return nil, fmt.Errorf("the draft layer: %w", err)
+			}
+			if !ok {
+				return nil, fmt.Errorf("MEMDOORLLM_DRAFT=1: %s has no %s (memdoorllm draft MODEL FROM writes it)", modelDir, qwen35.DraftFile)
+			}
+		}
 		sm, e.q35 = m, m
 		if described { // a family's layout and chat are its own
 			describedModel = m
@@ -460,6 +472,9 @@ func open(modelDir string, planned bool) (*Engine, error) {
 	}
 	e.sm = sm
 	e.session = sm.NewSession()
+	if e.q35 != nil && e.Slots() == 1 {
+		e.q35.Speculate(e.session) // a batched step feeds no draft layer
+	}
 	e.utilSession = sm.NewSession()
 	e.decideSession = sm.NewSession()
 

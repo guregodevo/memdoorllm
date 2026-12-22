@@ -466,6 +466,9 @@ type Model struct {
 	// hc is the hyper-connections' streams and the caches past the layers
 	// (hyperstack.go), nil for one stream.
 	hc *hyperStack
+	// mtp is the multi-token prediction layer a session speculates with
+	// (LoadDraft, Speculate), nil for none.
+	mtp *mtp
 }
 
 // LoadDescribed loads the stack the description a checkpoint gives
