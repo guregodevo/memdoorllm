@@ -216,18 +216,27 @@ func (e *Engine) analyzeParams(s AnalyzeShape, n int, base int64, used func() in
 	// param=value, round r.
 	run := func(param, value string, r int) error {
 		for _, l := range loads {
+			// Every run from the same state, as arms compared must be
+			// (rule 14): the sessions reset, rows a value of another kept
+			// in their stacks freed (FIXED_ROWS=0's left 129 MiB free).
+			if err := e.resetLoad(); err != nil {
+				return err
+			}
+			from := used()
 			p, cell, _, err := e.analyzeLoad(l.s, n, base, used)
 			n++
-			e.clearLoad(p.NoRoom)
 			if err != nil {
 				return err
 			}
 			cell.Param, cell.Value, cell.Load, cell.Round = param, value, l.name, r
 			stats.Cells = append(stats.Cells, cell)
 			if log != nil {
-				fmt.Fprintf(log, "analyze: %s=%s run %d, %s of %d x %d tokens: %.1f tok/s, one stream %.1f, first token p50 %.2f s p90 %.2f, longest gap p90 %.2f s, peak %.2f GB%s\n",
-					param, value, r+1, l.name, l.s.Streams, l.s.Tokens, cell.TokS, cell.OneStream, cell.FirstP50, cell.FirstP90, cell.GapP90, float64(cell.Peak)/1e9, noRoomSaid(cell.NoRoom))
+				fmt.Fprintf(log, "analyze: %s=%s run %d, %s of %d x %d tokens: %.1f tok/s, one stream %.1f, first token p50 %.2f s p90 %.2f, longest gap p90 %.2f s, %.2f -> %.2f GB%s\n",
+					param, value, r+1, l.name, l.s.Streams, l.s.Tokens, cell.TokS, cell.OneStream, cell.FirstP50, cell.FirstP90, cell.GapP90, float64(from)/1e9, float64(cell.Peak)/1e9, noRoomSaid(cell.NoRoom))
 			}
+		}
+		if err := e.resetLoad(); err != nil {
+			return err
 		}
 		return nil
 	}
@@ -586,6 +595,30 @@ func quantile(xs []float64, q float64) float64 {
 	s := slices.Clone(xs)
 	slices.Sort(s)
 	return s[min(len(s)-1, int(q*float64(len(s))))]
+}
+
+// resetLoad resets the sessions, a reset out of device memory tried once
+// more: the flush that failed dropped the work it took (flushLocked), so
+// the second has none of it left to run.
+func (e *Engine) resetLoad() (err error) {
+	for try := 0; try < 2; try++ {
+		err = func() (err error) {
+			defer func() {
+				if r := recover(); r != nil {
+					if !strings.Contains(fmt.Sprint(r), "no room") {
+						panic(r)
+					}
+					err = fmt.Errorf("llm: analyze: a reset out of device memory: %v", r)
+				}
+			}()
+			e.ResetSessions()
+			return nil
+		}()
+		if err == nil {
+			return nil
+		}
+	}
+	return err
 }
 
 // clearLoad leaves nothing of a load on the device for the next: its idle
