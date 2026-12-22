@@ -145,7 +145,7 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 	// Each result's code named, for what a peak held: a stack read an op,
 	// which a measuring run affords.
 	for _, g := range e.groups() {
-		if r, ok := g.bk.(engine.PeakReader); ok {
+		if r, ok := g.bk.(engine.PeakReader); ok && envvar.Getenv("MEMDOORLLM_ANALYZE_SITES") != "0" {
 			r.TraceSites(true)
 		}
 	}
