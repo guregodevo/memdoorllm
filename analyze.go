@@ -97,7 +97,7 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 	}
 	base := used()
 	if log != nil {
-		fmt.Fprintf(log, "analyze: base %.2f GB in use, held %s\n", float64(base)/1e9, heldSaid(e.DeviceHeld()))
+		fmt.Fprintf(log, "analyze: base %.2f GB in use, held %s\n", float64(base)/1e9, heldSaid(e.MemoryMetrics().Held))
 	}
 	var refused []AnalyzeShape
 	for i, s := range shapes {
@@ -152,7 +152,7 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 	// for: where the peak went.
 	seen := func() {
 		if u := used(); u > p.Peak {
-			p.Peak, p.Held = u, e.DeviceHeld()
+			p.Peak, p.Held = u, e.MemoryMetrics().Held
 		}
 	}
 	// The forwards' batches of results by phase (the prompts' reads and
@@ -320,15 +320,4 @@ func noRoomSaid(n int) string {
 		return ""
 	}
 	return fmt.Sprintf(", out of device memory %d times", n)
-}
-
-// forwardStats is sizes' count, p50, p99 and largest.
-func forwardStats(sizes []int64) ForwardStats {
-	if len(sizes) == 0 {
-		return ForwardStats{}
-	}
-	s := slices.Clone(sizes)
-	slices.Sort(s)
-	at := func(q float64) int64 { return s[min(len(s)-1, int(q*float64(len(s))))] }
-	return ForwardStats{N: len(s), P50: at(0.50), P99: at(0.99), Max: s[len(s)-1]}
 }

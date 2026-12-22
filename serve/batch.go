@@ -214,19 +214,9 @@ func (s *Server) runBatch(b Batcher) {
 		read := sp.StepPaths
 		s.metrics.stepPaths.Store(&read)
 	}
-	if dh, ok := b.(interface{ DeviceHeld() map[string]int64 }); ok {
-		read := dh.DeviceHeld
-		s.metrics.deviceHeld.Store(&read)
-	}
-	if fp, ok := b.(interface{ ForwardPeak() map[string]int64 }); ok {
-		read := fp.ForwardPeak
-		s.metrics.forwardPeak.Store(&read)
-	}
-	if fs, ok := b.(interface {
-		ForwardSizes() (bounds, counts []int64, sum int64)
-	}); ok {
-		read := fs.ForwardSizes
-		s.metrics.forwardSizes.Store(&read)
+	if mm, ok := b.(interface{ MemoryMetrics() llm.MemoryMetrics }); ok {
+		read := mm.MemoryMetrics
+		s.metrics.memory.Store(&read)
 	}
 	defer func() {
 		if r := recover(); r != nil {
