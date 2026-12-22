@@ -339,9 +339,6 @@ func (g *promptGroup) refuses(e *Engine, slot int, ids []int32, maxTok int) stri
 		return "in place and not" // one forward reads on the batch's cells, or on caches of their own
 	}
 	if on {
-		if e.readInPart(slot) {
-			return "" // its caches are its own, no copy out of the batch: the forward's room is promptRoom's
-		}
 		if !e.roomToGoOn(g, slot, len(ids)) {
 			return "no room to go on"
 		}
