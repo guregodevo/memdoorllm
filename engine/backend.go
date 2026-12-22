@@ -129,6 +129,15 @@ type KVAppender interface {
 	AppendKV(buf, view Tensor, n int, x Tensor) (newBuf, newView Tensor)
 }
 
+// MaskedAttention is a prompt chunk's attention under a mask of the keys
+// each query reads (an indexer's pick), in one op that holds no scores:
+// q [1, H, L, D] over k, v [1, Hk, T, D] and mask [L, T] of 0 and -Inf ->
+// [1, H, L, Dv]; ok false where the backend has no such op for these
+// shapes, the caller then computing the scores itself.
+type MaskedAttention interface {
+	SDPAMasked(q, k, v Tensor, scale float32, mask Tensor) (out Tensor, ok bool)
+}
+
 // RowAttention is a backend that runs one decode step's attention for B
 // conversations as one op (a batched decode step): q [B, H, 1, D] and,
 // for conversation j, its cache's keys and values ks[j], vs[j]

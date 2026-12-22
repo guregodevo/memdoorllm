@@ -4074,6 +4074,31 @@ func SetFreshFlash(on bool) bool {
 	return old
 }
 
+// SDPAMasked is a prompt chunk's attention under the mask an indexer made
+// (engine.MaskedAttention), by ggml's flash attention kernel on a GPU with
+// MEMDOORLLM_GGML_FLASH_PROMPT: the scores are never held. Computed as
+// three ops, a chunk past Qwen4's budget of 2,048 keys held its scores,
+// [T, L, heads] in f32: a 256-token chunk at 26k tokens asked for 35 GB of
+// nodes and found no room on a 24 GB card, and a 32k prompt read in 31.9 s
+// where llama.cpp took 11.4 (RTX 3090, finding 443).
+func (b *Backend) SDPAMasked(q, k, v engine.Tensor, scale float32, mask engine.Tensor) (engine.Tensor, bool) {
+	tq, tk, tv, tm := as(q), as(k), as(v), as(mask)
+	H, Lq, Dv := tq.shape[1], tq.shape[2], tv.shape[3]
+	if !freshFlash || b.flash || b.cpu || Lq < 32 || tq.shape[0] != 1 || tk.kv8() || tv.kv8() || b.sinks != nil || !flashHeads(tk.shape[3], Dv, H, tk.shape[1], tk.shape[2]) {
+		return nil, false
+	}
+	return b.op(engine.F32, []int{1, H, Lq, Dv}, []*tensor{tq, tk, tv, tm}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		kk := C.ggml_cast(ctx, contig(ctx, tk.t), C.GGML_TYPE_F16)
+		vv := C.ggml_cast(ctx, contig(ctx, tv.t), C.GGML_TYPE_F16) // a value cache kept transposed, copied back
+		m := C.ggml_cast(ctx, contig(ctx, tm.t), C.GGML_TYPE_F16)
+		r := C.ggml_flash_attn_ext(ctx, f32(ctx, tq), kk, vv, m, C.float(scale), 0, C.float(b.softcap)) // ne (Dv, H, Lq, 1)
+		C.ggml_prec_set_acc(r, C.GGML_PREC_F32)
+		return C.ggml_cont(ctx, C.ggml_permute(ctx, r, 0, 2, 1, 3)) // ne (Dv, Lq, H, 1)
+	}), true
+}
+
+var _ engine.MaskedAttention = (*Backend)(nil)
+
 // SDPARows is one decode step's attention for B conversations in one op
 // (engine.RowAttention): row j of q [B, H, 1, D] over its own cache's keys
 // and values ks[j], vs[j] [1, Hk, Lj, D], as SDPA's three ops read them

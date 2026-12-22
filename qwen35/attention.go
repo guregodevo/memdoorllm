@@ -281,6 +281,15 @@ func (a *Attention) ForwardMasked(b engine.Backend, x engine.Tensor, cache *qwen
 	if cache != nil {
 		k, v = cache.Update(b, k, v)
 	}
+	if ma, ok := b.(engine.MaskedAttention); ok {
+		if out, ok := ma.SDPAMasked(q, k, v, a.Scale, mask); ok {
+			if hasDT {
+				out = b.Cast(out, dt)
+			}
+			out = b.Reshape(b.Transpose(out, 0, 2, 1, 3), 1, L, a.NHeads*a.HeadDim)
+			return a.output(b, out, gate, L)
+		}
+	}
 	T := k.Shape()[2]
 	G, per := a.NKVHeads, a.NHeads/a.NKVHeads
 	// Query head g*per+j reads key head g: the heads of a group as rows.
