@@ -556,7 +556,7 @@ func (p *Plan) plan(a arch, stats PlanStats, sla SLA) {
 		sla.Load = "burst"
 	}
 	// Main's settings first: the most streams that held the SLA.
-	n, _, why := stats.streamsFor(sla)
+	n, _, why := stats.streamsFor(sla, p.Context)
 	switch {
 	case n > 0 && !p.StreamsSet:
 		p.Streams, p.StreamsBy = n, bySLA

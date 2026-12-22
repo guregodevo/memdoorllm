@@ -87,7 +87,11 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 	total, devices := e.DeviceBytes()
 	used := func() int64 { return total - d.DeviceFree() }
 	stats := LoadPlanStats(modelDir, total, devices)
-	stats.Model, stats.Points = modelDir, nil
+	// What this run measures replaces what an earlier one did: the
+	// points, the kernels, and the bursts at main's settings. The
+	// parameters' cells stay.
+	stats.Model, stats.Points, stats.Kernels = modelDir, nil, nil
+	stats.Cells = slices.DeleteFunc(stats.Cells, func(c PlanCell) bool { return c.Param == "" && c.Load == "burst" })
 	// The smallest load first: ggml-cuda's pool of temporaries keeps what
 	// it grew to, so a load after a larger one would read the larger's
 	// peak; in this order what an earlier load left is no more than the
@@ -131,7 +135,7 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 		if slices.ContainsFunc(refused, func(r AnalyzeShape) bool { return s.Streams >= r.Streams && s.Tokens >= r.Tokens }) {
 			continue // no smaller than a load the device had no room for
 		}
-		p, said, err := e.analyzeLoad(s, i, base, used)
+		p, cell, said, err := e.analyzeLoad(s, i, base, used)
 		// Every load from the same base: no conversation of one stays on
 		// the device for the next (dropIdle's way), and one that failed
 		// leaves nothing half done (a reset, as the server does after an
@@ -167,14 +171,30 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 		if p.NoRoom > 0 {
 			refused = append(refused, s)
 		}
+		if cell.Streams > 0 {
+			stats.Cells = append(stats.Cells, cell)
+			if log != nil {
+				fmt.Fprintf(log, "analyze:   speed: %.1f tok/s, one stream %.1f, first token p50 %.2f s p90 %.2f, longest gap p90 %.2f s; steps replay %d, record %d, plain %d\n",
+					cell.TokS, cell.OneStream, cell.FirstP50, cell.FirstP90, cell.GapP90, cell.Replay, cell.Record, cell.Plain)
+			}
+		}
 	}
 	return stats, stats.Save(modelDir)
 }
 
 // analyzeLoad runs shape s, the n-th load, on e: its point.
 // said names the largest results of the largest forward of each phase.
-func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int64) (p MemPoint, said struct{ prompt, step string }, err error) {
+//
+// cell is the load as a burst's speed: every prompt begun at once, then
+// the replies decoded together, timed on the host (the engine's, not a
+// server's HTTP): its tok/s, one stream's, the first token's p50 and p90
+// from the load's start, the longest gap's p90, the steps by path.
+func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int64) (p MemPoint, cell PlanCell, said struct{ prompt, step string }, err error) {
 	p = MemPoint{Base: base, Peak: used()}
+	clocks := map[Reply]*replyClock{}
+	start := time.Now()
+	paths0, _ := e.StepPaths()
+	defer func() { cell = e.burstCell(s, p, clocks, start, paths0) }()
 	// What the engine's buffers held when the device's use peaked, by what
 	// for: where the peak went.
 	seen := func() {
@@ -232,14 +252,16 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 		if errors.Is(err, ErrNoRoom) || errors.Is(err, ErrNoSlot) {
 			p.NoRoom++
 			phase(&p.Prompt, &said.prompt)
-			return p, said, nil
+			return p, cell, said, nil
 		}
 		if err != nil {
-			return p, said, err
+			return p, cell, said, err
 		}
 		if r == nil {
 			continue
 		}
+		now := time.Now() // its prompt read and its first token taken
+		clocks[r] = &replyClock{first: now, last: now, tokens: 1}
 		seen()
 		p.Streams++
 		if r.Done() {
@@ -251,6 +273,14 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 	phase(&p.Prompt, &said.prompt)
 	for len(live) > 0 {
 		e.StepChats(live)
+		now := time.Now()
+		for _, r := range live {
+			if c := clocks[r]; c != nil {
+				c.tokens++
+				c.gap = max(c.gap, now.Sub(c.last))
+				c.last = now
+			}
+		}
 		seen()
 		kept := live[:0]
 		for _, r := range live {
@@ -262,7 +292,7 @@ func (e *Engine) analyzeLoad(s AnalyzeShape, n int, base int64, used func() int6
 		}
 		live = kept
 	}
-	return p, said, nil
+	return p, cell, said, nil
 }
 
 // dropAllIdle drops every conversation of e's slots no reply holds, as
@@ -365,4 +395,55 @@ func kernelsSaid(ks []engine.KernelPlan) string {
 		}
 	}
 	return fmt.Sprintf("%d sites, %d of %d buckets on a JIT kernel: %s", len(sites), len(parts), len(ks), strings.Join(parts, "; "))
+}
+
+// replyClock is a reply's times in a load: its first token, its last, how
+// many it took, and the longest wait between two.
+type replyClock struct {
+	first, last time.Time
+	tokens      int
+	gap         time.Duration
+}
+
+// burstCell is load s's speed as a "burst" cell at main's settings (Param
+// ""): the speed SLA's statistics (PlanStats.streamsFor).
+func (e *Engine) burstCell(s AnalyzeShape, p MemPoint, clocks map[Reply]*replyClock, start time.Time, paths0 map[string]int64) PlanCell {
+	c := PlanCell{Load: "burst", Streams: p.Streams, PromptTokens: s.Tokens, ReplyTokens: s.Reply, NoRoom: p.NoRoom, KL: -1}
+	if len(clocks) == 0 {
+		return c
+	}
+	var firsts, gaps, ones []float64
+	tokens, end := 0, start
+	for _, k := range clocks {
+		firsts = append(firsts, k.first.Sub(start).Seconds())
+		gaps = append(gaps, k.gap.Seconds())
+		if d := k.last.Sub(k.first).Seconds(); d > 0 && k.tokens > 1 {
+			ones = append(ones, float64(k.tokens-1)/d)
+		}
+		tokens += k.tokens
+		if k.last.After(end) {
+			end = k.last
+		}
+	}
+	if d := end.Sub(start).Seconds(); d > 0 {
+		c.TokS = float64(tokens) / d
+	}
+	c.OneStream = quantile(ones, 0.5)
+	c.FirstP50, c.FirstP90 = quantile(firsts, 0.5), quantile(firsts, 0.9)
+	c.GapP90 = quantile(gaps, 0.9)
+	paths, _ := e.StepPaths()
+	c.Replay = int(paths["replay"] - paths0["replay"])
+	c.Record = int(paths["record"] - paths0["record"])
+	c.Plain = int(paths["plain"] - paths0["plain"])
+	return c
+}
+
+// quantile is xs' q-quantile (nearest rank), 0 for none.
+func quantile(xs []float64, q float64) float64 {
+	if len(xs) == 0 {
+		return 0
+	}
+	s := slices.Clone(xs)
+	slices.Sort(s)
+	return s[min(len(s)-1, int(q*float64(len(s))))]
 }

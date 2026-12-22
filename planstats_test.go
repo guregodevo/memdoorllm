@@ -168,10 +168,10 @@ func TestAnSLAIsHeldFromTheCellsMeasuredOrRefused(t *testing.T) {
 
 	stats := PlanStats{Cells: []PlanCell{cellOf("", "", "burst", 400, 1.0, 0.1), cellOf("", "", "burst", 900, 3.0, 0.1), cellOf("", "", "burst", 1100, 6.0, 0.1)}}
 	stats.Cells[0].Streams, stats.Cells[1].Streams, stats.Cells[2].Streams = 4, 12, 20
-	if n, tokS, _ := stats.streamsFor(SLA{Load: "burst", FirstToken: 5}); n != 12 || tokS != 900 {
+	if n, tokS, _ := stats.streamsFor(SLA{Load: "burst", FirstToken: 5}, 0); n != 12 || tokS != 900 {
 		t.Errorf("a first token within 5 s (p90: 1.5, 4.5, 9): %d streams at %v tok/s, want 12 at 900", n, tokS)
 	}
-	if n, _, why := stats.streamsFor(SLA{Load: "burst", FirstToken: 1}); n != 0 || !strings.Contains(why, "4 streams: first token") {
+	if n, _, why := stats.streamsFor(SLA{Load: "burst", FirstToken: 1}, 0); n != 0 || !strings.Contains(why, "4 streams: first token") {
 		t.Errorf("a first token within 1 s: %d streams, %q", n, why)
 	}
 }

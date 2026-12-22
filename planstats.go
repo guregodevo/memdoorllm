@@ -643,12 +643,20 @@ func (p planParam) meet(def string, cells []PlanCell, sla SLA) (ParamChoice, boo
 
 // streamsFor is the most streams, among the loads measured at the SLA's
 // load with every parameter at its default (Param ""), that held the SLA,
-// and the tok/s there; 0 when none did or none was measured.
-func (s PlanStats) streamsFor(sla SLA) (streams int, tokS float64, why string) {
+// and the tok/s there; 0 when none did or none was measured. With context
+// set, only the loads of the shortest prompts at least that long count: a
+// longer conversation decodes slower, so a shorter load promises nothing.
+func (s PlanStats) streamsFor(sla SLA, context int) (streams int, tokS float64, why string) {
+	at := 0
+	for _, c := range s.Cells {
+		if c.Param == "" && c.Load == sla.Load && c.PromptTokens >= context && (at == 0 || c.PromptTokens < at) {
+			at = c.PromptTokens
+		}
+	}
 	n := 0
 	var broke []string
 	for _, c := range s.Cells {
-		if c.Param != "" || c.Load != sla.Load {
+		if c.Param != "" || c.Load != sla.Load || (context > 0 && c.PromptTokens != at) {
 			continue
 		}
 		n++
@@ -661,6 +669,8 @@ func (s PlanStats) streamsFor(sla SLA) (streams int, tokS float64, why string) {
 		}
 	}
 	switch {
+	case n == 0 && context > 0:
+		return 0, 0, fmt.Sprintf("no %q load of %d tokens or more measured at main's settings", sla.Load, context)
 	case n == 0:
 		return 0, 0, fmt.Sprintf("no %q load measured at main's settings", sla.Load)
 	case streams == 0:
