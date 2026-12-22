@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -85,6 +86,12 @@ type PlanCell struct {
 	Plain        int
 	NoRoom       int
 	KL           float64
+}
+
+// key is the load a cell measured: its name and its shape. Values are
+// compared at one key.
+func (c PlanCell) key() string {
+	return fmt.Sprintf("%s %dx%d", c.Load, c.Streams, c.PromptTokens)
 }
 
 // planStatsPath is the file a checkpoint's statistics on devices cards of
@@ -365,8 +372,6 @@ var planParams = []planParam{
 		Why: "draws past the candidates: 68 of 20,000 with 84, 11 with 256 (Inkling 2)"},
 	{Env: "MEMDOORLLM_GGML_JIT_FUSE", Values: []string{"0", "1"}, Default: fixed("0"), Valid: anyArch, SameBits: true,
 		Why: "Inkling 2 Mini loses every load with it, Qwen4-35B gains 1-2% and lost a burst of 40 by 2.6% in a round (finding 394)"},
-	{Env: "MEMDOORLLM_GGML_JIT_TUNE", Values: []string{"1", "0"}, Default: fixed("1"), Valid: anyArch, SameBits: true,
-		Why: "a site's timing takes device memory: Qwen4-35B on a 24 GB card at 4 streams ran out of it and answered nothing (#502)"},
 	{Env: "MEMDOORLLM_FIXED_ROWS", Values: []string{"0", "1"}, Valid: func(a arch, streams, _ int) bool { return streams >= 2 },
 		Default: func(a arch, streams int) string {
 			if streams >= 2 && (a.deltaNet || a.relAttn || a.plain) {
@@ -395,8 +400,12 @@ var planParams = []planParam{
 // and replaces main's.
 func (p planParam) cells(def string, all []PlanCell) []PlanCell {
 	var out []PlanCell
+	// Its default measured beside its values (ANALYZE's coordinate
+	// descent: the other parameters as chosen so far) is its baseline;
+	// main's settings' loads only when it has none.
+	own := slices.ContainsFunc(all, func(c PlanCell) bool { return c.Param == p.Env && c.Value == def })
 	for _, c := range all {
-		if c.Param == "" {
+		if c.Param == "" && !own {
 			c.Param, c.Value, c.KL = p.Env, def, 0
 			out = append(out, c)
 		}
@@ -442,7 +451,7 @@ func (p planParam) choose(def string, cells []PlanCell) ParamChoice {
 			by[cell.Value] = map[string]PlanCell{}
 			c.Measured = append(c.Measured, cell.Value)
 		}
-		by[cell.Value][cell.Load] = cell
+		by[cell.Value][cell.key()] = cell
 	}
 	sort.Strings(c.Measured)
 	base := by[def]

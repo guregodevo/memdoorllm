@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"io"
 	"os"
 	"slices"
@@ -38,7 +39,7 @@ func analyzeShapes(window int) []AnalyzeShape {
 }
 
 // analyzeReply is the tokens a load's replies decode.
-const analyzeReply = 32
+const analyzeReply = 256
 
 // Analyze measures what a plan is made from, as a database's ANALYZE
 // (#500): it opens the model in modelDir with as many slots as the largest
@@ -131,6 +132,7 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 		fmt.Fprintf(log, "analyze: base %.2f GB in use, held %s\n", float64(base)/1e9, heldSaid(e.MemoryMetrics().Held))
 	}
 	var refused []AnalyzeShape
+	var at AnalyzeShape // the most streams of 2,048 tokens that fit: where the parameters are measured
 	for i, s := range shapes {
 		if slices.ContainsFunc(refused, func(r AnalyzeShape) bool { return s.Streams >= r.Streams && s.Tokens >= r.Tokens }) {
 			continue // no smaller than a load the device had no room for
@@ -170,6 +172,8 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 		}
 		if p.NoRoom > 0 {
 			refused = append(refused, s)
+		} else if s.Tokens == 2048 && s.Streams > at.Streams {
+			at = s
 		}
 		if cell.Streams > 0 {
 			stats.Cells = append(stats.Cells, cell)
@@ -179,7 +183,73 @@ func Analyze(modelDir string, shapes []AnalyzeShape, log io.Writer) (PlanStats, 
 			}
 		}
 	}
+	if at.Streams > 0 {
+		if err := e.analyzeParams(at, len(shapes), &stats, log); err != nil {
+			return stats, err
+		}
+	}
 	return stats, stats.Save(modelDir)
+}
+
+// analyzeParams measures each parameter the planner resolves (planParams)
+// at shape s, one after another (coordinate descent): its default and each
+// value, the others as chosen so far, each a burst cell (Param, Value),
+// then sets it to the value the planner chooses (planParam.choose) for the
+// next. A parameter read once at start keeps its default, said so. What
+// it measured replaces an earlier run's cells of these parameters.
+func (e *Engine) analyzeParams(s AnalyzeShape, n int, stats *PlanStats, log io.Writer) error {
+	_, devices := e.DeviceBytes()
+	var keep []func()
+	defer func() {
+		for _, k := range keep {
+			k()
+		}
+	}()
+	for _, par := range planParams {
+		if !par.Valid(e.arch, s.Streams, devices) {
+			continue
+		}
+		def := par.Default(e.arch, s.Streams)
+		if _, set := envvar.Lookup(par.Env); set {
+			continue // set by hand: not the planner's
+		}
+		if !setParam(par.Env, def) {
+			if log != nil {
+				fmt.Fprintf(log, "analyze: %s read once at start: not measured, its default %s\n", par.Env, def)
+			}
+			continue
+		}
+		keep = append(keep, func() { setParam(par.Env, def); os.Unsetenv(par.Env) })
+		stats.Cells = slices.DeleteFunc(stats.Cells, func(c PlanCell) bool { return c.Param == par.Env })
+		values := append([]string{def}, slices.DeleteFunc(slices.Clone(par.Values), func(v string) bool { return v == def })...)
+		for _, v := range values {
+			setParam(par.Env, v)
+			p, cell, _, err := e.analyzeLoad(s, n, 0, func() int64 { return 0 })
+			n++
+			if p.NoRoom > 0 {
+				e.ResetSessions()
+			} else {
+				for _, g := range e.groups() {
+					g.dropAllIdle()
+				}
+			}
+			if err != nil {
+				return err
+			}
+			cell.Param, cell.Value = par.Env, v
+			stats.Cells = append(stats.Cells, cell)
+			if log != nil {
+				fmt.Fprintf(log, "analyze: %s=%s, %d streams of %d tokens: %.1f tok/s, one stream %.1f, first token p90 %.2f s, longest gap p90 %.2f s%s\n",
+					par.Env, v, cell.Streams, s.Tokens, cell.TokS, cell.OneStream, cell.FirstP90, cell.GapP90, noRoomSaid(cell.NoRoom))
+			}
+		}
+		c := par.choose(def, stats.Cells)
+		setParam(par.Env, c.Chosen)
+		if log != nil {
+			fmt.Fprintf(log, "analyze: %s: %s (%s)\n", par.Env, c.Chosen, c.Why)
+		}
+	}
+	return nil
 }
 
 // analyzeLoad runs shape s, the n-th load, on e: its point.

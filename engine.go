@@ -120,7 +120,9 @@ type sessionMaker interface {
 // Engine is a loaded model + tokenizer with a persistent prefix-reusing session.
 // It is safe for concurrent callers (generation is serialized internally).
 type Engine struct {
-	bk engine.Backend
+	// arch is what the planner reads of the model (defaults.go).
+	arch arch
+	bk   engine.Backend
 	// window is the model's context length from its config (0: not named).
 	window int
 	// session is the main conversational session (prefix-reused across an
@@ -301,6 +303,7 @@ func open(modelDir string, planned bool) (*Engine, error) {
 	e := &Engine{bk: bk, mtype: cfg.ModelType, stops: map[int32]bool{}, vocab: cfg.Vocab, modelDir: modelDir, window: ContextLength(modelDir)}
 	b := e.bk
 	a := archFor(cfg, desc, onDescription)
+	e.arch = a
 	st, err := safetensors.OpenModel(modelDir)
 	if err != nil {
 		return nil, err
@@ -319,6 +322,9 @@ func open(modelDir string, planned bool) (*Engine, error) {
 		return nil, fmt.Errorf("%w (%s)", ErrNoPlanStats, modelDir)
 	}
 	resolveFastPaths(b, a, cfg.ModelType)
+	if fitted {
+		resolveChoices(b, a, modelDir)
+	}
 	resolveAffine8(b, st, cfg, weights)
 	if qwen35.HostMarks() || (a.relAttn && inkling2.HostMarks()) {
 		if p, ok := b.(interface{ PrepareHostCopies() }); ok {

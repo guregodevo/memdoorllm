@@ -921,6 +921,60 @@ func resolveMeasured(b engine.Backend, a arch, modelDir string, stateBytes int64
 	return !streamsSet || !budgetSet, true
 }
 
+// setParam sets a planner's parameter k to v in this process, either way
+// (applyFastPath only turns one on), for ANALYZE to measure its values one
+// after another and the server to run the value chosen. false: k is read
+// once, at start (the cache's type, a package's switch read at init), or
+// not by the engine (a server's arrivals): one process cannot measure it.
+func setParam(k, v string) bool {
+	n, _ := strconv.Atoi(v)
+	switch k {
+	case "MEMDOORLLM_PREFILL_SLICE":
+		prefillSlice = n
+	case "MEMDOORLLM_PREFILL_ALL":
+		defaultPrefillAll = n
+	case "MEMDOORLLM_FIXED_ROWS":
+		fixedRows = v == "1"
+	case "MEMDOORLLM_GGML_TOPK":
+		candidatesNow = n
+		if ggmlFastPath != nil {
+			ggmlFastPath(k, true, n)
+		}
+	case "MEMDOORLLM_MMQ_FEW_ROWS", "MEMDOORLLM_GGML_JIT_FUSE":
+		if ggmlFastPath == nil {
+			return false
+		}
+		ggmlFastPath(k, v == "1", n)
+	default:
+		return false
+	}
+	os.Setenv(k, v)
+	return true
+}
+
+// resolveChoices runs, for each parameter the planner resolves and no env
+// var sets, the value this checkpoint's statistics on this card chose
+// (PlanStats.Choices); one they do not resolve keeps its default.
+func resolveChoices(b engine.Backend, a arch, modelDir string) {
+	devices := 1
+	if n, ok := b.(interface{ Devices() int }); ok {
+		devices = n.Devices()
+	}
+	device := b.(interface{ DeviceTotal() int64 }).DeviceTotal()
+	var on []string
+	for _, c := range LoadPlanStats(modelDir, device, devices).Choices(a, parallel, devices) {
+		if _, set := envvar.Lookup(c.Env); set || c.Chosen == c.Default {
+			continue
+		}
+		if setParam(c.Env, c.Chosen) {
+			on = append(on, c.Env+"="+c.Chosen+" ("+c.Why+")")
+		}
+	}
+	if len(on) > 0 {
+		fmt.Fprintf(os.Stderr, "memdoorllm: chosen from this checkpoint's statistics on this card (memdoorllm analyze show): %s\n", strings.Join(on, "; "))
+	}
+}
+
 // statsModelled reports whether statistics model a's memory on b: a
 // device whose memory is read, a cache a token, not Inkling 2's relative
 // attention (its pool is counted otherwise), and MEMDOORLLM_PLAN_STATS not 0.
