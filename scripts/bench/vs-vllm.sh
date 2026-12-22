@@ -10,7 +10,7 @@ out=$L/vs-vllm.out; rm -f "$out"
 echo "$(nvidia-smi --query-gpu=name,power.limit --format=csv,noheader), $(lscpu | grep "Model name" | sed "s/.*: *//"), $(cd "$HERE" && git log --oneline -1 2>/dev/null)" >> "$out"
 stopall() {
   for p in $(ps -eo pid,comm,args | awk -v b="$(basename "$BIN" | cut -c1-15)" '$2==b || $2 ~ /^VLLM/ || ($0 ~ /bin\/vllm serve/ && $2 != "awk") {print $1}'); do kill "$p"; done
-  for _ in $(seq 1 30); do [ "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits)" -lt 500 ] && break; sleep 2; done
+  for _ in $(seq 1 30); do [ "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)" -lt 500 ] && break; sleep 2; done
 }
 for rep in 1 2; do for srv in md vl; do
   stopall
