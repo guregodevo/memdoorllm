@@ -240,7 +240,7 @@ func (e *Engine) stepBetweenOwn() {
 // step on between the slices (#369). Before, the rest of the prompt ran
 // with no step: a stream's longest gap stayed at 0.45 s when one reply
 // ended during another's prompt (finding 128). A row is taken back only
-// with room on the device for its own caches (AGENTS.md rule 19); else it
+// with room on the device for what leaving takes (roomToLeave); else it
 // waits for the server, as before. It reports whether any reply's row was
 // taken back, now or earlier in this prompt.
 func (e *Engine) settleEndedBetween() bool {
@@ -252,9 +252,8 @@ func (e *Engine) settleEndedBetween() bool {
 		if !isChat || !e.slotBusy[c.slot] || e.endedBetween[c.slot] || !r.Done() {
 			continue
 		}
-		need := int64(e.slotTokens[c.slot])*e.q35.Desc.TokenBytes() + e.q35.Desc.StateBytes() // its prompt and its reply's room
-		if !deviceRoom(e.bk, need) {
-			return false
+		if !e.roomToLeave(c.slot) {
+			return len(e.endedBetween) > 0
 		}
 		e.drainSteps()
 		e.settleStep(c.slot)
@@ -266,14 +265,43 @@ func (e *Engine) settleEndedBetween() bool {
 	return len(e.endedBetween) > 0
 }
 
+// leaveStepBytes is the device memory beside the rows' caches that the
+// step after a row leaves may take for its results and its recording. Not
+// workingBytes: that is sized for a step after rows join (3.2 GB at 8
+// agents of the 27B), and one RTX 3090 holding Qwen4's 20.9 GB of weights
+// never has it free (2.3 GB free while a prompt was read).
+const leaveStepBytes = 512 << 20
+
+// roomToLeave reports whether the device has room for slot's row to leave
+// the batch's stacks while a prompt is read (AGENTS.md rule 19): its caches
+// copied out, the stacks of the rows left made again from the old ones,
+// and a step's results. Each row's caches are its tokens against
+// tokenBudget at the config's bytes a token, and its states. True where
+// the device does not say what is free.
+func (e *Engine) roomToLeave(slot int) bool {
+	free := stackFree(e.bk)
+	if free < 0 {
+		return true
+	}
+	row := func(i int) int64 {
+		return int64(e.slotTokens[i])*e.q35.Desc.TokenBytes() + e.q35.Desc.StateBytes()
+	}
+	need := row(slot) + leaveStepBytes
+	for _, i := range e.slotStep {
+		if i != slot {
+			need += row(i)
+		}
+	}
+	return need <= free
+}
+
 // leftBetween is the replies that step between two slices once a reply's
 // row was taken back in this prompt (settleEndedBetween): the replies not
-// ended, in a step run plain or recorded if it is not the recorded one,
-// with room for a step's results (deviceRoom of nothing more: the working
-// reserve). Nil when none is left, or one ended and waits.
+// ended, in a step run plain or recorded if it is not the recorded one.
+// Nil when none is left, or one ended and waits.
 func (e *Engine) leftBetween() []Reply {
 	live, _, ok := e.repliesBetween()
-	if !ok || !deviceRoom(e.bk, 0) {
+	if !ok {
 		return nil
 	}
 	return live
