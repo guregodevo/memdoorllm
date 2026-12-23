@@ -109,8 +109,8 @@ func TestTwoRowGroupsAreOnOverTwoGPUsWhereMeasured(t *testing.T) {
 // THE EXPERTS' SUM AS ADDED ROWS IS ON WHERE IT WAS MEASURED: on CUDA, for a
 // model with no family whose config routes 2 to 15 experts a token
 // (Nemotron 3.5 Lightning's 6, finding 402), the fused sum's range; not for
-// 1 or 16, not for a family's model (Qwen4 sums its 8 by a pooling), not
-// off CUDA.
+// 1 or 16, and for Qwen4's architecture (its 8, finding 452); not for
+// another family's model, not off CUDA.
 func TestTheExpertsSumIsOnForADescribedModelOfFewExperts(t *testing.T) {
 	const k = "MEMDOORLLM_GGML_EXPERT_SUM"
 	for _, c := range []struct {
@@ -124,7 +124,7 @@ func TestTheExpertsSumIsOnForADescribedModelOfFewExperts(t *testing.T) {
 		{true, arch{plain: true}, false},
 		{true, arch{plain: true, routed: 1}, false},
 		{true, arch{plain: true, routed: 16}, false},
-		{true, arch{hyper: true, routed: 8}, false},
+		{true, arch{hyper: true, routed: 8}, true},
 		{true, arch{deltaNet: true, routed: 8}, false},
 		{false, arch{plain: true, routed: 6}, false},
 	} {
