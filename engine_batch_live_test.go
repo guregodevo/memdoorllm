@@ -913,9 +913,14 @@ func TestRoomyRowsRepliesThatJoinAndLeaveInAnyOrderAreTheRepliesAlone(t *testing
 }
 
 func moveRowsOn(t *testing.T) {
-	was := engine.MoveRows
-	engine.MoveRows = true
-	t.Cleanup(func() { engine.MoveRows = was })
+	// Fixed rows are on by default for Qwen3.5 from 2 streams on CUDA
+	// (defaults.go), set when the engine opens: without this the moving-rows
+	// tests ran on fixed rows there, and a follow-up packed to another slot
+	// failed TestMovingRowsRepliesThatJoinAndLeaveAreTheRepliesAlone (#369).
+	t.Setenv("MEMDOORLLM_FIXED_ROWS", "0")
+	was, wasFixed := engine.MoveRows, fixedRows
+	engine.MoveRows, fixedRows = true, false // an engine opened before set it
+	t.Cleanup(func() { engine.MoveRows, fixedRows = was, wasFixed })
 }
 
 // joinAndLeave decodes the replies of the fixed-row and moving-row tests
