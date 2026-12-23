@@ -329,6 +329,9 @@ type Backend struct {
 		runN    int
 		slope   int64
 		slopeOK bool
+		// readN is the largest chunk read: a prompt's next chunk grows to
+		// no size not read yet (PrefillChunkRead).
+		readN int
 	}
 	// askNeed is the layout askRoom planned for this flush, 0 when it
 	// did not: the bytes it needs, where a freed batch's buffer taken

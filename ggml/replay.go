@@ -184,6 +184,8 @@ func (b *Backend) PrefillChunkRead(n, ctx, tokens int) int {
 	b.mu.Lock()
 	p := b.chunk.cpeak
 	b.chunk.cpeak = 0
+	b.chunk.readN = max(b.chunk.readN, n)
+	readN := b.chunk.readN
 	if p == 0 {
 		b.mu.Unlock()
 		return 0
@@ -203,7 +205,11 @@ func (b *Backend) PrefillChunkRead(n, ctx, tokens int) int {
 	kept := int64(ownPool.bytes)
 	memMu.Unlock()
 	free := b.devFree() + b.givable()
-	c := prefillChunkFor(free, kept, p/int64(n), ctx, tokens, slope)
+	// A size not read yet is not grown to: its forward is laid out in
+	// other slices, which the line from a smaller one does not tell. 8
+	// staggered prompts of 8k words, grown from 1,024 to 2,048, found no
+	// room for the batch, 2.1 GB free (RTX 3090, 2026-12-23).
+	c := min(prefillChunkFor(free, kept, p/int64(n), ctx, tokens, slope), readN)
 	if memLog && c != n {
 		fmt.Fprintf(os.Stderr, "ggml alloc: prompt at %d of %d tokens read on in chunks of %d, %.1f MiB free with the waiting conversations, %.2f MiB a token, %d bytes a context token\n",
 			ctx, tokens, c, float64(free)/(1<<20), float64(p)/float64(n)/(1<<20), slope)
