@@ -161,6 +161,7 @@ func (b *Backend) PrefillChunk(tokens int) int {
 	c := prefillChunkFor(free+held, kept, per, at, tokens, slope)
 	b.mu.Lock()
 	b.chunk.asked, b.chunk.askedCtx, b.chunk.peak, b.chunk.grow = min(c, tokens), tokens, 0, 0
+	b.chunk.cpeak, b.chunk.run, b.chunk.runN = 0, chunkPoint{}, 0
 	b.mu.Unlock()
 	if memLog {
 		fmt.Fprintf(os.Stderr, "ggml alloc: prompt of %d tokens read in chunks of %d, %.1f MiB free, %.1f MiB kept, %.1f MiB of waiting conversations, %.2f MiB a token measured at %d, %d bytes a context token\n",
@@ -168,6 +169,49 @@ func (b *Backend) PrefillChunk(tokens int) int {
 	}
 	return c
 }
+
+// PrefillChunkRead is engine.PrefillReplanner: the chunk of n tokens that
+// brought the prompt to ctx of its tokens is read. Two chunks of one size
+// give what a context token adds (the slope); the next chunk is planned as
+// PrefillChunk plans a prompt, from what this one took a token and the
+// slope to the prompt's end. Before it, a prompt past what was measured
+// read in chunks of 256 throughout: 13.1 s to a 32k prompt's first token
+// on an RTX 3090 where chunks of 1,024 took 8.3 (2026-12-23).
+func (b *Backend) PrefillChunkRead(n, ctx, tokens int) int {
+	if !strings.HasPrefix(b.name, "CUDA") || n < 256 {
+		return 0
+	}
+	b.mu.Lock()
+	p := b.chunk.cpeak
+	b.chunk.cpeak = 0
+	if p == 0 {
+		b.mu.Unlock()
+		return 0
+	}
+	if r := b.chunk.run; b.chunk.runN == n && ctx > r.ctx && r.per > 0 {
+		b.chunk.slope, b.chunk.slopeOK = max(0, (p-r.per)/int64(n*(ctx-r.ctx))), true
+	} else if b.chunk.runN != n {
+		b.chunk.run, b.chunk.runN = chunkPoint{ctx, p}, n
+	}
+	if !b.chunk.slopeOK {
+		b.mu.Unlock()
+		return 0
+	}
+	slope := b.chunk.slope
+	b.mu.Unlock()
+	memMu.Lock()
+	kept := int64(ownPool.bytes)
+	memMu.Unlock()
+	free := b.devFree() + b.givable()
+	c := prefillChunkFor(free, kept, p/int64(n), ctx, tokens, slope)
+	if memLog && c != n {
+		fmt.Fprintf(os.Stderr, "ggml alloc: prompt at %d of %d tokens read on in chunks of %d, %.1f MiB free with the waiting conversations, %.2f MiB a token, %d bytes a context token\n",
+			ctx, tokens, c, float64(free)/(1<<20), float64(p)/float64(n)/(1<<20), slope)
+	}
+	return c
+}
+
+var _ engine.PrefillReplanner = (*Backend)(nil)
 
 // chunkPoint is what a token of a prompt's chunks took, per bytes (the
 // largest batch laid out over the chunk's tokens), in a prompt of ctx.
@@ -207,11 +251,15 @@ func (b *Backend) measureChunk() {
 
 // chunkFit is what a chunk's token takes at a prompt's length as measured:
 // per at a prompt of at tokens, and slope bytes a token more for each
-// token past it, the line through the fewest and the most measured; slope
-// -1 while they are not twice apart (prefillChunkFor's prior), per 0 when
-// none is. Called with b.mu held.
+// token past it: as measured between two chunks of one prompt
+// (PrefillChunkRead), else the line through the fewest and the most
+// measured; slope -1 while neither is (prefillChunkFor's prior), per 0
+// when nothing is. Called with b.mu held.
 func (b *Backend) chunkFit() (per int64, at int, slope int64) {
 	lo, hi := b.chunk.lo, b.chunk.hi
+	if b.chunk.slopeOK {
+		return lo.per, lo.ctx, b.chunk.slope
+	}
 	if lo.per == 0 {
 		return 0, 0, -1
 	}

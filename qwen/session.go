@@ -546,10 +546,15 @@ func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, 
 	// same mechanism as incremental decode. We MUST eval+sweep each chunk, else
 	// MLX defers every chunk to one eval and the spike returns.
 	chunkSize := prefillChunk
+	var replan engine.PrefillReplanner // the backend's plan, not a setting's
 	if pc, ok := b.(engine.PrefillChunker); ok && !prefillChunkSet {
 		if n := pc.PrefillChunk(len(newIDs)); n > 0 {
 			chunkSize = n
+			replan, _ = b.(engine.PrefillReplanner)
 		}
+	}
+	if s.ChunkFor != nil || s.PrefillChunk > 0 || s.MaxChunk > 0 {
+		replan = nil
 	}
 	if s.ChunkFor != nil && !prefillChunkSet {
 		if n := s.ChunkFor(len(newIDs)); n > 0 {
@@ -643,6 +648,11 @@ func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, 
 			// prefix-reuse consistent instead of claiming the full prompt is cached.
 			s.IDs = append([]int32(nil), newIDs[:offset]...)
 			return nil, false
+		}
+		if replan != nil && i < len(suffix) {
+			if n := replan.PrefillChunkRead(len(chunk), offset, len(newIDs)); n > 0 {
+				chunkSize = n
+			}
 		}
 		if s.BetweenChunks != nil && i < len(suffix) {
 			s.BetweenChunks()

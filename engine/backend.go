@@ -504,6 +504,13 @@ type PrefillChunker interface {
 	PrefillChunk(tokens int) int
 }
 
+// PrefillReplanner is a PrefillChunker told each chunk of a prompt as it
+// is read, n tokens, the prompt then at ctx of its tokens: the size of the
+// next chunk, from what the prompt's chunks took (0: no change).
+type PrefillReplanner interface {
+	PrefillChunkRead(n, ctx, tokens int) int
+}
+
 // Step is a recorded decode step.
 type Step interface {
 	// Fits reports whether the step can run at offset (its caches' room).

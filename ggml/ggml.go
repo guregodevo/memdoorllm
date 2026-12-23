@@ -316,9 +316,24 @@ type Backend struct {
 		grow int
 		// lo and hi are what a token took in the prompts of the fewest
 		// and the most tokens measured: their line is what a context
-		// token adds (chunkFit).
+		// token adds (chunkFit) until slope is measured.
 		lo, hi chunkPoint
+		// cpeak is the largest layout since the prompt's last chunk was
+		// read (PrefillChunkRead); run is the first chunk of its size in
+		// the prompt, at ctx tokens; slope is what a context token adds
+		// to a chunk token, measured between two chunks of one size of one
+		// prompt (slopeOK), so a chunk's share that no token adds is not
+		// counted as one.
+		cpeak   int64
+		run     chunkPoint
+		runN    int
+		slope   int64
+		slopeOK bool
 	}
+	// askNeed is the layout askRoom planned for this flush, 0 when it
+	// did not: the bytes it needs, where a freed batch's buffer taken
+	// again (reuseBatch) or padded (padBatch) is larger.
+	askNeed int64
 	// Small constants every layer re-asks for: the RoPE positions of a step
 	// and the causal mask of a shape. Uploaded once, pinned.
 	positions map[[2]int]*tensor
@@ -1435,6 +1450,7 @@ func (b *Backend) flushLocked() {
 	b.jitFuse(g)
 	noteGraph(g)
 	t1 := time.Now()
+	b.askNeed = 0
 	b.askRoom(g)
 	tAsk := time.Now()
 	galloc := b.reuseGalloc
@@ -1508,7 +1524,12 @@ func (b *Backend) flushLocked() {
 	b.lastBatch.bytes, b.lastBatch.results, b.lastBatch.held = C.ggml_gallocr_get_buffer_size(galloc, 0), len(pending), len(live)
 	b.notePeak(g, galloc, pending)
 	if b.chunk.asked > 0 {
-		b.chunk.peak = max(b.chunk.peak, int64(b.lastBatch.bytes))
+		need := b.askNeed
+		if need == 0 {
+			need = int64(b.lastBatch.bytes) // a new allocator, nothing padded
+		}
+		b.chunk.peak = max(b.chunk.peak, need)
+		b.chunk.cpeak = max(b.chunk.cpeak, need)
 	}
 	b.noteGalloc(galloc, heldBatches)
 	b.logResident()
@@ -1694,6 +1715,7 @@ func (b *Backend) askRoom(g *C.struct_ggml_cgraph) {
 	C.ggml_gallocr_reserve_n_size(m, g, nil, nil, &size)
 	C.ggml_gallocr_free(m)
 	askPlan = time.Since(tp)
+	b.askNeed = int64(size)
 	want := int64(size) + askRoomMargin
 	if free >= want {
 		return
