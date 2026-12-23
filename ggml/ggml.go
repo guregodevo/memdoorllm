@@ -1009,7 +1009,10 @@ var leafSettle = envvar.Getenv("MEMDOORLLM_GGML_LEAF_SETTLE") == "1"
 // (engine.Zeroer).
 func (b *Backend) Zeros(dt engine.DType, shape ...int) engine.Tensor {
 	t := b.newFrom(dt, shape, nil, 0)
-	settle()
+	if b.cpu || leafSettle {
+		// A new buffer: on a GPU no graph computing reads it (newFrom).
+		settle()
+	}
 	C.ggml_backend_tensor_memset(t.t, 0, 0, C.ggml_nbytes(t.t))
 	return t
 }
@@ -1792,8 +1795,7 @@ func (b *Backend) allocCtx(ctx *C.struct_ggml_context) C.ggml_backend_buffer_t {
 		return C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
 	}
 	buf := try()
-	if buf == nil {
-		freeLate()
+	if buf == nil && freeLate() {
 		buf = try()
 	}
 	if buf == nil && b.drainKept() {
@@ -2280,8 +2282,14 @@ func (b *Backend) Floats(t engine.Tensor) []float32 {
 }
 
 func (b *Backend) Ints(t engine.Tensor) []int32 {
-	b.flush()
 	x := as(t)
+	if x.host != nil && x.t != nil && x.t.op == C.GGML_OP_NONE && len(x.host) == numel(x.shape) {
+		// Ids the host made: read from the device, they waited for the
+		// graph computing (settle), ~70 ms at each 1,024-token chunk of
+		// Qwen4-35B-A3B's prompt (its n-grams are hashed on the host).
+		return append([]int32(nil), x.host...)
+	}
+	b.flush()
 	n := numel(x.shape)
 	out := make([]int32, n)
 	if n == 0 {

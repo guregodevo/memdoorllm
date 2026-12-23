@@ -288,8 +288,9 @@ func inFlight() bool {
 }
 
 // freeLate frees what was freed late: at a wait for the device (settle),
-// and before free memory is read or an allocation tried again.
-func freeLate() {
+// and before free memory is read or an allocation tried again. It says
+// whether it freed any.
+func freeLate() bool {
 	late.Lock()
 	bufs, gs := late.bufs, late.gallocs
 	late.bufs, late.gallocs = nil, nil
@@ -300,4 +301,5 @@ func freeLate() {
 	for _, g := range gs {
 		freeGallocNow(g)
 	}
+	return len(bufs)+len(gs) > 0
 }
