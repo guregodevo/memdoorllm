@@ -381,6 +381,39 @@ func (g *Gen) Finish() []int32 {
 	return g.gen
 }
 
+// CacheTensors is the tensors the conversations' caches hold now.
+func CacheTensors(caches [][]LayerCache) []engine.Tensor {
+	var ts []engine.Tensor
+	for _, cs := range caches {
+		ts = append(ts, cacheTensors(cs)...)
+	}
+	return ts
+}
+
+// ReadFreed reads a step's logits to the host with the cache tensors the
+// step replaced freed first, prev being CacheTensors before it: on a
+// backend that writes a step's keys and values into a cache's buffer in
+// place only when nothing else holds the buffer (engine.KVAppender: MLX),
+// as one conversation's read does (Session.readBlock). Read first, the
+// buffers the step replaced were still held when it ran, and every layer's
+// keys and values were copied whole each step: one conversation of ~1,500
+// tokens decoded at 85 tok/s where it decodes at 127 alone (Qwen3-0.6B, an
+// M4, performance.md finding 457). Elsewhere it is b.Floats.
+func ReadFreed(b engine.Backend, logits engine.Tensor, prev []engine.Tensor, caches [][]LayerCache) []float32 {
+	sw, sweeps := b.(engine.Sweeper)
+	if _, appends := b.(engine.KVAppender); !sweeps || !appends {
+		return b.Floats(logits)
+	}
+	kept := CacheTensors(caches)
+	sw.Pin(logits)
+	sw.Pin(kept...)
+	unpinGone(sw, prev, kept)
+	sw.Sweep()
+	floats := b.Floats(logits)
+	sw.Unpin(logits)
+	return floats
+}
+
 // StepBatch reads the last committed token of every Gen not done in one
 // step, then samples and commits each one's next token. The order of gens
 // is the batch's row order: a stable order lets the model keep the batch's

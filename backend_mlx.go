@@ -27,6 +27,20 @@ func newBackend() engine.Backend {
 	return mlxc.New()
 }
 
+// hostShared reports that the device's memory is the host's (MLX: a Mac's
+// unified memory): a load that fills it takes it from the machine's other
+// programs, so nothing measures a model's memory there unasked (open,
+// Explain); memdoorllm analyze run does, when the user runs it.
+func hostShared() bool {
+	switch envvar.Getenv("MEMDOORLLM_BACKEND") {
+	case "cpu":
+		return false
+	case "ggml":
+		return ggmlBackend == nil
+	}
+	return true
+}
+
 // Accelerated reports whether the active backend is GPU-accelerated (MLX on
 // Apple Silicon) — true unless MEMDOORLLM_BACKEND=cpu forces the pure-Go backend.
 // Callers use this to size the model: large models are fine on a GPU but decode
