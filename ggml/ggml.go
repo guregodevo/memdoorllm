@@ -2384,6 +2384,10 @@ func (b *Backend) ownLocked(x *tensor) {
 	x.grp.release()
 	memMu.Unlock()
 	x.grp, x.t, x.ctx = nil, t, ctx
+	// Its memory is its own now: what a view of another tensor's held for
+	// it (the flush kept it, aliased) goes, as a copy's source may once the
+	// copy is queued (a free waits for the device, or is late).
+	x.deps, x.via = nil, nil
 	x.setSurvivor(buf, sl, at)
 }
 
