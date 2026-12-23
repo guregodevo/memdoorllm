@@ -144,8 +144,7 @@ type Engine struct {
 	mtype       string
 	stops       map[int32]bool
 	vocab       int
-	modelDir    string            // snapshot dir the model loaded from — KV-snapshot identity
-	experts     *qwen.ExpertStore // non-nil for MoE models (streamed experts)
+	modelDir    string // snapshot dir the model loaded from — KV-snapshot identity
 	// tokTable is a lazily-built id→text table for grammar-constrained decoding:
 	// the sampler tests the grammar against many candidate tokens each step, so it
 	// needs O(1) token text, not a per-candidate cgo tokenizer call. Built once,
@@ -274,7 +273,8 @@ func (e *Engine) stopsFor(opts Options) map[int32]bool {
 // where ANALYZE fails, on the defaults, as what a planner cannot resolve
 // takes its default. A
 // model whose memory no statistics model (Inkling 2's relative attention,
-// a backend with no device memory to read), or one whose streams and
+// a backend with no device memory to read, or whose memory is the host's:
+// Metal), or one whose streams and
 // budget are both set (MEMDOORLLM_PARALLEL, MEMDOORLLM_TOKEN_BUDGET), or
 // MEMDOORLLM_PLAN_STATS=0, opens as Open does.
 func OpenPlanned(modelDir string, log io.Writer) (*Engine, error) {
@@ -308,7 +308,7 @@ func open(modelDir string, planned bool) (*Engine, error) {
 	bk := newBackend()
 	described := !hasFamily(cfg.ModelType)
 	setVecdotF32(described)
-	onDescription := described || describedFamily(cfg.ModelType, bk)
+	onDescription := onDescription(cfg.ModelType)
 	var desc blocks.Model
 	if onDescription {
 		c := &cfg
@@ -347,8 +347,16 @@ func open(modelDir string, planned bool) (*Engine, error) {
 		return max(tokenBudget-held-(replies+1)*stateTokens, 1)
 	}
 	if planned && !fitted && statsModelled(b, a) && !bothSet() {
-		b.Close()
-		return nil, fmt.Errorf("%w (%s)", ErrNoPlanStats, modelDir)
+		// Where the device's memory is the host's (a Mac's unified
+		// memory), ANALYZE's loads would take it from the machine's other
+		// programs: the defaults serve, and the user runs it when the
+		// machine is free.
+		if hostShared() {
+			log.Printf("memdoorllm: no statistics of this checkpoint on this machine: serving on the defaults (memdoorllm analyze run measures it, holding up to %.1f GB while it runs)", float64(b.(interface{ DeviceTotal() int64 }).DeviceTotal())/1e9)
+		} else {
+			b.Close()
+			return nil, fmt.Errorf("%w (%s)", ErrNoPlanStats, modelDir)
+		}
 	}
 	resolveFastPaths(b, a, cfg.ModelType)
 	if fitted {
@@ -408,13 +416,6 @@ func open(modelDir string, planned bool) (*Engine, error) {
 		if described { // a family's layout and chat are its own
 			describedModel = m
 		}
-	case "qwen2", "qwen3", "qwen3_moe", "llama":
-		m, err := qwen.LoadModel(b, st, cfg)
-		if err != nil {
-			return nil, err
-		}
-		sm = m
-		e.experts = m.Experts
 	case inkling2.TypeLoop:
 		ink.StreamExperts = streamExperts(inkling2.ExpertBytes(st))
 		ink.ExpertCacheBytes = expertCacheBytes()
@@ -730,11 +731,7 @@ func (e *Engine) ExpertIOStats() (bytes int64, dur time.Duration, ok bool) {
 		bytes, dur = e.ink2.ExpertIO()
 		return bytes, dur, true
 	}
-	if e.experts == nil {
-		return 0, 0, false
-	}
-	bytes, dur = e.experts.IOStats()
-	return bytes, dur, true
+	return 0, 0, false
 }
 
 // tokenText returns the decoded text of a single token via a table built once on

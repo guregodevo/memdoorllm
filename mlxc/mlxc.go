@@ -244,6 +244,77 @@ func (b *Backend) CacheMemoryMB() float64 {
 	return float64(n) / (1024 * 1024)
 }
 
+// deviceTotal is the GPU's memory budget, read once: MEMDOORLLM_MLX_DEVICE_MB
+// when set, else half the machine's memory, and no more than Metal's
+// recommended working set. Half: unified memory is the Mac's other
+// programs' too, and Metal's own figure (12.7 GB of 16) left them too
+// little: counting streams to it on an M4 of 16 GB in use took free memory
+// from 41% to 22% and swap to 3.9 GB before a third of it was held
+// (2026-12-23).
+var deviceTotal = sync.OnceValue(func() int64 {
+	if mb, err := strconv.ParseInt(envvar.Getenv("MEMDOORLLM_MLX_DEVICE_MB"), 10, 64); err == nil && mb > 0 {
+		return mb << 20
+	}
+	gpu := C.mlx_device_new_type(C.MLX_GPU, 0)
+	defer C.mlx_device_free(gpu)
+	info := C.mlx_device_info_new()
+	defer C.mlx_device_info_free(info)
+	if C.mlx_device_info_get(&info, gpu) != 0 {
+		return 0
+	}
+	size := func(k string) int64 {
+		key := C.CString(k)
+		defer C.free(unsafe.Pointer(key))
+		var n C.size_t
+		if C.mlx_device_info_get_size(&n, info, key) != 0 {
+			return 0
+		}
+		return int64(n)
+	}
+	total := size("memory_size") / 2
+	if rec := size("max_recommended_working_set_size"); rec > 0 && (total == 0 || rec < total) {
+		total = rec
+	}
+	return total
+})
+
+// counted reports whether the device's memory is counted: only when
+// MEMDOORLLM_PARALLEL asks for more than one stream (memdoorllm analyze
+// sets it for its loads). With one stream, a Mac serves as it did before
+// its memory was told: no budget, nothing held back. Replies decoded
+// together by default lost there (M4 of 16 GB, 2026-12-23, performance.md
+// finding 456): one stream 155 tok/s against 174 (Qwen2.5-0.5B), 83 against
+// 93 (Llama 3.2 1B), and 2 to 4 times the memory.
+func counted() bool {
+	n, err := strconv.Atoi(envvar.Getenv("MEMDOORLLM_PARALLEL"))
+	return err == nil && n > 1
+}
+
+// DeviceTotal is the memory the GPU may hold, in bytes (deviceTotal), 0
+// where it is not counted or MLX does not tell. With it the streams' token
+// budget and memdoorllm analyze count a Mac's memory as they count a card's
+// (llm.resolveTokenBudget, llm.Analyze).
+func (b *Backend) DeviceTotal() int64 {
+	if !counted() {
+		return 0
+	}
+	return deviceTotal()
+}
+
+// DeviceFree is DeviceTotal less what MLX holds for this process: its live
+// arrays and its reuse cache (engine.DeviceMemory). Unified memory is shared
+// with the Mac's other programs, which this does not see.
+func (b *Backend) DeviceFree() int64 {
+	total := b.DeviceTotal()
+	if total <= 0 {
+		return -1
+	}
+	var a, c C.size_t
+	C.mlx_get_active_memory(&a)
+	C.mlx_get_cache_memory(&c)
+	return max(0, total-int64(a)-int64(c))
+}
+
 // ClearCache returns MLX's buffer-reuse cache to the OS.
 func (b *Backend) ClearCache() { C.mlx_clear_cache() }
 

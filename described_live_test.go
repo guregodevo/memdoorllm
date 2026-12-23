@@ -51,15 +51,15 @@ func TestModelsWithNoFamilyRunFromTheirDescription(t *testing.T) {
 	}
 }
 
-// With MEMDOORLLM_DESCRIBED=1 a Qwen2, Qwen3 or Llama model opens on its
-// description (describedFamily) and chats as its family does.
+// A Qwen2, Qwen3 or Llama model opens on its description, on any backend,
+// and chats in its own format (hasFamily: its layout and chat are written,
+// no self-check picks them).
 func TestAFamilyOnItsDescriptionChats(t *testing.T) {
-	t.Setenv("MEMDOORLLM_DESCRIBED", "1")
 	holdDefaults(t)
 	dirs, _ := filepath.Glob(filepath.Join(hostfit.CacheDir(), "models--mlx-community--*", "snapshots", "*"))
 	for _, dir := range dirs {
 		cfg, err := qwen.LoadConfig(dir)
-		if err != nil || !describedFamily(cfg.ModelType, nil) || strings.Contains(dir, "8B") {
+		if err != nil || !hasFamily(cfg.ModelType) || !onDescription(cfg.ModelType) || strings.Contains(dir, "8B") {
 			continue
 		}
 		e, err := Open(dir)

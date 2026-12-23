@@ -161,7 +161,7 @@ func (b *Backend) Dequantize(w, scales, biases engine.Tensor, groupSize, bits in
 }
 
 // GatherQuantMatmul is a correct (unoptimized) fallback for mlx's gather_qmm,
-// matching the convention MoEBlock.Forward uses: x is [..lead.., 1, 1, in]
+// in mlx-lm's convention: x is [..lead.., 1, 1, in]
 // (mlx-lm's double expand_dims, so one input vector per lead position),
 // rhsIndices is [..lead.., K] selecting K experts out of the stacked
 // w/scales/biases ([E, out, *]); output is [..lead.., K, 1, out]. Output slots

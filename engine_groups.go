@@ -52,7 +52,7 @@ func (e *Engine) splitGroups(n int) {
 	each := n / g
 	for range g - 1 {
 		t := &Engine{bk: e.bk, window: e.window, tok: e.tok, mtype: e.mtype, stops: e.stops, vocab: e.vocab,
-			modelDir: e.modelDir, experts: e.experts, q35: e.q35, ink2: e.ink2, ink: e.ink, poolBudget: e.poolBudget,
+			modelDir: e.modelDir, q35: e.q35, ink2: e.ink2, ink: e.ink, poolBudget: e.poolBudget,
 			lead: e, groupSlots: each}
 		t.st = e.st
 		t.session = e.newSlotSession()()

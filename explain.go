@@ -337,6 +337,13 @@ func (w layerWeights) bestSplit(d blocks.Model, streams, context int) (int, [2]i
 	return best, held
 }
 
+// analyzeSaid is Analyze of every load, said first: Explain's, with no
+// statistics of the checkpoint on the card.
+func analyzeSaid(modelDir, why string) (PlanStats, error) {
+	fmt.Fprintf(os.Stderr, "memdoorllm explain: no statistics of this checkpoint on this card (%s): analyzing it\n", why)
+	return Analyze(modelDir, nil, os.Stderr)
+}
+
 // Explain is the plan for the model in modelDir on t, with nothing set in
 // the environment.
 func Explain(modelDir string, t Target) (Plan, error) {
@@ -351,7 +358,7 @@ func Explain(modelDir string, t Target) (Plan, error) {
 	} else if cfg, err = qwen.LoadConfig(modelDir); err != nil {
 		return Plan{}, err
 	}
-	onDescription := !hasFamily(cfg.ModelType) || describedOn(cfg.ModelType, true)
+	onDescription := onDescription(cfg.ModelType)
 	var desc blocks.Model
 	if onDescription {
 		if desc, err = describe(modelDir, &cfg); err != nil {
@@ -389,8 +396,10 @@ func Explain(modelDir string, t Target) (Plan, error) {
 	// where none model the memory (Inkling 2's pool), a variable takes its
 	// default (defaults.go), and the plan says which (StreamsBy, MemWhy).
 	if _, why, fitted := stats.MemModel(a.tokenBytes, max(in.state, a.stateBytes)); !fitted && !a.relAttn && a.tokenBytes > 0 && !analyzing.Load() {
-		fmt.Fprintf(os.Stderr, "memdoorllm explain: no statistics of this checkpoint on this card (%s): analyzing it\n", why)
-		if measured, err := Analyze(modelDir, nil, os.Stderr); err != nil {
+		if hostShared() {
+			// Its loads would take a Mac's memory from its other programs.
+			in.unmeasured = fmt.Sprintf("not measured on %d device(s) of %.1f GB (%s): the defaults; memdoorllm analyze run measures it, holding up to the device's memory while it runs", max(t.Devices, 1), float64(t.DeviceBytes)/1e9, why)
+		} else if measured, err := analyzeSaid(modelDir, why); err != nil {
 			in.unmeasured = fmt.Sprintf("not measured on %d device(s) of %.1f GB, and not measurable here (%v): the defaults; memdoorllm analyze run on that card", max(t.Devices, 1), float64(t.DeviceBytes)/1e9, err)
 		} else {
 			stats = measured

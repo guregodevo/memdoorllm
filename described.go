@@ -17,12 +17,16 @@ import (
 	"github.com/guregodevo/memdoorllm/tokenizer"
 )
 
-// hasFamily: the model type has a family of its own. Any other model is
-// described from its checkpoint (blocks.InferDir) and runs on the blocks
-// the library has, with nothing written for it. Gemma 2 is described: its
-// family's prompt read from a reused prefix masked [L, L] scores of
-// [L, offset+L] (a ggml assert, the server down), and it decoded one
-// conversation at a time.
+// hasFamily: the model type's layout and chat are written here, so its
+// description needs no self-check to pick them: Qwen2, Qwen3, Qwen3-MoE and
+// Llama, whose forward is their description's on Qwen3.5's stack like any
+// other model's (the qwen family's own forward is gone: #468, performance.md
+// findings 408 and 456), and Inkling 2, the one family with a forward of its
+// own. Any other model is described from its checkpoint (blocks.InferDir)
+// and fitted by its self-check, with nothing written for it. Gemma 2 is
+// described: its family's prompt read from a reused prefix masked [L, L]
+// scores of [L, offset+L] (a ggml assert, the server down), and it decoded
+// one conversation at a time.
 func hasFamily(t string) bool {
 	switch t {
 	case "qwen2", "qwen3", "qwen3_moe", "llama":
@@ -31,46 +35,9 @@ func hasFamily(t string) bool {
 	return inkling2.Handles(t)
 }
 
-// describedFamilies are the types the qwen family's code runs whose
-// forward from their description is the family's
-// (TestAModelAFamilyRunsRunsTheSameFromItsDescription: Llama 3.2 1B, Qwen3
-// 0.6B and 8B to one bf16 step of the logits, the same perplexity).
-var describedFamilies = map[string]bool{"qwen2": true, "qwen3": true, "qwen3_moe": true, "llama": true}
-
-// describedByDefault are the types of describedFamilies that take their
-// description with nothing set on CUDA, where it was measured (RTX 5090):
-// qwen3_moe's family streams its experts from disk there, and a request to
-// Qwen3-30B-A3B-Instruct-2507 hung 11 minutes, where its description
-// answered at once and right (2026-12-17). Qwen2, Qwen3 and Llama
-// (2026-12-19, performance.md finding 408): the next token's KL within the
-// family's own floor (Llama 3.2 3B 0.00043 against 0.00029, Qwen3-8B
-// 0.00194 against 0.00229, Qwen2.5-1.5B 0.0033 against 0.0029), every load
-// faster, one stream 1.6x to 2.6x, a burst of 40 11x to 20x (the family
-// decodes one conversation at a time); Qwen2.5-1.5B's family replied
-// "!!!!" to every prompt. Elsewhere the family runs, as before.
-var describedByDefault = describedFamilies
-
-// describedFamily is whether a model of type t, which has a family, takes
-// its forward from its description on Qwen3.5's stack, which batches
-// conversations, its chat still its family's: with MEMDOORLLM_DESCRIBED=1,
-// for the types in describedFamilies; with it unset, describedByDefault's
-// on CUDA; never with it 0. Otherwise opt-in: the bits are not the
-// family's (AGENTS.md rules 1, 9).
-func describedFamily(t string, b engine.Backend) bool {
-	switch envvar.Getenv("MEMDOORLLM_DESCRIBED") {
-	case "1":
-		return describedFamilies[t]
-	case "0":
-		return false
-	}
-	c, ok := b.(interface{ IsCUDA() bool })
-	return describedOn(t, ok && c.IsCUDA())
-}
-
-// describedOn is describedFamily with nothing set in the environment, on a
-// backend that is CUDA or not: what a plan made before a backend exists
-// reads (Explain).
-func describedOn(t string, cuda bool) bool { return describedByDefault[t] && cuda }
+// onDescription: the model's forward is built from what its checkpoint
+// says: every type but Inkling 2's, on every backend.
+func onDescription(t string) bool { return !inkling2.Handles(t) }
 
 // scoresF32 is whether attention's q·k accumulates in f32: a forward from
 // its description with an attention that leaves q and k unnormed (by its

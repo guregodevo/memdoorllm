@@ -19,6 +19,10 @@ func newBackend() engine.Backend {
 	return cpu.New()
 }
 
+// hostShared: no backend here measures a device whose memory is the host's
+// (backend_mlx.go).
+func hostShared() bool { return false }
+
 // Accelerated reports whether the active backend is GPU-accelerated. Always
 // false here — the CPU backend runs on the cores. Callers use this to size the
 // model: large models are fine on a GPU but decode too slowly on CPU.
