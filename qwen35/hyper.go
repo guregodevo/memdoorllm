@@ -12,12 +12,7 @@ import (
 // groupNorm is an RMS norm over each of the HC streams of x [1, S, HC*d],
 // then the scale w [HC*d] (the checkpoint's 1+w, folded by the converter).
 type groupNorm struct {
-	W engine.Tensor // [HC*d]
-	// W2 is W as [HC, d] in f32, made once: reshaped at each call, the
-	// reshape's node lay between the norm and its product in the graph,
-	// and ggml-cuda did not fuse the two (84 products of [2048, 4, T] a
-	// forward of Qwen4-35B-A3B, 2026-12-23).
-	W2   engine.Tensor
+	W    engine.Tensor // [HC*d]
 	ones engine.Tensor // [d]
 	hc   int
 	d    int
@@ -33,8 +28,7 @@ func loadGroupNorm(b engine.Backend, st *safetensors.File, name string, hc, d in
 	for i := range ones {
 		ones[i] = 1
 	}
-	w2 := b.FromFloats(b.Floats(w), hc, d) // pinned with the weights (PinAll)
-	return &groupNorm{W: w, W2: w2, ones: b.FromFloats(ones, d), hc: hc, d: d, eps: eps}, nil
+	return &groupNorm{W: w, ones: b.FromFloats(ones, d), hc: hc, d: d, eps: eps}, nil
 }
 
 func (n *groupNorm) Forward(b engine.Backend, x engine.Tensor) engine.Tensor {
@@ -43,11 +37,7 @@ func (n *groupNorm) Forward(b engine.Backend, x engine.Tensor) engine.Tensor {
 		// The scale as the norm's weight, a stream's own: the norm and
 		// one product (one kernel on ggml-cuda), not a product by ones
 		// and a second by the scale. The same values: a product by 1.
-		w := n.W2
-		if w == nil {
-			w = b.Reshape(n.W, n.hc, n.d)
-		}
-		y := b.RMSNorm(b.Reshape(x, 1, S, n.hc, n.d), w, n.eps)
+		y := b.RMSNorm(b.Reshape(x, 1, S, n.hc, n.d), b.Reshape(n.W, n.hc, n.d), n.eps)
 		return b.Reshape(y, 1, S, n.hc*n.d)
 	}
 	ones := n.ones
