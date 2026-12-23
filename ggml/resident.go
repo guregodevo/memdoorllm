@@ -77,7 +77,21 @@ func freeBuf(buf C.ggml_backend_buffer_t) {
 	if noteFreedBuf(buf, what) {
 		return // kept while checking (ctxcheck.go)
 	}
+	if memLog {
+		size, t0 := C.ggml_backend_buffer_get_size(buf), time.Now()
+		C.ggml_backend_buffer_free(buf)
+		logFree(what, size, time.Since(t0))
+		return
+	}
 	C.ggml_backend_buffer_free(buf)
+}
+
+// logFree prints a free that took the host a while, with
+// MEMDOORLLM_GGML_MEMLOG=1: cudaFree waits for the device.
+func logFree(what string, size C.size_t, d time.Duration) {
+	if d > 500*time.Microsecond {
+		fmt.Fprintf(os.Stderr, "ggml free: %s %.1f MiB took %.1f ms\n", what, float64(size)/(1<<20), float64(d)/1e6)
+	}
 }
 
 // relabel counts a buffer, taken by b, as holding what.
@@ -105,6 +119,12 @@ func freeGalloc(g C.ggml_gallocr_t) {
 	ledger.Lock()
 	delete(ledger.gallocs, g)
 	ledger.Unlock()
+	if memLog {
+		size, t0 := C.ggml_gallocr_get_buffer_size(g, 0), time.Now()
+		C.ggml_gallocr_free(g)
+		logFree("a batch", size, time.Since(t0))
+		return
+	}
 	C.ggml_gallocr_free(g)
 }
 
