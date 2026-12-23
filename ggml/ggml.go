@@ -1504,9 +1504,9 @@ func (b *Backend) flushLocked() {
 		if flushLog {
 			ms := func(a, z time.Time) float64 { return float64(z.Sub(a).Microseconds()) / 1000 }
 			now := time.Now()
-			fmt.Fprintf(os.Stderr, "ggml flush: %d nodes, recorded %.1f ms after the last, build %.1f, room %.1f, layout %.1f, wait %.1f, launch %.1f ms\n",
-				int(C.ggml_graph_n_nodes(g)), ms(lastFlush, t0), ms(t0, t1), ms(t1, tAsk), ms(tAsk, t2), ms(t2, tWait), ms(tWait, now))
-			lastFlush = now
+			fmt.Fprintf(os.Stderr, "ggml flush: %d nodes, recorded %.1f ms after the last, build %.1f, room %.1f (its layout %.1f, its wait %.1f), layout %.1f, wait %.1f, launch %.1f ms\n",
+				int(C.ggml_graph_n_nodes(g)), ms(lastFlush, t0), ms(t0, t1), ms(t1, tAsk), float64(askPlan.Microseconds())/1000, float64(askWait.Microseconds())/1000, ms(tAsk, t2), ms(t2, tWait), ms(tWait, now))
+			lastFlush, askPlan, askWait = now, 0, 0
 		}
 	} else {
 		st = C.ggml_backend_graph_compute(b.be, g)
@@ -1661,10 +1661,12 @@ func (b *Backend) askRoom(g *C.struct_ggml_cgraph) {
 	if free >= askRoomBelow {
 		return
 	}
+	tp := time.Now()
 	m := C.ggml_gallocr_new(b.buft)
 	var size C.size_t
 	C.ggml_gallocr_reserve_n_size(m, g, nil, nil, &size)
 	C.ggml_gallocr_free(m)
+	askPlan = time.Since(tp)
 	want := int64(size) + askRoomMargin
 	if free >= want {
 		return
@@ -1672,7 +1674,9 @@ func (b *Backend) askRoom(g *C.struct_ggml_cgraph) {
 	if lateBytes() > 0 {
 		// The graph computing ends, then what was freed while it computed
 		// is: the host recorded this graph meanwhile (lateFree).
+		tw := time.Now()
 		settle()
+		askWait = time.Since(tw)
 		if b.quickFree() >= want {
 			b.noteAsk("late frees freed", free, want)
 			return
@@ -1706,8 +1710,12 @@ func (b *Backend) noteAsk(what string, free, want int64) {
 // the wait for the graph before, the launch) on stderr.
 var flushLog = envvar.Getenv("MEMDOORLLM_GGML_FLUSH_LOG") == "1"
 
-// lastFlush is when the last logged flush returned (flushLog).
-var lastFlush time.Time
+// lastFlush is when the last logged flush returned (flushLog); askPlan
+// and askWait what askRoom's layout and its wait for the device took.
+var (
+	lastFlush        time.Time
+	askPlan, askWait time.Duration
+)
 
 // askRoomOn is MEMDOORLLM_GGML_ASK_ROOM (on unless 0).
 var askRoomOn = envvar.Getenv("MEMDOORLLM_GGML_ASK_ROOM") != "0"
