@@ -53,9 +53,11 @@ func TestLiveKeptKeysAndSparseDecodeWithinTheFloor(t *testing.T) {
 	}
 	// arm gives the logits of each conversation's prompt's last token,
 	// then of its steps, fed forced[j] when not nil, else its own picks.
-	arm := func(pooled, sparse bool, chunk int, forced [][]int32) (logits [][][]float32, picks [][]int32) {
+	arm := func(pooled, sparse, prompt bool, chunk int, forced [][]int32) (logits [][][]float32, picks [][]int32) {
 		ggml.SetFastPath("MEMDOORLLM_GGML_SPARSE_DECODE", sparse, 0)
 		defer ggml.SetFastPath("MEMDOORLLM_GGML_SPARSE_DECODE", false, 0)
+		ggml.SetFastPath("MEMDOORLLM_GGML_PROMPT_PICKS", prompt, 0)
+		defer ggml.SetFastPath("MEMDOORLLM_GGML_PROMPT_PICKS", false, 0)
 		st, err := safetensors.OpenModel(dir)
 		if err != nil {
 			t.Fatal(err)
@@ -123,15 +125,15 @@ func TestLiveKeptKeysAndSparseDecodeWithinTheFloor(t *testing.T) {
 		}
 		return s / float64(n), other
 	}
-	ref, toks := arm(false, false, 512, nil)
-	floorL, _ := arm(false, false, 384, toks)
+	ref, toks := arm(false, false, false, 512, nil)
+	floorL, _ := arm(false, false, false, 384, toks)
 	floor, fo := kl(ref, floorL)
 	t.Logf("floor (chunks of 384): mean KL %.5f nats, another top token at %d of %d", floor, fo, len(prompts)*(steps+1))
 	for _, c := range []struct {
-		name           string
-		pooled, sparse bool
-	}{{"kept block keys", true, false}, {"sparse decode", false, true}, {"both", true, true}} {
-		l, _ := arm(c.pooled, c.sparse, 512, toks)
+		name                   string
+		pooled, sparse, prompt bool
+	}{{"kept block keys", true, false, false}, {"sparse decode", false, true, false}, {"both", true, true, false}, {"prompt picks", false, false, true}, {"all three", true, true, true}} {
+		l, _ := arm(c.pooled, c.sparse, c.prompt, 512, toks)
 		k, o := kl(ref, l)
 		t.Logf("%s: mean KL %.5f nats, another top token at %d of %d", c.name, k, o, len(prompts)*(steps+1))
 		if k > 2*floor+1e-4 {
