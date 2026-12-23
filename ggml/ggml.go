@@ -982,7 +982,16 @@ func (b *Backend) newFrom(dt engine.DType, shape []int, raw unsafe.Pointer, size
 	b.noteBuf(buf, heldLeaves)
 	logAlloc("leaf", C.ggml_nbytes(t), shape)
 	if size > 0 {
-		settle()
+		// A leaf's buffer is new: no graph still computing reads or writes
+		// it, so its copy waits for none on a GPU (ggml-cuda copies and
+		// waits on a stream of its own). A prompt chunk's first input
+		// waited for the chunk before to end, and the host then recorded
+		// the rest of the chunk while the GPU idled, ~30 ms a 1,024-token
+		// chunk of Qwen4-35B-A3B, ~1 s of a 32k prompt on an RTX 3090
+		// (2026-12-23). MEMDOORLLM_GGML_LEAF_SETTLE=1 waits.
+		if b.cpu || leafSettle {
+			settle()
+		}
 		C.ggml_backend_tensor_set(t, raw, 0, C.size_t(size))
 	}
 	out := &tensor{t: t, ctx: ctx, buf: buf, shape: append([]int(nil), shape...), dt: dt}
@@ -994,6 +1003,10 @@ func (b *Backend) newFrom(dt engine.DType, shape []int, raw unsafe.Pointer, size
 	b.mu.Unlock()
 	return out
 }
+
+// leafSettle is MEMDOORLLM_GGML_LEAF_SETTLE=1: a new leaf's copy waits for
+// a flush still computing (newFrom).
+var leafSettle = envvar.Getenv("MEMDOORLLM_GGML_LEAF_SETTLE") == "1"
 
 // Zeros is a tensor of zeros made on the device: a memset, no host copy
 // (engine.Zeroer).
