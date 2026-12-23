@@ -172,7 +172,11 @@ func (d *BatchDecoder) StepOn(b engine.Backend, toks []int32, offsets []int, cac
 	if on != nil {
 		held = rowsOnFor(b, on)
 	}
-	floats := b.Floats(d.m.ForwardBatchT(b, b.FromInt32(toks, len(toks)), offsets, caches, held))
+	var prev []engine.Tensor
+	if _, appends := b.(engine.KVAppender); appends {
+		prev = qwen.CacheTensors(caches)
+	}
+	floats := qwen.ReadFreed(b, d.m.ForwardBatchT(b, b.FromInt32(toks, len(toks)), offsets, caches, held), prev, caches)
 	holdRows(b, caches, offsets, on)
 	return floats
 }
