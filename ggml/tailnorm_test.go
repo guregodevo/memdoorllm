@@ -16,7 +16,15 @@ import (
 // GateMixRows then RMSNorm, for one token and five, one gate and three, h
 // one a gate or one shared, a weight shared by the gates or one a gate, and
 // a row of 2304 values, Inkling 2 Mini's, besides a short one.
+//
+// To the bit on the RTX 5090 it was written on (finding 333). On an RTX
+// 3090 (sm_86) about one row in three of 2304 values with three gates is
+// scaled one ulp apart, as finding 333's first build was where nvcc
+// contracted the scale's division and add: rms_norm_f32's code for that
+// architecture rounds it otherwise (#512). There the values are held to
+// 1e-6 of themselves, a few ulps.
 func TestTheNormInTheGatesTailIsTheNormAfterIt(t *testing.T) {
+	ulps := 0.0
 	g := New()
 	defer g.Close()
 	if !g.gateTailPatched() || !g.tailNormPatched() {
@@ -25,6 +33,9 @@ func TestTheNormInTheGatesTailIsTheNormAfterIt(t *testing.T) {
 	t.Setenv("MEMDOORLLM_GGML_GATES_IN_PLACE", "1")
 	t.Setenv("MEMDOORLLM_GGML_GATE_TAIL", "1")
 	const rank, eps = 8, 1e-6
+	if a := jitSyms(); a == nil || a.arch < 120 {
+		ulps = 1e-6 // not the RTX 5090's sm_120 it was written on
+	}
 	for _, D := range []int{64, 2304} {
 		weight := func(seed int64, shape ...int) engine.Tensor {
 			w := g.FromFloats(rnd(numel(shape), seed), shape...)
@@ -60,7 +71,7 @@ func TestTheNormInTheGatesTailIsTheNormAfterIt(t *testing.T) {
 							a, b := g.Floats(one), g.Floats(two)
 							worst, at := 0.0, -1
 							for i := range a {
-								if d := math.Abs(float64(a[i] - b[i])); d > worst || math.IsNaN(d) {
+								if d := math.Abs(float64(a[i] - b[i])); d > worst && d > ulps*math.Abs(float64(b[i])) || math.IsNaN(d) {
 									worst, at = d, i
 								}
 							}
