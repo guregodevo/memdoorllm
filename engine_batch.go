@@ -338,28 +338,34 @@ func (e *Engine) settleEndedBetween() bool {
 	return len(e.endedBetween) > 0
 }
 
-// leaveStepBytes is the device memory beside the rows' caches that the
-// step after a row leaves may take for its results and its recording. Not
-// workingBytes: that is sized for a step after rows join (3.2 GB at 8
-// agents of the 27B), and one RTX 3090 holding Qwen4's 20.9 GB of weights
-// never has it free (2.3 GB free while a prompt was read).
-const leaveStepBytes = 512 << 20
-
 // roomToLeave reports whether the device has room for slot's row to leave
 // the batch's stacks while a prompt is read (AGENTS.md rule 19): its caches
 // copied out, the stacks of the rows left made again from the old ones,
-// and a step's results. Each row's caches are its tokens against
-// tokenBudget at the config's bytes a token, and its states. True where
-// the device does not say what is free.
+// and the step recorded for them. Each row's caches are its tokens at the
+// config's bytes a token, and its states; the step's results are what the
+// recorded step for the rows before took (engine.SizedStep), a step of
+// fewer rows taking no more. Not workingBytes, sized for a step after rows
+// join: one RTX 3090 holding Qwen4's 20.9 GB of weights never has its 4 GB
+// free (2.3 GB while a prompt was read). False with no step measured: the
+// row waits for the server, as before. True where the device does not say
+// what is free.
 func (e *Engine) roomToLeave(slot int) bool {
 	free := stackFree(e.bk)
 	if free < 0 {
 		return true
 	}
+	sz, ok := e.slotDecoder.(interface{ StepBytes() int64 })
+	if !ok {
+		return false
+	}
+	stepBytes := sz.StepBytes()
+	if stepBytes <= 0 {
+		return false
+	}
 	row := func(i int) int64 {
 		return int64(e.slotTokens[i])*e.q35.Desc.TokenBytes() + e.q35.Desc.StateBytes()
 	}
-	need := row(slot) + leaveStepBytes
+	need := row(slot) + stepBytes
 	for _, i := range e.slotStep {
 		if i != slot {
 			need += row(i)

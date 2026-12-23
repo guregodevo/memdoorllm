@@ -1518,6 +1518,15 @@ type replayTiming struct {
 
 var replayT replayTiming
 
+// Bytes is the device memory the step's results take, as its graph was laid
+// out when it was recorded (engine.SizedStep).
+func (s *step) Bytes() int64 {
+	if s.galloc == nil {
+		return 0
+	}
+	return int64(C.ggml_gallocr_get_buffer_size(s.galloc, 0))
+}
+
 func (s *step) Fits(offset int) bool { return offset < s.rs.limit }
 
 // EndBatchStep ends the recording of a batched step

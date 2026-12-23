@@ -362,6 +362,12 @@ type BatchStep interface {
 	Close()
 }
 
+// SizedStep is a recorded step that says the device memory its results
+// take: what recording another step for fewer rows takes at most.
+type SizedStep interface {
+	Bytes() int64
+}
+
 // RowHolder is a backend whose batched steps can hold rows: a held row is
 // computed with the others, its recurrent state kept as it was, its keys
 // and values written past its length, where nothing reads them, and its

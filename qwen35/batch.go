@@ -479,6 +479,15 @@ func holdRows(b engine.Backend, caches [][]qwen.LayerCache, offsets []int, on []
 	}
 }
 
+// StepBytes is the device memory the recorded step's results take, 0 with
+// no step recorded or one that does not say (engine.SizedStep).
+func (d *BatchDecoder) StepBytes() int64 {
+	if st, ok := d.step.(engine.SizedStep); ok {
+		return st.Bytes()
+	}
+	return 0
+}
+
 // Replays reports whether a step of these conversations at these offsets is
 // the recorded step run again: nothing is stacked, recorded or allocated
 // for it (qwen.WouldReplay).
