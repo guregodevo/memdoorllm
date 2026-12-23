@@ -136,6 +136,17 @@ type PoolWriter interface {
 	WriteAt(k, idx Tensor)
 }
 
+// BlockKeyer is a pool of keys [rows, 1, room, D] that keys, in one pass,
+// the block of r keys each of a step's rows ends at its token offsets[j]
+// (a token at r-1 past a multiple of r): the block's mean, RMS-normed by w
+// and eps, rotated over its first ropeDims dimensions (NEOX halves) at the
+// block's index times r with base, written over the block's last key,
+// after the step's writes before it. Rows whose token ends no block are
+// left. False when it cannot, nothing done (Qwen4's Indexer.poolStep).
+type BlockKeyer interface {
+	KeyBlocks(offsets []int, r int, w Tensor, eps float32, ropeDims int, base float32) bool
+}
+
 // RowGatherer is a backend that takes one row of each batch entry: x [B,
 // N, M] and idx [B] (ints) -> [B, 1, M], entry j's row idx[j], as f32.
 type RowGatherer interface {

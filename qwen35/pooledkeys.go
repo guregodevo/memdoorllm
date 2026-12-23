@@ -89,6 +89,14 @@ func (x *Indexer) pooledBlocks(b engine.Backend, all engine.Tensor, nb int) engi
 func (x *Indexer) poolStep(b engine.Backend, pool engine.Pool, offsets []int, like engine.Tensor) {
 	r, B := x.Ratio, len(offsets)
 	rr := b.(engine.RelRows)
+	f32 := true
+	if rr2, ok := b.(engine.RawReader); ok {
+		f32 = rr2.DTypeOf(like) == engine.F32
+	}
+	if kb, ok := pool.(engine.BlockKeyer); ok && f32 && !x.KNorm.Layer &&
+		kb.KeyBlocks(offsets, r, x.KNorm.Weight, x.KNorm.Eps, x.RopeDims, x.RopeBase) {
+		return // the ops below in one kernel
+	}
 	keys := b.Slice(pool.Tensors()[0], 0, 0, B) // [B, 1, room, Dim]
 	at := func(slot func(blk int) int) engine.Tensor {
 		return rr.StepRowInts(offsets, func(o []int) []int32 {
