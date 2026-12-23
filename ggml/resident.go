@@ -41,6 +41,7 @@ const (
 	heldSteps     = "recorded steps"        // a recorded decode step's results and intermediates
 	heldSurvivors = "survivors"             // results moved to buffers of their own (own)
 	heldSpare     = "survivor buffers kept" // freed survivors' buffers kept for the next (ownPool)
+	heldKeptBatch = "batch buffers kept"    // freed batches' graph allocators kept for the next flush (keptGallocs)
 )
 
 type held struct {
