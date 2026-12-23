@@ -1478,6 +1478,7 @@ func (b *Backend) flushLocked() {
 		C.ggml_free(ctx)
 		panic(fmt.Sprintf("ggml: no room on the device for a batch of %d results, %d of them held (%.1f MiB without reuse)", len(pending), len(live), float64(total)/(1<<20)))
 	}
+	tLaid := time.Now()
 	if ctxCheck {
 		checkFreedData(g)
 	}
@@ -1504,8 +1505,8 @@ func (b *Backend) flushLocked() {
 		if flushLog {
 			ms := func(a, z time.Time) float64 { return float64(z.Sub(a).Microseconds()) / 1000 }
 			now := time.Now()
-			fmt.Fprintf(os.Stderr, "ggml flush: %d nodes, recorded %.1f ms after the last, build %.1f, room %.1f (its layout %.1f, its wait %.1f), layout %.1f, wait %.1f, launch %.1f ms\n",
-				int(C.ggml_graph_n_nodes(g)), ms(lastFlush, t0), ms(t0, t1), ms(t1, tAsk), float64(askPlan.Microseconds())/1000, float64(askWait.Microseconds())/1000, ms(tAsk, t2), ms(t2, tWait), ms(tWait, now))
+			fmt.Fprintf(os.Stderr, "ggml flush: %d nodes, recorded %.1f ms after the last, build %.1f, room %.1f (its layout %.1f, its wait %.1f), layout %.1f (allocGraph %.1f), wait %.1f, launch %.1f ms\n",
+				int(C.ggml_graph_n_nodes(g)), ms(lastFlush, t0), ms(t0, t1), ms(t1, tAsk), float64(askPlan.Microseconds())/1000, float64(askWait.Microseconds())/1000, ms(tAsk, t2), ms(tAsk, tLaid), ms(t2, tWait), ms(tWait, now))
 			lastFlush, askPlan, askWait = now, 0, 0
 			if C.ggml_graph_n_nodes(g) > 1000 {
 				fmt.Fprintf(os.Stderr, "ggml flush: batch %.1f MiB, %.1f MiB free; %s\n", float64(b.lastBatch.bytes)/(1<<20), float64(b.quickFree())/(1<<20), largestNodes(g, 8))
