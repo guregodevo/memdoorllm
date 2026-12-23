@@ -209,6 +209,14 @@ var fastPaths = func() []fastPath {
 	for _, k := range []string{"MEMDOORLLM_POOLED_KEYS", "MEMDOORLLM_GGML_SPARSE_DECODE", "MEMDOORLLM_GGML_PROMPT_PICKS", "MEMDOORLLM_GGML_STAGE_INPUTS"} {
 		out = append(out, fastPath{k, "1", hyper})
 	}
+	// The experts summed in turn (one moe_weighted_reduction kernel), not
+	// a product and a mean pooled over the 8: same RTX 3090, alternated
+	// twice (2026-12-23), a 32k prompt's first token 8.34, 8.40 -> 8.14,
+	// 8.13 s; 4 streams 254.2, 251.6 -> 257.4, 254.9 tok/s; 40 short
+	// 424.7, 425.9 -> 428.3, 432.0; a burst of 8 282.9 -> 285.9, 286.5.
+	// Next token's KL with the four above 0.00356 nats against a floor of
+	// 0.00588 (TestLiveKeptKeysAndSparseDecodeWithinTheFloor).
+	out = append(out, fastPath{"MEMDOORLLM_GGML_EXPERT_SUM", "1", hyper})
 	// Several replies: a reply that ends moves the last row into its
 	// place, so the step stays recorded (one request on a server of 8
 	// slots 48.5 -> 182.7 tok/s, 8 streams 691.5 -> 747.0), and the

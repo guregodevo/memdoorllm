@@ -200,6 +200,55 @@ func graphStats(g *C.struct_ggml_cgraph) string {
 		}
 		fmt.Fprintf(&b, "  %-22s %5d\n", o.k, o.v)
 	}
+	// The element-wise ops by the bytes they write, each op's largest
+	// shapes (out <- sources) with their counts: what a kernel summary's
+	// MUL or SUB was in the graph.
+	type shapeKey struct{ op, shape string }
+	opBytes, shapeN, shapeBytes := map[string]int64{}, map[shapeKey]int{}, map[shapeKey]int64{}
+	ne := func(t *C.struct_ggml_tensor) string {
+		if t == nil {
+			return "-"
+		}
+		return fmt.Sprintf("%dx%dx%dx%d", t.ne[0], t.ne[1], t.ne[2], t.ne[3])
+	}
+	for _, t := range nodes {
+		if nodeKind(t) == kView {
+			continue
+		}
+		nb := int64(C.ggml_nbytes(t))
+		op := opName(t)
+		opBytes[op] += nb
+		switch t.op {
+		case C.GGML_OP_MUL, C.GGML_OP_SUB, C.GGML_OP_ADD, C.GGML_OP_SCALE, C.GGML_OP_CPY, C.GGML_OP_CONT, C.GGML_OP_GET_ROWS, C.GGML_OP_POOL_2D, C.GGML_OP_DIV, C.GGML_OP_CONCAT:
+			k := shapeKey{op, ne(t) + " <- " + ne(t.src[0]) + ", " + ne(t.src[1])}
+			shapeN[k]++
+			shapeBytes[k] += nb
+		}
+	}
+	var obs []kv
+	for k, v := range opBytes {
+		obs = append(obs, kv{k, int(v >> 20)})
+	}
+	sort.Slice(obs, func(i, j int) bool { return obs[i].v > obs[j].v })
+	fmt.Fprintf(&b, "graphstat bytes written by op (MiB):")
+	for i, o := range obs {
+		if i == 16 {
+			break
+		}
+		fmt.Fprintf(&b, " %s %d", o.k, o.v)
+	}
+	fmt.Fprintln(&b)
+	var sks []shapeKey
+	for k := range shapeN {
+		sks = append(sks, k)
+	}
+	sort.Slice(sks, func(i, j int) bool { return shapeBytes[sks[i]] > shapeBytes[sks[j]] })
+	for i, k := range sks {
+		if i == 24 {
+			break
+		}
+		fmt.Fprintf(&b, "  %-10s %4d x  %7.1f MiB  %s\n", k.op, shapeN[k], float64(shapeBytes[k])/(1<<20), k.shape)
+	}
 	fmt.Fprintf(&b, "graphstat copies: %d; into a cache or state (the producer's store) %d; read by one kernel (its strided load) %d; the rest %d\n",
 		copies, intoStore, intoLoad, copies-intoStore-intoLoad)
 	var cs []kv
