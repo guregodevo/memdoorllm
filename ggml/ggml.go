@@ -1507,6 +1507,9 @@ func (b *Backend) flushLocked() {
 			fmt.Fprintf(os.Stderr, "ggml flush: %d nodes, recorded %.1f ms after the last, build %.1f, room %.1f (its layout %.1f, its wait %.1f), layout %.1f, wait %.1f, launch %.1f ms\n",
 				int(C.ggml_graph_n_nodes(g)), ms(lastFlush, t0), ms(t0, t1), ms(t1, tAsk), float64(askPlan.Microseconds())/1000, float64(askWait.Microseconds())/1000, ms(tAsk, t2), ms(t2, tWait), ms(tWait, now))
 			lastFlush, askPlan, askWait = now, 0, 0
+			if C.ggml_graph_n_nodes(g) > 1000 {
+				fmt.Fprintf(os.Stderr, "ggml flush: batch %.1f MiB, %.1f MiB free; %s\n", float64(b.lastBatch.bytes)/(1<<20), float64(b.quickFree())/(1<<20), largestNodes(g, 8))
+			}
 		}
 	} else {
 		st = C.ggml_backend_graph_compute(b.be, g)
