@@ -44,7 +44,7 @@ func (b *Backend) PoolKV(ks, vs []engine.Tensor, hk, d, dv, room int) engine.Poo
 		b.toDeviceLocked(b.firstDevice(ks))
 		b.mu.Unlock()
 	}
-	room = (room + kvPad - 1) / kvPad * kvPad
+	room = b.poolRoom(room)
 	p := &kvPool{b: b, rows: B, room: room, hk: hk, d: d, dv: dv}
 	// Attend reads the values with v·scores, which takes them transposed:
 	// a pool's values stay f16 under MEMDOORLLM_KV=q8_0, its keys need not.
@@ -322,6 +322,27 @@ func (p *kvPool) attend(q engine.Tensor, lens []int, scale float32, w int) engin
 	return p.attendExtra(q, lens, scale, w, nil, 0, nil)
 }
 
+// poolRoom is a pool's room for room tokens: whole tiles of keys of
+// ggml-cuda's flash kernel (256, FATTN_KQ_STRIDE) with sparseDecode on a
+// GPU, else of kvPad. The kernel reads only the kept keys when the keys it
+// is given are whole tiles: a step past its last bucket reads the whole
+// room, and a room of 32s made 640 of 2,338 attention calls of a 32k
+// conversation's decode read every key, 0.75 ms each against 15 us, 19%
+// of its kernels on an RTX 3090 (2026-12-23).
+func (b *Backend) poolRoom(room int) int {
+	pad := b.poolPad()
+	return (room + pad - 1) / pad * pad
+}
+
+// poolPad is the multiple of tokens a pool's room and an unrecorded step's
+// keys are read in (poolRoom).
+func (b *Backend) poolPad() int {
+	if sparseDecode && !b.cpu {
+		return 256
+	}
+	return kvPad
+}
+
 // sparseDecode is MEMDOORLLM_GGML_SPARSE_DECODE=1: pools keep their values
 // as flash attention reads them, tokens outermost, and a step's masked
 // attention over one is flash attention told the most keys a row keeps
@@ -360,7 +381,8 @@ func (p *kvPool) attendExtra(q engine.Tensor, lens []int, scale float32, w int, 
 		if rs != nil {
 			rs.spoil("pool attention outside a batched step")
 		}
-		L = min(p.room, (longest+kvPad-1)/kvPad*kvPad)
+		pad := b.poolPad()
+		L = min(p.room, (longest+pad-1)/pad*pad)
 		if p.b.padDecode() {
 			// Read as a recorded step reads: padded to its bucket, masked.
 			L = min(p.room, (longest-1+replayBucket)/replayBucket*replayBucket)
@@ -478,7 +500,7 @@ func (p *kvPool) Row(j, n int) (engine.Tensor, engine.Tensor) {
 // rows copied over in one flush, the old buffers freed.
 func (p *kvPool) Grow(room int) {
 	b := p.b
-	room = (room + kvPad - 1) / kvPad * kvPad
+	room = p.b.poolRoom(room)
 	if room <= p.room {
 		return
 	}
