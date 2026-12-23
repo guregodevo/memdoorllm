@@ -404,3 +404,33 @@ func TestQwen4ARepliesStatesAreCountedAsItBegins(t *testing.T) {
 		}
 	}
 }
+
+// A PROMPT LONGER THAN THE DEVICE HOLDS ALONE IS REFUSED BEFORE IT IS READ.
+//
+// A budget of 40 tokens and 5 a reply's states: alone, a prompt of 30
+// begins, one of 36 is refused with ErrTooLong, read no further than its
+// encoding, as a 64k prompt on a 24 GB card was read 42,752 tokens before
+// it found no room (finding 443).
+func TestQwen4APromptLongerThanTheDeviceHoldsAloneIsRefusedBeforeItIsRead(t *testing.T) {
+	withParallel(t, 2)
+	oldBudget, oldState := tokenBudget, stateTokens
+	t.Cleanup(func() { tokenBudget, stateTokens = oldBudget, oldState })
+	tokenBudget, stateTokens = 40, 5
+	for _, c := range []struct {
+		n  int
+		ok bool
+	}{{30, true}, {36, false}} {
+		e := qwen4Engine(t)
+		mlxComputeMu.Lock()
+		e.slotSessions()
+		ids := make([]int32, c.n)
+		for i := range ids {
+			ids[i] = int32(1 + i*7%100)
+		}
+		_, err := e.beginEncoded(encodedChat{ids: ids, maxTok: 2}, nil)
+		mlxComputeMu.Unlock()
+		if (err == nil) != c.ok || (!c.ok && !errors.Is(err, ErrTooLong)) {
+			t.Errorf("a prompt of %d tokens alone: %v, want begun %v", c.n, err, c.ok)
+		}
+	}
+}

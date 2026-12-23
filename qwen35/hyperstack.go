@@ -169,7 +169,11 @@ func (m *Model) hyperStreams(b engine.Backend, idsT engine.Tensor, S, offset int
 // hyperForward is the logits of the last of S tokens [1, 1, vocab], or of
 // every one [1, S, vocab] with all.
 func (m *Model) hyperForward(b engine.Backend, idsT engine.Tensor, S, offset int, caches []qwen.LayerCache, all bool) engine.Tensor {
-	mixed, _ := m.hc.mixer.Forward(b, m.hyperStreams(b, idsT, S, offset, caches, nil))
+	streams := m.hyperStreams(b, idsT, S, offset, caches, nil)
+	if c := m.draftCache(caches); c != nil {
+		m.mtp.follow(b, m, idsT, streams, S, offset, c)
+	}
+	mixed, _ := m.hc.mixer.Forward(b, streams)
 	if !all {
 		mixed = b.Slice(mixed, 1, S-1, S)
 	}

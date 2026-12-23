@@ -333,6 +333,19 @@ func open(modelDir string, planned bool) (*Engine, error) {
 	resolveStreams(b, a, weights)
 	resolveTokenBudget(b, a, cfg, weights)
 	measured, fitted := resolveMeasured(b, a, modelDir, max(desc.StateBytes(), a.stateBytes))
+	if cs, ok := b.(interface{ SetCacheTokenBytes(int64) }); ok && a.tokenBytes > 0 {
+		cs.SetCacheTokenBytes(a.tokenBytes) // a cache's reservation and growth, by the config's bytes a token
+	}
+	// A conversation's caches are sized for no more than the token budget
+	// leaves beside the replies decoding and their states (beginEncoded's
+	// own count): a reply's max_tokens is not reserved whole.
+	qwen.ReserveLimit = func() int {
+		if tokenBudget <= 0 {
+			return 0
+		}
+		held, replies := e.held()
+		return max(tokenBudget-held-(replies+1)*stateTokens, 1)
+	}
 	if planned && !fitted && statsModelled(b, a) && !bothSet() {
 		b.Close()
 		return nil, fmt.Errorf("%w (%s)", ErrNoPlanStats, modelDir)
@@ -378,6 +391,18 @@ func open(modelDir string, planned bool) (*Engine, error) {
 		m, err := qwen35.LoadDescribed(b, st, cfg, desc)
 		if err != nil {
 			return nil, err
+		}
+		// The multi-token prediction layer, when asked for and written
+		// beside the model (memdoorllm draft): one conversation alone
+		// speculates with it (Speculate, below).
+		if envvar.Getenv("MEMDOORLLM_DRAFT") == "1" {
+			ok, err := m.LoadDraft(b, modelDir, envInt("MEMDOORLLM_DRAFT_TOKENS", 1))
+			if err != nil {
+				return nil, fmt.Errorf("the draft layer: %w", err)
+			}
+			if !ok {
+				return nil, fmt.Errorf("MEMDOORLLM_DRAFT=1: %s has no %s (memdoorllm draft MODEL FROM writes it)", modelDir, qwen35.DraftFile)
+			}
 		}
 		sm, e.q35 = m, m
 		if described { // a family's layout and chat are its own
@@ -442,11 +467,22 @@ func open(modelDir string, planned bool) (*Engine, error) {
 	if w, ok := sm.(interface{ Warm() }); ok {
 		w.Warm()
 	}
+	if e.q35 != nil && e.Slots() > 1 && qwen35.PooledKeysWanted() {
+		// Before any conversation is read: a cache's slots mean one thing
+		// for its life. Only where every step is batched (a step of one
+		// conversation being recorded cannot key a block at its position).
+		if !e.q35.SetPooledKeys(b, true) {
+			log.Printf("memdoorllm: MEMDOORLLM_POOLED_KEYS=1: this backend cannot keep the indexers' blocks keyed")
+		}
+	}
 	if w, ok := sm.(interface{ WarmRows(tokens int) }); ok {
 		w.WarmRows(promptRowsTokens)
 	}
 	e.sm = sm
 	e.session = sm.NewSession()
+	if e.q35 != nil && e.Slots() == 1 {
+		e.q35.Speculate(e.session) // a batched step feeds no draft layer
+	}
 	e.utilSession = sm.NewSession()
 	e.decideSession = sm.NewSession()
 

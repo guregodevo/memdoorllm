@@ -353,6 +353,23 @@ func (s *Session) keepMark(n int, end bool) {
 	}
 }
 
+// ReserveLimit, when set, is the most tokens a conversation's caches are
+// sized for as it begins (engine.CacheReserver): what the engine's token
+// budget leaves beside the conversations it holds. A reply's max_tokens
+// reserved whole would take the room the budget gives the others.
+var ReserveLimit func() int
+
+// reserve sizes the caches made from now on for n tokens, no more than
+// ReserveLimit.
+func reserve(r engine.CacheReserver, n int) {
+	if ReserveLimit != nil {
+		if l := ReserveLimit(); l > 0 {
+			n = min(n, l)
+		}
+	}
+	r.ReserveCache(n)
+}
+
 // Speculator drafts tokens for a session to verify.
 type Speculator interface {
 	// Propose returns the tokens expected after tok, which the session has
@@ -389,6 +406,23 @@ func cachedLen(caches []LayerCache) int {
 		return 0
 	}
 	return caches[0].Len()
+}
+
+// Recurrent is a cache whose state cannot be cut back into what it read
+// but to a mark (qwen35's LinearCache): a speculated run is marked before.
+// Asking CanTruncate is not the same: a mark the session keeps one token
+// short of a prompt's end answers it, and without a mark of the run's own
+// a rejected draft reset Qwen4's delta nets to nothing.
+type Recurrent interface{ Recurrent() bool }
+
+// recurrent reports whether a cache is Recurrent.
+func recurrent(caches []LayerCache) bool {
+	for _, c := range caches {
+		if r, ok := c.(Recurrent); ok && r.Recurrent() {
+			return true
+		}
+	}
+	return false
 }
 
 // canTruncate reports whether every cache can be cut back to n.
@@ -512,10 +546,15 @@ func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, 
 	// same mechanism as incremental decode. We MUST eval+sweep each chunk, else
 	// MLX defers every chunk to one eval and the spike returns.
 	chunkSize := prefillChunk
+	var replan engine.PrefillReplanner // the backend's plan, not a setting's
 	if pc, ok := b.(engine.PrefillChunker); ok && !prefillChunkSet {
 		if n := pc.PrefillChunk(len(newIDs)); n > 0 {
 			chunkSize = n
+			replan, _ = b.(engine.PrefillReplanner)
 		}
+	}
+	if s.ChunkFor != nil || s.PrefillChunk > 0 || s.MaxChunk > 0 {
+		replan = nil
 	}
 	if s.ChunkFor != nil && !prefillChunkSet {
 		if n := s.ChunkFor(len(newIDs)); n > 0 {
@@ -610,6 +649,11 @@ func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, 
 			s.IDs = append([]int32(nil), newIDs[:offset]...)
 			return nil, false
 		}
+		if replan != nil && i < len(suffix) {
+			if n := replan.PrefillChunkRead(len(chunk), offset, len(newIDs)); n > 0 {
+				chunkSize = n
+			}
+		}
 		if s.BetweenChunks != nil && i < len(suffix) {
 			s.BetweenChunks()
 		}
@@ -639,7 +683,7 @@ func (s *Session) Prefill(b engine.Backend, newIDs []int32, cancel func() bool) 
 		return nil
 	}
 	if r, ok := b.(engine.CacheReserver); ok {
-		r.ReserveCache(len(newIDs))
+		reserve(r, len(newIDs))
 	}
 	floats, ok := s.prefill(b, newIDs, cancel, false)
 	if !ok {
@@ -658,7 +702,7 @@ func (s *Session) Generate(b engine.Backend, newIDs []int32, nGen int, p SampleP
 	rng := rand.New(rand.NewSource(int64(p.Seed)))
 	sw, _ := b.(engine.Sweeper)
 	if r, ok := b.(engine.CacheReserver); ok {
-		r.ReserveCache(len(newIDs) + nGen)
+		reserve(r, len(newIDs)+nGen)
 	}
 	floats, ok := s.prefill(b, newIDs, p.Cancel, true)
 	if !ok {
@@ -775,20 +819,27 @@ func (s *Session) Generate(b engine.Backend, newIDs []int32, nGen int, p SampleP
 		} else {
 			cut()
 			block = []int32{tok}
+			mark := false
 			if s.Speculator != nil && s.ForwardAll != nil {
 				drafts = s.Speculator.Propose(b, tok, s.Caches)
 				s.Drafted += len(drafts)
 				block = append(block, drafts...)
+				// A recurrent state cannot be cut back into the run: it is
+				// marked before it (Qwen4's delta net layers).
+				mark = len(drafts) > 0 && recurrent(s.Caches)
 			}
 			if len(found) > 0 {
 				drafts = found
 				s.Drafted += len(drafts)
 				block = append(block, drafts...)
+				quiet, rp.failed = lookupQuiet, 0
+				mark = true
+			}
+			if mark {
 				// The recorded step holds the caches: they are read at valid
 				// again, and marked, before the run reads past it.
 				rp.settle(s, valid)
 				base = valid
-				quiet, rp.failed = lookupQuiet, 0
 				kept = slices.ContainsFunc(s.marks, func(m sessionMark) bool { return m.at == base })
 				for _, c := range s.Caches {
 					c.Mark()

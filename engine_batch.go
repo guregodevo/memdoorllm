@@ -287,6 +287,10 @@ var ErrNoRoom = errors.New("llm: no room on the device for this prompt")
 // begins it after that step, not after a reply ends.
 var ErrNoRoomUntilStep = fmt.Errorf("%w until the next step", ErrNoRoom)
 
+// ErrTooLong is a prompt the device cannot hold even alone, by the token
+// budget: sent again it finds no more room.
+var ErrTooLong = errors.New("llm: the prompt is longer than this device holds")
+
 // A Reply is a chat reply in progress: BeginChat makes one, StepChats
 // advances it a token, FinishChat ends it.
 type Reply interface{ Done() bool }
@@ -476,6 +480,9 @@ func (e *Engine) slotSessions() {
 	e.beginning = -1
 	if rm, ok := e.bk.(engine.RoomMaker); ok && e.lead == nil {
 		rm.OnNoRoom(e.giveUpWaiting)
+		if rc, ok := e.bk.(engine.RoomCounter); ok {
+			rc.OnRoomCount(e.waitingHeld)
+		}
 		if len(e.others) > 0 {
 			rm.OnNoRoom(e.giveUpAny)
 		}
@@ -778,6 +785,19 @@ func (e *Engine) giveUpWaiting() []engine.Tensor {
 	}
 }
 
+// waitingHeld is the device tensors giveUpWaiting can give up: those of
+// every waiting conversation it would take, nothing given up.
+func (e *Engine) waitingHeld() []engine.Tensor {
+	var ts []engine.Tensor
+	for i, s := range e.slots {
+		if e.slotBusy[i] || i == e.beginning || s == nil || s == e.startsFrom || s.Parked() {
+			continue
+		}
+		ts = append(ts, s.Held()...)
+	}
+	return ts
+}
+
 // dropIdle drops the conversations no reply holds, the least recently used
 // first, while more than idleKeep of them hold caches on the device, before
 // prompts begin; never one that ids, the prompts' tokens, resume.
@@ -999,6 +1019,13 @@ func (e *Engine) beginEncoded(q encodedChat, grp *promptGroup) (Reply, error) {
 	// where the measured model counts them apart (stateTokens): the room
 	// is shared by the replies there are, not the most there may be.
 	held, replies := e.held()
+	if alone := tokenBudget - stateTokens; tokenBudget > 0 && len(ids)+1 > alone {
+		// Its prompt passes what the device holds of one conversation
+		// with nothing else held: read, it found no room tens of seconds
+		// in (Qwen4-35B-A3B's 64k prompt on an RTX 3090 failed at 42,752
+		// tokens, finding 443). It is refused before.
+		return nil, fmt.Errorf("%w: a prompt of %d tokens, where this card holds %d of one conversation (memdoorllm explain --context %d)", ErrTooLong, len(ids), alone, len(ids)+maxTok)
+	}
 	if budget := tokenBudget - (replies+1)*stateTokens; tokenBudget > 0 && held > 0 && held+need > budget {
 		// Beside the replies decoding, this one's tokens would pass what
 		// the device holds: it waits for one of them to end, as a prompt

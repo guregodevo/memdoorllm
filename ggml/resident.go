@@ -23,6 +23,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/guregodevo/memdoorllm/envvar"
 )
 
 // Every device buffer the backend makes is counted by what it holds until
@@ -77,7 +79,32 @@ func freeBuf(buf C.ggml_backend_buffer_t) {
 	if noteFreedBuf(buf, what) {
 		return // kept while checking (ctxcheck.go)
 	}
+	if lateFree && !bool(C.ggml_backend_buffer_is_host(buf)) && inFlight() {
+		late.Lock()
+		late.bufs = append(late.bufs, buf)
+		late.bytes += int64(C.ggml_backend_buffer_get_size(buf))
+		late.Unlock()
+		return
+	}
+	freeBufNow(buf, what)
+}
+
+func freeBufNow(buf C.ggml_backend_buffer_t, what string) {
+	if memLog {
+		size, t0 := C.ggml_backend_buffer_get_size(buf), time.Now()
+		C.ggml_backend_buffer_free(buf)
+		logFree(what, size, time.Since(t0))
+		return
+	}
 	C.ggml_backend_buffer_free(buf)
+}
+
+// logFree prints a free that took the host a while, with
+// MEMDOORLLM_GGML_MEMLOG=1: cudaFree waits for the device.
+func logFree(what string, size C.size_t, d time.Duration) {
+	if d > 500*time.Microsecond {
+		fmt.Fprintf(os.Stderr, "ggml free: %s %.1f MiB took %.1f ms\n", what, float64(size)/(1<<20), float64(d)/1e6)
+	}
 }
 
 // relabel counts a buffer, taken by b, as holding what.
@@ -97,6 +124,20 @@ func (b *Backend) noteGalloc(g C.ggml_gallocr_t, what string) {
 	ledger.Unlock()
 }
 
+// liveBatches is the bytes of b's batches whose results are still held,
+// but g's: what a layout has beside it on the device.
+func (b *Backend) liveBatches(g C.ggml_gallocr_t) int64 {
+	ledger.Lock()
+	defer ledger.Unlock()
+	var n int64
+	for k, h := range ledger.gallocs {
+		if h.owner == b && h.what == heldBatches && k != g {
+			n += h.bytes
+		}
+	}
+	return n
+}
+
 // freeGalloc frees a graph allocator, its buffer and its count.
 func freeGalloc(g C.ggml_gallocr_t) {
 	if g == nil {
@@ -105,6 +146,23 @@ func freeGalloc(g C.ggml_gallocr_t) {
 	ledger.Lock()
 	delete(ledger.gallocs, g)
 	ledger.Unlock()
+	if lateFree && inFlight() {
+		late.Lock()
+		late.gallocs = append(late.gallocs, g)
+		late.bytes += int64(C.ggml_gallocr_get_buffer_size(g, 0))
+		late.Unlock()
+		return
+	}
+	freeGallocNow(g)
+}
+
+func freeGallocNow(g C.ggml_gallocr_t) {
+	if memLog {
+		size, t0 := C.ggml_gallocr_get_buffer_size(g, 0), time.Now()
+		C.ggml_gallocr_free(g)
+		logFree("a batch", size, time.Since(t0))
+		return
+	}
 	C.ggml_gallocr_free(g)
 }
 
@@ -218,4 +276,96 @@ func (b *Backend) logResident() {
 			fmt.Fprintf(os.Stderr, "ggml resident: %s\n", b.Resident())
 		}
 	})
+}
+
+// lateFree is MEMDOORLLM_GGML_LATE_FREE (on unless 0): a device buffer freed
+// while a flush may still be computing is freed at the next wait for the
+// device (freeLate), not now. cudaFree waits for the device: the first
+// buffer a prompt's chunk freed (a leaf, a state, the chunk before's
+// batch) held the host until the chunk's graph ended, ~70 ms, and the host
+// recorded the next chunk only after, the GPU idle ~30 ms a 1,024-token
+// chunk of Qwen4-35B-A3B, ~1 s of a 32k prompt on an RTX 3090 (2026-12-23).
+// Finding 370 tried it on bursts, where it changed nothing: there a new
+// leaf's copy waited for the device first (newFrom).
+var lateFree = envvar.Getenv("MEMDOORLLM_GGML_LATE_FREE") != "0"
+
+// late holds the buffers and graph allocators freed while a flush computed.
+var late struct {
+	sync.Mutex
+	bufs    []C.ggml_backend_buffer_t
+	gallocs []C.ggml_gallocr_t
+	bytes   int64
+}
+
+// lateBytes is what the late frees will give back: free memory counts it
+// (devFree, quickFree), and an allocation that finds no room frees them.
+func lateBytes() int64 {
+	late.Lock()
+	defer late.Unlock()
+	return late.bytes
+}
+
+// inFlight is whether a flush may still be computing (settle).
+func inFlight() bool {
+	inflight.Lock()
+	defer inflight.Unlock()
+	return inflight.be != nil
+}
+
+// freeLate frees what was freed late: at a wait for the device (settle),
+// and when an allocation finds no room (it waits for the device then). It
+// says whether it freed any.
+func freeLate() bool {
+	late.Lock()
+	bufs, gs := late.bufs, late.gallocs
+	late.bufs, late.gallocs, late.bytes = nil, nil, 0
+	late.Unlock()
+	for _, buf := range bufs {
+		freeBufNow(buf, "freed late")
+	}
+	for _, g := range gs {
+		freeGallocNow(g)
+	}
+	return len(bufs)+len(gs) > 0
+}
+
+// reuseBatch is MEMDOORLLM_GGML_REUSE_BATCH (on unless 0): when a layout
+// waits for the graph computing to free room (askRoom), the batch freed
+// late whose buffer holds the layout is taken back for it, not freed and
+// allocated again. cudaMalloc of a prompt chunk's ~800 MB batch right after
+// cudaFree of the one before took 24 ms on a nearly full RTX 3090 (1.9 ms
+// on an empty one), the GPU idle meanwhile: 32 chunks of a 32k prompt of
+// Qwen4-35B-A3B (2026-12-23). The graph has ended when it is taken.
+var reuseBatch = envvar.Getenv("MEMDOORLLM_GGML_REUSE_BATCH") != "0"
+
+// takeLateGalloc waits for the graph computing, takes from the late frees
+// the graph allocator with the largest buffer if it holds need bytes, and
+// frees the rest (freeLate). Nil when none holds need; short is then how
+// many bytes the largest lacked (0 with none).
+func takeLateGalloc(need int64) (g C.ggml_gallocr_t, short int64) {
+	inflight.Lock()
+	if inflight.be != nil {
+		C.ggml_backend_synchronize(inflight.be)
+		inflight.be = nil
+	}
+	inflight.Unlock()
+	late.Lock()
+	best, bestSize, largest := -1, int64(0), int64(0)
+	for i, x := range late.gallocs {
+		n := int64(C.ggml_gallocr_get_buffer_size(x, 0))
+		largest = max(largest, n)
+		if n >= need && n > bestSize {
+			best, bestSize = i, n
+		}
+	}
+	if best >= 0 {
+		g = late.gallocs[best]
+		late.gallocs = append(late.gallocs[:best], late.gallocs[best+1:]...)
+		late.bytes -= bestSize
+	} else if largest > 0 {
+		short = need - largest
+	}
+	late.Unlock()
+	freeLate()
+	return g, short
 }

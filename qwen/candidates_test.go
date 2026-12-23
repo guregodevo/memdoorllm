@@ -55,6 +55,58 @@ func TestARowsCandidatesDrawTheTokenItsLogitsDraw(t *testing.T) {
 	}
 }
 
+// A GREEDY ROW'S ONE CANDIDATE IS THE TOKEN ITS LOGITS DRAW.
+//
+// At a temperature of zero a row asks for its best token alone (plus the
+// penalty window when it has one), and sampleCandidates over those draws
+// what sampleToken draws over every logit: the best, ties to the lower id.
+func TestAGreedyRowsCandidatesDrawTheTokenItsLogitsDraw(t *testing.T) {
+	const V = 5000
+	src := rand.New(rand.NewSource(5))
+	for trial := 0; trial < 200; trial++ {
+		logits := make([]float32, V)
+		for i := range logits {
+			logits[i] = float32(src.NormFloat64() * 3)
+		}
+		if trial%4 == 0 {
+			for i := 0; i < 8; i++ {
+				logits[src.Intn(V)] = 9
+			}
+		}
+		ids := make([]int32, V)
+		for i := range ids {
+			ids[i] = int32(i)
+		}
+		sort.SliceStable(ids, func(a, b int) bool { return logits[ids[a]] > logits[ids[b]] })
+		recent := make([]int32, 100)
+		for i := range recent {
+			recent[i] = ids[src.Intn(60)]
+		}
+		p := SampleParams{TopK: 20 * (trial % 2)}
+		if trial%3 == 1 {
+			p.RepeatPenalty, p.RepeatLastN = 1.3, 64
+		}
+		k := candidatesFor([]*Gen{{p: p, S: &Session{}}})
+		want := 1
+		if p.RepeatPenalty > 1 {
+			want += p.RepeatLastN
+		}
+		if k != want {
+			t.Fatalf("trial %d: %d candidates asked, want %d", trial, k, want)
+		}
+		cand := append([]int32(nil), ids[:k]...)
+		src.Shuffle(len(cand), func(a, b int) { cand[a], cand[b] = cand[b], cand[a] })
+		vals := make([]float32, len(cand))
+		for i, id := range cand {
+			vals[i] = logits[id]
+		}
+		wantTok := sampleToken(append([]float32(nil), logits...), p, rand.New(rand.NewSource(1)), recent)
+		if got := sampleCandidates(cand, vals, p, recent); got != wantTok {
+			t.Fatalf("trial %d: candidates drew %d, every logit %d", trial, got, wantTok)
+		}
+	}
+}
+
 // A REPLY'S DRAWS ARE UNIFORM, AND THE SAME FOR A SEED AND A POSITION: the
 // number the GPU sampler computes the same way (drawUniform).
 func TestDrawsAreUniformAndFollowTheSeedAndThePosition(t *testing.T) {

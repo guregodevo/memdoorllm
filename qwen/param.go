@@ -140,6 +140,14 @@ func (s *Session) Park(keep func(engine.Tensor) engine.HostCopy) (ts []engine.Te
 	return ts, true
 }
 
+// Held is what GiveUp would return, nothing given up.
+func (s *Session) Held() []engine.Tensor {
+	if s.Caches == nil || s.parked || lentAny(s.Caches) {
+		return nil
+	}
+	return cacheTensors(s.Caches)
+}
+
 // Parked is whether the conversation's caches are in host memory (Park).
 func (s *Session) Parked() bool { return s.parked }
 

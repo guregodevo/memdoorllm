@@ -218,6 +218,7 @@ func loadLayer(b engine.Backend, st *safetensors.File, prefix string, d blocks.M
 			return nil, err
 		}
 		bl.indexed = &IndexedAttention{Base: bl.Attn, Idx: idx}
+		bl.Attn.Keep = idx.Budget + idx.Ratio - 1
 	}
 	if a := bl.Attn; a != nil {
 		if d.AttnScale > 0 {
@@ -466,6 +467,9 @@ type Model struct {
 	// hc is the hyper-connections' streams and the caches past the layers
 	// (hyperstack.go), nil for one stream.
 	hc *hyperStack
+	// mtp is the multi-token prediction layer a session speculates with
+	// (LoadDraft, Speculate), nil for none.
+	mtp *mtp
 }
 
 // LoadDescribed loads the stack the description a checkpoint gives

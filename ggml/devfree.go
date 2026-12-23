@@ -78,5 +78,5 @@ func (b *Backend) quickFree() int64 {
 			}
 		}
 	}
-	return b.devFree()
+	return b.devFree() - lateBytes()
 }

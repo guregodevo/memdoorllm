@@ -129,6 +129,41 @@ type KVAppender interface {
 	AppendKV(buf, view Tensor, n int, x Tensor) (newBuf, newView Tensor)
 }
 
+// PoolWriter is a pool that writes k [B, Hk, 1, D] at row j's slot idx[j]
+// (ints), after the writes before it in the step: where a step's own
+// results go other than at its tokens.
+type PoolWriter interface {
+	WriteAt(k, idx Tensor)
+}
+
+// BlockKeyer is a pool of keys [rows, 1, room, D] that keys, in one pass,
+// the block of r keys each of a step's rows ends at its token offsets[j]
+// (a token at r-1 past a multiple of r): the block's mean, RMS-normed by w
+// and eps, rotated over its first ropeDims dimensions (NEOX halves) at the
+// block's index times r with base, written over the block's last key,
+// after the step's writes before it. Rows whose token ends no block are
+// left. False when it cannot, nothing done (Qwen4's Indexer.poolStep).
+type BlockKeyer interface {
+	KeyBlocks(offsets []int, r int, w Tensor, eps float32, ropeDims int, base float32) bool
+}
+
+// RowGatherer is a backend that takes one row of each batch entry: x [B,
+// N, M] and idx [B] (ints) -> [B, 1, M], entry j's row idx[j], as f32.
+type RowGatherer interface {
+	RowsAt(x, idx Tensor) Tensor
+}
+
+// MaskedAttention is a prompt chunk's attention under a mask of the keys
+// each query reads (an indexer's pick), in one op that holds no scores:
+// q [1, H, L, D] over k, v [1, Hk, T, D] and mask [L, T] of 0 and -Inf ->
+// [1, H, L, Dv]; ok false where the backend has no such op for these
+// shapes, the caller then computing the scores itself. keep is the most
+// keys a query reads (an indexer's budget and its unfinished block), 0
+// when not known: a backend may then read only the keys a query keeps.
+type MaskedAttention interface {
+	SDPAMasked(q, k, v Tensor, scale float32, mask Tensor, keep int) (out Tensor, ok bool)
+}
+
 // RowAttention is a backend that runs one decode step's attention for B
 // conversations as one op (a batched decode step): q [B, H, 1, D] and,
 // for conversation j, its cache's keys and values ks[j], vs[j]
@@ -260,6 +295,47 @@ type MaskedPool interface {
 	AttendMasked(q Tensor, lens []int, scale float32, extra Tensor) Tensor
 }
 
+// StridedScorer is a backend that scores q [B, H, D] against rows off,
+// off+r, ... (n of them) of each of the first B rows of a pool's keys x
+// [rows, 1, room, D], read where they lie: [B, H, n] in f32. An indexer's
+// blocks kept in their last slot (qwen35's Indexer.Pooled) scored with no
+// copy of them.
+type StridedScorer interface {
+	StridedScores(q, x Tensor, r, off, n int) Tensor
+}
+
+// BlockPicker is a backend that picks, of B rows' block scores s [B, nb],
+// row j at positions[j], the k highest of its blocks wholly in its past
+// (done = (positions[j]+1)/r of them): picks [B, k] (ints) and the
+// blocks' scores [B, nb], -Inf for a block not done (a pick of one is
+// none). The order among equal scores
+// is not set, as an IndexMasker's is. PicksBlocks reports whether a step
+// should take this way (PickedPool).
+type BlockPicker interface {
+	PicksBlocks() bool
+	PickBlocks(s Tensor, positions []int, r, k int) (picks, scores Tensor)
+	// PicksPrompt reports whether a prompt's chunk takes its mask from
+	// PickedMask.
+	PicksPrompt() bool
+	// PickedMask is the mask [L, T] of 0 and -Inf of L queries at
+	// positions over T keys: each query's live picks' blocks of r and
+	// its own unfinished block up to itself.
+	PickedMask(picks, scores Tensor, positions []int, T, r int) Tensor
+}
+
+// PickedPool is a pool whose attention reads, of each row's first lens[j]
+// keys, the r of each of its live picks (BlockPicker) and its own
+// unfinished block; keep is the most keys a row reads.
+type PickedPool interface {
+	AttendPicked(q Tensor, lens []int, scale float32, picks, scores Tensor, r, keep int) Tensor
+}
+
+// KeptPool is a MaskedPool told keep, the most keys a row's mask leaves:
+// an attention that reads only those can be asked to.
+type KeptPool interface {
+	AttendKept(q Tensor, lens []int, scale float32, extra Tensor, keep int) Tensor
+}
+
 // BatchStepReplayer records a decode step of B conversations, one token
 // each, once, and runs the same graph again while the conversations and
 // their order stay: StepReplayer's contract with a row per conversation.
@@ -312,6 +388,13 @@ type HeldStep interface {
 // and must call nothing of the backend.
 type RoomMaker interface {
 	OnNoRoom(f func() []Tensor)
+}
+
+// RoomCounter is a backend told what RoomMaker's function would give up,
+// nothing given up: a prompt's chunks are planned over that room as well
+// as the free (ggml PrefillChunk), where the allocations give it up anyway.
+type RoomCounter interface {
+	OnRoomCount(f func() []Tensor)
 }
 
 // RoomKeeper is a backend that gives up what RoomMaker's function gives,
@@ -419,6 +502,13 @@ type GatedSwiGLU interface {
 // says (0: no preference).
 type PrefillChunker interface {
 	PrefillChunk(tokens int) int
+}
+
+// PrefillReplanner is a PrefillChunker told each chunk of a prompt as it
+// is read, n tokens, the prompt then at ctx of its tokens: the size of the
+// next chunk, from what the prompt's chunks took (0: no change).
+type PrefillReplanner interface {
+	PrefillChunkRead(n, ctx, tokens int) int
 }
 
 // Step is a recorded decode step.
@@ -777,6 +867,11 @@ type Sinks interface {
 // keeps it (f32, f16 or bf16): read in place, no transposed copy.
 type DenseLinear interface {
 	LinearW(x, w Tensor) Tensor
+}
+
+// Rectifier is relu(x), in one op.
+type Rectifier interface {
+	ReLU(x Tensor) Tensor
 }
 
 // ReluSquarer is relu(x)², Nemotron-H's MLP activation (relu2).

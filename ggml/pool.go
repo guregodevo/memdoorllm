@@ -10,6 +10,8 @@ package ggml
 import "C"
 
 import (
+	"fmt"
+
 	"github.com/guregodevo/memdoorllm/envvar"
 
 	"github.com/guregodevo/memdoorllm/engine"
@@ -42,14 +44,14 @@ func (b *Backend) PoolKV(ks, vs []engine.Tensor, hk, d, dv, room int) engine.Poo
 		b.toDeviceLocked(b.firstDevice(ks))
 		b.mu.Unlock()
 	}
-	room = (room + kvPad - 1) / kvPad * kvPad
+	room = b.poolRoom(room)
 	p := &kvPool{b: b, rows: B, room: room, hk: hk, d: d, dv: dv}
 	// Attend reads the values with v·scores, which takes them transposed:
 	// a pool's values stay f16 under MEMDOORLLM_KV=q8_0, its keys need not.
 	kShape := []int{B, hk, room, d}
 	p.k = b.poolBuffer(kShape, false, b.cacheType(kShape, false))
 	if dv > 0 { // none for a pool of keys alone
-		p.v = b.poolBuffer([]int{B, hk, room, dv}, !b.flash, C.GGML_TYPE_F16)
+		p.v = b.poolBuffer([]int{B, hk, room, dv}, !b.flash && !sparseDecode, C.GGML_TYPE_F16)
 	}
 	b.mu.Lock()
 	if b.rec0 != nil {
@@ -197,6 +199,69 @@ func (p *kvPool) Append(k, v engine.Tensor, at []int) {
 	b.mu.Unlock()
 }
 
+// WriteAt writes k [B, Hk, 1, D] at row j's slot idx[j] of the keys
+// (engine.PoolWriter), a node after the writes before it.
+func (p *kvPool) WriteAt(k, idx engine.Tensor) {
+	b := p.b
+	tk, ti := as(k), as(idx)
+	B := tk.shape[0]
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.rec == nil {
+		b.newRec()
+	}
+	ctx := b.rec
+	src := C.ggml_cont(ctx, f32(ctx, tk))
+	if p.k.kv8() {
+		src = C.ggml_cont(ctx, q8Source(ctx, tk))
+	}
+	base := p.k.grp.base
+	if B != p.rows {
+		base = C.ggml_view_4d(ctx, base, base.ne[0], base.ne[1], base.ne[2], C.int64_t(B), base.nb[1], base.nb[2], base.nb[3], 0)
+		C.ggml_backend_view_init(base)
+	}
+	i := C.ggml_reshape_3d(ctx, contig(ctx, ti.t), 1, 1, C.int64_t(B))
+	b.extra = append(b.extra, C.ggml_set_rows(ctx, base, src, i))
+	b.extraDeps = append(b.extraDeps, tk, ti)
+}
+
+var _ engine.PoolWriter = (*kvPool)(nil)
+
+// pickedMask is the pool mask lm [B, 1, 1, L] of rows lens with every cell
+// but those of each row's live picks' blocks and its own unfinished block
+// -Inf (kvPool.AttendPicked), by ggml_top_k_mask in one pass; a pick is
+// live while its block's score, of pick.scores [B, nb], is not -Inf.
+func (b *Backend) pickedMask(lm *tensor, lens []int, L int, pick *pickArgs) *tensor {
+	B, r := len(lens), pick.r
+	if L%r != 0 {
+		panic(fmt.Sprintf("ggml: picked attention over %d keys, not whole blocks of %d", L, r))
+	}
+	offs := make([]int, B)
+	for j, n := range lens {
+		offs[j] = n - 1
+	}
+	// Each row's own unfinished block: its cells past the row are the
+	// pool mask's -Inf already.
+	own := as(b.StepRowInts(offs, func(o []int) []int32 {
+		v := make([]int32, 0, len(o)*r)
+		for _, q := range o {
+			for j := range r {
+				v = append(v, int32((q+1)/r*r+j))
+			}
+		}
+		return v
+	}, B, r))
+	return as(b.op(engine.F32, []int{B, 1, 1, L}, []*tensor{lm, pick.picks, pick.scores, own}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		base := C.ggml_reshape_2d(ctx, contig(ctx, lm.t), C.int64_t(L), C.int64_t(B))
+		// Block n's cells n*r.. for each of the scores' blocks; those past
+		// L are out of the mask's range, which ggml_top_k_mask skips.
+		nb := pick.scores.shape[1]
+		cells := C.ggml_cast(ctx, C.ggml_reshape_2d(ctx, C.ggml_arange(ctx, 0, C.float(nb*r), 1), C.int64_t(r), C.int64_t(nb)), C.GGML_TYPE_I32)
+		res := C.ggml_top_k_mask(ctx, base, contig(ctx, pick.picks.t), contig(ctx, pick.scores.t), cells, contig(ctx, own.t)) // ne (L, B)
+		return C.ggml_reshape_4d(ctx, res, C.int64_t(L), 1, 1, C.int64_t(B))
+	}))
+}
+
 // poolColsAt is the elements of each row's token at[j] in a transposed
 // value pool of room tokens, m elements a token a row.
 func poolColsAt(at []int, room, m int) []int32 {
@@ -226,14 +291,67 @@ func (p *kvPool) AttendWindow(q engine.Tensor, lens []int, w int, scale float32)
 // first keys, n at least the keys read (engine.MaskedPool): an indexer's
 // pick of the keys each row reads.
 func (p *kvPool) AttendMasked(q engine.Tensor, lens []int, scale float32, extra engine.Tensor) engine.Tensor {
-	return p.attendExtra(q, lens, scale, 0, as(extra))
+	return p.attendExtra(q, lens, scale, 0, as(extra), 0, nil)
 }
+
+// AttendKept is AttendMasked told keep (engine.KeptPool): a pool whose
+// values lie as flash attention reads them (sparseDecode) is read by
+// flash attention told it, which on CUDA gathers the keys each row's mask
+// leaves when that pays (fattn.cu) and reads only those.
+func (p *kvPool) AttendKept(q engine.Tensor, lens []int, scale float32, extra engine.Tensor, keep int) engine.Tensor {
+	return p.attendExtra(q, lens, scale, 0, as(extra), keep, nil)
+}
+
+// pickArgs are a step's block picks for AttendPicked.
+type pickArgs struct {
+	picks, scores *tensor
+	r             int
+}
+
+// AttendPicked is attention over each row's keys its picks leave
+// (engine.PickedPool): the mask is the pool's own with every cell but
+// those of the live picks' blocks and of the row's own unfinished block
+// -Inf, made by ggml_top_k_mask in one pass.
+func (p *kvPool) AttendPicked(q engine.Tensor, lens []int, scale float32, picks, scores engine.Tensor, r, keep int) engine.Tensor {
+	return p.attendExtra(q, lens, scale, 0, nil, keep, &pickArgs{as(picks), as(scores), r})
+}
+
+var _ engine.PickedPool = (*kvPool)(nil)
 
 func (p *kvPool) attend(q engine.Tensor, lens []int, scale float32, w int) engine.Tensor {
-	return p.attendExtra(q, lens, scale, w, nil)
+	return p.attendExtra(q, lens, scale, w, nil, 0, nil)
 }
 
-func (p *kvPool) attendExtra(q engine.Tensor, lens []int, scale float32, w int, extra *tensor) engine.Tensor {
+// poolRoom is a pool's room for room tokens: whole tiles of keys of
+// ggml-cuda's flash kernel (256, FATTN_KQ_STRIDE) with sparseDecode on a
+// GPU, else of kvPad. The kernel reads only the kept keys when the keys it
+// is given are whole tiles: a step past its last bucket reads the whole
+// room, and a room of 32s made 640 of 2,338 attention calls of a 32k
+// conversation's decode read every key, 0.75 ms each against 15 us, 19%
+// of its kernels on an RTX 3090 (2026-12-23).
+func (b *Backend) poolRoom(room int) int {
+	pad := b.poolPad()
+	return (room + pad - 1) / pad * pad
+}
+
+// poolPad is the multiple of tokens a pool's room and an unrecorded step's
+// keys are read in (poolRoom).
+func (b *Backend) poolPad() int {
+	if sparseDecode && !b.cpu {
+		return 256
+	}
+	return kvPad
+}
+
+// sparseDecode is MEMDOORLLM_GGML_SPARSE_DECODE=1: pools keep their values
+// as flash attention reads them, tokens outermost, and a step's masked
+// attention over one is flash attention told the most keys a row keeps
+// (kvPool.AttendKept). A 32k conversation of Qwen4-35B-A3B on an RTX 3090
+// read all of it at each of 10 layers: ~1.9 ms of a 13.1 ms step
+// (2026-12-22).
+var sparseDecode = envvar.Getenv("MEMDOORLLM_GGML_SPARSE_DECODE") == "1"
+
+func (p *kvPool) attendExtra(q engine.Tensor, lens []int, scale float32, w int, extra *tensor, keep int, pick *pickArgs) engine.Tensor {
 	b := p.b
 	tq := as(q)
 	B, H := tq.shape[0], tq.shape[1]
@@ -263,12 +381,16 @@ func (p *kvPool) attendExtra(q engine.Tensor, lens []int, scale float32, w int, 
 		if rs != nil {
 			rs.spoil("pool attention outside a batched step")
 		}
-		L = min(p.room, (longest+kvPad-1)/kvPad*kvPad)
+		pad := b.poolPad()
+		L = min(p.room, (longest+pad-1)/pad*pad)
 		if p.b.padDecode() {
 			// Read as a recorded step reads: padded to its bucket, masked.
 			L = min(p.room, (longest-1+replayBucket)/replayBucket*replayBucket)
 		}
 		mask = as(b.FromFloats(poolMaskAt(lens, L, w), B, 1, 1, L))
+	}
+	if pick != nil {
+		mask = b.pickedMask(mask, lens, L, pick)
 	}
 	if extra != nil {
 		lm := mask
@@ -280,6 +402,28 @@ func (p *kvPool) attendExtra(q engine.Tensor, lens []int, scale float32, w int, 
 	}
 	kShape, vShape := []int{B, p.hk, L, p.d}, []int{B, p.hk, L, p.dv}
 	sk := b.sinks
+	if sparseDecode && !p.v.grp.vt && sk == nil && b.softcap == 0 {
+		// Flash attention over the pool, read where it lies.
+		return b.op(engine.F32, []int{B, H, 1, p.dv}, []*tensor{tq, p.k, p.v, mask}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+			kk := cachePrefix(ctx, p.k.grp, kShape) // ne (D, L, Hk, B)
+			vv := cachePrefix(ctx, p.v.grp, vShape) // ne (Dv, L, Hk, B)
+			m := C.ggml_cast(ctx, C.ggml_reshape_4d(ctx, contig(ctx, mask.t), C.int64_t(L), 1, 1, C.int64_t(B)), C.GGML_TYPE_F16)
+			qq := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tq)), C.int64_t(p.d), 1, C.int64_t(H), C.int64_t(B))
+			r := C.ggml_flash_attn_ext(ctx, qq, kk, vv, m, C.float(scale), 0, 0) // ne (Dv, H, 1, B)
+			C.ggml_prec_set_acc(r, C.GGML_PREC_F32)
+			if !bool(C.ggml_backend_supports_op(b.be, r)) {
+				// No flash kernel for these heads on this backend (ggml-cuda
+				// has none for a head of 16): the masked attention.
+				kq := b.scores(C.ggml_mul_mat(ctx, kk, f32(ctx, tq))) // ne (L, 1, H, B)
+				pr := b.softmax(ctx, kq, mask.t, scale, nil)
+				return C.ggml_mul_mat(ctx, valuesT(ctx, vv, p.v.kv8()), pr) // ne (Dv, 1, H, B)
+			}
+			if keep > 0 && keep < L {
+				C.ggml_flash_attn_ext_set_n_kv_max(r, C.int32_t(keep))
+			}
+			return C.ggml_reshape_4d(ctx, r, C.int64_t(p.dv), 1, C.int64_t(H), C.int64_t(B))
+		})
+	}
 	if rep := H / p.hk; gqaRows && rep > 1 && H%p.hk == 0 {
 		// The rep query heads that share a key head are the rows of one
 		// matmul against it (MEMDOORLLM_GGML_GQA_ROWS=1), so each key and value
@@ -356,7 +500,7 @@ func (p *kvPool) Row(j, n int) (engine.Tensor, engine.Tensor) {
 // rows copied over in one flush, the old buffers freed.
 func (p *kvPool) Grow(room int) {
 	b := p.b
-	room = (room + kvPad - 1) / kvPad * kvPad
+	room = p.b.poolRoom(room)
 	if room <= p.room {
 		return
 	}

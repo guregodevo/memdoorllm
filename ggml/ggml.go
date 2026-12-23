@@ -225,6 +225,7 @@ type Backend struct {
 	rowsFreed        []*tensor              // WriteRowsTogether: freed after its flush
 	rowsToHost       []hostAfterRows        // WriteRowsTogether: copied to host after its flush
 	noRoom           func() []engine.Tensor // OnNoRoom
+	roomCount        func() []engine.Tensor // OnRoomCount
 	convSkips        bool                   // the patch skips rows (memdoorllm_conv_update_v2)
 	convPlus         bool                   // the window mode adds a residual (memdoorllm_conv_update_v4)
 	convWindows      bool                   // the patch shifts windows of K inputs (memdoorllm_conv_update_v3)
@@ -241,8 +242,11 @@ type Backend struct {
 	// shorter; it filled first and moved, and a step read keys and values
 	// of two lengths (an abort at 11,168 tokens, 2026-11-27).
 	reservedFree int64
-	name         string
-	mu           sync.Mutex
+	// cacheTokenBytes is a conversation's cache bytes a token, all its
+	// caches together (SetCacheTokenBytes); 0 when not given.
+	cacheTokenBytes int64
+	name            string
+	mu              sync.Mutex
 
 	rec     *C.struct_ggml_context // the recording context: nodes not yet computed
 	pending []pendingRef           // their results, in order, held weakly
@@ -290,6 +294,12 @@ type Backend struct {
 		size  C.size_t
 		parts PeakParts
 	}
+	// reuseGalloc is a batch's graph allocator askRoom took back from the
+	// late frees, its graph computed, for the next layout (takeLateGalloc).
+	reuseGalloc C.ggml_gallocr_t
+	// padBatch is room the next layout takes past its graph's, for the
+	// growth of a prompt's next chunks (askRoom).
+	padBatch  int64
 	lastBatch struct {
 		bytes   C.size_t
 		results int
@@ -299,11 +309,34 @@ type Backend struct {
 	// of the chunk asked for, the largest batch laid out since, and what a
 	// token took in the largest chunk measured (its tokens and bytes).
 	chunk struct {
-		asked    int
-		peak     C.size_t
-		seenAt   int
-		perToken int64
+		asked, askedCtx int
+		peak            int64
+		// grow is how many growths a new batch of this prompt takes
+		// room for (askRoom, padBatch).
+		grow int
+		// lo and hi are what a token took in the prompts of the fewest
+		// and the most tokens measured: their line is what a context
+		// token adds (chunkFit) until slope is measured.
+		lo, hi chunkPoint
+		// cpeak is the largest layout since the prompt's last chunk was
+		// read (PrefillChunkRead); run is the first chunk of its size in
+		// the prompt, at ctx tokens; slope is what a context token adds
+		// to a chunk token, measured between two chunks of one size of one
+		// prompt (slopeOK), so a chunk's share that no token adds is not
+		// counted as one.
+		cpeak   int64
+		run     chunkPoint
+		runN    int
+		slope   int64
+		slopeOK bool
+		// readN is the largest chunk read: a prompt's next chunk grows to
+		// no size not read yet (PrefillChunkRead).
+		readN int
 	}
+	// askNeed is the layout askRoom planned for this flush, 0 when it
+	// did not: the bytes it needs, where a freed batch's buffer taken
+	// again (reuseBatch) or padded (padBatch) is larger.
+	askNeed int64
 	// Small constants every layer re-asks for: the RoPE positions of a step
 	// and the causal mask of a shape. Uploaded once, pinned.
 	positions map[[2]int]*tensor
@@ -565,7 +598,11 @@ type tensor struct {
 	dt    engine.DType
 	where string     // the op's call site, kept when tracing or checking
 	quant *quantCall // set on a QuantMatmul result: what a dump needs to replay it
-	q4    *tensor    // the Q4_1 repack of a packed weight, built once
+	// picked, on a mask PickedMask made: the picks it was made from, for
+	// an attention that reads each group of queries' picked keys only
+	// (SDPAMasked, sdpaPicked).
+	picked *pickedSrc
+	q4     *tensor // the Q4_1 repack of a packed weight, built once
 	// offCols, on an 8-bit weight's Q8_0 codes: the columns after the codes
 	// that hold its per-group offsets (affine8), 0 for any other tensor.
 	offCols int
@@ -973,7 +1010,13 @@ func (b *Backend) newFrom(dt engine.DType, shape []int, raw unsafe.Pointer, size
 	b.noteBuf(buf, heldLeaves)
 	logAlloc("leaf", C.ggml_nbytes(t), shape)
 	if size > 0 {
-		settle()
+		// A leaf's buffer is new: no graph still computing reads or writes
+		// it, so its copy waits for none on a GPU (ggml-cuda copies and
+		// waits on a stream of its own), and the host records on while
+		// the GPU computes (lateFree). MEMDOORLLM_GGML_LEAF_SETTLE=1 waits.
+		if b.cpu || leafSettle {
+			settle()
+		}
 		C.ggml_backend_tensor_set(t, raw, 0, C.size_t(size))
 	}
 	out := &tensor{t: t, ctx: ctx, buf: buf, shape: append([]int(nil), shape...), dt: dt}
@@ -986,11 +1029,18 @@ func (b *Backend) newFrom(dt engine.DType, shape []int, raw unsafe.Pointer, size
 	return out
 }
 
+// leafSettle is MEMDOORLLM_GGML_LEAF_SETTLE=1: a new leaf's copy waits for
+// a flush still computing (newFrom).
+var leafSettle = envvar.Getenv("MEMDOORLLM_GGML_LEAF_SETTLE") == "1"
+
 // Zeros is a tensor of zeros made on the device: a memset, no host copy
 // (engine.Zeroer).
 func (b *Backend) Zeros(dt engine.DType, shape ...int) engine.Tensor {
 	t := b.newFrom(dt, shape, nil, 0)
-	settle()
+	if b.cpu || leafSettle {
+		// A new buffer: on a GPU no graph computing reads it (newFrom).
+		settle()
+	}
 	C.ggml_backend_tensor_memset(t.t, 0, 0, C.ggml_nbytes(t.t))
 	return t
 }
@@ -1403,8 +1453,23 @@ func (b *Backend) flushLocked() {
 	b.jitFuse(g)
 	noteGraph(g)
 	t1 := time.Now()
+	b.askNeed = 0
 	b.askRoom(g)
-	galloc := C.ggml_gallocr_new(b.buft)
+	tAsk := time.Now()
+	galloc := b.reuseGalloc
+	b.reuseGalloc = nil
+	if galloc == nil {
+		galloc = C.ggml_gallocr_new(b.buft)
+	}
+	if pad := b.padBatch; pad > 0 {
+		b.padBatch = 0
+		roomy := C.ggml_get_mem_size(ctx)-C.ggml_used_mem(ctx) > 2*C.ggml_tensor_overhead()
+		if free := b.quickFree(); roomy && free > pad+askRoomMargin+int64(b.lastBatch.bytes) {
+			// A leaf no node reads: its bytes are laid out in the batch
+			// and never computed (askRoom, padBatch).
+			C.ggml_build_forward_expand(g, C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_I8, C.int64_t(pad)))
+		}
+	}
 	laid := allocGraph(galloc, g)
 	if !laid {
 		// What the device holds for results nobody holds any more is
@@ -1455,13 +1520,24 @@ func (b *Backend) flushLocked() {
 		C.ggml_free(ctx)
 		panic(fmt.Sprintf("ggml: no room on the device for a batch of %d results, %d of them held (%.1f MiB without reuse)", len(pending), len(live), float64(total)/(1<<20)))
 	}
+	tLaid := time.Now()
 	if ctxCheck {
 		checkFreedData(g)
 	}
 	b.lastBatch.bytes, b.lastBatch.results, b.lastBatch.held = C.ggml_gallocr_get_buffer_size(galloc, 0), len(pending), len(live)
 	b.notePeak(g, galloc, pending)
 	if b.chunk.asked > 0 {
-		b.chunk.peak = max(b.chunk.peak, b.lastBatch.bytes)
+		need := b.askNeed
+		if need == 0 {
+			need = int64(b.lastBatch.bytes) // a new allocator, nothing padded
+		}
+		// And the batches beside it: a slice of a chunk is laid out while
+		// the slice before holds its results. A 32k prompt of Qwen4-35B-A3B
+		// in chunks of 1,024 asked 1,019 MiB beside a slice's 810 MiB and
+		// found no room (RTX 3090, 2026-12-23).
+		need += b.liveBatches(galloc)
+		b.chunk.peak = max(b.chunk.peak, need)
+		b.chunk.cpeak = max(b.chunk.cpeak, need)
 	}
 	b.noteGalloc(galloc, heldBatches)
 	b.logResident()
@@ -1473,10 +1549,21 @@ func (b *Backend) flushLocked() {
 	var st C.enum_ggml_status
 	if asyncFlush && !prof && !check && len(b.devs) < 2 {
 		settle()
+		tWait := time.Now()
 		st = C.ggml_backend_graph_compute_async(b.be, g)
 		inflight.Lock()
 		inflight.be = b.be
 		inflight.Unlock()
+		if flushLog {
+			ms := func(a, z time.Time) float64 { return float64(z.Sub(a).Microseconds()) / 1000 }
+			now := time.Now()
+			fmt.Fprintf(os.Stderr, "ggml flush: %d nodes, recorded %.1f ms after the last, build %.1f, room %.1f (its layout %.1f, its wait %.1f), layout %.1f (allocGraph %.1f), wait %.1f, launch %.1f ms\n",
+				int(C.ggml_graph_n_nodes(g)), ms(lastFlush, t0), ms(t0, t1), ms(t1, tAsk), float64(askPlan.Microseconds())/1000, float64(askWait.Microseconds())/1000, ms(tAsk, t2), ms(tAsk, tLaid), ms(t2, tWait), ms(tWait, now))
+			lastFlush, askPlan, askWait = now, 0, 0
+			if C.ggml_graph_n_nodes(g) > 1000 {
+				fmt.Fprintf(os.Stderr, "ggml flush: batch %.1f MiB, %.1f MiB free; %s\n", float64(b.lastBatch.bytes)/(1<<20), float64(b.quickFree())/(1<<20), largestNodes(g, 8))
+			}
+		}
 	} else {
 		st = C.ggml_backend_graph_compute(b.be, g)
 	}
@@ -1630,13 +1717,47 @@ func (b *Backend) askRoom(g *C.struct_ggml_cgraph) {
 	if free >= askRoomBelow {
 		return
 	}
+	tp := time.Now()
 	m := C.ggml_gallocr_new(b.buft)
 	var size C.size_t
 	C.ggml_gallocr_reserve_n_size(m, g, nil, nil, &size)
 	C.ggml_gallocr_free(m)
+	askPlan = time.Since(tp)
+	b.askNeed = int64(size)
 	want := int64(size) + askRoomMargin
 	if free >= want {
 		return
+	}
+	if lateBytes() > 0 {
+		// The graph computing ends, then what was freed while it computed
+		// is: the host recorded this graph meanwhile (lateFree). A freed
+		// batch whose buffer holds this layout lays it out (reuseBatch).
+		tw := time.Now()
+		if reuseBatch {
+			var short int64
+			b.reuseGalloc, short = takeLateGalloc(int64(size))
+			if short > 0 && short < int64(size)/2 {
+				// The batch before was this layout's but shorter: a prompt's
+				// chunks grow with the context they read (~9 MB a chunk of
+				// 1,024 tokens at 20k-32k of Qwen4-35B-A3B). The new batch
+				// takes room for the next growths, twice as many each time
+				// it is short again in this prompt (PrefillChunk), so a
+				// prompt allocates a few times, not at every chunk.
+				b.chunk.grow = max(1, 2*b.chunk.grow)
+				b.padBatch = short * int64(b.chunk.grow)
+			}
+		} else {
+			settle()
+		}
+		askWait = time.Since(tw)
+		if b.reuseGalloc != nil {
+			b.noteAsk("a freed batch's buffer taken again", free, want)
+			return
+		}
+		if b.quickFree() >= want {
+			b.noteAsk("late frees freed", free, want)
+			return
+		}
 	}
 	memMu.Lock()
 	drainOwned(b.buft)
@@ -1660,6 +1781,18 @@ func (b *Backend) noteAsk(what string, free, want int64) {
 			float64(want-askRoomMargin)/(1<<20), float64(free)/(1<<20), what, float64(b.quickFree())/(1<<20))
 	}
 }
+
+// flushLog is MEMDOORLLM_GGML_FLUSH_LOG=1: each asynchronous flush's times
+// (the host's recording since the last, the build, askRoom, the layout,
+// the wait for the graph before, the launch) on stderr.
+var flushLog = envvar.Getenv("MEMDOORLLM_GGML_FLUSH_LOG") == "1"
+
+// lastFlush is when the last logged flush returned (flushLog); askPlan
+// and askWait what askRoom's layout and its wait for the device took.
+var (
+	lastFlush        time.Time
+	askPlan, askWait time.Duration
+)
 
 // askRoomOn is MEMDOORLLM_GGML_ASK_ROOM (on unless 0).
 var askRoomOn = envvar.Getenv("MEMDOORLLM_GGML_ASK_ROOM") != "0"
@@ -1690,6 +1823,7 @@ const reclaimRounds = 3
 // finalizers it queued run, and the pool of freed survivors' buffers
 // emptied. Called with b.mu held, never memMu (the finalizers take it).
 func (b *Backend) reclaimRound() {
+	settle() // and the late frees
 	runtime.GC()
 	done := make(chan struct{})
 	mark := new([16]byte)
@@ -1720,6 +1854,48 @@ var edgeRoom = func() int64 {
 // OnNoRoom sets what gives up tensors when an allocation finds no room
 // (engine.RoomMaker).
 func (b *Backend) OnNoRoom(f func() []engine.Tensor) { b.noRoom = f }
+
+// OnRoomCount sets what lists the tensors OnNoRoom's function would give up
+// (engine.RoomCounter).
+func (b *Backend) OnRoomCount(f func() []engine.Tensor) { b.roomCount = f }
+
+var _ engine.RoomCounter = (*Backend)(nil)
+
+// givable is the device bytes OnNoRoom's function would give up: each
+// tensor's own buffer, a batch's when every reference to it is given up,
+// else the tensor's own bytes (a piece of a shared buffer).
+func (b *Backend) givable() int64 {
+	if b.roomCount == nil || b.cpu {
+		return 0
+	}
+	ts := b.roomCount()
+	memMu.Lock()
+	defer memMu.Unlock()
+	var n int64
+	refs := map[*batch]int{}
+	for _, t := range ts {
+		x, ok := t.(*tensor)
+		if !ok || x == nil || x.freed {
+			continue
+		}
+		switch {
+		case x.buf != nil:
+			n += int64(C.ggml_backend_buffer_get_size(x.buf))
+		case x.grp != nil:
+			if refs[x.grp]++; refs[x.grp] == x.grp.refs {
+				if x.grp.buf != nil {
+					n += int64(C.ggml_backend_buffer_get_size(x.grp.buf))
+				}
+				if x.grp.galloc != nil {
+					n += int64(C.ggml_gallocr_get_buffer_size(x.grp.galloc, 0))
+				}
+			}
+		case x.t != nil:
+			n += int64(C.ggml_nbytes(x.t))
+		}
+	}
+	return n
+}
 
 // KeepRoom gives up what OnNoRoom's function gives until want bytes of the
 // device are free (engine.RoomKeeper); how many it gave up.
@@ -1773,6 +1949,9 @@ func (b *Backend) allocCtx(ctx *C.struct_ggml_context) C.ggml_backend_buffer_t {
 		return C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
 	}
 	buf := try()
+	if buf == nil && freeLate() {
+		buf = try()
+	}
 	if buf == nil && b.drainKept() {
 		buf = try()
 	}
@@ -1885,13 +2064,14 @@ var (
 // devFree is the free memory of the backend's device in bytes, 0 when it
 // names none.
 func (b *Backend) devFree() int64 {
+	late := lateBytes()
 	if len(b.devs) > 1 {
-		return int64(C.memdoorllm_dev_free(b.be))
+		return int64(C.memdoorllm_dev_free(b.be)) + late
 	}
 	if free, ok := b.cudaFree(); ok {
-		return free
+		return free + late
 	}
-	return int64(C.memdoorllm_dev_free(b.be))
+	return int64(C.memdoorllm_dev_free(b.be)) + late
 }
 
 // leastFree is the free bytes of the device with the fewest.
@@ -2256,8 +2436,14 @@ func (b *Backend) Floats(t engine.Tensor) []float32 {
 }
 
 func (b *Backend) Ints(t engine.Tensor) []int32 {
-	b.flush()
 	x := as(t)
+	if x.host != nil && x.t != nil && x.t.op == C.GGML_OP_NONE && len(x.host) == numel(x.shape) {
+		// Ids the host made: read from the device, they waited for the
+		// graph computing (settle), ~70 ms at each 1,024-token chunk of
+		// Qwen4-35B-A3B's prompt (its n-grams are hashed on the host).
+		return append([]int32(nil), x.host...)
+	}
+	b.flush()
 	n := numel(x.shape)
 	out := make([]int32, n)
 	if n == 0 {
@@ -2381,6 +2567,15 @@ func (b *Backend) SiLU(x engine.Tensor) engine.Tensor {
 		return C.ggml_silu(c, t)
 	})
 }
+
+// ReLU is relu(x), in f32 (engine.Rectifier).
+func (b *Backend) ReLU(x engine.Tensor) engine.Tensor {
+	return b.unary(x, func(c *C.struct_ggml_context, t *C.struct_ggml_tensor) *C.struct_ggml_tensor {
+		return C.ggml_relu(c, t)
+	})
+}
+
+var _ engine.Rectifier = (*Backend)(nil)
 
 // ReluSquared is relu(x)², in f32 (engine.ReluSquarer).
 func (b *Backend) ReluSquared(x engine.Tensor) engine.Tensor {
@@ -2908,7 +3103,7 @@ func (b *Backend) newCacheBuffer(shape []int, axis int, vt bool, off int) *batch
 	// MEMDOORLLM_KV=q8_0 without flash attention the keys are Q8_0 and the
 	// values f16 (TestALayersKeysAndValuesGetTheSameRoom).
 	need := shape[axis]
-	return b.newCacheBufferSpare(shape, axis, vt, off, reservedSpare(need, b.reserved, numel(shape)/need*2, b.reservedFree))
+	return b.newCacheBufferSpare(shape, axis, vt, off, reservedSpare(need, b.reserved, numel(shape)/need*2, b.reservedFree, b.cacheTokenBytes))
 }
 
 // newCacheBufferSpare is newCacheBuffer with spare tokens of room past
@@ -3019,25 +3214,49 @@ func (b *Backend) poolBuffer(shape []int, vt bool, typ C.enum_ggml_type) *tensor
 
 // reservedSpare is the spare room, in tokens, of a cache buffer that holds
 // need tokens at perToken bytes each when the request reserved room for
-// reserved tokens: the reservation, unless it is more than a 256th of the
-// device's free memory, then what that holds, and never less than
-// cacheSpare. A model has many caches (Inkling 2 Mini: 96, 196 KB a token
-// between them) and each reserved the whole request: one with max_tokens
-// 120,000 asked for 23 GB and was refused ("no room on the device for the
-// cache", RTX 5000 Ada 32 GB, 2026-11-27) before it had written a token. A
-// cache past its room moves to a larger buffer, as one with no reservation.
-func reservedSpare(need, reserved, perToken int, free int64) int {
+// reserved tokens: the reservation, no more than the tokens the device's
+// free memory holds for every cache of a conversation (total bytes a token
+// between them, the model's config: SetCacheTokenBytes), and never less
+// than cacheSpare; a buffer grown with no reservation grows no further
+// than that either. A model has many caches (Inkling 2 Mini: 96, 196 KB a
+// token between them) and each reserved the whole request: one with
+// max_tokens 120,000 asked for 23 GB and was refused ("no room on the
+// device for the cache", RTX 5000 Ada 32 GB, 2026-11-27) before it had
+// written a token. Bounded instead by a 256th of the free memory a cache,
+// Qwen4-35B-A3B's ~30 caches reserved ~6k tokens on a 24 GB card, grew by
+// half again past them, and a 64k prompt found no room for a copy at
+// 53,504 tokens, 43.7 KB a token held against 22.5 (RTX 3090, finding
+// 443). Without the total, a 256th of the free memory a cache.
+func reservedSpare(need, reserved, perToken int, free, total int64) int {
 	spare := cacheSpare(need)
+	fits := -1
+	switch {
+	case total > 0 && free > 0:
+		fits = int(free / total)
+	case perToken > 0 && free > 0:
+		fits = int(free / 256 / int64(perToken))
+	}
+	if total > 0 && fits >= 0 && need+spare > fits {
+		spare = max(cacheGrow, fits-need)
+	}
 	want := reserved - need
 	if want <= spare {
 		return spare
 	}
-	if perToken > 0 && free > 0 {
-		if fits := int(free / 256 / int64(perToken)); fits < need+want {
-			want = fits - need
-		}
+	if fits >= 0 && fits < need+want {
+		want = fits - need
 	}
 	return max(spare, want)
+}
+
+// SetCacheTokenBytes sets the bytes a token of a conversation's caches
+// take between them, from the model's config (rule 7): what a cache's
+// reservation and growth are bounded by (reservedSpare); 0 for a 256th of
+// the free memory a cache.
+func (b *Backend) SetCacheTokenBytes(n int64) {
+	b.mu.Lock()
+	b.cacheTokenBytes = n
+	b.mu.Unlock()
 }
 
 // cacheGrow is the least spare room a cache buffer is made with, in tokens.
@@ -3145,6 +3364,7 @@ func settle() {
 		inflight.be = nil
 	}
 	inflight.Unlock()
+	freeLate()
 }
 
 func logAlloc(what string, bytes C.size_t, shape []int) {
@@ -4073,6 +4293,58 @@ func SetFreshFlash(on bool) bool {
 	freshFlash = on
 	return old
 }
+
+// SDPAMasked is a prompt chunk's attention under the mask an indexer made
+// (engine.MaskedAttention), by ggml's flash attention kernel on a GPU with
+// MEMDOORLLM_GGML_FLASH_PROMPT: the scores are never held. Computed as
+// three ops, a chunk past Qwen4's budget of 2,048 keys held its scores,
+// [T, L, heads] in f32: a 256-token chunk at 26k tokens asked for 35 GB of
+// nodes and found no room on a 24 GB card, and a 32k prompt read in 31.9 s
+// where llama.cpp took 11.4 (RTX 3090, finding 443). keep is passed on
+// with MEMDOORLLM_GGML_PROMPT_SPARSE.
+func (b *Backend) SDPAMasked(q, k, v engine.Tensor, scale float32, mask engine.Tensor, keep int) (engine.Tensor, bool) {
+	tq, tk, tv := as(q), as(k), as(v)
+	H, Lq, Dv := tq.shape[1], tq.shape[2], tv.shape[3]
+	if !freshFlash || b.flash || b.cpu || Lq < 32 || tq.shape[0] != 1 || tk.kv8() || tv.kv8() || b.sinks != nil || !flashHeads(tk.shape[3], Dv, H, tk.shape[1], tk.shape[2]) {
+		return nil, false
+	}
+	if ps := as(mask).picked; ps != nil && b.JITAvailable() {
+		if out := b.sdpaPicked(q, k, v, scale, ps); out != nil {
+			return out, true
+		}
+	}
+	if !promptSparse {
+		keep = 0
+	}
+	return b.sdpaMasked(q, k, v, scale, mask, keep), true
+}
+
+// promptSparse (MEMDOORLLM_GGML_PROMPT_SPARSE=1): SDPAMasked tells the
+// flash kernel the most keys a query keeps (ggml_flash_attn_ext_set_n_kv_max),
+// and ggml-cuda reads only those where it judges it pays (fattn.cu: past
+// twice a tile's keys). Lists of each 8 queries' keys made in the graph
+// (ggml_flash_attn_ext_rows, as llama.cpp's QSA) were slower: a 32k
+// prompt's first token 12.9 -> 15.0 s on an RTX 3090 (2026-12-22).
+var promptSparse = envvar.Getenv("MEMDOORLLM_GGML_PROMPT_SPARSE") == "1"
+
+// sdpaMasked is SDPAMasked's op, keep > 0 the most keys a query reads.
+func (b *Backend) sdpaMasked(q, k, v engine.Tensor, scale float32, mask engine.Tensor, keep int) engine.Tensor {
+	tq, tk, tv, tm := as(q), as(k), as(v), as(mask)
+	H, Lq, Dv := tq.shape[1], tq.shape[2], tv.shape[3]
+	return b.op(engine.F32, []int{1, H, Lq, Dv}, []*tensor{tq, tk, tv, tm}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		kk := C.ggml_cast(ctx, contig(ctx, tk.t), C.GGML_TYPE_F16)
+		vv := C.ggml_cast(ctx, contig(ctx, tv.t), C.GGML_TYPE_F16) // a value cache kept transposed, copied back
+		m := C.ggml_cast(ctx, contig(ctx, tm.t), C.GGML_TYPE_F16)
+		r := C.ggml_flash_attn_ext(ctx, f32(ctx, tq), kk, vv, m, C.float(scale), 0, C.float(b.softcap)) // ne (Dv, H, Lq, 1)
+		C.ggml_prec_set_acc(r, C.GGML_PREC_F32)
+		if keep > 0 {
+			C.ggml_flash_attn_ext_set_n_kv_max(r, C.int32_t(keep))
+		}
+		return C.ggml_cont(ctx, C.ggml_permute(ctx, r, 0, 2, 1, 3)) // ne (Dv, Lq, H, 1)
+	})
+}
+
+var _ engine.MaskedAttention = (*Backend)(nil)
 
 // SDPARows is one decode step's attention for B conversations in one op
 // (engine.RowAttention): row j of q [B, H, 1, D] over its own cache's keys

@@ -190,11 +190,15 @@ func TestGGMLRepliesDecodedTogetherAreTheRepliesAlone(t *testing.T) {
 		name, replay   string
 		steps, leaveAt int
 		mask, move     bool
-	}{{"recorded, under the budget", "cpu", 6, 3, false, false}, {"recorded, past the budget", "cpu", 12, -1, false, false}, {"not recorded", "0", 6, 3, false, false},
-		{"past the budget, the picks made on the device", "cpu", 12, -1, true, false},
+		pooled         bool
+	}{{"recorded, under the budget", "cpu", 6, 3, false, false, false}, {"recorded, past the budget", "cpu", 12, -1, false, false, false}, {"not recorded", "0", 6, 3, false, false, false},
+		{"past the budget, the picks made on the device", "cpu", 12, -1, true, false, false},
 		// Rows moved into and out of place (MEMDOORLLM_MOVE_ROWS, on for
 		// a server of several slots), one reply ending past the budget.
-		{"past the budget, the picks made on the device, rows moved, one leaving", "cpu", 12, 10, true, true}} {
+		{"past the budget, the picks made on the device, rows moved, one leaving", "cpu", 12, 10, true, true, false},
+		// Each block's key kept in its last slot (MEMDOORLLM_POOLED_KEYS),
+		// alone and together: rows crossing blocks at other steps.
+		{"past the budget, the blocks' keys kept", "cpu", 12, 10, true, true, true}} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Setenv("MEMDOORLLM_GGML_REPLAY", c.replay)
 			b := ggml.New()
@@ -221,6 +225,9 @@ func TestGGMLRepliesDecodedTogetherAreTheRepliesAlone(t *testing.T) {
 				t.Cleanup(func() { engine.MoveRows = was })
 			}
 			m, want := loadTiny(t, b, "f32")
+			if c.pooled && !m.SetPooledKeys(b, true) {
+				t.Fatal("the backend cannot keep the blocks' keys")
+			}
 			b.PinAll()
 			checkRepliesTogether(t, b, m, wantInts(t, want, "tokens"), c.steps, c.leaveAt, tol)
 		})

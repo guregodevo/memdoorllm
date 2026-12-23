@@ -2,6 +2,7 @@
 // Ollama does, for any OpenAI-compatible client:
 //
 //	memdoorllm pull [NAME]                download a model (none: the one that fits this machine)
+//	memdoorllm draft NAME FROM            NAME's multi-token prediction layers, from FROM's checkpoint (mtp.safetensors)
 //	memdoorllm list                       the installed models
 //	memdoorllm serve [--port N] [--model NAME] [--host ADDR] [--detach] [--edit]
 //	memdoorllm start [--port N] [--model NAME] [--host ADDR] [--log FILE] [--edit]   serve --detach
@@ -38,6 +39,10 @@ func main() {
 		list()
 	case "pull":
 		if err := pull(os.Args[2:]); err != nil {
+			fail(err)
+		}
+	case "draft":
+		if err := draft(os.Args[2:]); err != nil {
 			fail(err)
 		}
 	case "serve":
@@ -80,6 +85,7 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage: memdoorllm pull [NAME]
+       memdoorllm draft NAME FROM
        memdoorllm list
        memdoorllm serve   [--port 8090] [--host 127.0.0.1] [--model NAME] [--detach] [--log FILE] [--edit]
        memdoorllm start   [--port 8090] [--host 127.0.0.1] [--model NAME] [--log FILE] [--edit]

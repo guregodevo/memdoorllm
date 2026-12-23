@@ -644,13 +644,36 @@ func TestAReservationIsCutToWhatTheDeviceHolds(t *testing.T) {
 		{1000, 0, cacheSpare(1000)},
 		{30000, 120000, cacheSpare(30000)},
 	} {
-		if got := reservedSpare(c.need, c.reserved, perToken, free); got != c.want {
+		if got := reservedSpare(c.need, c.reserved, perToken, free, 0); got != c.want {
 			t.Errorf("%d tokens, %d reserved: %d spare, want %d", c.need, c.reserved, got, c.want)
 		}
 	}
 	// A device that does not say what it has free keeps the reservation.
-	if got := reservedSpare(1000, 120000, perToken, 0); got != 119000 {
+	if got := reservedSpare(1000, 120000, perToken, 0, 0); got != 119000 {
 		t.Errorf("no free figure: %d spare, want 119000", got)
+	}
+}
+
+// A CONVERSATION'S CACHES RESERVE WHAT THE FREE MEMORY HOLDS OF THEM ALL.
+//
+// Given the bytes a token of all a conversation's caches (the config's),
+// each cache reserves up to the tokens the free memory holds at that
+// rate, not a 256th of it: 1.6 GB free and 24.5 KB a token hold 66,873
+// tokens, so a prompt of 64,000 reserves its own. A cache grown with no
+// reservation grows no further than that: at 53,504 tokens, half again
+// (80,256) does not fit, and it grows to the 66,873.
+func TestAConversationsCachesReserveWhatTheFreeMemoryHoldsOfThemAll(t *testing.T) {
+	const free, total, perToken = 1600 << 20, 24<<10 + 512, 1024
+	fits := int(int64(free) / int64(total))
+	for _, c := range []struct{ need, reserved, want int }{
+		{512, 64256, 64256 - 512},
+		{512, 120000, fits - 512},
+		{53504, 0, fits - 53504},
+		{1000, 0, cacheSpare(1000)},
+	} {
+		if got := reservedSpare(c.need, c.reserved, perToken, free, total); got != c.want {
+			t.Errorf("%d tokens, %d reserved: %d spare, want %d", c.need, c.reserved, got, c.want)
+		}
 	}
 }
 

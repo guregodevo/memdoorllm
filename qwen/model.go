@@ -449,6 +449,15 @@ func sampleCandidates(ids []int32, vals []float32, p SampleParams, recent []int3
 			}
 		}
 	}
+	if p.Temp <= 0 { // greedy: the first of the best, as argmax over every logit
+		best := 0
+		for i := range v {
+			if v[i] > v[best] {
+				best = i
+			}
+		}
+		return ids[ord[best]]
+	}
 	idx := topProbs(v, p.TopK, nil)
 	return ids[ord[idx[drawTopK(idx, v, p, drawUniform(p.Seed, len(recent)))]]]
 }
