@@ -124,6 +124,20 @@ func (b *Backend) noteGalloc(g C.ggml_gallocr_t, what string) {
 	ledger.Unlock()
 }
 
+// liveBatches is the bytes of b's batches whose results are still held,
+// but g's: what a layout has beside it on the device.
+func (b *Backend) liveBatches(g C.ggml_gallocr_t) int64 {
+	ledger.Lock()
+	defer ledger.Unlock()
+	var n int64
+	for k, h := range ledger.gallocs {
+		if h.owner == b && h.what == heldBatches && k != g {
+			n += h.bytes
+		}
+	}
+	return n
+}
+
 // freeGalloc frees a graph allocator, its buffer and its count.
 func freeGalloc(g C.ggml_gallocr_t) {
 	if g == nil {

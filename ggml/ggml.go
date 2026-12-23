@@ -1528,6 +1528,11 @@ func (b *Backend) flushLocked() {
 		if need == 0 {
 			need = int64(b.lastBatch.bytes) // a new allocator, nothing padded
 		}
+		// And the batches beside it: a slice of a chunk is laid out while
+		// the slice before holds its results. A 32k prompt of Qwen4-35B-A3B
+		// in chunks of 1,024 asked 1,019 MiB beside a slice's 810 MiB and
+		// found no room (RTX 3090, 2026-12-23).
+		need += b.liveBatches(galloc)
 		b.chunk.peak = max(b.chunk.peak, need)
 		b.chunk.cpeak = max(b.chunk.cpeak, need)
 	}
