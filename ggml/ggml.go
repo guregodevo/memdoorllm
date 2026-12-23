@@ -570,7 +570,11 @@ type tensor struct {
 	dt    engine.DType
 	where string     // the op's call site, kept when tracing or checking
 	quant *quantCall // set on a QuantMatmul result: what a dump needs to replay it
-	q4    *tensor    // the Q4_1 repack of a packed weight, built once
+	// picked, on a mask PickedMask made: the picks it was made from, for
+	// an attention that reads each group of queries' picked keys only
+	// (SDPAMasked, sdpaPicked).
+	picked *pickedSrc
+	q4     *tensor // the Q4_1 repack of a packed weight, built once
 	// offCols, on an 8-bit weight's Q8_0 codes: the columns after the codes
 	// that hold its per-group offsets (affine8), 0 for any other tensor.
 	offCols int
@@ -4116,6 +4120,11 @@ func (b *Backend) SDPAMasked(q, k, v engine.Tensor, scale float32, mask engine.T
 	H, Lq, Dv := tq.shape[1], tq.shape[2], tv.shape[3]
 	if !freshFlash || b.flash || b.cpu || Lq < 32 || tq.shape[0] != 1 || tk.kv8() || tv.kv8() || b.sinks != nil || !flashHeads(tk.shape[3], Dv, H, tk.shape[1], tk.shape[2]) {
 		return nil, false
+	}
+	if ps := as(mask).picked; ps != nil && b.JITAvailable() {
+		if out := b.sdpaPicked(q, k, v, scale, ps); out != nil {
+			return out, true
+		}
 	}
 	if !promptSparse {
 		keep = 0

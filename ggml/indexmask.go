@@ -232,9 +232,11 @@ func (b *Backend) PickedMask(picks, scores engine.Tensor, positions []int, T, r 
 		}
 		return v
 	}, L, r))
-	return b.op(engine.F32, []int{L, T}, []*tensor{tp, ts, own}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+	m := as(b.op(engine.F32, []int{L, T}, []*tensor{tp, ts, own}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		zeros := C.ggml_reshape_2d(ctx, C.ggml_scale(ctx, C.ggml_arange(ctx, 0, C.float(T), 1), 0), C.int64_t(T), 1)
 		cells := C.ggml_cast(ctx, C.ggml_reshape_2d(ctx, C.ggml_arange(ctx, 0, C.float(nb*r), 1), C.int64_t(r), C.int64_t(nb)), C.GGML_TYPE_I32)
 		return C.ggml_top_k_mask(ctx, zeros, contig(ctx, tp.t), contig(ctx, ts.t), cells, contig(ctx, own.t)) // ne (T, L)
-	})
+	}))
+	m.picked = &pickedSrc{picks: tp, scores: ts, own: own, r: r, T: T}
+	return m
 }
