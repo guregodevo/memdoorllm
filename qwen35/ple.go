@@ -2,6 +2,7 @@ package qwen35
 
 import (
 	"fmt"
+	"runtime"
 	"sync"
 
 	"github.com/guregodevo/memdoorllm/blocks"
@@ -120,22 +121,32 @@ func (p *PLE) embed(toks []int32, offs []int, rows bool, hists []*histCache) ([]
 	for h := 1; h < heads; h++ {
 		col[h] = col[h-1] + p.tables[h-1].dim
 	}
-	// The rows are read together: a cold one is a read of the disk each.
+	// The rows are read together: a cold one is a read of the disk each,
+	// and a warm one is decoded on the host. Each head's tokens in spans
+	// over the cores: a head a goroutine, a 1,024-token chunk of a prompt
+	// took ~33 ms of the host while the GPU waited, ~1 s of a 32k
+	// prompt's 9.1 s on an RTX 3090 (2026-12-23).
+	span := max(16, (len(toks)*heads+runtime.GOMAXPROCS(0)-1)/runtime.GOMAXPROCS(0))
 	var wg sync.WaitGroup
-	errs := make([]error, heads)
+	var errMu sync.Mutex
+	var errs []error
 	for h := 0; h < heads; h++ {
-		wg.Add(1)
-		go func(h int) {
-			defer wg.Done()
-			t := p.tables[h]
-			for j := range toks {
-				o := j*p.Dim + col[h]
-				if err := t.row(p.st, int(at[j*heads+h]), out[o:o+t.dim]); err != nil {
-					errs[h] = err
-					return
+		for j0 := 0; j0 < len(toks); j0 += span {
+			wg.Add(1)
+			go func(h, j0, j1 int) {
+				defer wg.Done()
+				t := p.tables[h]
+				for j := j0; j < j1; j++ {
+					o := j*p.Dim + col[h]
+					if err := t.row(p.st, int(at[j*heads+h]), out[o:o+t.dim]); err != nil {
+						errMu.Lock()
+						errs = append(errs, err)
+						errMu.Unlock()
+						return
+					}
 				}
-			}
-		}(h)
+			}(h, j0, min(j0+span, len(toks)))
+		}
 	}
 	wg.Wait()
 	for _, err := range errs {
