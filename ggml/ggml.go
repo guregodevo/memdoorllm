@@ -1426,6 +1426,7 @@ func (b *Backend) flushLocked() {
 	noteGraph(g)
 	t1 := time.Now()
 	b.askRoom(g)
+	tAsk := time.Now()
 	galloc := C.ggml_gallocr_new(b.buft)
 	laid := allocGraph(galloc, g)
 	if !laid {
@@ -1495,10 +1496,18 @@ func (b *Backend) flushLocked() {
 	var st C.enum_ggml_status
 	if asyncFlush && !prof && !check && len(b.devs) < 2 {
 		settle()
+		tWait := time.Now()
 		st = C.ggml_backend_graph_compute_async(b.be, g)
 		inflight.Lock()
 		inflight.be = b.be
 		inflight.Unlock()
+		if flushLog {
+			ms := func(a, z time.Time) float64 { return float64(z.Sub(a).Microseconds()) / 1000 }
+			now := time.Now()
+			fmt.Fprintf(os.Stderr, "ggml flush: %d nodes, recorded %.1f ms after the last, build %.1f, room %.1f, layout %.1f, wait %.1f, launch %.1f ms\n",
+				int(C.ggml_graph_n_nodes(g)), ms(lastFlush, t0), ms(t0, t1), ms(t1, tAsk), ms(tAsk, t2), ms(t2, tWait), ms(tWait, now))
+			lastFlush = now
+		}
 	} else {
 		st = C.ggml_backend_graph_compute(b.be, g)
 	}
@@ -1691,6 +1700,14 @@ func (b *Backend) noteAsk(what string, free, want int64) {
 			float64(want-askRoomMargin)/(1<<20), float64(free)/(1<<20), what, float64(b.quickFree())/(1<<20))
 	}
 }
+
+// flushLog is MEMDOORLLM_GGML_FLUSH_LOG=1: each asynchronous flush's times
+// (the host's recording since the last, the build, askRoom, the layout,
+// the wait for the graph before, the launch) on stderr.
+var flushLog = envvar.Getenv("MEMDOORLLM_GGML_FLUSH_LOG") == "1"
+
+// lastFlush is when the last logged flush returned (flushLog).
+var lastFlush time.Time
 
 // askRoomOn is MEMDOORLLM_GGML_ASK_ROOM (on unless 0).
 var askRoomOn = envvar.Getenv("MEMDOORLLM_GGML_ASK_ROOM") != "0"
