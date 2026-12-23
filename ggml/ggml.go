@@ -1660,6 +1660,15 @@ func (b *Backend) askRoom(g *C.struct_ggml_cgraph) {
 	if free >= want {
 		return
 	}
+	if lateBytes() > 0 {
+		// The graph computing ends, then what was freed while it computed
+		// is: the host recorded this graph meanwhile (lateFree).
+		settle()
+		if b.quickFree() >= want {
+			b.noteAsk("late frees freed", free, want)
+			return
+		}
+	}
 	memMu.Lock()
 	drainOwned(b.buft)
 	memMu.Unlock()
@@ -1712,6 +1721,7 @@ const reclaimRounds = 3
 // finalizers it queued run, and the pool of freed survivors' buffers
 // emptied. Called with b.mu held, never memMu (the finalizers take it).
 func (b *Backend) reclaimRound() {
+	settle() // and the late frees
 	runtime.GC()
 	done := make(chan struct{})
 	mark := new([16]byte)
@@ -1910,14 +1920,14 @@ var (
 // devFree is the free memory of the backend's device in bytes, 0 when it
 // names none.
 func (b *Backend) devFree() int64 {
-	freeLate()
+	late := lateBytes()
 	if len(b.devs) > 1 {
-		return int64(C.memdoorllm_dev_free(b.be))
+		return int64(C.memdoorllm_dev_free(b.be)) + late
 	}
 	if free, ok := b.cudaFree(); ok {
-		return free
+		return free + late
 	}
-	return int64(C.memdoorllm_dev_free(b.be))
+	return int64(C.memdoorllm_dev_free(b.be)) + late
 }
 
 // leastFree is the free bytes of the device with the fewest.

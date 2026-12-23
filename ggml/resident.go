@@ -82,6 +82,7 @@ func freeBuf(buf C.ggml_backend_buffer_t) {
 	if lateFree && !bool(C.ggml_backend_buffer_is_host(buf)) && inFlight() {
 		late.Lock()
 		late.bufs = append(late.bufs, buf)
+		late.bytes += int64(C.ggml_backend_buffer_get_size(buf))
 		late.Unlock()
 		return
 	}
@@ -134,6 +135,7 @@ func freeGalloc(g C.ggml_gallocr_t) {
 	if lateFree && inFlight() {
 		late.Lock()
 		late.gallocs = append(late.gallocs, g)
+		late.bytes += int64(C.ggml_gallocr_get_buffer_size(g, 0))
 		late.Unlock()
 		return
 	}
@@ -278,6 +280,15 @@ var late struct {
 	sync.Mutex
 	bufs    []C.ggml_backend_buffer_t
 	gallocs []C.ggml_gallocr_t
+	bytes   int64
+}
+
+// lateBytes is what the late frees will give back: free memory counts it
+// (devFree, quickFree), and an allocation that finds no room frees them.
+func lateBytes() int64 {
+	late.Lock()
+	defer late.Unlock()
+	return late.bytes
 }
 
 // inFlight is whether a flush may still be computing (settle).
@@ -288,12 +299,12 @@ func inFlight() bool {
 }
 
 // freeLate frees what was freed late: at a wait for the device (settle),
-// and before free memory is read or an allocation tried again. It says
-// whether it freed any.
+// and when an allocation finds no room (it waits for the device then). It
+// says whether it freed any.
 func freeLate() bool {
 	late.Lock()
 	bufs, gs := late.bufs, late.gallocs
-	late.bufs, late.gallocs = nil, nil
+	late.bufs, late.gallocs, late.bytes = nil, nil, 0
 	late.Unlock()
 	for _, buf := range bufs {
 		freeBufNow(buf, "freed late")
