@@ -1408,6 +1408,7 @@ func (b *Backend) flushLocked() {
 		runtime.GC()
 	}
 	live := make([]*tensor, 0, len(pending))
+	var aliased map[*tensor]bool // results whose memory is another tensor's
 	for _, p := range pending {
 		t := p.strong
 		if t == nil {
@@ -1421,6 +1422,12 @@ func (b *Backend) flushLocked() {
 			// output; without the flag the 30B MoE read never-written
 			// memory as its activations.
 			keep(p.node)
+			if viewOfLeaf(t.t) {
+				if aliased == nil {
+					aliased = map[*tensor]bool{}
+				}
+				aliased[t] = true
+			}
 			if viewOfResult(t.t) {
 				// A strided view of a result of this graph (SliceView)
 				// that the model still holds: the copy that gives it
@@ -1667,6 +1674,15 @@ func (b *Backend) flushLocked() {
 	}
 	for _, t := range live {
 		t.grp = grp
+		if aliased[t] {
+			// A view of memory this graph did not make (a cut of a cache:
+			// the draft layer's keys cut back after its proposal) is given
+			// none: its values stay in the tensor it views, which its
+			// dependencies hold. Let go, that cache's buffer was freed by
+			// its finalizer and the next append copied from freed memory
+			// (cudaMemcpyAsync: invalid argument, #507).
+			continue
+		}
 		t.deps, t.via = nil, nil
 	}
 	// A batch's buffer is the graph's peak, and it stays whole while one
@@ -2140,6 +2156,19 @@ func viewOfResult(n *C.struct_ggml_tensor) bool {
 	return src.op != C.GGML_OP_NONE
 }
 
+// viewOfLeaf reports whether n is a view of memory that is not this
+// graph's: its root a leaf (a cache, a weight, a result already computed).
+func viewOfLeaf(n *C.struct_ggml_tensor) bool {
+	if n == nil || n.view_src == nil {
+		return false
+	}
+	src := n.view_src
+	for src.view_src != nil {
+		src = src.view_src
+	}
+	return src.op == C.GGML_OP_NONE
+}
+
 // opHist is the graph's node count per op, most frequent first.
 // largestNodes names the n largest nodes of g, op, shape and MiB: what a
 // batch that did not fit asked for.
@@ -2355,6 +2384,10 @@ func (b *Backend) ownLocked(x *tensor) {
 	x.grp.release()
 	memMu.Unlock()
 	x.grp, x.t, x.ctx = nil, t, ctx
+	// Its memory is its own now: what a view of another tensor's held for
+	// it (the flush kept it, aliased) goes, as a copy's source may once the
+	// copy is queued (a free waits for the device, or is late).
+	x.deps, x.via = nil, nil
 	x.setSurvivor(buf, sl, at)
 }
 
