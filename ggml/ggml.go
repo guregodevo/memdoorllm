@@ -970,42 +970,18 @@ func (b *Backend) newFrom(dt engine.DType, shape []int, raw unsafe.Pointer, size
 	ctx := newCtx(ctxMem)
 	n := ne(shape)
 	t := C.memdoorllm_new(ctx, ggmlType(dt), n[0], n[1], n[2], n[3])
-	// A buffer kept for reuse of the size this leaf's own would be
-	// (ownPool), and the leaf's buffer kept when it is freed: a prompt's
-	// chunk made ~65 leaves (positions, convolution windows) and freed
-	// them, a cudaMalloc and a cudaFree each, 2,212 of them and ~1 s of a
-	// 32k prompt's 11.2 s on an RTX 3090 (2026-12-23).
-	buft := C.ggml_backend_get_default_buffer_type(b.be)
-	al := C.ggml_backend_buft_get_alignment(buft)
-	need := (C.ggml_backend_buft_get_alloc_size(buft, t) + al - 1) / al * al
-	var buf C.ggml_backend_buffer_t
-	memMu.Lock()
-	if leafPool && len(ownPool.free[ownKey{buft, need}]) > 0 {
-		buf = b.takeOwned(buft, need)
-	}
-	memMu.Unlock()
-	if buf != nil && C.ggml_backend_tensor_alloc(buf, t, C.ggml_backend_buffer_get_base(buf)) != C.GGML_STATUS_SUCCESS {
-		memMu.Lock()
-		giveOwned(buf)
-		memMu.Unlock()
-		buf = nil
-	}
+	buf := b.allocCtx(ctx)
 	if buf == nil {
-		buf = b.allocCtx(ctx)
-		if buf == nil {
-			C.ggml_free(ctx)
-			panic(fmt.Sprintf("ggml: no room on the device for a leaf of %v", shape))
-		}
-		b.noteBuf(buf, heldLeaves)
-	} else {
-		b.relabel(buf, heldLeaves)
+		C.ggml_free(ctx)
+		panic(fmt.Sprintf("ggml: no room on the device for a leaf of %v", shape))
 	}
+	b.noteBuf(buf, heldLeaves)
 	logAlloc("leaf", C.ggml_nbytes(t), shape)
 	if size > 0 {
 		settle()
 		C.ggml_backend_tensor_set(t, raw, 0, C.size_t(size))
 	}
-	out := &tensor{t: t, ctx: ctx, buf: buf, pooled: leafPool, shape: append([]int(nil), shape...), dt: dt}
+	out := &tensor{t: t, ctx: ctx, buf: buf, shape: append([]int(nil), shape...), dt: dt}
 	b.track(out)
 	b.mu.Lock()
 	if b.rec0 != nil {
@@ -1014,10 +990,6 @@ func (b *Backend) newFrom(dt engine.DType, shape []int, raw unsafe.Pointer, size
 	b.mu.Unlock()
 	return out
 }
-
-// leafPool is whether a freed leaf's buffer is kept for the next leaf of
-// its size (newFrom): MEMDOORLLM_GGML_LEAF_POOL=0 frees it.
-var leafPool = envvar.Getenv("MEMDOORLLM_GGML_LEAF_POOL") != "0"
 
 // Zeros is a tensor of zeros made on the device: a memset, no host copy
 // (engine.Zeroer).
