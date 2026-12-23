@@ -760,7 +760,6 @@ func ageOwned() {
 	}
 	memMu.Lock()
 	defer memMu.Unlock()
-	drainGallocs(nil, ownPoolAge)
 	for k, l := range ownPool.free {
 		kept := l[:0]
 		for _, o := range l {
@@ -779,111 +778,8 @@ func ageOwned() {
 	}
 }
 
-// keptGallocs are freed batches' graph allocators, their buffers with them,
-// kept for the next flush of their buffer type (takeGalloc): a prompt's
-// chunk freed the one before's, ~900 MB at 32k tokens of Qwen4-35B-A3B,
-// and cudaFree waits for the device, ~73 ms a chunk, 2.35 s of a 32k
-// prompt's 9.2 s on an RTX 3090 when the host could have built the next
-// chunk's graph (2026-12-23). At most keptGallocMax a type (a chunk loop takes the one before last), aged out as
-// the kept survivor buffers are (ageOwned), freed first for room
-// (drainOwned). Guarded by memMu. MEMDOORLLM_GGML_KEEP_BATCHES=0 frees
-// them.
-var keptGallocs = map[C.ggml_backend_buffer_type_t][]keptGalloc{}
-
-type keptGalloc struct {
-	g  C.ggml_gallocr_t
-	at int64
-}
-
-const keptGallocMax = 1
-
-var keepBatches = envvar.Getenv("MEMDOORLLM_GGML_KEEP_BATCHES") != "0"
-
-// gallocBuft is the buffer type a graph allocator lays out in.
-var gallocBuft = map[C.ggml_gallocr_t]C.ggml_backend_buffer_type_t{}
-
-// keepGalloc keeps a freed batch's graph allocator, or frees it. Called
-// with memMu held (batch.release).
-func keepGalloc(g C.ggml_gallocr_t) {
-	buft, ok := gallocBuft[g]
-	if !keepBatches || !ok || C.ggml_gallocr_get_buffer_size(g, 0) == 0 {
-		delete(gallocBuft, g)
-		freeGalloc(g)
-		return
-	}
-	l := append(keptGallocs[buft], keptGalloc{g, graphs.Load()})
-	var drop C.ggml_gallocr_t
-	if len(l) > keptGallocMax {
-		drop, l = l[0].g, l[1:]
-		delete(gallocBuft, drop)
-	}
-	keptGallocs[buft] = l
-	ledger.Lock()
-	if h, ok := ledger.gallocs[g]; ok {
-		h.what = heldKeptBatch
-		ledger.gallocs[g] = h
-	}
-	ledger.Unlock()
-	if drop != nil {
-		freeGalloc(drop)
-	}
-}
-
-// takeGalloc is the kept graph allocator of buft with the largest buffer,
-// or nil.
-func takeGalloc(buft C.ggml_backend_buffer_type_t) C.ggml_gallocr_t {
-	memMu.Lock()
-	defer memMu.Unlock()
-	l := keptGallocs[buft]
-	if len(l) == 0 {
-		return nil
-	}
-	best := 0
-	for i, k := range l {
-		if C.ggml_gallocr_get_buffer_size(k.g, 0) > C.ggml_gallocr_get_buffer_size(l[best].g, 0) {
-			best = i
-		}
-	}
-	g := l[best].g
-	keptGallocs[buft] = append(l[:best:best], l[best+1:]...)
-	return g
-}
-
-// keptGallocBytes is what the kept graph allocators of buft hold.
-func keptGallocBytes(buft C.ggml_backend_buffer_type_t) int64 {
-	memMu.Lock()
-	defer memMu.Unlock()
-	var n int64
-	for _, k := range keptGallocs[buft] {
-		n += int64(C.ggml_gallocr_get_buffer_size(k.g, 0))
-	}
-	return n
-}
-
-// drainGallocs frees the kept graph allocators of buft (all with nil)
-// that waited more than age graphs. Called with memMu held.
-func drainGallocs(buft C.ggml_backend_buffer_type_t, age int64) {
-	now := graphs.Load()
-	for t, l := range keptGallocs {
-		if buft != nil && t != buft {
-			continue
-		}
-		kept := l[:0]
-		for _, k := range l {
-			if now-k.at > age {
-				delete(gallocBuft, k.g)
-				freeGalloc(k.g)
-			} else {
-				kept = append(kept, k)
-			}
-		}
-		keptGallocs[t] = kept
-	}
-}
-
 // drainOwned frees the pooled buffers of buft. Called with memMu held.
 func drainOwned(buft C.ggml_backend_buffer_type_t) {
-	drainGallocs(buft, -1)
 	for k, l := range ownPool.free {
 		if k.buft != buft {
 			continue
@@ -910,7 +806,7 @@ func (g *batch) release() {
 		}
 	}
 	if g.galloc != nil {
-		keepGalloc(g.galloc)
+		freeGalloc(g.galloc)
 	}
 	if g.ctx != nil {
 		freeCtx(g.ctx, "a batch's context")
@@ -1531,10 +1427,7 @@ func (b *Backend) flushLocked() {
 	t1 := time.Now()
 	b.askRoom(g)
 	tAsk := time.Now()
-	galloc := takeGalloc(b.buft)
-	if galloc == nil {
-		galloc = C.ggml_gallocr_new(b.buft)
-	}
+	galloc := C.ggml_gallocr_new(b.buft)
 	laid := allocGraph(galloc, g)
 	if !laid {
 		// What the device holds for results nobody holds any more is
@@ -1694,9 +1587,6 @@ func (b *Backend) flushLocked() {
 		}
 	}
 	grp := &batch{ctx: ctx, galloc: galloc, refs: len(live)}
-	memMu.Lock()
-	gallocBuft[galloc] = b.buft // kept for the next flush when the batch is freed (keepGalloc)
-	memMu.Unlock()
 	// Results nobody holds any more are freed by their finalizers, and
 	// their batches with them; the collector runs on heap pressure, which
 	// a few thousand small Go objects never give it, so it is asked every
@@ -1767,8 +1657,7 @@ func (b *Backend) askRoom(g *C.struct_ggml_cgraph) {
 	if !askRoomOn || b.cpu || failAllocs > 0 {
 		return
 	}
-	// A kept batch's buffer is the next layout's (takeGalloc).
-	free := b.quickFree() + keptGallocBytes(b.buft)
+	free := b.quickFree()
 	if free >= askRoomBelow {
 		return
 	}
