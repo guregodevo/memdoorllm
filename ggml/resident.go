@@ -314,3 +314,40 @@ func freeLate() bool {
 	}
 	return len(bufs)+len(gs) > 0
 }
+
+// reuseBatch is MEMDOORLLM_GGML_REUSE_BATCH (on unless 0): when a layout
+// waits for the graph computing to free room (askRoom), the batch freed
+// late whose buffer holds the layout is taken back for it, not freed and
+// allocated again. cudaMalloc of a prompt chunk's ~800 MB batch right after
+// cudaFree of the one before took 24 ms on a nearly full RTX 3090 (1.9 ms
+// on an empty one), the GPU idle meanwhile: 32 chunks of a 32k prompt of
+// Qwen4-35B-A3B (2026-12-23). The graph has ended when it is taken.
+var reuseBatch = envvar.Getenv("MEMDOORLLM_GGML_REUSE_BATCH") != "0"
+
+// takeLateGalloc waits for the graph computing, takes from the late frees
+// the graph allocator with the largest buffer if it holds need bytes, and
+// frees the rest (freeLate). Nil when none holds need.
+func takeLateGalloc(need int64) C.ggml_gallocr_t {
+	inflight.Lock()
+	if inflight.be != nil {
+		C.ggml_backend_synchronize(inflight.be)
+		inflight.be = nil
+	}
+	inflight.Unlock()
+	late.Lock()
+	best, bestSize := -1, int64(0)
+	for i, g := range late.gallocs {
+		if n := int64(C.ggml_gallocr_get_buffer_size(g, 0)); n >= need && n > bestSize {
+			best, bestSize = i, n
+		}
+	}
+	var g C.ggml_gallocr_t
+	if best >= 0 {
+		g = late.gallocs[best]
+		late.gallocs = append(late.gallocs[:best], late.gallocs[best+1:]...)
+		late.bytes -= bestSize
+	}
+	late.Unlock()
+	freeLate()
+	return g
+}

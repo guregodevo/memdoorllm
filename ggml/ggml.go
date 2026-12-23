@@ -293,7 +293,10 @@ type Backend struct {
 		size  C.size_t
 		parts PeakParts
 	}
-	lastBatch struct {
+	// reuseGalloc is a batch's graph allocator askRoom took back from the
+	// late frees, its graph computed, for the next layout (takeLateGalloc).
+	reuseGalloc C.ggml_gallocr_t
+	lastBatch   struct {
 		bytes   C.size_t
 		results int
 		held    int
@@ -1427,7 +1430,11 @@ func (b *Backend) flushLocked() {
 	t1 := time.Now()
 	b.askRoom(g)
 	tAsk := time.Now()
-	galloc := C.ggml_gallocr_new(b.buft)
+	galloc := b.reuseGalloc
+	b.reuseGalloc = nil
+	if galloc == nil {
+		galloc = C.ggml_gallocr_new(b.buft)
+	}
 	laid := allocGraph(galloc, g)
 	if !laid {
 		// What the device holds for results nobody holds any more is
@@ -1677,10 +1684,19 @@ func (b *Backend) askRoom(g *C.struct_ggml_cgraph) {
 	}
 	if lateBytes() > 0 {
 		// The graph computing ends, then what was freed while it computed
-		// is: the host recorded this graph meanwhile (lateFree).
+		// is: the host recorded this graph meanwhile (lateFree). A freed
+		// batch whose buffer holds this layout lays it out (reuseBatch).
 		tw := time.Now()
-		settle()
+		if reuseBatch {
+			b.reuseGalloc = takeLateGalloc(int64(size))
+		} else {
+			settle()
+		}
 		askWait = time.Since(tw)
+		if b.reuseGalloc != nil {
+			b.noteAsk("a freed batch's buffer taken again", free, want)
+			return
+		}
 		if b.quickFree() >= want {
 			b.noteAsk("late frees freed", free, want)
 			return
