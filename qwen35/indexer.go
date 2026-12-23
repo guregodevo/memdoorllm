@@ -110,7 +110,7 @@ func (x *Indexer) Select(b engine.Backend, h engine.Tensor, st *qwen.KVCache, of
 	q = b.Cast(b.RoPE(q, x.RopeDims, false, x.RopeBase, 1.0, offset), engine.F32)
 	kt := b.Transpose(b.Cast(blocks, engine.F32), 0, 2, 1) // [1, Dim, nb]
 	s := b.MatMul(b.Reshape(q, 1, x.Heads*L, x.Dim), kt)   // [1, Heads*L, nb]
-	s = b.Add(s, b.ScalarMul(lo.Minimum(s, b.ScalarMul(s, 0)), -1))
+	s = relu(b, lo, s)
 	// The heads' mean over [Heads, L*nb], the axis before the last: a
 	// backend's pooled mean of 2, 4 or 8 (ggml's MEMDOORLLM_GGML_MEAN_POOL,
 	// as the step's in SelectRows) where [Heads, L, nb] took a transpose
@@ -158,6 +158,17 @@ func (x *Indexer) Select(b engine.Backend, h engine.Tensor, st *qwen.KVCache, of
 		}
 	}
 	return b.FromFloats(mask, L, T)
+}
+
+// relu is the indexer's ReLU of its scores: one op where the backend has
+// it, else s - min(s, 0), the same bits. The five ops over [Heads, L, nb]
+// a layer were ~0.4 s of a 32k prompt's 7.7 s of kernels on an RTX 3090
+// (2026-12-23).
+func relu(b engine.Backend, lo engine.LoopOps, s engine.Tensor) engine.Tensor {
+	if r, ok := b.(engine.Rectifier); ok {
+		return r.ReLU(s)
+	}
+	return b.Add(s, b.ScalarMul(lo.Minimum(s, b.ScalarMul(s, 0)), -1))
 }
 
 // indexMask (MEMDOORLLM_GGML_INDEX_MASK=1) makes the mask of the keys past
@@ -300,7 +311,7 @@ func (x *Indexer) rowScores(b engine.Backend, qk engine.Tensor, pool engine.Pool
 	} else {
 		s = b.MatMul(q, kt) // [B, Heads, nb]
 	}
-	s = b.Add(s, b.ScalarMul(lo.Minimum(s, b.ScalarMul(s, 0)), -1))
+	s = relu(b, lo, s)
 	s = b.ScalarMul(b.Mean(s, 1), float32(float64(x.Heads)/math.Sqrt(float64(x.Dim))))
 	return s, nb
 }

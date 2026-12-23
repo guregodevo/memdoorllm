@@ -869,6 +869,11 @@ type DenseLinear interface {
 	LinearW(x, w Tensor) Tensor
 }
 
+// Rectifier is relu(x), in one op.
+type Rectifier interface {
+	ReLU(x Tensor) Tensor
+}
+
 // ReluSquarer is relu(x)², Nemotron-H's MLP activation (relu2).
 type ReluSquarer interface {
 	ReluSquared(x Tensor) Tensor

@@ -2568,6 +2568,15 @@ func (b *Backend) SiLU(x engine.Tensor) engine.Tensor {
 	})
 }
 
+// ReLU is relu(x), in f32 (engine.Rectifier).
+func (b *Backend) ReLU(x engine.Tensor) engine.Tensor {
+	return b.unary(x, func(c *C.struct_ggml_context, t *C.struct_ggml_tensor) *C.struct_ggml_tensor {
+		return C.ggml_relu(c, t)
+	})
+}
+
+var _ engine.Rectifier = (*Backend)(nil)
+
 // ReluSquared is relu(x)², in f32 (engine.ReluSquarer).
 func (b *Backend) ReluSquared(x engine.Tensor) engine.Tensor {
 	return b.unary(x, func(c *C.struct_ggml_context, t *C.struct_ggml_tensor) *C.struct_ggml_tensor {
