@@ -199,13 +199,12 @@ var fastPaths = func() []fastPath {
 	// a layer: POOL_KEY), the picks made on the device by a radix select
 	// for a step (SPARSE_DECODE) and a prompt's chunk (PROMPT_PICKS), and
 	// a replayed step's inputs staged (STAGE_INPUTS). One RTX 3090 against
-	// llama.cpp (UD-IQ4_XS), alternated twice (2026-12-23, findings 444 to
-	// 450): a 32k prompt's first token 11.1 -> 8.3 s (llama.cpp 8.5), its
-	// decode 98 -> 106 tok/s (104); 8 staggered prompts of 8k words 60.8
-	// -> 65.6 tok/s, first token 4.3 -> 3.6 s; 4 streams, a burst of 8, 12
-	// short, 40 short, a burst of 40 and peak memory within their spread.
-	// Next token's KL over a live 32k conversation 0.00404 nats against a
-	// floor of 0.00406.
+	// the branch before them, alternated twice, warmed (finding 455): 7k
+	// prompts 15-19% up at 1, 2 and 4 streams; 8 staggered prompts of 8k
+	// words 61.2 -> 75.4, 74.9 tok/s, first token 4.2 -> 3.0 s; the short
+	// loads, agents and arrivals within their spread; peak memory the same.
+	// Next token's KL 0.00404 nats against a floor of 0.00406 (findings
+	// 444-446).
 	for _, k := range []string{"MEMDOORLLM_POOLED_KEYS", "MEMDOORLLM_GGML_SPARSE_DECODE", "MEMDOORLLM_GGML_PROMPT_PICKS", "MEMDOORLLM_GGML_STAGE_INPUTS"} {
 		out = append(out, fastPath{k, "1", hyper})
 	}
