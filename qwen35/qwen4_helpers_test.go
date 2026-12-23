@@ -206,6 +206,28 @@ func checkRepliesTogether(t *testing.T, b engine.Backend, m *Model, ids []int32,
 // the length of its tokens.
 func checkPromptsTogether(t *testing.T, b engine.Backend, m *Model, ids []int32, tol float64) {
 	t.Helper()
+	cuda := false
+	if c, ok := b.(interface{ IsCUDA() bool }); ok && c.IsCUDA() {
+		cuda = true
+	}
+	got, want := promptsTogether(t, b, m, ids, cuda)
+	worst := 0.0
+	for j := range got {
+		d, scale := maxDiff(got[j], want[j])
+		worst = math.Max(worst, d/scale)
+		if d > tol*scale {
+			t.Errorf("conversation %d: logits off by %.3g of %.3g from its prompt read alone", j, d, scale)
+		}
+	}
+	t.Logf("prompts read together: logits off by at most %.3g of the largest", worst)
+}
+
+// promptsTogether reads four conversations' prompts in one forward
+// (Model.PrefillRows) and each alone, and returns the logits of the token
+// after each: read together, and alone. cuda picks the prompts a GPU reads
+// past 8 rows.
+func promptsTogether(t *testing.T, b engine.Backend, m *Model, ids []int32, cuda bool) (together, alone [][]float32) {
+	t.Helper()
 	type conv struct {
 		held, read []int32 // what its caches hold, and what the forward reads
 		next       int32
@@ -216,7 +238,7 @@ func checkPromptsTogether(t *testing.T, b engine.Backend, m *Model, ids []int32,
 		{ids[30:36], ids[36:43], ids[43]},
 		{nil, ids[10:24], ids[24]},
 	}
-	if c, ok := b.(interface{ IsCUDA() bool }); ok && c.IsCUDA() {
+	if cuda {
 		// ggml-cuda takes an f32 matmul of up to 8 rows with its own
 		// kernel and of more with cuBLAS in TF32, which rounds to 1e-3
 		// (AGENTS.md): prompts of 5 and 7 tokens read with others were
@@ -239,7 +261,6 @@ func checkPromptsTogether(t *testing.T, b engine.Backend, m *Model, ids []int32,
 	if !m.PrefillRows(b, caches, prompts) {
 		t.Fatal("the prompts were not read together")
 	}
-	worst := 0.0
 	for j, c := range convs {
 		n := len(c.held) + len(c.read)
 		for at, cc := range caches[j] {
@@ -248,17 +269,13 @@ func checkPromptsTogether(t *testing.T, b engine.Backend, m *Model, ids []int32,
 			}
 		}
 		got := one([]int32{c.next}, n, caches[j])
-		alone := m.newCaches()
+		aloneC := m.newCaches()
 		if len(c.held) > 0 {
-			one(c.held, 0, alone)
+			one(c.held, 0, aloneC)
 		}
-		one(c.read, len(c.held), alone)
-		want := one([]int32{c.next}, n, alone)
-		d, scale := maxDiff(got, want)
-		worst = math.Max(worst, d/scale)
-		if d > tol*scale {
-			t.Errorf("conversation %d: logits off by %.3g of %.3g from its prompt read alone", j, d, scale)
-		}
+		one(c.read, len(c.held), aloneC)
+		together = append(together, got)
+		alone = append(alone, one([]int32{c.next}, n, aloneC))
 	}
-	t.Logf("prompts read together: logits off by at most %.3g of the largest", worst)
+	return together, alone
 }
