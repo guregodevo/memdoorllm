@@ -225,6 +225,7 @@ type Backend struct {
 	rowsFreed        []*tensor              // WriteRowsTogether: freed after its flush
 	rowsToHost       []hostAfterRows        // WriteRowsTogether: copied to host after its flush
 	noRoom           func() []engine.Tensor // OnNoRoom
+	roomCount        func() []engine.Tensor // OnRoomCount
 	convSkips        bool                   // the patch skips rows (memdoorllm_conv_update_v2)
 	convPlus         bool                   // the window mode adds a residual (memdoorllm_conv_update_v4)
 	convWindows      bool                   // the patch shifts windows of K inputs (memdoorllm_conv_update_v3)
@@ -1823,6 +1824,48 @@ var edgeRoom = func() int64 {
 // OnNoRoom sets what gives up tensors when an allocation finds no room
 // (engine.RoomMaker).
 func (b *Backend) OnNoRoom(f func() []engine.Tensor) { b.noRoom = f }
+
+// OnRoomCount sets what lists the tensors OnNoRoom's function would give up
+// (engine.RoomCounter).
+func (b *Backend) OnRoomCount(f func() []engine.Tensor) { b.roomCount = f }
+
+var _ engine.RoomCounter = (*Backend)(nil)
+
+// givable is the device bytes OnNoRoom's function would give up: each
+// tensor's own buffer, a batch's when every reference to it is given up,
+// else the tensor's own bytes (a piece of a shared buffer).
+func (b *Backend) givable() int64 {
+	if b.roomCount == nil || b.cpu {
+		return 0
+	}
+	ts := b.roomCount()
+	memMu.Lock()
+	defer memMu.Unlock()
+	var n int64
+	refs := map[*batch]int{}
+	for _, t := range ts {
+		x, ok := t.(*tensor)
+		if !ok || x == nil || x.freed {
+			continue
+		}
+		switch {
+		case x.buf != nil:
+			n += int64(C.ggml_backend_buffer_get_size(x.buf))
+		case x.grp != nil:
+			if refs[x.grp]++; refs[x.grp] == x.grp.refs {
+				if x.grp.buf != nil {
+					n += int64(C.ggml_backend_buffer_get_size(x.grp.buf))
+				}
+				if x.grp.galloc != nil {
+					n += int64(C.ggml_gallocr_get_buffer_size(x.grp.galloc, 0))
+				}
+			}
+		case x.t != nil:
+			n += int64(C.ggml_nbytes(x.t))
+		}
+	}
+	return n
+}
 
 // KeepRoom gives up what OnNoRoom's function gives until want bytes of the
 // device are free (engine.RoomKeeper); how many it gave up.

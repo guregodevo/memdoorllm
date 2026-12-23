@@ -390,6 +390,13 @@ type RoomMaker interface {
 	OnNoRoom(f func() []Tensor)
 }
 
+// RoomCounter is a backend told what RoomMaker's function would give up,
+// nothing given up: a prompt's chunks are planned over that room as well
+// as the free (ggml PrefillChunk), where the allocations give it up anyway.
+type RoomCounter interface {
+	OnRoomCount(f func() []Tensor)
+}
+
 // RoomKeeper is a backend that gives up what RoomMaker's function gives,
 // the least recently used waiting conversation first, until want bytes of
 // its device are free: what is about to be allocated finds its room

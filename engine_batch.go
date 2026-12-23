@@ -480,6 +480,9 @@ func (e *Engine) slotSessions() {
 	e.beginning = -1
 	if rm, ok := e.bk.(engine.RoomMaker); ok && e.lead == nil {
 		rm.OnNoRoom(e.giveUpWaiting)
+		if rc, ok := e.bk.(engine.RoomCounter); ok {
+			rc.OnRoomCount(e.waitingHeld)
+		}
 		if len(e.others) > 0 {
 			rm.OnNoRoom(e.giveUpAny)
 		}
@@ -780,6 +783,19 @@ func (e *Engine) giveUpWaiting() []engine.Tensor {
 		log.Printf("memdoorllm: no room on the device: the conversation waiting on slot %d (%d tokens) is dropped, and read again at its next call", lru, tokens)
 		return ts
 	}
+}
+
+// waitingHeld is the device tensors giveUpWaiting can give up: those of
+// every waiting conversation it would take, nothing given up.
+func (e *Engine) waitingHeld() []engine.Tensor {
+	var ts []engine.Tensor
+	for i, s := range e.slots {
+		if e.slotBusy[i] || i == e.beginning || s == nil || s == e.startsFrom || s.Parked() {
+			continue
+		}
+		ts = append(ts, s.Held()...)
+	}
+	return ts
 }
 
 // dropIdle drops the conversations no reply holds, the least recently used

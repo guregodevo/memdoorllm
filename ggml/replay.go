@@ -150,14 +150,21 @@ func (b *Backend) PrefillChunk(tokens int) int {
 	memMu.Lock()
 	kept := int64(ownPool.bytes)
 	memMu.Unlock()
+	// The waiting conversations a layout gives up for its room (askRoom,
+	// KeepRoom) are room as well: on an RTX 3090 holding 22.4 of 24 GB
+	// after bursts of 40 streams of Qwen4-35B-A3B, a 32k prompt was read
+	// in chunks of 256 over the 1.3 GB free, 13.1 s to its first token
+	// against 10.2 s in chunks of 1,024, and gave the conversations up
+	// all the same (2026-12-23).
+	held := b.givable()
 	free := b.devFree()
-	c := prefillChunkFor(free, kept, per, at, tokens, slope)
+	c := prefillChunkFor(free+held, kept, per, at, tokens, slope)
 	b.mu.Lock()
 	b.chunk.asked, b.chunk.askedCtx, b.chunk.peak, b.chunk.grow = min(c, tokens), tokens, 0, 0
 	b.mu.Unlock()
 	if memLog {
-		fmt.Fprintf(os.Stderr, "ggml alloc: prompt of %d tokens read in chunks of %d, %.1f MiB free, %.1f MiB kept, %.2f MiB a token measured at %d, %d bytes a context token\n",
-			tokens, c, float64(free)/(1<<20), float64(kept)/(1<<20), float64(per)/(1<<20), at, slope)
+		fmt.Fprintf(os.Stderr, "ggml alloc: prompt of %d tokens read in chunks of %d, %.1f MiB free, %.1f MiB kept, %.1f MiB of waiting conversations, %.2f MiB a token measured at %d, %d bytes a context token\n",
+			tokens, c, float64(free)/(1<<20), float64(kept)/(1<<20), float64(held)/(1<<20), float64(per)/(1<<20), at, slope)
 	}
 	return c
 }
