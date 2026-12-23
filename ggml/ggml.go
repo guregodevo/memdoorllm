@@ -977,11 +977,11 @@ func (b *Backend) newFrom(dt engine.DType, shape []int, raw unsafe.Pointer, size
 	// 32k prompt's 11.2 s on an RTX 3090 (2026-12-23).
 	buft := C.ggml_backend_get_default_buffer_type(b.be)
 	al := C.ggml_backend_buft_get_alignment(buft)
-	size := (C.ggml_backend_buft_get_alloc_size(buft, t) + al - 1) / al * al
+	need := (C.ggml_backend_buft_get_alloc_size(buft, t) + al - 1) / al * al
 	var buf C.ggml_backend_buffer_t
 	memMu.Lock()
-	if leafPool && len(ownPool.free[ownKey{buft, size}]) > 0 {
-		buf = b.takeOwned(buft, size)
+	if leafPool && len(ownPool.free[ownKey{buft, need}]) > 0 {
+		buf = b.takeOwned(buft, need)
 	}
 	memMu.Unlock()
 	if buf != nil && C.ggml_backend_tensor_alloc(buf, t, C.ggml_backend_buffer_get_base(buf)) != C.GGML_STATUS_SUCCESS {
