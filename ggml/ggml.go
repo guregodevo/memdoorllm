@@ -165,11 +165,6 @@ import (
 type Backend struct {
 	// recGen counts the recording contexts: a tensor's view is of one.
 	recGen uint64
-	// spare is the graph allocator of the last flush that held no result,
-	// its buffer with it, for the next flush (spareBatch); spareBuft its
-	// buffer type.
-	spare     C.ggml_gallocr_t
-	spareBuft C.ggml_backend_buffer_type_t
 	// spreads are affine8's spread matrices, by the number of groups.
 	spreads map[int]*tensor
 	// devs are the devices of a backend that holds several, cur the one
@@ -531,12 +526,6 @@ func (b *Backend) Close() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.flushLocked()
-	memMu.Lock()
-	if b.spare != nil {
-		freeGalloc(b.spare)
-		b.spare = nil
-	}
-	memMu.Unlock()
 	settle()
 	for wp := range b.tracked {
 		if t := wp.Value(); t != nil {
@@ -993,16 +982,7 @@ func (b *Backend) newFrom(dt engine.DType, shape []int, raw unsafe.Pointer, size
 	b.noteBuf(buf, heldLeaves)
 	logAlloc("leaf", C.ggml_nbytes(t), shape)
 	if size > 0 {
-		// A leaf's buffer is new: no graph still computing reads or writes
-		// it, so its copy waits for none on a GPU (ggml-cuda copies and
-		// waits on a stream of its own). A prompt chunk's first input
-		// waited for the chunk before to end, and the host then recorded
-		// the rest of the chunk while the GPU idled, ~30 ms a 1,024-token
-		// chunk of Qwen4-35B-A3B, ~1 s of a 32k prompt on an RTX 3090
-		// (2026-12-23). MEMDOORLLM_GGML_LEAF_SETTLE=1 waits.
-		if b.cpu || leafSettle {
-			settle()
-		}
+		settle()
 		C.ggml_backend_tensor_set(t, raw, 0, C.size_t(size))
 	}
 	out := &tensor{t: t, ctx: ctx, buf: buf, shape: append([]int(nil), shape...), dt: dt}
@@ -1014,10 +994,6 @@ func (b *Backend) newFrom(dt engine.DType, shape []int, raw unsafe.Pointer, size
 	b.mu.Unlock()
 	return out
 }
-
-// leafSettle is MEMDOORLLM_GGML_LEAF_SETTLE=1: a new leaf's copy waits for
-// a flush still computing (newFrom).
-var leafSettle = envvar.Getenv("MEMDOORLLM_GGML_LEAF_SETTLE") == "1"
 
 // Zeros is a tensor of zeros made on the device: a memset, no host copy
 // (engine.Zeroer).
@@ -1437,10 +1413,7 @@ func (b *Backend) flushLocked() {
 	noteGraph(g)
 	t1 := time.Now()
 	b.askRoom(g)
-	galloc := b.takeSpare()
-	if galloc == nil {
-		galloc = C.ggml_gallocr_new(b.buft)
-	}
+	galloc := C.ggml_gallocr_new(b.buft)
 	laid := allocGraph(galloc, g)
 	if !laid {
 		// What the device holds for results nobody holds any more is
@@ -1638,13 +1611,9 @@ func (b *Backend) flushLocked() {
 	}
 	if len(live) == 0 {
 		// Nothing holds a result: the batch (its context, the allocator's
-		// buffer) has no tensor to be released by and goes now; its
-		// allocator, buffer and all, is the next flush's (spareBatch).
+		// buffer) has no tensor to be released by and goes now.
 		grp.refs = 1
 		memMu.Lock()
-		if spareBatch && b.spare == nil && !b.cpu && len(b.devs) < 2 {
-			b.spare, b.spareBuft, grp.galloc = grp.galloc, b.buft, nil
-		}
 		grp.release()
 		memMu.Unlock()
 	}
@@ -1666,7 +1635,7 @@ func (b *Backend) askRoom(g *C.struct_ggml_cgraph) {
 	if !askRoomOn || b.cpu || failAllocs > 0 {
 		return
 	}
-	free := b.quickFree() + b.spareBytes() // the spare's buffer is the layout's (takeSpare)
+	free := b.quickFree()
 	if free >= askRoomBelow {
 		return
 	}
@@ -1681,7 +1650,7 @@ func (b *Backend) askRoom(g *C.struct_ggml_cgraph) {
 	memMu.Lock()
 	drainOwned(b.buft)
 	memMu.Unlock()
-	if b.quickFree()+b.spareBytes() >= want {
+	if b.quickFree() >= want {
 		b.noteAsk("kept buffers freed", free, want)
 		return
 	}
@@ -1841,41 +1810,7 @@ func (b *Backend) drainKept() bool {
 	defer memMu.Unlock()
 	before := ownPool.bytes
 	drainOwned(b.buft)
-	spare := b.spare != nil
-	if spare {
-		freeGalloc(b.spare)
-		b.spare = nil
-	}
-	return ownPool.bytes < before || spare
-}
-
-// spareBatch is MEMDOORLLM_GGML_SPARE_BATCH (on unless 0): a flush that
-// holds no result keeps its graph allocator for the next flush on a GPU.
-// Freed, its buffer waited in cudaFree for the flush's graph to end, ~70
-// ms of each 1,024-token chunk of a 32k prompt of Qwen4-35B-A3B on an RTX
-// 3090, and the host recorded the next chunk only after (2026-12-23).
-var spareBatch = envvar.Getenv("MEMDOORLLM_GGML_SPARE_BATCH") != "0"
-
-// takeSpare is the spare graph allocator of b's buffer type, or nil.
-func (b *Backend) takeSpare() C.ggml_gallocr_t {
-	memMu.Lock()
-	defer memMu.Unlock()
-	if b.spare == nil || b.spareBuft != b.buft {
-		return nil
-	}
-	g := b.spare
-	b.spare = nil
-	return g
-}
-
-// spareBytes is what the spare graph allocator's buffer holds.
-func (b *Backend) spareBytes() int64 {
-	memMu.Lock()
-	defer memMu.Unlock()
-	if b.spare == nil || b.spareBuft != b.buft {
-		return 0
-	}
-	return int64(C.ggml_gallocr_get_buffer_size(b.spare, 0))
+	return ownPool.bytes < before
 }
 
 // failAllocs is how many graph layouts fail as on a full device: for tests.
