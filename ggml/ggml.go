@@ -982,7 +982,13 @@ func (b *Backend) newFrom(dt engine.DType, shape []int, raw unsafe.Pointer, size
 	b.noteBuf(buf, heldLeaves)
 	logAlloc("leaf", C.ggml_nbytes(t), shape)
 	if size > 0 {
-		settle()
+		// A leaf's buffer is new: no graph still computing reads or writes
+		// it, so its copy waits for none on a GPU (ggml-cuda copies and
+		// waits on a stream of its own), and the host records on while
+		// the GPU computes (lateFree). MEMDOORLLM_GGML_LEAF_SETTLE=1 waits.
+		if b.cpu || leafSettle {
+			settle()
+		}
 		C.ggml_backend_tensor_set(t, raw, 0, C.size_t(size))
 	}
 	out := &tensor{t: t, ctx: ctx, buf: buf, shape: append([]int(nil), shape...), dt: dt}
@@ -994,6 +1000,10 @@ func (b *Backend) newFrom(dt engine.DType, shape []int, raw unsafe.Pointer, size
 	b.mu.Unlock()
 	return out
 }
+
+// leafSettle is MEMDOORLLM_GGML_LEAF_SETTLE=1: a new leaf's copy waits for
+// a flush still computing (newFrom).
+var leafSettle = envvar.Getenv("MEMDOORLLM_GGML_LEAF_SETTLE") == "1"
 
 // Zeros is a tensor of zeros made on the device: a memset, no host copy
 // (engine.Zeroer).
@@ -1782,6 +1792,10 @@ func (b *Backend) allocCtx(ctx *C.struct_ggml_context) C.ggml_backend_buffer_t {
 		return C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
 	}
 	buf := try()
+	if buf == nil {
+		freeLate()
+		buf = try()
+	}
 	if buf == nil && b.drainKept() {
 		buf = try()
 	}
@@ -1894,6 +1908,7 @@ var (
 // devFree is the free memory of the backend's device in bytes, 0 when it
 // names none.
 func (b *Backend) devFree() int64 {
+	freeLate()
 	if len(b.devs) > 1 {
 		return int64(C.memdoorllm_dev_free(b.be))
 	}
@@ -3178,6 +3193,7 @@ func settle() {
 		inflight.be = nil
 	}
 	inflight.Unlock()
+	freeLate()
 }
 
 func logAlloc(what string, bytes C.size_t, shape []int) {

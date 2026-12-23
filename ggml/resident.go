@@ -23,6 +23,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/guregodevo/memdoorllm/envvar"
 )
 
 // Every device buffer the backend makes is counted by what it holds until
@@ -77,6 +79,16 @@ func freeBuf(buf C.ggml_backend_buffer_t) {
 	if noteFreedBuf(buf, what) {
 		return // kept while checking (ctxcheck.go)
 	}
+	if lateFree && !bool(C.ggml_backend_buffer_is_host(buf)) && inFlight() {
+		late.Lock()
+		late.bufs = append(late.bufs, buf)
+		late.Unlock()
+		return
+	}
+	freeBufNow(buf, what)
+}
+
+func freeBufNow(buf C.ggml_backend_buffer_t, what string) {
 	if memLog {
 		size, t0 := C.ggml_backend_buffer_get_size(buf), time.Now()
 		C.ggml_backend_buffer_free(buf)
@@ -119,6 +131,16 @@ func freeGalloc(g C.ggml_gallocr_t) {
 	ledger.Lock()
 	delete(ledger.gallocs, g)
 	ledger.Unlock()
+	if lateFree && inFlight() {
+		late.Lock()
+		late.gallocs = append(late.gallocs, g)
+		late.Unlock()
+		return
+	}
+	freeGallocNow(g)
+}
+
+func freeGallocNow(g C.ggml_gallocr_t) {
 	if memLog {
 		size, t0 := C.ggml_gallocr_get_buffer_size(g, 0), time.Now()
 		C.ggml_gallocr_free(g)
@@ -238,4 +260,44 @@ func (b *Backend) logResident() {
 			fmt.Fprintf(os.Stderr, "ggml resident: %s\n", b.Resident())
 		}
 	})
+}
+
+// lateFree is MEMDOORLLM_GGML_LATE_FREE (on unless 0): a device buffer freed
+// while a flush may still be computing is freed at the next wait for the
+// device (freeLate), not now. cudaFree waits for the device: the first
+// buffer a prompt's chunk freed (a leaf, a state, the chunk before's
+// batch) held the host until the chunk's graph ended, ~70 ms, and the host
+// recorded the next chunk only after, the GPU idle ~30 ms a 1,024-token
+// chunk of Qwen4-35B-A3B, ~1 s of a 32k prompt on an RTX 3090 (2026-12-23).
+// Finding 370 tried it on bursts, where it changed nothing: there a new
+// leaf's copy waited for the device first (newFrom).
+var lateFree = envvar.Getenv("MEMDOORLLM_GGML_LATE_FREE") != "0"
+
+// late holds the buffers and graph allocators freed while a flush computed.
+var late struct {
+	sync.Mutex
+	bufs    []C.ggml_backend_buffer_t
+	gallocs []C.ggml_gallocr_t
+}
+
+// inFlight is whether a flush may still be computing (settle).
+func inFlight() bool {
+	inflight.Lock()
+	defer inflight.Unlock()
+	return inflight.be != nil
+}
+
+// freeLate frees what was freed late: at a wait for the device (settle),
+// and before free memory is read or an allocation tried again.
+func freeLate() {
+	late.Lock()
+	bufs, gs := late.bufs, late.gallocs
+	late.bufs, late.gallocs = nil, nil
+	late.Unlock()
+	for _, buf := range bufs {
+		freeBufNow(buf, "freed late")
+	}
+	for _, g := range gs {
+		freeGallocNow(g)
+	}
 }
