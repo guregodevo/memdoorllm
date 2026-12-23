@@ -118,6 +118,14 @@ func (x *Indexer) Select(b engine.Backend, h engine.Tensor, st *qwen.KVCache, of
 	// 14.9 s of kernels on an RTX 3090 (2026-12-22).
 	s = b.ScalarMul(b.Reshape(b.Mean(b.Reshape(s, x.Heads, L*nb), 0), L, nb), float32(float64(x.Heads)/math.Sqrt(float64(x.Dim))))
 	k := min(x.Budget/r, nb)
+	if bp, ok := b.(engine.BlockPicker); ok && bp.PicksPrompt() {
+		pos := make([]int, L)
+		for l := range pos {
+			pos[l] = offset + l
+		}
+		picks, sv := bp.PickBlocks(b.Reshape(s, L, nb), pos, r, k)
+		return bp.PickedMask(picks, sv, pos, T, r)
+	}
 	if im, ok := b.(engine.IndexMasker); ok && indexMask() {
 		pos := make([]int, L)
 		for l := range pos {

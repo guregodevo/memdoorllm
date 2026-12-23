@@ -47,6 +47,8 @@ func SetFastPath(name string, on bool, n int) {
 		sparseDecode = on
 	case "MEMDOORLLM_GGML_PROMPT_SPARSE":
 		promptSparse = on
+	case "MEMDOORLLM_GGML_PROMPT_PICKS":
+		promptPicks = on
 	case "MEMDOORLLM_PARALLEL_SAMPLE":
 		keepRowLogits = on
 	case "MEMDOORLLM_MMQ_FEW":

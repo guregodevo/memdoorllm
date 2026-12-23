@@ -10,6 +10,7 @@ import "C"
 
 import (
 	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/envvar"
 )
 
 // IndexMask is an indexer's mask of the keys L queries read, [L, T] of 0
@@ -198,3 +199,42 @@ func (b *Backend) StridedScores(q, x engine.Tensor, r, off, n int) engine.Tensor
 }
 
 var _ engine.StridedScorer = (*Backend)(nil)
+
+// promptPicks is MEMDOORLLM_GGML_PROMPT_PICKS=1: a prompt's chunk past the
+// indexer's budget takes its mask from PickBlocks and PickedMask, as a
+// decode step's attention does with sparseDecode, not from IndexMask.
+var promptPicks = envvar.Getenv("MEMDOORLLM_GGML_PROMPT_PICKS") == "1"
+
+// PicksPrompt reports promptPicks on a GPU (engine.BlockPicker).
+func (b *Backend) PicksPrompt() bool { return promptPicks && !b.cpu }
+
+// PickedMask is L queries' mask over T keys from their picks
+// (engine.BlockPicker): ggml_top_k_mask over a row of zeros broadcast to
+// every query, the picks' blocks' cells and each query's own unfinished
+// block's cells up to itself (those past it out of range, skipped). One
+// pass over the [L, T] mask where IndexMask made it in ~14 at the tokens'
+// level after ~25 at the blocks': ~1.5 s of a 32k prompt's kernels on an
+// RTX 3090 against llama.cpp's indexer and top-k's 0.35 s (2026-12-23).
+func (b *Backend) PickedMask(picks, scores engine.Tensor, positions []int, T, r int) engine.Tensor {
+	tp, ts := as(picks), as(scores)
+	L, nb := ts.shape[0], ts.shape[1]
+	own := as(b.StepRowInts(positions, func(ps []int) []int32 {
+		v := make([]int32, 0, len(ps)*r)
+		for _, p := range ps {
+			done := (p + 1) / r
+			for j := range r {
+				c := done*r + j
+				if c > p {
+					c = -1
+				}
+				v = append(v, int32(c))
+			}
+		}
+		return v
+	}, L, r))
+	return b.op(engine.F32, []int{L, T}, []*tensor{tp, ts, own}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		zeros := C.ggml_reshape_2d(ctx, C.ggml_scale(ctx, C.ggml_arange(ctx, 0, C.float(T), 1), 0), C.int64_t(T), 1)
+		cells := C.ggml_cast(ctx, C.ggml_reshape_2d(ctx, C.ggml_arange(ctx, 0, C.float(nb*r), 1), C.int64_t(r), C.int64_t(nb)), C.GGML_TYPE_I32)
+		return C.ggml_top_k_mask(ctx, zeros, contig(ctx, tp.t), contig(ctx, ts.t), cells, contig(ctx, own.t)) // ne (T, L)
+	})
+}

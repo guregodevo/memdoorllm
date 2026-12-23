@@ -303,6 +303,13 @@ type StridedScorer interface {
 type BlockPicker interface {
 	PicksBlocks() bool
 	PickBlocks(s Tensor, positions []int, r, k int) (picks, scores Tensor)
+	// PicksPrompt reports whether a prompt's chunk takes its mask from
+	// PickedMask.
+	PicksPrompt() bool
+	// PickedMask is the mask [L, T] of 0 and -Inf of L queries at
+	// positions over T keys: each query's live picks' blocks of r and
+	// its own unfinished block up to itself.
+	PickedMask(picks, scores Tensor, positions []int, T, r int) Tensor
 }
 
 // PickedPool is a pool whose attention reads, of each row's first lens[j]

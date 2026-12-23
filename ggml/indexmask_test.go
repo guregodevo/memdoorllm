@@ -179,3 +179,46 @@ func TestStridedScoresAreTheScoresOfTheRows(t *testing.T) {
 		}
 	}
 }
+
+// A PROMPT'S PICKED MASK IS THE HOST'S PICK: a chunk of consecutive queries,
+// before and past the budget, their scores of no ties, picked by
+// PickBlocks and masked by PickedMask, is the host's mask (indexMaskRef),
+// own unfinished blocks and a T not a multiple of r included.
+func TestAPromptsPickedMaskIsTheHostsPick(t *testing.T) {
+	g := New()
+	defer g.Close()
+	rng := rand.New(rand.NewSource(17))
+	for _, c := range []struct{ L, offset, T, r, k int }{
+		{7, 290, 297, 16, 4},
+		{16, 4080, 4096, 4, 512},
+		{64, 1000, 1064, 4, 128},
+		{3, 40, 43, 16, 8}, // fewer blocks than k
+		{33, 0, 33, 4, 2},  // the first chunk
+	} {
+		nb := c.T / c.r
+		s := make([]float32, c.L*nb)
+		for i := range s {
+			s[i] = rng.Float32() + 0.001*float32(i%nb)
+		}
+		k := min(c.k, nb)
+		pos := make([]int, c.L)
+		for l := range pos {
+			pos[l] = c.offset + l
+		}
+		picks, sv := g.PickBlocks(g.FromFloats(s, c.L, nb), pos, c.r, k)
+		got := g.Floats(g.PickedMask(picks, sv, pos, c.T, c.r))
+		want := indexMaskRef(s, c.L, nb, c.offset, c.T, c.r, k)
+		bad := 0
+		for i := range want {
+			if math.IsInf(float64(got[i]), -1) != math.IsInf(float64(want[i]), -1) {
+				if bad < 5 {
+					t.Errorf("%+v: query %d token %d: %v, want %v", c, i/c.T, i%c.T, got[i], want[i])
+				}
+				bad++
+			}
+		}
+		if bad > 0 {
+			t.Errorf("%+v: %d of %d values differ", c, bad, len(want))
+		}
+	}
+}
