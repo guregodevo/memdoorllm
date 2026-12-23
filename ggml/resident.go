@@ -326,8 +326,9 @@ var reuseBatch = envvar.Getenv("MEMDOORLLM_GGML_REUSE_BATCH") != "0"
 
 // takeLateGalloc waits for the graph computing, takes from the late frees
 // the graph allocator with the largest buffer if it holds need bytes, and
-// frees the rest (freeLate). Nil when none holds need.
-func takeLateGalloc(need int64) C.ggml_gallocr_t {
+// frees the rest (freeLate). Nil when none holds need; short is then how
+// many bytes the largest lacked (0 with none).
+func takeLateGalloc(need int64) (g C.ggml_gallocr_t, short int64) {
 	inflight.Lock()
 	if inflight.be != nil {
 		C.ggml_backend_synchronize(inflight.be)
@@ -335,19 +336,22 @@ func takeLateGalloc(need int64) C.ggml_gallocr_t {
 	}
 	inflight.Unlock()
 	late.Lock()
-	best, bestSize := -1, int64(0)
-	for i, g := range late.gallocs {
-		if n := int64(C.ggml_gallocr_get_buffer_size(g, 0)); n >= need && n > bestSize {
+	best, bestSize, largest := -1, int64(0), int64(0)
+	for i, x := range late.gallocs {
+		n := int64(C.ggml_gallocr_get_buffer_size(x, 0))
+		largest = max(largest, n)
+		if n >= need && n > bestSize {
 			best, bestSize = i, n
 		}
 	}
-	var g C.ggml_gallocr_t
 	if best >= 0 {
 		g = late.gallocs[best]
 		late.gallocs = append(late.gallocs[:best], late.gallocs[best+1:]...)
 		late.bytes -= bestSize
+	} else if largest > 0 {
+		short = need - largest
 	}
 	late.Unlock()
 	freeLate()
-	return g
+	return g, short
 }

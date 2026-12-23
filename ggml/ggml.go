@@ -296,7 +296,10 @@ type Backend struct {
 	// reuseGalloc is a batch's graph allocator askRoom took back from the
 	// late frees, its graph computed, for the next layout (takeLateGalloc).
 	reuseGalloc C.ggml_gallocr_t
-	lastBatch   struct {
+	// padBatch is room the next layout takes past its graph's, for the
+	// growth of a prompt's next chunks (askRoom).
+	padBatch  int64
+	lastBatch struct {
 		bytes   C.size_t
 		results int
 		held    int
@@ -307,6 +310,9 @@ type Backend struct {
 	chunk struct {
 		asked, askedCtx int
 		peak            int64
+		// grow is how many growths a new batch of this prompt takes
+		// room for (askRoom, padBatch).
+		grow int
 		// lo and hi are what a token took in the prompts of the fewest
 		// and the most tokens measured: their line is what a context
 		// token adds (chunkFit).
@@ -1435,6 +1441,15 @@ func (b *Backend) flushLocked() {
 	if galloc == nil {
 		galloc = C.ggml_gallocr_new(b.buft)
 	}
+	if pad := b.padBatch; pad > 0 {
+		b.padBatch = 0
+		roomy := C.ggml_get_mem_size(ctx)-C.ggml_used_mem(ctx) > 2*C.ggml_tensor_overhead()
+		if free := b.quickFree(); roomy && free > pad+askRoomMargin+int64(b.lastBatch.bytes) {
+			// A leaf no node reads: its bytes are laid out in the batch
+			// and never computed (askRoom, padBatch).
+			C.ggml_build_forward_expand(g, C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_I8, C.int64_t(pad)))
+		}
+	}
 	laid := allocGraph(galloc, g)
 	if !laid {
 		// What the device holds for results nobody holds any more is
@@ -1688,7 +1703,18 @@ func (b *Backend) askRoom(g *C.struct_ggml_cgraph) {
 		// batch whose buffer holds this layout lays it out (reuseBatch).
 		tw := time.Now()
 		if reuseBatch {
-			b.reuseGalloc = takeLateGalloc(int64(size))
+			var short int64
+			b.reuseGalloc, short = takeLateGalloc(int64(size))
+			if short > 0 && short < int64(size)/2 {
+				// The batch before was this layout's but shorter: a prompt's
+				// chunks grow with the context they read (~9 MB a chunk of
+				// 1,024 tokens at 20k-32k of Qwen4-35B-A3B). The new batch
+				// takes room for the next growths, twice as many each time
+				// it is short again in this prompt (PrefillChunk), so a
+				// prompt allocates a few times, not at every chunk.
+				b.chunk.grow = max(1, 2*b.chunk.grow)
+				b.padBatch = short * int64(b.chunk.grow)
+			}
 		} else {
 			settle()
 		}

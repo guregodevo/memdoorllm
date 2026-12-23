@@ -153,7 +153,7 @@ func (b *Backend) PrefillChunk(tokens int) int {
 	free := b.devFree()
 	c := prefillChunkFor(free, kept, per, at, tokens, slope)
 	b.mu.Lock()
-	b.chunk.asked, b.chunk.askedCtx, b.chunk.peak = min(c, tokens), tokens, 0
+	b.chunk.asked, b.chunk.askedCtx, b.chunk.peak, b.chunk.grow = min(c, tokens), tokens, 0, 0
 	b.mu.Unlock()
 	if memLog {
 		fmt.Fprintf(os.Stderr, "ggml alloc: prompt of %d tokens read in chunks of %d, %.1f MiB free, %.1f MiB kept, %.2f MiB a token measured at %d, %d bytes a context token\n",
