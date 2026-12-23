@@ -167,5 +167,5 @@ func TestPromptsReadTogetherAreThePromptsReadAlone(t *testing.T) {
 	t.Cleanup(b.Close)
 	m, want := loadTiny(t, b, "f32")
 	b.PinAll()
-	checkPromptsTogether(t, b, m, wantInts(t, want, "tokens"), 1e-4)
+	checkPromptsTogether(t, b, m, wantInts(t, want, "tokens"), 1e-4, nil)
 }

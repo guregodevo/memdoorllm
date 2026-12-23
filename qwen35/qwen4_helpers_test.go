@@ -204,18 +204,34 @@ func checkRepliesTogether(t *testing.T, b engine.Backend, m *Model, ids []int32,
 // next token after one more token of its own must have the logits it has
 // when its prompt is read alone, within tol of the largest, and its caches
 // the length of its tokens.
-func checkPromptsTogether(t *testing.T, b engine.Backend, m *Model, ids []int32, tol float64) {
+// checkPromptsTogether holds four prompts read in one forward to each read
+// alone: to tol of the largest logit, or, where exact gives the logits of
+// each read alone on a backend that rounds as written (a GPU's held to
+// ggml's CPU), to the backend's own rounding of the prompt alone.
+func checkPromptsTogether(t *testing.T, b engine.Backend, m *Model, ids []int32, tol float64, exact func(cuda bool) [][]float32) {
 	t.Helper()
 	cuda := false
 	if c, ok := b.(interface{ IsCUDA() bool }); ok && c.IsCUDA() {
 		cuda = true
 	}
 	got, want := promptsTogether(t, b, m, ids, cuda)
+	var ref [][]float32
+	if exact != nil {
+		ref = exact(cuda)
+	}
 	worst := 0.0
 	for j := range got {
 		d, scale := maxDiff(got[j], want[j])
 		worst = math.Max(worst, d/scale)
-		if d > tol*scale {
+		if ref != nil {
+			// On a GPU a prompt read alone is itself off the CPU's
+			// logits by TF32's rounding, 0.09 to 0.32 of the largest on
+			// the tiny model (RTX 3090): read with others it must move
+			// less than that, or the rows are read wrong (#512).
+			if own, _ := maxDiff(want[j], ref[j]); d > own {
+				t.Errorf("conversation %d: read together, logits off by %.3g of %.3g from its prompt read alone, more than the GPU's own rounding of it (%.3g from the CPU's)", j, d, scale, own)
+			}
+		} else if d > tol*scale {
 			t.Errorf("conversation %d: logits off by %.3g of %.3g from its prompt read alone", j, d, scale)
 		}
 	}

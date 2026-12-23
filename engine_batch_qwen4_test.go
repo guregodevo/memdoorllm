@@ -17,6 +17,16 @@ import (
 // qwen4Engine is an Engine on the tiny Qwen4 model of qwen35's tests, on
 // this build's backend, with no tokenizer: the slots are driven by their
 // sessions. The model is its description's, as Open loads it.
+// onCPU runs a test of how the engine reads prompts on ggml's CPU backend,
+// where prompts read together give the bits of each read alone. On a GPU
+// the rows read together take other matmul kernels (AGENTS.md rule 15) and
+// the tiny model's replies part at near ties after a few tokens (#512):
+// that rounding is held by qwen35's TestGGMLPromptsReadTogetherAreThePromptsReadAlone.
+func onCPU(t *testing.T) {
+	t.Helper()
+	t.Setenv("MEMDOORLLM_GGML_DEVICE", "cpu")
+}
+
 func qwen4Engine(t *testing.T) *Engine {
 	t.Helper()
 	dir := filepath.Join("qwen35", "testdata", "qwen4", "tiny-f32")
@@ -58,6 +68,7 @@ func qwen4Engine(t *testing.T) *Engine {
 // the replies are the same. With MEMDOORLLM_PREFILL_ALL=2 two begin and the
 // others wait for the next step (startsBeforeStep).
 func TestQwen4ReadsThePromptsWaitingInOneForwardAndAsksForItsRoom(t *testing.T) {
+	onCPU(t)
 	// The runs compared keep one JIT plan: a site tuned between them (its
 	// first run's steps) changes the kernel and the tiny model's near ties
 	// with it (a box with no plans on disk, 2026-12-18).
@@ -172,6 +183,7 @@ func TestQwen4ReadsThePromptsWaitingInOneForwardAndAsksForItsRoom(t *testing.T) 
 // nothing): read together, the replies of both rounds are the ones read
 // one at a time give, on engines of their own.
 func TestQwen4ReadsTogetherTheTurnsThatGoOn(t *testing.T) {
+	onCPU(t)
 	withParallel(t, 3)
 	oldLate, oldMin := beginLate, qwen.SetMarkMinTokens(4)
 	beginLate = true

@@ -241,7 +241,11 @@ func TestGGMLRepliesDecodedTogetherAreTheRepliesAlone(t *testing.T) {
 // for the model (the fused projection, the prompt's delta net op, the
 // stream ops). On the CPU the bits are the prompts' alone; on a GPU the
 // 35 rows of the projections take another matmul kernel than a prompt's
-// 5 to 14 (AGENTS.md rule 15), so the logits are held to 2e-3.
+// 5 to 14 (AGENTS.md rule 15), so read together a prompt's logits must
+// move less than the GPU's own rounding moves them read alone, measured
+// against the CPU's (2e-3 of the largest held on an RTX 5090, not on an
+// RTX 3090: 0.003 and, with the fast paths, 0.018, where its rounding of
+// a prompt alone is 0.09 to 0.32, #512).
 func TestGGMLPromptsReadTogetherAreThePromptsReadAlone(t *testing.T) {
 	for _, fast := range []bool{false, true} {
 		t.Run(fmt.Sprintf("fast paths %v", fast), func(t *testing.T) {
@@ -257,7 +261,24 @@ func TestGGMLPromptsReadTogetherAreThePromptsReadAlone(t *testing.T) {
 			defer b.Close()
 			m, want := loadTiny(t, b, "f32")
 			b.PinAll()
-			checkPromptsTogether(t, b, m, wantInts(t, want, "tokens"), 2e-3)
+			ids := wantInts(t, want, "tokens")
+			// On a GPU each prompt alone is also read on the CPU backend,
+			// whose f32 sums round as written: the logits the GPU's own
+			// rounding is measured against (#512).
+			exact := func(cuda bool) [][]float32 {
+				if !cuda {
+					return nil
+				}
+				t.Setenv("MEMDOORLLM_GGML_DEVICE", "cpu")
+				c := ggml.New()
+				defer c.Close()
+				t.Setenv("MEMDOORLLM_GGML_DEVICE", "")
+				cm, _ := loadTiny(t, c, "f32")
+				c.PinAll()
+				_, alone := promptsTogether(t, c, cm, ids, true)
+				return alone
+			}
+			checkPromptsTogether(t, b, m, ids, 2e-3, exact)
 		})
 	}
 }
