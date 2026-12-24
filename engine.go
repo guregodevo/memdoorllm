@@ -888,13 +888,23 @@ const windowlessBudget = 4096
 
 // replyBudget is the reply's budget once the prompt is read: ToWindow (with no
 // MaxTokens) takes what the prompt leaves of the window; a budget a client
-// named is kept as it is. OnBudget is told the figure.
+// named is kept as it is. Either is held to what the device holds of one
+// conversation, where a token budget is set. OnBudget is told the figure.
 func (e *Engine) replyBudget(opts Options, maxTok, promptLen int) int {
 	if opts.ToWindow && opts.MaxTokens <= 0 {
 		maxTok = windowlessBudget
 		if e.window > 0 {
 			maxTok = max(e.window-promptLen, 1)
 		}
+	}
+	// No reply is given more than the device holds of one conversation
+	// alone (beginEncoded's count): past it the next step finds no room
+	// and the engine fails. A Qwen4-35B-A3B reply with no max_tokens on an
+	// RTX 3090 ran 93,696 tokens under a budget of 82,901 and ended in
+	// "no room on the device for a batch of 2 results" (#515); it now
+	// ends with finish_reason length.
+	if room := tokenBudget - stateTokens - promptLen; tokenBudget > 0 && room >= 1 && maxTok > room {
+		maxTok = room
 	}
 	if opts.OnBudget != nil {
 		opts.OnBudget(maxTok)
