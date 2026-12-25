@@ -816,6 +816,39 @@ func TestAFlushWithNoRoomIsComputedAfterATensorIsGivenUp(t *testing.T) {
 	}
 }
 
+// ROWS WRITTEN TOGETHER WITH NO ROOM LEAVE THE BACKEND USABLE: the flush
+// that ends WriteRowsTogether panics, and the lock is back for the reset
+// that follows. It was kept: the engine waited for ever, and every request
+// after with it, while /health answered 200.
+func TestRowsWrittenTogetherWithNoRoomLeaveTheBackendUsable(t *testing.T) {
+	g := New()
+	defer g.Close()
+	defer func() { failAllocs = 0 }()
+	in := rnd(64, 5)
+	var held engine.Tensor
+	func() {
+		defer func() {
+			if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "no room on the device") {
+				t.Errorf("rows written with no room: %v, want the no-room panic", r)
+			}
+		}()
+		g.WriteRowsTogether(func() {
+			held = g.SiLU(g.FromFloats(in, 8, 8))
+			failAllocs = 1 + reclaimRounds // the first layout and the one after each round
+		})
+	}()
+	failAllocs = 0
+	_ = held
+	if !g.mu.TryLock() {
+		t.Fatal("the lock is still held after the panic")
+	}
+	g.mu.Unlock()
+	g.AbortStep()
+	if v := g.Floats(g.SiLU(g.FromFloats(in, 8, 8))); len(v) != 64 {
+		t.Errorf("after the panic the backend gives %d values", len(v))
+	}
+}
+
 // A TENSOR COPIED TO HOST MEMORY IN THE MIDDLE OF A CALL COMES BACK THE SAME.
 //
 // ToHostNow copies a computed result's bytes without a flush or a lock, for
