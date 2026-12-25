@@ -203,13 +203,13 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 	m.AttnSoftcap, _ = cfg["attn_logit_softcapping"].(float64)
 	m.FinalSoftcap, _ = cfg["final_logit_softcapping"].(float64)
 	// Muse Glimmer's: q and k normed with no weight (the stack below checks
-	// it has no norms), q·k times qk_scale_factor/head_dim; the logits
-	// times output_multiplier, then capped.
+	// it has no norms), q·k scaled by qk_scale_factor (plainQKScale); the
+	// logits times output_multiplier, then capped.
 	if f, ok := cfg["qk_scale_factor"].(float64); ok && f > 0 {
 		if m.AttnScale != 0 {
 			return Model{}, fmt.Errorf("qk_scale_factor and %v both set the attention's scale", map[bool]string{true: "query_pre_attn_scalar", false: "attention_multiplier"}[cfg["query_pre_attn_scalar"] != nil])
 		}
-		m.AttnScale, m.QKNormPlain = f/float64(headDim), true
+		m.AttnScale, m.QKNormPlain = plainQKScale(cfg, f, headDim), true
 	}
 	if s, ok := cfg["output_multiplier"].(float64); ok && s != 0 {
 		if m.LogitScale != 0 {
@@ -761,10 +761,23 @@ func layerWindows(cfg Config, layers int) ([]int, error) {
 	return out, nil
 }
 
+// plainQKScale is the scale of q·k qk_scale_factor f gives: over head_dim in
+// the first checkpoints' own config (43.78 for heads of 128), over its root
+// in transformers' (3.87, Muse Glimmer 1.5's; its modeling code scales q by f
+// and q·k by 1/sqrt(head_dim)). 0.342 both.
+func plainQKScale(cfg Config, f float64, headDim int) float64 {
+	if _, own := cfg["output_soft_cap_temp"]; own {
+		return f / float64(headDim)
+	}
+	return f / math.Sqrt(float64(headDim))
+}
+
 // layersWithoutRope is each layer's NoRope from the config:
 // no_rope_layers when it is there (1 a layer that rotates, 0 one that does
 // not: SmolLM3's), else no_rope_layer_interval n (layer i rotates unless
-// i+1 is a multiple of n), else none.
+// i+1 is a multiple of n), else layer_rope_theta (a base a layer, 0 for one
+// that does not rotate: Muse Glimmer 1.5's; its forward rotates the others by
+// the model's base, so another base is refused), else none.
 func layersWithoutRope(cfg Config, layers int) ([]bool, error) {
 	out := make([]bool, layers)
 	switch p := cfg["position_embedding_type"]; p {
@@ -803,6 +816,21 @@ func layersWithoutRope(cfg Config, layers int) ([]bool, error) {
 	if n := cfg.Int("no_rope_layer_interval"); n > 0 {
 		for i := range out {
 			out[i] = (i+1)%n == 0
+		}
+		return out, nil
+	}
+	if ls, ok := cfg["layer_rope_theta"].([]any); ok {
+		if len(ls) != layers {
+			return nil, fmt.Errorf("layer_rope_theta has %d entries for %d layers", len(ls), layers)
+		}
+		base, ok := cfg["rope_theta"].(float64)
+		if rp, _ := cfg["rope_parameters"].(map[string]any); !ok {
+			base, _ = rp["rope_theta"].(float64)
+		}
+		for i, v := range ls {
+			if out[i] = v == float64(0); !out[i] && v != base {
+				return nil, fmt.Errorf("layer_rope_theta[%d] %v: 0 or the model's rope_theta %v", i, v, base)
+			}
 		}
 	}
 	return out, nil

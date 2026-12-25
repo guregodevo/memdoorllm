@@ -116,8 +116,7 @@ type Plan struct {
 	ExpertBytes     int64
 
 	// OtherBytes is the weights outside the text stack (a vision tower),
-	// which no layer owns: over several devices they are counted with the
-	// last one's.
+	// which no device holds: a part of HostBytes.
 	OtherBytes int64
 
 	// Layout is what each device holds, over several; BestSplit the layers
@@ -223,7 +222,8 @@ func (p Plan) Room() int64 { return p.Device - p.Weights() - p.Reserve }
 type layerWeights struct {
 	embed, tail, experts int64
 	layers               []int64
-	// other is the part of tail outside the text stack (a vision tower).
+	// other is the weights outside the text stack (a vision tower), which no
+	// device holds.
 	other int64
 }
 
@@ -245,7 +245,7 @@ func weightsByLayer(d blocks.Model, st *safetensors.File, cfg qwen.Config) layer
 	}
 	// The longest prefix first: a block's before its layer's.
 	sort.SliceStable(owners, func(i, j int) bool { return len(owners[i].prefix) > len(owners[j].prefix) })
-	host := qwen35.HostTables(d)
+	_, _, host := notOnDevice(st, d)
 	w := layerWeights{layers: make([]int64, len(d.Layers))}
 names:
 	for _, name := range st.Names() {
@@ -270,9 +270,6 @@ names:
 			continue names
 		}
 		w.tail += n
-		if !strings.HasPrefix(name, d.Prefix) {
-			w.other += n
-		}
 	}
 	return w
 }
@@ -377,9 +374,7 @@ func Explain(modelDir string, t Target) (Plan, error) {
 		in.state = desc.StateBytes()
 		w := weightsByLayer(desc, st, cfg)
 		in.weights = &w
-		if desc.NGram != nil {
-			in.hostBytes, host = qwen35.HostBytes(st, desc), qwen35.HostTables(desc)
-		}
+		in.hostBytes, w.other, host = notOnDevice(st, desc)
 		if desc.Indexer != nil {
 			in.recordBudget = desc.Indexer.Budget
 		}
@@ -539,8 +534,7 @@ func planFor(a arch, cfg qwen.Config, in planIn) Plan {
 	sort.Strings(p.FastPaths)
 	p.PicksOnDevice = on[indexMaskEnv] == "1"
 
-	// A text step reads nothing outside the text stack (a vision tower).
-	p.StepBytes = p.Weights() - p.OtherBytes + int64(p.Streams)*p.Cache
+	p.StepBytes = p.Weights() + int64(p.Streams)*p.Cache
 	if p.Experts > 0 && p.Routed > 0 {
 		p.StepBytes -= p.ExpertBytes - p.ExpertBytes*int64(p.expertsRead())/int64(p.Experts)
 	}
@@ -794,7 +788,7 @@ func (p Plan) String() string {
 		row("weights", gb(p.Weights()))
 	}
 	if p.OtherBytes > 0 {
-		row("", fmt.Sprintf("%s of them outside the text stack (a vision tower)", gb(p.OtherBytes)))
+		row("", fmt.Sprintf("%s of the checkpoint outside the text stack (a vision tower), not loaded", gb(p.OtherBytes)))
 	}
 	if p.MemWhy == "" && p.Mem.Points > 0 {
 		row("working reserve", gb(p.Reserve)+" (measured: the device loaded past the weights, the working memory, the fit's margin)")

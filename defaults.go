@@ -803,9 +803,28 @@ func heldSize(st *safetensors.File, cfg qwen.Config, name string) int64 {
 	return n
 }
 
+// notOnDevice is the weights of a described model the device never holds,
+// their bytes and their names or prefixes: the n-gram tables read on the
+// host, and what lies outside the text stack (other), a vision tower, which
+// nothing here loads. Muse Glimmer 1.5's 3.8 GB of it, counted, left a 24 GB
+// card room for one reply of 256 tokens. The draft layer (mtp.) has a file of
+// its own and is loaded.
+func notOnDevice(st *safetensors.File, d blocks.Model) (bytes, other int64, names []string) {
+	if d.NGram != nil {
+		bytes, names = qwen35.HostBytes(st, d), qwen35.HostTables(d)
+	}
+	for _, name := range st.Names() {
+		if !strings.HasPrefix(name, d.Prefix) && !strings.HasPrefix(name, "mtp.") {
+			other += st.Size(name)
+			names = append(names, name)
+		}
+	}
+	return bytes + other, other, names
+}
+
 // repackBytes is what the model's weights the device holds take on a GPU
 // past their bytes in the checkpoint (heldSize); host is the prefixes of
-// the tensors the device never holds (qwen35.HostTables), skipped.
+// the tensors the device never holds (notOnDevice), skipped.
 func repackBytes(st *safetensors.File, cfg qwen.Config, host []string) int64 {
 	var n int64
 names:

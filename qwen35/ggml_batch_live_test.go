@@ -74,7 +74,9 @@ func ggmlModel(t *testing.T) (*ggml.Backend, *Model) {
 			// What the engine's self-check picks for a model whose
 			// checkpoint does not say: MEMDOORLLM_BATCH_NORM_PLUS=1 norms by
 			// weight + 1, MEMDOORLLM_BATCH_EMBED_SCALE the embedding's scale.
+			// MEMDOORLLM_BATCH_FINAL_PLAIN=1: the last norm by its weight alone.
 			m.SetNormOffset(b, envvar.Getenv("MEMDOORLLM_BATCH_NORM_PLUS") == "1")
+			m.SetFinalNormPlain(envvar.Getenv("MEMDOORLLM_BATCH_FINAL_PLAIN") == "1")
 			// MEMDOORLLM_BATCH_QK_AFTER_ROPE=1: q and k normed after RoPE;
 			// MEMDOORLLM_BATCH_GLOBAL_NOROPE=1: the layers reading every key
 			// do not rotate.

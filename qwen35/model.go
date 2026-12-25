@@ -968,6 +968,21 @@ func (m *Model) SetNormOffset(b engine.Backend, on bool) {
 	}
 }
 
+// SetFinalNormPlain makes the last norm, the one before the head, scale by
+// its weight as loaded where the layers' scale by theirs plus one (Muse
+// Glimmer 1.5's), or as they do. Called after SetNormOffset.
+func (m *Model) SetFinalNormPlain(on bool) {
+	if m.Norm == nil || m.normPlus == nil {
+		return
+	}
+	last := len(m.normRaw) - 1 // norms() ends with it
+	if on {
+		m.Norm.Weight = m.normRaw[last]
+	} else {
+		m.Norm.Weight = m.normPlus[last]
+	}
+}
+
 // KeepNormOffset drops the weights SetNormOffset does not use now.
 func (m *Model) KeepNormOffset() { m.normRaw, m.normPlus = nil, nil }
 

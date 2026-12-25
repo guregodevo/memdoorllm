@@ -33,7 +33,7 @@ var configKeys = map[string]func(any) bool{
 	"cache_implementation": nil, // how transformers keeps the windows: nothing in the forward
 	// Read by the blocks: layers without RoPE (SmolLM3), Granite's scales,
 	// longrope's original length.
-	"no_rope_layers": nil, "no_rope_layer_interval": nil,
+	"no_rope_layers": nil, "no_rope_layer_interval": nil, "layer_rope_theta": nil,
 	"embedding_multiplier": nil, "attention_multiplier": nil, "residual_multiplier": nil, "logits_scaling": nil,
 	"original_max_position_embeddings": nil,
 	// LFM2's names. Sizes the tensors give: the short convolution's
@@ -130,6 +130,7 @@ var configKeys = map[string]func(any) bool{
 	"vision_config": nil, "audio_config": nil, "image_token_id": nil, "image_token_index": nil, "video_token_id": nil,
 	"vision_start_token_id": nil, "vision_end_token_id": nil, "vision_token_id": nil, "mm_tokens_per_image": nil,
 	"boi_token_index": nil, "eoi_token_index": nil, "spatial_merge_size": nil, "projector_hidden_act": nil,
+	"projector_hidden_size": nil, "out_hidden_size": nil, // Muse Glimmer 1.5's image projector
 	"multimodal_projector_bias": nil, "vision_feature_layer": nil, "vision_feature_select_strategy": nil,
 	"image_seq_length": nil, "vision_soft_tokens_per_image": nil,
 	// Sampling defaults some configs carry (as generation_config.json).

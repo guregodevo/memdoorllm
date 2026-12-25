@@ -343,8 +343,8 @@ func open(modelDir string, planned bool) (*Engine, error) {
 	}
 	var hostBytes int64 // the weights the device never holds
 	var host []string
-	if desc.NGram != nil {
-		hostBytes, host = qwen35.HostBytes(st, desc), qwen35.HostTables(desc)
+	if onDescription {
+		hostBytes, _, host = notOnDevice(st, desc)
 	}
 	weights := deviceWeightBytes(modelDir, st, cfg, host, hostBytes)
 	resolveStreams(b, a, weights)

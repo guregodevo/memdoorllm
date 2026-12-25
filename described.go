@@ -127,6 +127,9 @@ type fittable interface {
 	// (searched when NormsHeads).
 	SetNormedValues(b engine.Backend, values, unscaled bool)
 	SetNormOffset(b engine.Backend, on bool)
+	// SetFinalNormPlain: the last norm by its weight where the layers' are
+	// by theirs plus one (searched when they are).
+	SetFinalNormPlain(on bool)
 	KeepNormOffset()
 	SetEmbedScale(s float32)
 	// EmbedRowRMS is the embedding table's rows' mean RMS and their
@@ -255,7 +258,7 @@ func attnSays(vNorm, unscaled bool) string {
 // keptReading is a self-check's verdict kept on disk (kept, fitDescribed):
 // the reading, the opening it read the text after, and its perplexity.
 type keptReading struct {
-	Offset                           bool
+	Offset, FinalPlain               bool
 	Scale                            float32
 	Pairs, ZeroTail, NormLate        bool
 	GlobalNoRope, NoRope, MambaWhole bool
@@ -299,8 +302,10 @@ func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer
 	rotates, mambaGroups, stateRope, qkNormed, partial := m.Rotates(), m.MambaGroups(), m.StateBesideRope(), m.NormsHeads(), m.TypePartial()
 	type reading struct {
 		offset bool
-		scale  float32
-		pairs  bool
+		// finalPlain: the last norm by its weight, the others plus one.
+		finalPlain bool
+		scale      float32
+		pairs      bool
 		// zeroTail: a layer type's share of the head rotated as the whole
 		// head's halves (SetZeroTail).
 		zeroTail bool
@@ -315,6 +320,9 @@ func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer
 	}
 	set := func(r reading) {
 		m.SetNormOffset(b, r.offset)
+		if r.offset {
+			m.SetFinalNormPlain(r.finalPlain)
+		}
 		m.SetEmbedScale(r.scale)
 		m.SetRopeTraditional(r.pairs)
 		if partial {
@@ -333,7 +341,7 @@ func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer
 	if raw, err := os.ReadFile(kept); kept != "" && err == nil {
 		var k keptReading
 		if json.Unmarshal(raw, &k) == nil && k.Perplexity > 0 {
-			r := reading{offset: k.Offset, scale: k.Scale, pairs: k.Pairs, zeroTail: k.ZeroTail, normLate: k.NormLate,
+			r := reading{offset: k.Offset, finalPlain: k.FinalPlain, scale: k.Scale, pairs: k.Pairs, zeroTail: k.ZeroTail, normLate: k.NormLate,
 				globalNoRope: k.GlobalNoRope, noRope: k.NoRope, mambaWhole: k.MambaWhole, vNorm: k.VNorm, unscaled: k.Unscaled}
 			o := opening
 			if k.AsReply {
@@ -542,6 +550,10 @@ func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer
 				// Beside Mamba-2 layers, attention may read no positions
 				// (Nemotron-H's, whose config gives a rope_theta all the same).
 				{stateRope, func(r *reading) { r.noRope = true }, "", false},
+				// The layers' norms by their weight plus one, the last by its
+				// weight alone: no key says it (Muse Glimmer 1.5's modeling
+				// code), and a short text reads it by 7%.
+				{best.offset, func(r *reading) { r.finalPlain = true }, "", false},
 			} {
 				if !f.asked {
 					continue
@@ -579,7 +591,7 @@ func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer
 		if partial && rotates {
 			layout += map[bool]string{true: ", a layer type's share as the whole head's halves", false: ", a layer type's share as its first dimensions"}[best.zeroTail]
 		}
-		return best, bestPPL, layout + mambaSays + attnSays(best.vNorm, best.unscaled), tried
+		return best, bestPPL, layout + mambaSays + attnSays(best.vNorm, best.unscaled) + map[bool]string{true: ", the last norm by its weight alone"}[best.finalPlain], tried
 	}
 	best, bestPPL, layout, tried := search(opening, replyOpening)
 	if (bestPPL > replyRetryPerplexity || math.IsNaN(bestPPL)) && replyOpening != "" && replyOpening != opening {
@@ -606,7 +618,7 @@ func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer
 	set(best)
 	m.KeepNormOffset()
 	if kept != "" && bestPPL <= maxSelfCheckPerplexity {
-		k := keptReading{Offset: best.offset, Scale: best.scale, Pairs: best.pairs, ZeroTail: best.zeroTail, NormLate: best.normLate,
+		k := keptReading{Offset: best.offset, FinalPlain: best.finalPlain, Scale: best.scale, Pairs: best.pairs, ZeroTail: best.zeroTail, NormLate: best.normLate,
 			GlobalNoRope: best.globalNoRope, NoRope: best.noRope, MambaWhole: best.mambaWhole, VNorm: best.vNorm, Unscaled: best.unscaled,
 			AsReply: strings.HasSuffix(layout, ", the text read as its reply"), Perplexity: bestPPL}
 		k.Says = fmt.Sprintf("norms by weight%s, embedding x %g, %s", map[bool]string{true: " + 1", false: ""}[best.offset], best.scale, layout)

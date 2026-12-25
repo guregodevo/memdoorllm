@@ -125,7 +125,7 @@ func (r *renderer) node(n node, f *frame) error {
 			f.vars[t] = vs[i]
 		}
 	case *macroNode:
-		f.vars[x.name] = &macro{n: x, r: r}
+		f.vars[x.name] = &macro{n: x, r: r, in: f}
 	case breakNode:
 		return errBreak
 	case continueNode:
@@ -534,7 +534,7 @@ func (r *renderer) call(x call, f *frame) (Value, error) {
 }
 
 func (m *macro) call(args []Value, kw map[string]Value) (Value, error) {
-	fr := &frame{vars: map[string]Value{}, parent: m.r.root}
+	fr := &frame{vars: map[string]Value{}, parent: m.in}
 	if len(args) > len(m.n.params) {
 		return nil, fmt.Errorf("macro %s: %d arguments for %d parameters", m.n.name, len(args), len(m.n.params))
 	}
