@@ -273,7 +273,7 @@ func (e *Engine) DecideContext(ctx context.Context, state string, qs []Question)
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		ids := e.tok.Encode(chat.ApplyTemplate(e.mtype, decideMessages(state, q)))
+		ids := e.tok.Encode(decidePrompt(e.mtype, state, q))
 		var logits []float32
 		withGenerateNothingChunking(e.decideSession, func() {
 			logits = e.decideSession.Prefill(e.bk, ids, nil)
@@ -309,4 +309,10 @@ type decideState struct {
 	decideSession *qwen.Session
 	labels        [][]int32
 	labelOnce     sync.Once
+}
+
+// decidePrompt is a question's prompt with thinking off, whatever the
+// server's default: the answer is read from the next token.
+func decidePrompt(modelType, state string, q Question) string {
+	return chat.ApplyTemplateEffort(modelType, decideMessages(state, q), "none")
 }

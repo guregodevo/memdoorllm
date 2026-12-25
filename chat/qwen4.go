@@ -6,9 +6,9 @@ import "strings"
 const Qwen4 = "qwen4_moe"
 
 // qwen4Effort is the effort Qwen4's template names in its system turn for
-// a request's reasoning_effort: xhigh, high, low or off. "" is off unless
-// thinking is enabled (MLX_ENABLE_THINKING), as for Qwen3; a level the
-// template does not know is its default, high.
+// a request's reasoning_effort: xhigh, high, low or off. "" is high, the
+// template's default, unless MLX_ENABLE_THINKING=0; so is a level the
+// template does not know.
 func qwen4Effort(effort string) string {
 	if !qwenThinks(effort) {
 		return "off"

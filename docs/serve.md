@@ -10,8 +10,19 @@ another installed model swaps it. `/v1/models` carries each model's
 Memdoor connects it with `memdoor connect local --base http://localhost:8090/v1`,
 no key, on this machine or on a box reached over ssh.
 
-`reasoning_effort` turns thinking on (any level) or off (`none`) for Qwen3 and
-Qwen3.5. The thinking comes back as `reasoning_content`. For Qwen3.5 the
+A model that can think does, unless told otherwise:
+
+| Setting | Effect |
+|---|---|
+| nothing | thinks at the default of the model's own template (Qwen4: `high`) |
+| `reasoning_effort` in a request | `none` is off, any level is on |
+| `MLX_ENABLE_THINKING=0` on the server | off for requests that name no `reasoning_effort` |
+| `/v1/systemone` | never thinks: the answer is read from the next token |
+
+A small `max_tokens` may be spent thinking and return no answer. Send
+`reasoning_effort: "none"` with it.
+
+The thinking comes back as `reasoning_content`. For Qwen3.5 the
 prompt opens the `<think>` block, as the model's own chat template does, so a
 turn that is asked to think does. `MEMDOORLLM_OPEN_THINK=0` leaves the choice to
 the model.
