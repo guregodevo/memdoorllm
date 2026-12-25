@@ -2068,7 +2068,7 @@ func (e *Engine) resetSessions() {
 		e.slotFirst[i] = 0
 		e.slotPrompt[i] = nil
 	}
-	e.slotStep, e.rowOrder, e.paused = nil, nil, nil
+	e.slotStep, e.rowOrder, e.paused, e.pausedBeside = nil, nil, nil, nil
 	if sw, ok := e.bk.(engine.Sweeper); ok {
 		sw.Sweep()
 	}
