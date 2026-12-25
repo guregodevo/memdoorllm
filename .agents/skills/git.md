@@ -38,6 +38,7 @@ The remote is ssh: `git@github.com:guregodevo/memdoorllm.git`, key `~/.ssh/id_ed
 | `gh auth status` → `The token in default is invalid` | the stored token is stale or the keychain read fails (`git credential-osxkeychain get` → `failed to get: -50`) | `gh auth login -h github.com` (web browser, one-time code), answer SSH, upload `~/.ssh/id_ed25519.pub`; then `gh auth status` shows the account and `gh auth token` returns a token |
 | `curl: (6) Could not resolve host` for github but `--resolve api.github.com:443:140.82.121.6` answers 200 | DNS is flaky, not the network | retry; the API can still be used by IP for a one-off check |
 | `! [rejected] … (fetch first)` | upstream moved: rebase and push again | `git fetch origin && git rebase origin/main && git push` |
+| the push is impossible from the shell (uid lookup dead, no token) | do **not** route around it by writing the branch or PR through the GitHub REST API with a hand-made token | stop, say so, and leave the commits on the local branch for a terminal where `git push` works. A branch built through the API is a different commit object: it loses the file mode (100755 → 100644, a script stops being executable) and the sha no longer matches the local one |
 
 If a push is impossible from this shell, say so plainly and leave the commits on the local branch; do not rewrite history or move the change elsewhere to route around it.
 
