@@ -20,8 +20,8 @@ set -euo pipefail
 TAG=${GGML_TAG:-b13070}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 if [ "$(uname -s)" = Linux ]; then
-	cuda=; static=
-	case "${1:-}" in --cuda) cuda=1 ;; --static) static=1 ;; esac
+	cuda=; static=; native=
+	for a in "${@}"; do case "$a" in --cuda) cuda=1 ;; --static) static=1 ;; --native) native=1 ;; esac; done
 	command -v cmake >/dev/null || { echo "cmake is needed to build ggml on Linux" >&2; exit 1; }
 	[ -z "$cuda" ] || command -v nvcc >/dev/null || { echo "nvcc (the CUDA toolkit) is needed" >&2; exit 1; }
 	DEST="$ROOT/ggml/third_party/ubuntu-$(uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/')"
@@ -30,7 +30,8 @@ if [ "$(uname -s)" = Linux ]; then
 	# rebuilds): gdn-inplace, the gated delta net's state written in place.
 	patches=(); [ -n "$cuda" ] && patches=("$ROOT"/scripts/ggml-patches/*.py)
 	# The flavor hashes the scripts and the files they copy in (ggml-patches/<name>/), so a change to either rebuilds.
-	flavor=cpu; [ -n "$cuda" ] && flavor=cuda-$(cat "${patches[@]}" $(find "$ROOT"/scripts/ggml-patches -mindepth 2 -type f | sort) | cksum | cut -d' ' -f1); [ -n "$static" ] && flavor=cpu-static
+	# --native is a flavor of its own: the build then matches this host's CPU and does not run on another.
+	flavor=cpu; [ -n "$cuda" ] && flavor=cuda-$(cat "${patches[@]}" $(find "$ROOT"/scripts/ggml-patches -mindepth 2 -type f | sort) | cksum | cut -d' ' -f1); [ -n "$static" ] && flavor=cpu-static; [ -n "$native" ] && flavor="$flavor-native"
 	if [ -f "$DEST/.tag" ] && [ "$(cat "$DEST/.tag")" = "$TAG-$flavor" ]; then
 		exit 0
 	fi
@@ -61,12 +62,17 @@ if [ "$(uname -s)" = Linux ]; then
 	# default without it); on ARM the dot-product extension (Graviton2 and
 	# newer, a Raspberry Pi 5, GitHub's ARM runners), which the Q4_K kernels
 	# need: the baseline build has none and memdoorllm falls back to Q4_1.
+	# --native builds for this host's CPU instead: an x86 host without AVX2
+	# (a Xeon E5-2697 v2, AVX only) SIGILLs in the AVX2 build at the first
+	# ggml call (memdoorllm#530); the libraries then load on this machine
+	# alone, so a shared cache must key on the host too.
 	arm=(); [ "$(uname -m)" = aarch64 ] && arm=(-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod)
+	nat=(-DGGML_NATIVE=OFF); [ -n "$native" ] && nat=(-DGGML_NATIVE=ON)
 	if [ -n "$cuda" ]; then
 		gpu=(-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="${GGML_CUDA_ARCH:-$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1 | tr -d '.')}")
 		targets+=(ggml-cuda)
 	fi
-	cmake -S "$src" -B "$tmp/build" "${gpu[@]}" "${arm[@]}" -DGGML_NATIVE=OFF -DBUILD_SHARED_LIBS=$shared -DGGML_OPENMP=$omp \
+	cmake -S "$src" -B "$tmp/build" "${gpu[@]}" "${arm[@]}" "${nat[@]}" -DBUILD_SHARED_LIBS=$shared -DGGML_OPENMP=$omp \
 		-DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_BUILD_TYPE=Release \
 		-DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_CURL=OFF >/dev/null
 	cmake --build "$tmp/build" --config Release -j"$(nproc)" --target "${targets[@]}" 2>&1 | tail -3
