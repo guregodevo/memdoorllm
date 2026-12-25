@@ -16,6 +16,7 @@ import (
 // rotates only the first partial_rotary_factor of head_dim, and the SDPA
 // output is sigmoid-gated before o_proj.
 type Attention struct {
+	cells                      *cellPool // the store its batched caches are lent to, nil for pools (SetCells)
 	QProj, KProj, VProj, OProj *qwen.QuantLinear
 	// QKV is q_proj, k_proj and v_proj as one layer (qwen.FuseProjections),
 	// the three nil; qkvRows their output widths in order.
@@ -634,6 +635,9 @@ func (a *Attention) pooled(kp engine.KVPooler, caches []*qwen.KVCache, offsets [
 // pooledRoomy is pooled, a new pool made with up to rows rows
 // (engine.RoomyRows): as many past the caches' as spareBytes holds.
 func (a *Attention) pooledRoomy(kp engine.KVPooler, caches []*qwen.KVCache, offsets []int, rows int) engine.Pool {
+	if a.cells != nil {
+		return a.cells // the caches are lent to it (cells.join)
+	}
 	dv := a.HeadDim
 	if a.KeysOnly {
 		dv = 0

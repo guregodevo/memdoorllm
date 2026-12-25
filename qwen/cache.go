@@ -171,7 +171,37 @@ func (c *KVCache) UpTo() int { return c.upTo }
 // the cache is n tokens long.
 func (c *KVCache) Lend(p engine.Pool, row, n int) {
 	c.K, c.V, c.kBuf, c.vBuf = nil, nil, nil, nil
+	if pp, ok := p.(PlacelessPool); ok {
+		pp.Hold(row)
+	}
+	c.leave()
 	c.pool, c.row, c.n = p, row, n
+}
+
+// PlacelessPool is a pool whose rows are conversations, not places in a
+// batch (qwen35's store of cells): any order of them is the batch a step
+// recorded on Stack runs over. Hold and Leave are told of each cache lent.
+type PlacelessPool interface {
+	Stack() []engine.Tensor
+	Hold(row int)
+	Leave(row int)
+}
+
+// leave lets the cache's row of its pool go, its tokens with it.
+func (c *KVCache) leave() {
+	if pp, ok := c.pool.(PlacelessPool); ok {
+		pp.Leave(c.row)
+	}
+	c.pool = nil
+}
+
+// leaveAll lets go of the rows caches about to be dropped are lent.
+func leaveAll(caches []LayerCache) {
+	for _, c := range caches {
+		if kv, ok := c.(*KVCache); ok && kv.pool != nil {
+			kv.leave()
+		}
+	}
 }
 
 // Lent is the pool and row the cache is lent to, nil when it is not.
@@ -184,7 +214,7 @@ func (c *KVCache) Grow(n int) { c.n = n }
 func (c *KVCache) Own() {
 	if c.pool != nil {
 		c.K, c.V = c.pool.Row(c.row, c.n)
-		c.pool = nil
+		c.leave()
 	}
 }
 

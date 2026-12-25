@@ -217,18 +217,19 @@ type Backend struct {
 	// ops (scripts/ggml-patches/gdn-decode.py).
 	gdnFuseOnce      sync.Once
 	gdnFusePatched   bool
-	gdnFuseHolds     bool                   // the patch takes the rows on and held (memdoorllm_gdn_decode_v2)
-	gdnPromptPatched bool                   // scripts/ggml-patches/gdn-prompt.py is in
-	gdnMMAPatched    bool                   // scripts/ggml-patches/gdn-mma.py is in
-	samplePatched    bool                   // scripts/ggml-patches/sample.py is in
-	rowsHeld         int                    // WriteRowsTogether: row writes wait for one flush
-	rowsFreed        []*tensor              // WriteRowsTogether: freed after its flush
-	rowsToHost       []hostAfterRows        // WriteRowsTogether: copied to host after its flush
-	noRoom           func() []engine.Tensor // OnNoRoom
-	roomCount        func() []engine.Tensor // OnRoomCount
-	convSkips        bool                   // the patch skips rows (memdoorllm_conv_update_v2)
-	convPlus         bool                   // the window mode adds a residual (memdoorllm_conv_update_v4)
-	convWindows      bool                   // the patch shifts windows of K inputs (memdoorllm_conv_update_v3)
+	gdnFuseHolds     bool                              // the patch takes the rows on and held (memdoorllm_gdn_decode_v2)
+	gdnPromptPatched bool                              // scripts/ggml-patches/gdn-prompt.py is in
+	gdnMMAPatched    bool                              // scripts/ggml-patches/gdn-mma.py is in
+	samplePatched    bool                              // scripts/ggml-patches/sample.py is in
+	cellIns          map[*engine.CellTable]*cellInputs // cellStore: a recorded step's inputs, shared by its layers
+	rowsHeld         int                               // WriteRowsTogether: row writes wait for one flush
+	rowsFreed        []*tensor                         // WriteRowsTogether: freed after its flush
+	rowsToHost       []hostAfterRows                   // WriteRowsTogether: copied to host after its flush
+	noRoom           func() []engine.Tensor            // OnNoRoom
+	roomCount        func() []engine.Tensor            // OnRoomCount
+	convSkips        bool                              // the patch skips rows (memdoorllm_conv_update_v2)
+	convPlus         bool                              // the window mode adds a residual (memdoorllm_conv_update_v4)
+	convWindows      bool                              // the patch shifts windows of K inputs (memdoorllm_conv_update_v3)
 	gdnInPlaceOK     bool
 	// kvQ8 is MEMDOORLLM_KV=q8_0, read at New: the caches that can be are Q8_0
 	// (cacheType).

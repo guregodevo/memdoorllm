@@ -31,6 +31,7 @@ func (s *Session) Reset(b engine.Backend) {
 	if sw, ok := b.(engine.Sweeper); ok {
 		sw.Unpin(cacheTensors(s.Caches)...)
 	}
+	leaveAll(s.Caches)
 	s.IDs, s.Caches, s.marks, s.uses, s.parked = nil, nil, nil, 0, false
 }
 
@@ -189,6 +190,7 @@ func (s *Session) Forget() []engine.Tensor {
 		return nil
 	}
 	ts := cacheTensors(s.Caches)
+	leaveAll(s.Caches)
 	s.IDs, s.Caches, s.marks, s.uses, s.parked = nil, nil, nil, 0, false
 	return ts
 }

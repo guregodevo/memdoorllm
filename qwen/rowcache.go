@@ -53,8 +53,14 @@ func (c *KVCache) RowStack() ([]engine.Tensor, int) {
 	if p == nil {
 		return nil, 0
 	}
+	if pp, ok := p.(PlacelessPool); ok {
+		return pp.Stack(), AnyRow
+	}
 	return p.Tensors(), r
 }
+
+// AnyRow is RowStack's row of a cache in a PlacelessPool.
+const AnyRow = -1
 
 // StacksOf is the stacks and pools the conversations decode in, layer
 // after layer, nil unless conversation j is row j of each, and nil when a
@@ -76,7 +82,7 @@ func StacksOf(caches [][]LayerCache) []engine.Tensor {
 				return nil
 			}
 			t, r := c.RowStack()
-			if r != j || len(t) != len(t0) {
+			if (r != j && r != AnyRow) || len(t) != len(t0) {
 				return nil
 			}
 			for k := range t {

@@ -142,6 +142,9 @@ func (d *BatchDecoder) StepOn(b engine.Backend, toks []int32, offsets []int, cac
 		}
 		d.Settle()
 	}
+	if m, ok := d.m.(*Model); ok && m.cells != nil {
+		m.cells.join(b.(engine.Sweeper), b, m.JoinLayers(), caches)
+	}
 	recordNow := true
 	if engine.MoveRows && on == nil {
 		d.joinAhead(b, caches, offsets)

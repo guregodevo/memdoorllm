@@ -28,6 +28,7 @@ type Indexer struct {
 	// once when the block ends; a step reads the blocks' keys from every
 	// Ratio-th slot where it made every block's again.
 	Pooled bool
+	cells  *cellPool // the keys of the conversations decoding, nil for pools (SetCells)
 }
 
 func loadIndexer(b engine.Backend, st *safetensors.File, prefix string, d *blocks.IndexerDims, cfg qwen.Config) (*Indexer, error) {
@@ -205,6 +206,9 @@ func (a *IndexedAttention) ForwardBatch(b engine.Backend, x engine.Tensor, kvs, 
 	split := a.Idx.Heads * a.Idx.Dim
 	qk := a.Idx.QK.Forward(b, x)
 	raw := b.Slice(qk, 2, split, split+a.Idx.Dim) // [1, B, Dim]
+	if a.Idx.cells != nil {
+		return a.forwardCells(b, x, qk, raw, kvs, idxs, offsets)
+	}
 	var pooled func(engine.Pool)
 	if a.Idx.Pooled {
 		pooled = func(p engine.Pool) { a.Idx.poolStep(b, p, offsets, qk) }
@@ -261,6 +265,15 @@ func (x *Indexer) PickRows(b engine.Backend, qk engine.Tensor, pool engine.Pool,
 	return b.(engine.BlockPicker).PickBlocks(s, offsets, x.Ratio, min(x.Budget/x.Ratio, nb))
 }
 
+// rowQueries are B rows' queries, rotated at offsets: [B, Heads, Dim] in f32.
+func (x *Indexer) rowQueries(b engine.Backend, qk engine.Tensor, offsets []int) engine.Tensor {
+	B := len(offsets)
+	q := b.Reshape(b.Slice(qk, 2, 0, x.Heads*x.Dim), 1, B, x.Heads, x.Dim)
+	q = b.Transpose(x.QNorm.Forward(b, q), 0, 2, 1, 3) // [1, Heads, B, Dim]
+	q = b.(engine.RowAttention).RoPEPositions(q, x.RopeDims, false, x.RopeBase, 1.0, offsets)
+	return b.Reshape(b.Transpose(b.Cast(q, engine.F32), 2, 1, 0, 3), B, x.Heads, x.Dim)
+}
+
 // rowScores are B rows' scores of the pool's blocks, [B, nb].
 func (x *Indexer) rowScores(b engine.Backend, qk engine.Tensor, pool engine.Pool, offsets []int) (engine.Tensor, int) {
 	B, r := len(offsets), x.Ratio
@@ -299,11 +312,7 @@ func (x *Indexer) rowScores(b engine.Backend, qk engine.Tensor, pool engine.Pool
 		blocks = b.(engine.PositionsRoPE).RoPEAt(b.Reshape(blocks, 1, B, nb, x.Dim), x.RopeDims, false, x.RopeBase, float32(r), at)
 		kt = b.Transpose(b.Reshape(b.Cast(blocks, engine.F32), B, nb, x.Dim), 0, 2, 1) // [B, Dim, nb]
 	}
-	split := x.Heads * x.Dim
-	q := b.Reshape(b.Slice(qk, 2, 0, split), 1, B, x.Heads, x.Dim)
-	q = b.Transpose(x.QNorm.Forward(b, q), 0, 2, 1, 3) // [1, Heads, B, Dim]
-	q = b.(engine.RowAttention).RoPEPositions(q, x.RopeDims, false, x.RopeBase, 1.0, offsets)
-	q = b.Reshape(b.Transpose(b.Cast(q, engine.F32), 2, 1, 0, 3), B, x.Heads, x.Dim)
+	q := x.rowQueries(b, qk, offsets)
 	lo := b.(engine.LoopOps)
 	var s engine.Tensor
 	if strided {
