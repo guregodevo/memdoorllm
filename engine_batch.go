@@ -106,8 +106,8 @@ func (e *Engine) repliesBetween() (live []Reply, gens []*qwen.Gen, ok bool) {
 		live, gens = append(live, r), append(gens, c.g)
 	}
 	busy := 0
-	for _, b := range e.slotBusy {
-		if b {
+	for i, b := range e.slotBusy {
+		if b && !e.isPaused(i) {
 			busy++
 		}
 	}
@@ -301,6 +301,9 @@ type chatGen struct {
 	slot   int
 	g      *qwen.Gen
 	opened bool // the prompt ended inside the think block
+	order  int  // the replies' order of arrival
+	// onPaused is Options.OnPaused.
+	onPaused func()
 }
 
 func (c *chatGen) Done() bool { return c.g.Done() }
@@ -766,7 +769,7 @@ var cellsHeld bool
 func (e *Engine) decoding() []*qwen.Session {
 	var ss []*qwen.Session
 	for i, s := range e.slots {
-		if e.slotBusy[i] && i != e.beginning && s != nil {
+		if e.slotBusy[i] && i != e.beginning && s != nil && !e.isPaused(i) {
 			ss = append(ss, s)
 		}
 	}
@@ -1055,6 +1058,7 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 	g := e.groupFor(q.ids, nil)
 	g.drainSteps()
 	g.dropIdle([][]int32{q.ids})
+	g.resumePaused()
 	return g.beginEncoded(q, nil)
 }
 
@@ -1116,7 +1120,14 @@ func (e *Engine) beginEncoded(q encodedChat, grp *promptGroup) (Reply, error) {
 		// tokens, finding 443). It is refused before.
 		return nil, fmt.Errorf("%w: a prompt of %d tokens, where this card holds %d of one conversation (memdoorllm explain --context %d)", ErrTooLong, len(ids), alone, len(ids)+maxTok)
 	}
-	if budget := tokenBudget - (replies+1)*stateTokens; tokenBudget > 0 && held > 0 && held+need > budget {
+	if len(e.paused) > 0 {
+		return nil, fmt.Errorf("%w: %d replies are paused and go on first", ErrNoRoom, len(e.paused))
+	}
+	if cellsHeld {
+		// A reply is counted by the cells it holds, not by the most it may
+		// come to: one that outgrows the store pauses another (pauseFor).
+		need = len(ids) + 1
+	} else if budget := tokenBudget - (replies+1)*stateTokens; tokenBudget > 0 && held > 0 && held+need > budget {
 		// Beside the replies decoding, this one's tokens would pass what
 		// the device holds: it waits for one of them to end, as a prompt
 		// whose prefill found no room does.
@@ -1128,7 +1139,7 @@ func (e *Engine) beginEncoded(q encodedChat, grp *promptGroup) (Reply, error) {
 	if err := e.poolRoom(slot, need); err != nil {
 		return nil, err
 	}
-	if !e.cellsRoom(e.slots[slot], len(ids)+1+grp.tokens(), e.decoding()) {
+	if !e.cellsRoom(e.slots[slot], len(ids)+1+grp.tokens()+e.cellsMargin(len(ids)), e.decoding()) {
 		if replies == 0 && grp.tokens() == 0 {
 			return nil, fmt.Errorf("%w: a prompt of %d tokens, more than the store of cells holds (MEMDOORLLM_CELLS)", ErrTooLong, len(ids))
 		}
@@ -1140,7 +1151,7 @@ func (e *Engine) beginEncoded(q encodedChat, grp *promptGroup) (Reply, error) {
 	if grp != nil && !grp.takes(e, slot, ids, maxTok) {
 		grp.flush() // the prompts set aside are read before this one
 	} else if grp != nil {
-		c := &chatGen{grp: e, slot: slot, opened: e.opensThinking(opts)}
+		c := &chatGen{grp: e, slot: slot, opened: e.opensThinking(opts), order: e.nextOrder(), onPaused: opts.OnPaused}
 		read, on := e.leftToRead(slot, ids)
 		if on {
 			grp.inPlace = e.readsInPlace(slot)
@@ -1170,7 +1181,7 @@ func (e *Engine) beginEncoded(q encodedChat, grp *promptGroup) (Reply, error) {
 	if g == nil {
 		return nil, nil
 	}
-	return &chatGen{grp: e, slot: slot, g: g, opened: e.opensThinking(opts)}, nil
+	return &chatGen{grp: e, slot: slot, g: g, opened: e.opensThinking(opts), order: e.nextOrder(), onPaused: opts.OnPaused}, nil
 }
 
 // beginSlotOrNoRoom is beginSlot, or ErrNoRoom when the device had no room
@@ -1310,7 +1321,20 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 	}
 	t = time.Now()
 	var g *qwen.Gen
-	if e.fixedRowsOn() || (beginLate && e.deltaRows() && e.Slots() > 1) {
+	if r := e.resuming; r != nil {
+		s := e.slots[slot]
+		maxChunk, between := s.MaxChunk, s.BetweenChunks
+		if sliced {
+			s.MaxChunk, s.BetweenChunks = sliceTokens(), e.stepBetween
+			e.stepsBetween = 0
+		}
+		func() {
+			defer func() { s.MaxChunk, s.BetweenChunks = maxChunk, between }()
+			if r.Reread(e.bk) {
+				g = r
+			}
+		}()
+	} else if e.fixedRowsOn() || (beginLate && e.deltaRows() && e.Slots() > 1) {
 		s := e.slots[slot]
 		if prefillSlice > 0 && e.replaysRows() && e.fixedRowsOn() {
 			chunk, between := s.PrefillChunk, s.BetweenChunks
@@ -1437,6 +1461,20 @@ func (e *Engine) stepChats(rs []Reply) {
 			return
 		}
 	}
+	if cellsHeld {
+		if e.beginning < 0 {
+			e.resumePaused()
+			for _, r := range rs {
+				if r.Done() {
+					return // ended by the step in flight: finished first
+				}
+			}
+		}
+		var ok bool
+		if rs, ok = e.pauseFor(rs); !ok || len(rs) == 0 {
+			return
+		}
+	}
 	e.stepReplies = rs
 	e.allReleased = false
 	gens := make([]*qwen.Gen, 0, len(rs))
@@ -1531,7 +1569,6 @@ func (e *Engine) stepChats(rs []Reply) {
 		}
 		e.slotStep = set
 	}
-	e.cellsRoom(nil, 0, e.decoding())
 	t := time.Now()
 	qwen.StepBatch(e.bk, e.slotDecoder, gens)
 	qwen.LogPipe(fmt.Sprintf("engine: %d rows, slots %v, the step %s", len(gens), set, e.slotDecoder.Ran()))
@@ -1963,7 +2000,7 @@ func (e *Engine) resetSessions() {
 		e.slotFirst[i] = 0
 		e.slotPrompt[i] = nil
 	}
-	e.slotStep, e.rowOrder = nil, nil
+	e.slotStep, e.rowOrder, e.paused = nil, nil, nil
 	if sw, ok := e.bk.(engine.Sweeper); ok {
 		sw.Sweep()
 	}
@@ -2059,7 +2096,11 @@ func (e *Engine) finishSlot(c *chatGen) []int32 {
 	defer mlxComputeMu.Unlock()
 	e.drainSteps()
 	dropped := false
-	if e.moveRowsOn() {
+	if i := slices.IndexFunc(e.paused, func(p *chatGen) bool { return p == c }); i >= 0 {
+		// Ended while it was paused: no row to take back, nothing held.
+		e.paused = slices.Delete(e.paused, i, i+1)
+		dropped = true
+	} else if e.moveRowsOn() {
 		t := time.Now()
 		qwen.LogPipe(fmt.Sprintf("engine: finish slot %d", c.slot))
 		switch {

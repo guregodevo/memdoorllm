@@ -123,6 +123,49 @@ func (s *Session) BeginLate(b engine.Backend, newIDs []int32, nGen int, p Sample
 		valid: n - 1, tok: newIDs[n-1], late: true}
 }
 
+// Tokens is what the conversation holds once its caches are whole: the
+// prompt and the reply so far, the last of them read by the next step.
+func (g *Gen) Tokens() []int32 {
+	return append(append(make([]int32, 0, len(g.newIDs)+len(g.gen)), g.newIDs...), g.gen...)
+}
+
+// Size is len(Tokens()).
+func (g *Gen) Size() int { return len(g.newIDs) + len(g.gen) }
+
+// Reread reads g's tokens again into its session, whose caches were dropped
+// between two steps, as BeginLate reads a prompt: all but the last, which
+// the next step reads. The reply goes on where it was, its sampler, its
+// grammar and what it has told its client as they were. False, the reply
+// ended, when Cancel fired meanwhile.
+func (g *Gen) Reread(b engine.Backend) bool {
+	ids, s := g.Tokens(), g.S
+	n := len(ids)
+	if r, ok := b.(engine.CacheReserver); ok {
+		reserve(r, len(g.newIDs)+g.nGen)
+	}
+	s.spanless = lightSpans
+	keepSpans(s.Caches, !s.spanless)
+	_, ok := s.prefill(b, ids[:n-1], g.p.Cancel, false)
+	s.spanless = false
+	keepSpans(s.Caches, true)
+	if !ok {
+		g.done = true
+		return false
+	}
+	s.hintLength(len(g.newIDs) + g.nGen)
+	dropSpans(s.Caches)
+	g.valid, g.tok = n-1, ids[n-1]
+	return true
+}
+
+// EndIfCancelled ends a reply no step decodes when Cancel fired.
+func (g *Gen) EndIfCancelled() bool {
+	if g.p.Cancel != nil && g.p.Cancel() {
+		g.done = true
+	}
+	return g.done
+}
+
 // NothingKeptMarker is a cache that says whether a mark made now keeps
 // nothing but what the cache holds anyway (inkling2.VisitCache: no copy of
 // a sliding window's keys, the conversation ending under the window).

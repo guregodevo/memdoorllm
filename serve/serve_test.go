@@ -715,3 +715,61 @@ func TestTheContextLengthOfAMultimodalCheckpointIsItsTextConfigs(t *testing.T) {
 		}
 	}
 }
+
+// pausedEngine pauses its reply in the middle: it calls opts.OnPaused as an
+// engine does between the steps of the others.
+type pausedEngine struct{ *fakeEngine }
+
+func (p pausedEngine) ChatStream(msgs []llm.Message, opts llm.Options, onDelta func(string)) string {
+	onDelta("Half")
+	for range 20 {
+		opts.OnPaused()
+		time.Sleep(10 * time.Millisecond)
+	}
+	onDelta(" and half")
+	return "Half and half"
+}
+
+// A streamed reply paused for room sends an empty delta every
+// keepaliveEvery, an event and not a comment: Memdoor takes 5 minutes of
+// comments alone for a dead stream. The text is whole and has no more in it.
+func TestAPausedReplyIsHeardFrom(t *testing.T) {
+	saved := keepaliveEvery
+	keepaliveEvery = 50 * time.Millisecond
+	t.Cleanup(func() { keepaliveEvery = saved })
+	installFake(t, "Qwen3-8B-4bit", 40960)
+	s := NewWithLoader(func(dir string) (Generator, error) { return pausedEngine{&fakeEngine{}}, nil })
+	s.logf = t.Logf
+	srv := httptest.NewServer(s.Handler())
+	t.Cleanup(srv.Close)
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	empty, text := 0, ""
+	for _, l := range strings.Split(string(b), "\n") {
+		var d struct {
+			Choices []struct {
+				Delta struct {
+					Role    string
+					Content *string
+				}
+			}
+		}
+		if !strings.HasPrefix(l, "data: {") || json.Unmarshal([]byte(l[6:]), &d) != nil || len(d.Choices) == 0 {
+			continue
+		}
+		if c := d.Choices[0].Delta; c.Content != nil && c.Role == "" {
+			text += *c.Content
+			if *c.Content == "" {
+				empty++
+			}
+		}
+	}
+	if empty < 2 || empty > 6 || text != "Half and half" {
+		t.Fatalf("%d empty deltas in 200 ms, one every 50; the text %q: %s", empty, text, b)
+	}
+}

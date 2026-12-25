@@ -716,6 +716,16 @@ func (s *Server) streamChat(st *sseStream, ctx context.Context, req chatRequest,
 			heard(d)
 		}
 	}
+	// A reply paused for room says so with an empty delta: Memdoor takes a
+	// stream of comments alone for a dead one after 5 minutes, and a pause
+	// lasts until a reply that began before it ends.
+	var said time.Time
+	opts.OnPaused = func() {
+		if time.Since(said) >= keepaliveEvery {
+			said = time.Now()
+			send(chunk(map[string]any{"content": ""}, nil))
+		}
+	}
 	var full strings.Builder
 	emitted, inCall := 0, false
 	onDelta := func(d string) {

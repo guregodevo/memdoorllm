@@ -134,6 +134,7 @@ func (e *Engine) BeginChats(reqs []ChatRequest) ([]Reply, []error) {
 		}
 	}
 	e.dropIdle(ids)
+	e.resumePaused()
 	return e.beginAll(qs, errs)
 }
 
