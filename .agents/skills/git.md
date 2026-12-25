@@ -42,7 +42,20 @@ The remote is ssh: `git@github.com:guregodevo/memdoorllm.git`, key `~/.ssh/id_ed
 
 If a push is impossible from this shell, say so plainly and leave the commits on the local branch; do not rewrite history or move the change elsewhere to route around it.
 
-## When ssh and DNS are dead: git over https
+## When ssh, DNS, TLS and the keychain all fail at once: restart the agent's host first
+
+These all go through macOS system services (user lookup, name resolution, certificate checks, the keychain). When they fail together while `dig` still answers, suspect the process the agent runs under, not GitHub: on 2026-12-25 the failing commands were children of a `memdoor gateway` started at 12:30, whose parent was `launchd`, and the terminal app (cmux) had been restarted at 22:13. A shell opened in the new cmux, same machine and same minute, had ssh, DNS and `gh` all working. The likely cause is that the gateway outlived the login session it was started from; restarting it was not yet tried when this was written.
+
+| Step | Do |
+|---|---|
+| 1. Find the host | walk up from `$$` with `ps -o pid,ppid,lstart,command -p <pid>`: a long-lived host with parent 1, older than the terminal app, is the suspect |
+| 2. Compare | ask the person to run `ssh -T git@github.com` and `gh auth status` in a fresh terminal window. Both work there: the shell is the problem |
+| 3. Fix | ask the person to restart the gateway from that window, or to push from it. Never kill the gateway yourself: other agents may be running under it |
+| 4. Before asking for any login | `gh pr view <N> --json state,headRefOid` from the working window: a PR already merged takes no more commits, they need a new branch and a new PR |
+
+The https route below is the fallback, for when the host cannot be restarted. It costs the person a login code each time.
+
+## Fallback: git over https
 
 A shell can be broken in two ways at once and still push: `getpwuid(501)` fails (so **ssh dies for every host**) and `getaddrinfo` fails (so **https cannot resolve github.com**), while `dig` still answers. The way that worked on 2026-12-25, with no API call:
 
