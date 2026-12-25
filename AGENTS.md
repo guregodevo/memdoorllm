@@ -2,7 +2,7 @@
 
 ## Decoding any model
 
-Every model family memdoorllm serves (`qwen`, `qwen35`, `inkling2`, a model built from its description alone, and the next) follows these rules. The method behind them: `.agents/skills/model-decoding.md`; a kernel of our own in ggml: `.agents/skills/cuda-kernel.md`; proving a speedup on a GPU host and landing it, with the bench scripts in `scripts/bench/`: `.agents/skills/perf-ab.md`. What is known, every measurement and what is open: `docs/performance.md` — add to it with each measured change. What the measurements taught, as principles each citing its finding: `docs/playbook/` — change a principle when a measurement changes it. What the weight-edit runs taught (`serve --edit`, `eval`, `weights`), with a ledger of every hypothesis tried: `docs/edit/` — record a run there the day it ends.
+Every model family memdoorllm serves (`qwen`, `qwen35`, `inkling2`, a model built from its description alone, and the next) follows these rules. The method behind them: `.agents/skills/model-decoding.md`; a kernel of our own in ggml: `.agents/skills/cuda-kernel.md`; proving a speedup on a GPU host and landing it, with the bench scripts in `scripts/bench/`: `.agents/skills/perf-ab.md`; branches, commits, rebasing on main, pushing over ssh and the PR body: `.agents/skills/git.md`. What is known, every measurement and what is open: `docs/performance.md` — add to it with each measured change. What the measurements taught, as principles each citing its finding: `docs/playbook/` — change a principle when a measurement changes it. What the weight-edit runs taught (`serve --edit`, `eval`, `weights`), with a ledger of every hypothesis tried: `docs/edit/` — record a run there the day it ends.
 
 | # | Rule |
 |---|---|
@@ -86,6 +86,3 @@ Batched decode on pooled sliding rings is not always bit-identical to a step alo
 | Qwen4 (Qwen4-35B-A3B), built from its description on `qwen35`'s stack | yes (moving rows, recorded; `qwen.BatchStepper`) | RTX 5090, no flag set (2026-12-16): one stream 180 tok/s, 4 streams 470, 12 short 940, a burst of 40 1,180–1,250, 40 short 1,670–1,710. Against vLLM on one RTX PRO 6000, 4-bit weights in both (its NVFP4 experts on FP4 tensor cores): 47% (a burst of 40) to 76% (one stream) of vLLM, 94% at one request a second (finding 372) |
 | Qwen2, Qwen3, Qwen3-MoE, Llama | from their description on `qwen35`'s stack, on every backend; the `qwen` family's own forward is deleted (#468, finding 456) | CUDA: finding 408. Metal: one stream at a time by default (decoding together lost one stream there), `MEMDOORLLM_PARALLEL=N` to batch |
 
-## Rules kept by Memdoor
-
-- Never run the full memdoorllm test suite (`go test ./...`) on this machine — the root package's tests get OOM-killed ("signal: killed"). Run targeted tests with `go test -count=1 -run '<names>' .` instead.

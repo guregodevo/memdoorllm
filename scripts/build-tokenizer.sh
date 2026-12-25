@@ -55,16 +55,6 @@ size() { wc -c < "$1" | tr -d ' '; }
 # before the strip (its stamp the size alone) is fetched again.
 mark() { echo "$(size "$1") stripped"; }
 
-if [ -s "$dest" ] && [ "$(cat "$stamp" 2>/dev/null)" = "$(mark "$dest")" ]; then
-	echo "✓ libtokenizers.a present ($dest)"
-	exit 0
-fi
-
-# An archive with no matching stamp is one an older run left, or a cut-off
-# download: fetch it again. Offline, it is kept as it was.
-unverified=""
-[ -s "$dest" ] && unverified=1 && echo "→ libtokenizers.a has no record of a complete install: fetching it again"
-
 # objcopy_for is the tool that removes sections from this system's archives.
 objcopy_for() {
 	if [ "$os" = Linux ]; then
@@ -98,6 +88,28 @@ strip_lto() {
 		"$tool" --remove-section=__LLVM,__bitcode --remove-section=__LLVM,__cmdline "$1"
 	fi
 }
+
+if [ -s "$dest" ]; then
+	if [ "$(cat "$stamp" 2>/dev/null)" = "$(mark "$dest")" ]; then
+		echo "✓ libtokenizers.a present ($dest)"
+		exit 0
+	fi
+	# An archive an older run left un-stripped, or a cut-off download: strip
+	# the LTO sections in place and stamp it, rather than fetching it again
+	# (fetching needs the network: a local build should not). A failed strip
+	# leaves it as it was and falls through to the fetch below.
+	if ( strip_lto "$dest" ) 2>/dev/null; then
+		mark "$dest" > "$stamp"
+		echo "✓ libtokenizers.a stripped in place ($dest)"
+		exit 0
+	fi
+fi
+
+# An archive with no matching stamp is one an older run left, or a cut-off
+# download: fetch it again. Offline, it is kept as it was. (One whose LTO
+# sections were stripped above never gets here: it was stamped and exited.)
+unverified=""
+[ -s "$dest" ] && unverified=1 && echo "→ libtokenizers.a has no record of a complete install: fetching it again"
 
 # install strips a complete archive, puts it in place in one rename, then
 # its stamp.
