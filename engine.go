@@ -493,20 +493,6 @@ func open(modelDir string, planned bool) (*Engine, error) {
 			log.Printf("memdoorllm: MEMDOORLLM_POOLED_KEYS=1: this backend cannot keep the indexers' blocks keyed")
 		}
 	}
-	if e.q35 != nil && e.Slots() > 1 {
-		e.setCells(b, a)
-	}
-	if w, ok := sm.(interface{ WarmRows(tokens int) }); ok {
-		w.WarmRows(promptRowsTokens)
-	}
-	e.sm = sm
-	e.session = sm.NewSession()
-	if e.q35 != nil && e.Slots() == 1 {
-		e.q35.Speculate(e.session) // a batched step feeds no draft layer
-	}
-	e.utilSession = sm.NewSession()
-	e.decideSession = sm.NewSession()
-
 	// Every model is prompted by its checkpoint's own chat template,
 	// rendered in Go, and stops where it ends a turn (Inkling 2 by its
 	// family's chat, which reads pictures). A template the renderer cannot
@@ -528,6 +514,7 @@ func open(modelDir string, planned bool) (*Engine, error) {
 			log.Printf("memdoorllm: %s chat template: %v; prompting in the format written for %s", modelDir, err, cfg.ModelType)
 		}
 	}
+	var peak int64 // the largest graph of the self-check
 	if describedModel != nil {
 		bc, err := blocks.ReadConfig(modelDir)
 		if err != nil {
@@ -540,15 +527,30 @@ func open(modelDir string, planned bool) (*Engine, error) {
 			return nil, err
 		}
 		pinAll(e.bk) // the norms' weights the self-check made (SetNormOffset)
-		var peak int64
 		if bp, ok := b.(engine.BatchPeaker); ok {
 			peak = bp.BatchPeak()
 		}
-		// Streams and a budget fitted to this checkpoint's own loads are
-		// not counted again from the constants.
-		if (a.plain || a.hyper) && !measured { // another's are its architecture's (resolveTokenBudget)
-			recountStreams(b, a, cfg, peak)
-		}
+	}
+	// After the self-check: its search takes memory the store would hold.
+	// Qwen4-35B-A3B on an RTX 3090 with the store made first had no room for
+	// it and ended at start (2026-12-25).
+	if e.q35 != nil && e.Slots() > 1 {
+		e.setCells(b, a)
+	}
+	if w, ok := sm.(interface{ WarmRows(tokens int) }); ok {
+		w.WarmRows(promptRowsTokens)
+	}
+	e.sm = sm
+	e.session = sm.NewSession()
+	if e.q35 != nil && e.Slots() == 1 {
+		e.q35.Speculate(e.session) // a batched step feeds no draft layer
+	}
+	e.utilSession = sm.NewSession()
+	e.decideSession = sm.NewSession()
+	// Streams and a budget fitted to this checkpoint's own loads are not
+	// counted again from the constants.
+	if describedModel != nil && (a.plain || a.hyper) && !measured { // another's are its architecture's (resolveTokenBudget)
+		recountStreams(b, a, cfg, peak)
 	}
 	markers := append([]string{chat.StopMarker(cfg.ModelType)}, chat.ControlMarkers(cfg.ModelType)...)
 	if mt != nil {
