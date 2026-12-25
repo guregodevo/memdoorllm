@@ -85,6 +85,9 @@ type Options struct {
 	// OnBudget, if set, is told the reply's token budget once the prompt is
 	// read: the client's max_tokens, or what ToWindow left.
 	OnBudget func(n int)
+	// OnPaused, if set, is called between steps while the reply is paused for
+	// room (pauseFor): it is alive, with nothing to say.
+	OnPaused func()
 	// OnReused, if set, is told how many of the prompt's tokens were
 	// already in the caches, once the prompt is read: the cached part of
 	// the input. A model family that keeps no such caches never calls it.
@@ -196,6 +199,12 @@ type Engine struct {
 	// its keys and values until it is computed, so it is not given up for
 	// room meanwhile (giveUpWaiting).
 	startsFrom *qwen.Session
+	// paused is the replies whose cells were given to those that began before
+	// them (pauseFor), and resuming the one being read again, nil for none.
+	paused   []*chatGen
+	resuming *qwen.Gen
+	// arrivals counts the replies begun (chatGen.order).
+	arrivals int
 	// forked counts the conversations started from another's shared prefix
 	// (startFromShared).
 	forked int

@@ -529,3 +529,148 @@ func TestQwen4AReplyThatEndsWithNoRoomToKeepItsConversationIsWhole(t *testing.T)
 		}
 	}
 }
+
+// REPLIES THAT FILL THE STORE ARE PAUSED AND GO ON.
+//
+// Three replies whose tokens together pass the store of cells: the one that
+// began last gives its cells back, is read again once there is room, and
+// the replies are whole: those never paused are the ones a store with room for
+// all gives, and the one paused goes on as the model goes on from a prompt of
+// the same tokens (read in one forward, they round otherwise than decoded).
+// Each asks for more than what is left beside the others, as a reply with no
+// max_tokens does, and all begin at once. A reply cancelled while it is
+// paused ends there, and at the end no reply is paused and the store is the
+// waiting conversations' alone.
+func TestQwen4RepliesThatFillTheStoreArePausedAndGoOn(t *testing.T) {
+	onCPU(t)
+	t.Setenv("MEMDOORLLM_GGML_JIT_TUNE", "0")
+	t.Setenv("MEMDOORLLM_GGML_INDEX_MASK", "1")
+	withParallel(t, 3)
+	oldMove, oldFixed, oldLate := engine.MoveRows, fixedRows, beginLate
+	oldBudget, oldState, oldHeld := tokenBudget, stateTokens, cellsHeld
+	t.Cleanup(func() {
+		engine.MoveRows, fixedRows, beginLate = oldMove, oldFixed, oldLate
+		tokenBudget, stateTokens, cellsHeld = oldBudget, oldState, oldHeld
+	})
+	engine.MoveRows, fixedRows, beginLate = true, false, true
+	prompt := func(n, seed int) []int32 {
+		ids := make([]int32, n)
+		for i := range ids {
+			ids[i] = int32((i*seed + 3) % 120)
+		}
+		return ids
+	}
+	// run decodes the three with a store of blocks blocks; the reply cancel
+	// (-1 for none) is cancelled the first time it is paused.
+	run := func(blocks, cancel int) (got [][]int32, pauses, at2 int) {
+		tokenBudget, stateTokens, cellsHeld = 0, 0, false
+		e := qwen4Engine(t)
+		if !e.q35.SetPooledKeys(e.bk, true) || !e.q35.SetCells(e.bk, blocks*engine.CellBlock) {
+			t.Skip("this backend keeps no store of cells")
+		}
+		pinAll(e.bk)
+		tokenBudget, cellsHeld = (blocks-3)*engine.CellBlock, true
+		mlxComputeMu.Lock()
+		e.slotSessions()
+		mlxComputeMu.Unlock()
+		got = make([][]int32, 3)
+		cancelled, heard := false, 0
+		var live []Reply
+		at := map[Reply]int{}
+		for i, c := range []struct{ prompt, reply int }{{250, 140}, {245, 145}, {240, 150}} {
+			q := encodedChat{ids: prompt(c.prompt, 7+i), maxTok: c.reply}
+			q.opts.OnPaused = func() { heard++ }
+			if i == cancel {
+				q.p.Cancel = func() bool { return cancelled }
+			}
+			mlxComputeMu.Lock()
+			r, err := e.beginEncoded(q, nil)
+			mlxComputeMu.Unlock()
+			if err != nil {
+				t.Fatalf("%d blocks: reply %d does not begin: %v", blocks, i, err)
+			}
+			live = append(live, r)
+			at[r] = i
+		}
+		for steps, was := 0, 0; len(live) > 0; steps++ {
+			if steps > 3000 {
+				t.Fatalf("%d blocks: the replies do not end", blocks)
+			}
+			e.StepChats(live)
+			if n := len(e.paused); n > was {
+				pauses += n - was
+				at2 = e.paused[0].g.Len()
+			}
+			was = len(e.paused)
+			if len(e.paused) == len(live) {
+				t.Fatalf("%d blocks: every reply is paused", blocks)
+			}
+			if cancel >= 0 && len(e.paused) > 0 && at[e.paused[0]] == cancel {
+				cancelled = true
+			}
+			for i := len(live) - 1; i >= 0; i-- {
+				if c := live[i].(*chatGen); c.Done() {
+					got[at[live[i]]] = e.finishSlot(c)
+					live = append(live[:i], live[i+1:]...)
+				}
+			}
+		}
+		if cancel < 0 && (heard > 0) != (pauses > 0) {
+			t.Errorf("%d blocks: %d pauses, the paused replies were told %d times", blocks, pauses, heard)
+		}
+		if len(e.paused) > 0 {
+			t.Errorf("%d blocks: %d replies left paused", blocks, len(e.paused))
+		}
+		for i, s := range e.slots {
+			s.Reset(e.bk)
+			e.slotFirst[i] = 0
+		}
+		if n := e.q35.CellsShort(nil, blocks*engine.CellBlock, nil); n > 0 {
+			t.Errorf("%d blocks: %d are held by no conversation", blocks, n)
+		}
+		return got, pauses, at2
+	}
+	want, none, _ := run(20, -1)
+	if none != 0 {
+		t.Fatalf("%d pauses with room for every reply", none)
+	}
+	got, n, k := run(9, -1)
+	if n != 1 {
+		t.Fatalf("%d pauses in a store a block smaller than the replies, want 1", n)
+	}
+	for i := range 2 {
+		if !slices.Equal(got[i], want[i]) {
+			t.Errorf("reply %d, never paused, is not the one with room", i)
+		}
+	}
+	if len(got[2]) != len(want[2]) || !slices.Equal(got[2][:k], want[2][:k]) {
+		t.Fatalf("the reply paused at %d tokens has %d of %d, or lost what it had", k, len(got[2]), len(want[2]))
+	}
+	e := qwen4Engine(t)
+	if !e.q35.SetPooledKeys(e.bk, true) || !e.q35.SetCells(e.bk, 20*engine.CellBlock) {
+		t.Fatal("no store")
+	}
+	pinAll(e.bk)
+	mlxComputeMu.Lock()
+	e.slotSessions()
+	r, err := e.beginEncoded(encodedChat{ids: append(prompt(240, 9), got[2][:k]...), maxTok: len(got[2]) - k}, nil)
+	mlxComputeMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for !r.Done() {
+		e.StepChats([]Reply{r})
+	}
+	if on := e.finishSlot(r.(*chatGen)); !slices.Equal(on, got[2][k:]) {
+		t.Errorf("the reply paused at %d tokens does not go on as from a prompt of them:\n%v\n%v", k, got[2][k:], on)
+	}
+	short, _, _ := run(9, 2)
+	if len(short[2]) >= len(want[2]) || !slices.Equal(short[2], want[2][:len(short[2])]) {
+		t.Errorf("a reply cancelled while paused has %d tokens of %d", len(short[2]), len(want[2]))
+	}
+	for i := range 2 {
+		if !slices.Equal(short[i], want[i]) {
+			t.Errorf("reply %d is not its own beside one cancelled", i)
+		}
+	}
+}
