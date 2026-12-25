@@ -22,5 +22,5 @@ Measured on one host at 400 W (finding 172): a dense bf16 matmul 209 TFLOP/s, a 
 
 | Model | Weights | State a stream | One stream ceiling | Measured best |
 |---|---|---|---|---|
-| Qwen3.8-27B 4-bit | 16.05 GB | 149.6 MiB recurrent + 64 KiB a token of KV | 97 tok/s | 582.2 tok/s at 24 streams (finding 46); 595.1 with layout 6, opt-in, unmerged (finding 54); vLLM 772 at 20 |
+| Qwen3.8-27B 4-bit | 16.05 GB | 149.6 MiB recurrent + 64 KiB a token of KV | 97 tok/s | 582.2 tok/s at 24 streams (finding 46); 595.1 with layout 6, opt-in, unmerged (finding 54); vLLM 772 at 20 (r13). Later, with no flag set: 677.3 tok/s in a burst of 40 against vLLM's 638.9 (finding 387) |
 | Inkling 2 Mini 4-bit | 17.31 GB | sliding window 1,024 + global KV | 431 tok/s | 462.5 tok/s at 40 streams (finding 35) |

@@ -458,6 +458,8 @@ Engine time by phase, the same runs (`MEMDOORLLM_BATCH_STATS=1`, the windows aft
 
 ## Against vLLM on the same host (Qwen3.8-27B 4-bit, RTX 5090, 2026-11-30 to 2026-12-01)
 
+History: this section records the runs of those dates and the builds named in its rows. The latest comparison of each model, card and server is in [Every result so far](#every-result-so-far); the 27B against vLLM 0.34.0 is finding 387.
+
 The same sweep on both servers, on the same box: N requests at once, 1,100-word prompts (~1,120 tokens), 1,024 tokens out, temperature 1.0. vLLM 0.34.0 serves `cyankiwi/Qwen3.8-27B-AWQ-INT4` (Marlin W4A16), `--max-model-len 4096 --gpu-memory-utilization 0.92`. Host 61150352 (California) unless noted; runs r9–r26b (kits in the PR of each change).
 
 | memdoorllm | Streams | memdoorllm tok/s | vLLM tok/s | memdoorllm / vLLM |
