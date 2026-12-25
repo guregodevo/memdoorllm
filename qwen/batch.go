@@ -285,12 +285,20 @@ func BeginLateRows(b engine.Backend, pf RowsPrefiller, ss []*Session, prompts []
 			caches[j] = s.Caches
 			continue
 		}
+		if s.InPlace() {
+			s.Reset(b) // the conversation before gives its tokens' room first
+		}
 		caches[j] = make([]LayerCache, s.NLayers)
 		for l := range caches[j] {
 			caches[j][l] = s.newCache(l)
 		}
 	}
 	if !pf.PrefillRows(b, caches, heads) {
+		for j := range ss {
+			if held[j] == 0 {
+				leaveAll(caches[j])
+			}
+		}
 		return nil
 	}
 	sw, _ := b.(engine.Sweeper)

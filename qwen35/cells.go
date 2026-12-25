@@ -9,14 +9,106 @@ import (
 	"github.com/guregodevo/memdoorllm/qwen"
 )
 
-// CellsWanted is MEMDOORLLM_CELLS=N: the conversations a batch decodes keep
+// CellsAuto is CellsWanted's size worked out from the device (CellsFor).
+const CellsAuto = -1
+
+// CellsWanted is MEMDOORLLM_CELLS=N or auto: the conversations a batch decodes keep
 // their indexed layers' keys and values in one store a layer of N tokens
 // for all of them, made when the model opens, in blocks that lie anywhere
 // in it (engine.CellTable). 0, the default, pools them in rows
 // (engine.KVPooler), made again when a reply outgrows them.
 func CellsWanted() int {
-	n, _ := strconv.Atoi(envvar.Getenv("MEMDOORLLM_CELLS"))
-	return n
+	v := envvar.Getenv("MEMDOORLLM_CELLS")
+	if v == "auto" {
+		return CellsAuto
+	}
+	n, _ := strconv.Atoi(v)
+	return max(0, n)
+}
+
+// cellsChunk is the prompt chunk a store of cells leaves room for. One of
+// 1,024 takes twice the room for a first token 0.4 s sooner at 12,028 tokens
+// (Qwen4-35B-A3B, RTX 3090, 2026-12-25), and the store a third fewer tokens.
+const cellsChunk = 512
+
+// chunkRoom is what a prompt's chunk of cellsChunk tokens takes on the
+// device: base bytes, and slope more for each token of its context.
+type chunkRoom struct{ base, slope float64 }
+
+// measureChunk reads a prompt through a small store of cells at two lengths
+// past the indexers' budget and takes the graphs' sizes as the backend laid
+// them out: what a chunk takes is the model's, its weights' types and the
+// kernels', not a constant. The store is let go. False where the model takes
+// no store or the backend does not tell its graphs' sizes.
+func (m *Model) measureChunk(b engine.Backend) (r chunkRoom, ok bool) {
+	lm, isMeter := b.(engine.LayoutMeter)
+	sw, isSweeper := b.(engine.Sweeper)
+	near := (m.KeysBudget()/cellsChunk + 2) * cellsChunk
+	far := near + 8*cellsChunk
+	if !isMeter || !isSweeper || !m.SetCells(b, far+2*engine.CellBlock) {
+		return r, false
+	}
+	ids := make([]int32, far)
+	for i := range ids {
+		ids[i] = int32((100 + i*7) % min(m.Cfg.Vocab, 5000))
+	}
+	s := m.NewSession()
+	s.PrefillChunk = cellsChunk
+	at := func(n int) float64 { // the chunk that ends at n tokens
+		s.Prefill(b, ids[:n-cellsChunk], nil)
+		lm.LaidOut(true)
+		s.Prefill(b, ids[:n], nil)
+		return float64(lm.LaidOut(false))
+	}
+	x, y := at(near), at(far)
+	s.Reset(b)
+	m.dropCells(sw)
+	r.slope = max(0, (y-x)/float64(far-near))
+	r.base = x - r.slope*float64(near)
+	return r, x > 0
+}
+
+// dropCells lets the store go, no conversation in it.
+func (m *Model) dropCells(sw engine.Sweeper) {
+	for _, l := range m.Blocks {
+		if l.indexed != nil {
+			sw.Unpin(l.Attn.cells.Stack()...)
+			sw.Unpin(l.indexed.Idx.cells.Stack()...)
+			l.Attn.cells, l.indexed.Idx.cells = nil, nil
+		}
+	}
+	m.cells = nil
+	sw.Sweep()
+}
+
+// CellsFit is the tokens of the store of cells that fits on b beside states
+// bytes of the conversations' recurrent states and a prompt's chunk at the
+// store's end, as measured (measureChunk); and that chunk's bytes. 0 when
+// none fit.
+func (m *Model) CellsFit(b engine.Backend, states int64) (tokens int, chunk int64) {
+	r, ok := m.measureChunk(b)
+	if !ok {
+		return 0, 0
+	}
+	n := m.cellsFor(b.(engine.DeviceMemory).DeviceFree()-states, r)
+	return n, int64(r.base + r.slope*float64(n))
+}
+
+// cellsFor is the most tokens n, in whole blocks, whose store and a chunk
+// with n tokens of context fit in room bytes. The chunk is planned into three
+// quarters of the room it has (ggml's prefillChunkFor).
+func (m *Model) cellsFor(room int64, r chunkRoom) int {
+	per := 0.0
+	for _, l := range m.Blocks {
+		if l.indexed != nil {
+			per += float64(2 * (2*l.Attn.NKVHeads*l.Attn.HeadDim + l.indexed.Idx.Dim)) // f16
+		}
+	}
+	left := float64(room) - r.base*4/3
+	if per == 0 || left <= 0 {
+		return 0
+	}
+	return int(left/(per+r.slope*4/3)) / engine.CellBlock * engine.CellBlock
 }
 
 // cellPool is a layer's engine.CellStore as the pool its caches are lent
@@ -82,7 +174,49 @@ func (p *cellPool) Tensors() []engine.Tensor { return nil }
 // Stack is what a recorded step reads (qwen.PlacelessPool).
 func (p *cellPool) Stack() []engine.Tensor { return p.CellStore.Tensors() }
 
-func (p *cellPool) Row(id, n int) (k, v engine.Tensor) { return p.Read(id, n) }
+func (p *cellPool) Row(id, n int) (k, v engine.Tensor) { return p.CellStore.Tokens(id, 0, n) }
+
+// Extend, Keys and Cut are a conversation's prompt read in the store
+// (qwen.PlacelessPool). The other layers' caches of the conversation, cut
+// or not yet, are as long or longer: the first one cut frees the blocks.
+func (p *cellPool) Extend(id, n int, k, v engine.Tensor) (ks, vs engine.Tensor) {
+	p.Write(id, n, k, v)
+	return p.CellStore.Tokens(id, 0, n+k.Shape()[2])
+}
+
+func (p *cellPool) Keys(id, from, to int) engine.Tensor {
+	k, _ := p.CellStore.Tokens(id, from, to)
+	return k
+}
+
+func (p *cellPool) Cut(id, n int) { p.of.table.Truncate(id, n) }
+
+// newCaches is a session's qwen.Session.NewCache: each time its first
+// indexed layer's cache is asked for, a conversation is added to the table,
+// and that layer's caches and the next ones' are lent to it, empty.
+func (c *cells) newCaches(m *Model) func(int) qwen.LayerCache {
+	pools := map[int]*cellPool{}
+	first := -1
+	for i, l := range m.JoinLayers() {
+		if l.Attn != nil && l.Attn.cells != nil {
+			pools[i] = l.Attn.cells
+			if first < 0 {
+				first = i
+			}
+		}
+	}
+	id := -1
+	return func(i int) qwen.LayerCache {
+		lc := m.newCache(i)
+		if p := pools[i]; p != nil {
+			if i == first {
+				id, _ = c.table.Add(0) // no block: there is always room
+			}
+			lc.(*qwen.KVCache).Lend(p, id, 0)
+		}
+		return lc
+	}
+}
 
 // Attend is for rows under the indexer's budget, each reading all of its
 // keys.
@@ -197,4 +331,32 @@ func (a *IndexedAttention) forwardCells(b engine.Backend, x, qk, raw engine.Tens
 // (engine.PickedPool).
 func (p *cellPool) AttendPicked(q engine.Tensor, lens []int, scale float32, picks, scores engine.Tensor, r, _ int) engine.Tensor {
 	return p.CellStore.Attend(q, lens, scale, engine.GroupPicks{Groups: picks, Scores: scores, R: r, K: picks.Shape()[1]})
+}
+
+// CellsShort is how many blocks more than are free the model's store needs
+// for conversation s, nil for none, to be of tokens, and each of others to
+// take one token more; 0 without a store.
+func (m *Model) CellsShort(s *qwen.Session, tokens int, others []*qwen.Session) int {
+	if m.cells == nil {
+		return 0
+	}
+	held := func(s *qwen.Session) int {
+		if s == nil {
+			return 0
+		}
+		for _, c := range s.Caches {
+			if kv, ok := c.(*qwen.KVCache); ok {
+				if p, _ := kv.Lent(); p != nil {
+					return kv.Len()
+				}
+			}
+		}
+		return 0
+	}
+	need := engine.CellBlocks(tokens) - engine.CellBlocks(held(s))
+	for _, o := range others {
+		n := held(o)
+		need += engine.CellBlocks(n+1) - engine.CellBlocks(n)
+	}
+	return max(0, need-m.cells.table.Free())
 }

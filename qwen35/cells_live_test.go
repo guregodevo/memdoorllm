@@ -3,6 +3,7 @@
 package qwen35
 
 import (
+	"fmt"
 	"math"
 	"os"
 	"slices"
@@ -78,7 +79,9 @@ func TestLiveOneStoreOfCellsStaysWithinTheFloor(t *testing.T) {
 			for k := chunk; k < len(p); k += chunk {
 				ss[j].Prefill(b, p[:k], nil)
 			}
-			picks[j] = []int32{argmax(ss[j].Prefill(b, p, nil))}
+			first := ss[j].Prefill(b, p, nil)
+			logits[j] = append(logits[j], slices.Clone(first))
+			picks[j] = []int32{argmax(first)}
 			caches[j], offsets[j] = ss[j].Caches, len(p)
 			for _, c := range caches[j] {
 				b.Pin(c.Tensors()...)
@@ -123,6 +126,22 @@ func TestLiveOneStoreOfCellsStaysWithinTheFloor(t *testing.T) {
 		}
 		return kl / float64(n), worst, other
 	}
+	// parts says where got leaves want: each conversation's first logits
+	// that are not the same bits, its prompt's being step 0, -1 for none.
+	parts := func(want, got [][][]float32) string {
+		out := ""
+		for j := range want {
+			at := -1
+			for i := range want[j] {
+				if !slices.Equal(want[j][i], got[j][i]) {
+					at = i
+					break
+				}
+			}
+			out += fmt.Sprintf(" %d", at)
+		}
+		return out
+	}
 	type set struct {
 		name        string
 		prompts     [][]int32
@@ -140,7 +159,7 @@ func TestLiveOneStoreOfCellsStaysWithinTheFloor(t *testing.T) {
 		l, _ := arm(s.prompts, 384, s.toks)
 		var other int
 		s.floor, s.wide, other = compare(s.ref, l)
-		t.Logf("%s: pools, chunks of 384: mean KL %.6f nats, at most %.5f, another top token at %d of %d", s.name, s.floor, s.wide, other, 2*steps)
+		t.Logf("%s: pools, chunks of 384: mean KL %.6f nats, at most %.5f, another top token at %d of %d", s.name, s.floor, s.wide, other, 2*steps+2)
 	}
 	if !m.SetCells(b, 16384) {
 		t.Fatal("the model takes no store of cells")
@@ -148,12 +167,47 @@ func TestLiveOneStoreOfCellsStaysWithinTheFloor(t *testing.T) {
 	for _, s := range sets {
 		l, _ := arm(s.prompts, 512, s.toks)
 		kl, worst, other := compare(s.ref, l)
-		t.Logf("%s: one store of cells: mean KL %.6f nats, at most %.5f, another top token at %d of %d", s.name, kl, worst, other, 2*steps)
+		t.Logf("%s: one store of cells: mean KL %.6f nats, at most %.5f, another top token at %d of %d", s.name, kl, worst, other, 2*steps+2)
 		if kl > math.Max(2*s.floor, 1e-3) {
 			t.Errorf("%s: the store's mean KL is %.6f nats, the floor %.6f", s.name, kl, s.floor)
 		}
 	}
+	// On other blocks, some between them another conversation's. The bits are
+	// held by TestAStepIsTheSameWhereverTheBlocksLie: here a prompt read
+	// twice can part by itself, from pools as well (RTX 3090, 2026-12-25),
+	// so where the logits part is logged and their distance held.
+	past, tb := sets[len(sets)-1], m.cells.table
+	first, _ := arm(past.prompts, 512, past.toks)
+	held := scatter(tb)
+	again, _ := arm(past.prompts, 512, past.toks)
+	kl, _, _ := compare(first, again)
+	t.Logf("on other blocks: parts at%s, mean KL %.6f nats", parts(first, again), kl)
+	if kl > math.Max(2*past.floor, 1e-3) {
+		t.Errorf("on other blocks the mean KL is %.6f nats, the floor %.6f", kl, past.floor)
+	}
+	for _, id := range held {
+		tb.Drop(id)
+	}
 	if used, _ := m.cells.table.Blocks(); used != 0 {
 		t.Errorf("%d blocks still held with every conversation gone", used)
 	}
+}
+
+// scatter takes every free block of tb and gives back four in five, so that
+// the next conversations' lie between others' and in another order. It
+// returns the conversations it left.
+func scatter(tb *engine.CellTable) (held []int) {
+	var back []int
+	for i := 0; tb.Free() > 0; i++ {
+		id, _ := tb.Add(1)
+		if i%5 == 0 {
+			held = append(held, id)
+		} else {
+			back = append(back, id)
+		}
+	}
+	for _, id := range back {
+		tb.Drop(id)
+	}
+	return held
 }

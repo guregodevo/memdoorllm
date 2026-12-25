@@ -103,9 +103,20 @@ func lentAny(caches []LayerCache) bool {
 			return true
 		}
 		if kv, ok := c.(*KVCache); ok {
-			if p, _ := kv.Lent(); p != nil {
+			if p, _ := kv.Lent(); p != nil && kv.placeless() == nil {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// InPlace is whether the conversation's keys and values live in a
+// PlacelessPool.
+func (s *Session) InPlace() bool {
+	for _, c := range s.Caches {
+		if kv, ok := c.(*KVCache); ok && kv.placeless() != nil {
+			return true
 		}
 	}
 	return false
@@ -123,6 +134,9 @@ func lentAny(caches []LayerCache) bool {
 func (s *Session) Park(keep func(engine.Tensor) engine.HostCopy) (ts []engine.Tensor, parked bool) {
 	if s.Caches == nil || s.parked || lentAny(s.Caches) {
 		return nil, false
+	}
+	if s.InPlace() {
+		return s.GiveUp(), false // its keys and values take no memory it could give
 	}
 	for _, c := range s.Caches {
 		p, ok := c.(Parker)
@@ -205,6 +219,7 @@ func (s *Session) GiveUp() []engine.Tensor {
 		return nil
 	}
 	ts := cacheTensors(s.Caches)
+	leaveAll(s.Caches)
 	s.IDs, s.Caches, s.marks, s.uses = nil, nil, nil, 0
 	return ts
 }

@@ -181,10 +181,35 @@ func (c *KVCache) Lend(p engine.Pool, row, n int) {
 // PlacelessPool is a pool whose rows are conversations, not places in a
 // batch (qwen35's store of cells): any order of them is the batch a step
 // recorded on Stack runs over. Hold and Leave are told of each cache lent.
+//
+// A cache lent to one stays there for its life: its prompt is written into
+// the pool (Extend) and its reply ends with nothing copied (Own).
 type PlacelessPool interface {
+	engine.Pool
 	Stack() []engine.Tensor
 	Hold(row int)
 	Leave(row int)
+	// Extend writes k, v [1, hk, L, d] (v nil for keys alone) at the row's
+	// tokens from n on and returns its n+L tokens, side by side.
+	Extend(row, n int, k, v engine.Tensor) (ks, vs engine.Tensor)
+	// Keys is the row's keys from token from up to to.
+	Keys(row, from, to int) engine.Tensor
+	// Cut keeps the row's first n tokens.
+	Cut(row, n int)
+}
+
+// placeless is the PlacelessPool the cache lives in, nil when it does not.
+func (c *KVCache) placeless() PlacelessPool {
+	pp, _ := c.pool.(PlacelessPool)
+	return pp
+}
+
+// KeysIn is the keys of the cache's tokens from up to to.
+func (c *KVCache) KeysIn(b engine.Backend, from, to int) engine.Tensor {
+	if pp := c.placeless(); pp != nil {
+		return pp.Keys(c.row, from, to)
+	}
+	return b.Slice(c.K, 2, from, to)
 }
 
 // leave lets the cache's row of its pool go, its tokens with it.
@@ -210,9 +235,10 @@ func (c *KVCache) Lent() (engine.Pool, int) { return c.pool, c.row }
 // Grow sets the length of a cache lent to a pool, after a step wrote it.
 func (c *KVCache) Grow(n int) { c.n = n }
 
-// Own takes the cache's tokens back from the pool it is lent to.
+// Own takes the cache's tokens back from the pool it is lent to; from a
+// PlacelessPool, none: no step of the batch moves them.
 func (c *KVCache) Own() {
-	if c.pool != nil {
+	if c.pool != nil && c.placeless() == nil {
 		c.K, c.V = c.pool.Row(c.row, c.n)
 		c.leave()
 	}
@@ -247,6 +273,13 @@ func (c *KVCache) MarkToHostAt(engine.Backend, int) {}
 
 // Truncate keeps only the first n time steps (for prefix reuse across requests).
 func (c *KVCache) Truncate(b engine.Backend, n int) {
+	if pp := c.placeless(); pp != nil {
+		if n = max(n, 0); n < c.n {
+			pp.Cut(c.row, n)
+			c.n = n
+		}
+		return
+	}
 	c.Own()
 	if c.K == nil {
 		return
@@ -288,6 +321,11 @@ func (c *KVCache) UpdateKeys(b engine.Backend, kNew engine.Tensor) engine.Tensor
 	if rr, ok := b.(engine.RawReader); ok && rr.DTypeOf(kNew) == engine.F32 {
 		kNew = b.Cast(kNew, engine.F16)
 	}
+	if pp := c.placeless(); pp != nil {
+		k, _ := pp.Extend(c.row, c.n, kNew, nil)
+		c.n += kNew.Shape()[2]
+		return k
+	}
 	if ap, ok := b.(engine.KVAppender); ok {
 		c.kBuf, c.K = ap.AppendKV(c.kBuf, c.K, c.Len(), kNew)
 	} else if c.K == nil {
@@ -308,6 +346,11 @@ func (c *KVCache) Update(b engine.Backend, kNew, vNew engine.Tensor) (engine.Ten
 	c.Own()
 	if rr, ok := b.(engine.RawReader); ok && rr.DTypeOf(kNew) == engine.F32 {
 		kNew, vNew = b.Cast(kNew, engine.F16), b.Cast(vNew, engine.F16)
+	}
+	if pp := c.placeless(); pp != nil {
+		k, v := pp.Extend(c.row, c.n, kNew, vNew)
+		c.n += kNew.Shape()[2]
+		return k, v
 	}
 	if ap, ok := b.(engine.KVAppender); ok {
 		n := c.Len()

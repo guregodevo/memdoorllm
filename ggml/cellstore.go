@@ -94,7 +94,7 @@ func (s *cellStore) Append(k, v engine.Tensor, at []int) {
 		c := make([]int32, len(o))
 		for j, n := range o {
 			if !s.table.Extend(s.on[j], n+1) {
-				panic("ggml: no block free for a token")
+				panic("ggml: no room on the device for a token in the store of cells")
 			}
 			c[j] = s.table.Cell(s.on[j], n)
 		}
@@ -181,7 +181,7 @@ func (s *cellStore) KeyGroups(at []int, r int, w engine.Tensor, eps float32, rop
 func (s *cellStore) Write(id, from int, k, v engine.Tensor) {
 	n := as(k).shape[2]
 	if !s.table.Extend(id, from+n) {
-		panic("ggml: no block free for a conversation")
+		panic("ggml: no room on the device for a conversation in the store of cells")
 	}
 	b := s.b
 	put := func(dst *tensor, x engine.Tensor) {
@@ -204,17 +204,15 @@ func (s *cellStore) Write(id, from int, k, v engine.Tensor) {
 	if s.v != nil {
 		put(s.v, v)
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.rowsHeld == 0 {
-		b.flushLocked()
-	}
 }
 
 func (s *cellStore) Read(id, n int) (engine.Tensor, engine.Tensor) {
 	if n == 0 {
 		return nil, nil
 	}
+	s.b.mu.Lock()
+	s.b.flushLocked() // what was written, before it is copied
+	s.b.mu.Unlock()
 	runs := s.table.Runs(id, n)
 	k := s.b.poolRunsCache(s.k, 0, runs, 0, false)
 	if s.v == nil {
@@ -241,22 +239,80 @@ func (s *cellStore) PickGroups(sc engine.Tensor, lens []int, r, k int) engine.Gr
 	b, B, nb := s.b, len(lens), s.table.Cells()/r
 	k = min(k, nb)
 	ts := as(sc)
-	done := s.floats(fmt.Sprint("done", r), ends(lens), func(o []int) []float32 {
-		out := make([]float32, len(o)*nb)
-		for j, p := range o {
-			s.table.Done(s.on[j], p+1, r, out[j*nb:(j+1)*nb])
-		}
-		return out
-	}, B, nb)
-	sv := as(b.op(engine.F32, []int{B, nb}, []*tensor{ts, done}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
-		return C.ggml_add(ctx, contig(ctx, f32(ctx, ts)), C.ggml_log(ctx, contig(ctx, done.t))) // -Inf where not the row's
-	}))
+	masked := func(name string, f func(j, whole int, out []float32), scores func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor, in ...*tensor) *tensor {
+		live := s.floats(fmt.Sprint(name, r), ends(lens), func(o []int) []float32 {
+			out := make([]float32, len(o)*nb)
+			for j, p := range o {
+				f(j, (p+1)/r, out[j*nb:(j+1)*nb])
+			}
+			return out
+		}, B, nb)
+		return as(b.op(engine.F32, []int{B, nb}, append(in, live), func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+			return C.ggml_add(ctx, scores(ctx), C.ggml_log(ctx, contig(ctx, live.t))) // -Inf where not the row's
+		}))
+	}
+	var sv *tensor
+	listed := s.listsPicks(r)
+	if listed { // by place in the store: the list puts them in order
+		sv = masked("done", func(j, whole int, out []float32) {
+			g := make([]int32, whole)
+			s.table.Groups(s.on[j], whole*r, r, g)
+			for _, i := range g {
+				out[i] = 1
+			}
+		}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor { return contig(ctx, f32(ctx, ts)) }, ts)
+	} else {
+		order := s.order(lens, r)
+		sv = masked("live", func(_, whole int, out []float32) {
+			for i := range out[:whole] {
+				out[i] = 1
+			}
+		}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+			return eachAt(ctx, f32(ctx, ts), order.t, nb, nb, B)
+		}, ts, order)
+	}
 	picks := b.op(engine.I32, []int{B, k}, []*tensor{sv}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		n := C.ggml_top_k(ctx, sv.t, C.int(k)) // ne (k, B)
-		topKSelected(n)
+		if listed {
+			topKSelected(n) // in any order, which the list does not keep
+		}
 		return n
 	})
 	return engine.GroupPicks{Groups: picks, Scores: sv, R: r, K: k}
+}
+
+// order is each row's groups of r cells of the store in the order of its
+// tokens, past them past: [B, cells/r].
+func (s *cellStore) order(lens []int, r int) *tensor { return s.orderOr(lens, r, 0) }
+
+func (s *cellStore) orderOr(lens []int, r int, past int32) *tensor {
+	nb := s.table.Cells() / r
+	return s.ints(fmt.Sprint("order", r, past), ends(lens), func(o []int) []int32 {
+		out := make([]int32, len(o)*nb)
+		for j, p := range o {
+			row := out[j*nb : (j+1)*nb]
+			for i := s.table.Groups(s.on[j], p+1, r, row); past != 0 && i < nb; i++ {
+				row[i] = past
+			}
+		}
+		return out
+	}, len(lens), nb)
+}
+
+// listsPicks is whether a kernel lists a row's picks in the order of its
+// tokens (cellListBody). Without it they are sorted by score: the radix
+// select gives them in an order that changes from run to run, the attention
+// adds them up in it, and a Qwen4-35B-A3B reply past 2,048 tokens did not
+// repeat (RTX 3090, 2026-12-25).
+func (s *cellStore) listsPicks(r int) bool {
+	return s.b.cellListKernel(r, 0) != nil && s.b.cellListKernel(r, 1) != nil
+}
+
+// eachAt is, for each of B rows, x's (ne (n, B)) values at i's (ne (m, B)).
+func eachAt(ctx *C.struct_ggml_context, x, i *C.struct_ggml_tensor, n, m, B int) *C.struct_ggml_tensor {
+	i64 := func(v int) C.int64_t { return C.int64_t(v) }
+	v := C.ggml_get_rows(ctx, C.ggml_reshape_3d(ctx, contig(ctx, x), 1, i64(n), i64(B)), C.ggml_reshape_2d(ctx, contig(ctx, i), i64(m), i64(B)))
+	return C.ggml_reshape_2d(ctx, v, i64(m), i64(B))
 }
 
 func (s *cellStore) ints(name string, at []int, f func([]int) []int32, shape ...int) *tensor {
@@ -295,6 +351,32 @@ func (s *cellStore) Attend(q engine.Tensor, lens []int, scale float32, p engine.
 			}
 		}
 	}
+	if s.v == nil {
+		panic("ggml: attention over a store of keys alone")
+	}
+	if s.listsPicks(r) {
+		ownCells := s.ints(fmt.Sprint("own", r), ends(lens), func(o []int) []int32 {
+			out := make([]int32, len(o)*r)
+			for i := range out {
+				out[i] = -1
+			}
+			own(o, func(j, i int, in bool) {
+				if in {
+					out[j*r+i] = s.table.Cell(s.on[j], (o[j]+1)/r*r+i)
+				}
+			})
+			return out
+		}, B, r)
+		inOrder := s.orderOr(lens, r, -1)
+		launch := JITLaunch{Grid: [3]int{B, 1, 1}, Block: [2]int{256, 1}, Params: [6]int32{int32(n), int32(nb), int32(k)}}
+		return b.op(engine.F32, []int{B, H, 1, s.dv}, []*tensor{tq, s.k, s.v, tp, ts, ownCells, inOrder}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+			list := jitNode(ctx, b.cellListKernel(r, 0), launch, C.GGML_TYPE_I32, [4]int64{int64(n), int64(B), 1, 1},
+				[]*C.struct_ggml_tensor{contig(ctx, tp.t), contig(ctx, ts.t), contig(ctx, ownCells.t), contig(ctx, inOrder.t)})
+			mask := jitNode(ctx, b.cellListKernel(r, 1), launch, C.GGML_TYPE_F16, [4]int64{int64(n), 1, 1, int64(B)}, []*C.struct_ggml_tensor{list})
+			return s.attend(ctx, tq, mask, list, B, H, scale)
+		})
+	}
+	order := s.order(lens, r)
 	tail := s.floats(fmt.Sprint("tail", r, rest), ends(lens), func(o []int) []float32 {
 		out := make([]float32, len(o)*rest)
 		own(o, func(j, i int, in bool) {
@@ -313,18 +395,15 @@ func (s *cellStore) Attend(q engine.Tensor, lens []int, scale float32, p engine.
 		})
 		return out
 	}, B, rest)
-	if s.v == nil {
-		panic("ggml: attention over a store of keys alone")
-	}
 	i64 := func(v int) C.int64_t { return C.int64_t(v) }
-	return b.op(engine.F32, []int{B, H, 1, s.dv}, []*tensor{tq, s.k, s.v, tp, ts, tail, tailMask}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+	return b.op(engine.F32, []int{B, H, 1, s.dv}, []*tensor{tq, s.k, s.v, tp, ts, order, tail, tailMask}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		pk := contig(ctx, tp.t) // ne (k, B)
 		// Group g's cells are g*r and the r-1 after it, exact in f32.
 		groups := C.ggml_reshape_2d(ctx, C.ggml_arange(ctx, 0, C.float(nb*r), 1), i64(r), i64(nb))
-		cells := C.ggml_reshape_2d(ctx, C.ggml_get_rows(ctx, groups, C.ggml_reshape_1d(ctx, pk, i64(k*B))), i64(k*r), i64(B))
+		cells := C.ggml_reshape_2d(ctx, C.ggml_get_rows(ctx, groups, C.ggml_reshape_1d(ctx, eachAt(ctx, order.t, pk, nb, k, B), i64(k*B))), i64(k*r), i64(B))
 		list := C.ggml_cast(ctx, C.ggml_concat(ctx, cells, contig(ctx, tail.t), 0), C.GGML_TYPE_I32) // ne (n, B)
 		// A live pick's score is 0 or more: 0, and -Inf for the others.
-		live := C.ggml_get_rows(ctx, C.ggml_reshape_3d(ctx, contig(ctx, ts.t), 1, i64(nb), i64(B)), pk) // ne (1, k, B)
+		live := C.ggml_reshape_3d(ctx, eachAt(ctx, ts.t, pk, nb, k, B), 1, i64(k), i64(B))
 		live = C.ggml_log(ctx, C.ggml_step(ctx, C.ggml_scale_bias(ctx, live, 1, 1)))
 		live = C.ggml_reshape_2d(ctx, C.ggml_repeat_4d(ctx, live, i64(r), i64(k), i64(B), 1), i64(k*r), i64(B))
 		mask := C.ggml_concat(ctx, live, contig(ctx, tailMask.t), 0)
@@ -382,4 +461,52 @@ func (s *cellStore) attend(ctx *C.struct_ggml_context, tq *tensor, mask, list *C
 func (s *cellStore) String() string {
 	used, total := s.table.Blocks()
 	return fmt.Sprintf("%d of %d blocks", used, total)
+}
+
+// Tokens gathers the blocks in one op over their list, in the graph that
+// uses it: 0.6 ms a layer at 32,768 tokens wherever the blocks lie, where a
+// copy a run (Read) took 4.4 in 2 runs and 19.6 in 256 (RTX 3090).
+func (s *cellStore) Tokens(id, from, to int) (k, v engine.Tensor) {
+	const c = engine.CellBlock
+	skip := from % c
+	lo, n := from/c, to-from
+	if n <= 0 {
+		return nil, nil
+	}
+	runs := s.table.Runs(id, to)
+	nb := (to+c-1)/c - lo
+	blocks := make([]int32, 0, s.hk*nb)
+	for h := 0; h < s.hk; h++ {
+		at := 0
+		for _, r := range runs {
+			for i := 0; i < r[1]; i += c {
+				if at++; at > lo {
+					blocks = append(blocks, int32(h*(s.table.Cells()/c)+(r[0]+i)/c))
+				}
+			}
+		}
+	}
+	list := as(s.b.FromInt32(blocks, len(blocks)))
+	read := func(x *tensor, d int) engine.Tensor {
+		return s.b.op(engine.F16, []int{1, s.hk, n, d}, []*tensor{x, list}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+			// A block of f16 as a row of 32-bit words: ggml_get_rows gives
+			// f16 back as f32, and i32 as it is.
+			base := x.grp.base // ne (d, cells, hk, 1)
+			words := C.ggml_view_2d(ctx, base, C.int64_t(d), C.int64_t(s.hk*(s.table.Cells()/c)), c*base.nb[1], 0)
+			words._type = C.GGML_TYPE_I32
+			words.ne[0] = C.int64_t(d * c / 2)
+			words.nb[0] = 4
+			C.ggml_backend_view_init(words)
+			rows := C.ggml_get_rows(ctx, words, contig(ctx, list.t)) // ne (d*c/2, hk*nb)
+			t := C.ggml_view_3d(ctx, rows, C.int64_t(d/2), C.int64_t(n), C.int64_t(s.hk), C.size_t(2*d), C.size_t(2*d*c*nb), C.size_t(2*d*skip))
+			t._type = C.GGML_TYPE_F16
+			t.ne[0] = C.int64_t(d)
+			t.nb[0] = 2
+			return t
+		})
+	}
+	if s.v != nil {
+		v = read(s.v, s.dv)
+	}
+	return read(s.k, s.d), v
 }

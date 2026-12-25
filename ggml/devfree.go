@@ -42,6 +42,8 @@ import (
 	"sync"
 
 	"github.com/guregodevo/memdoorllm/envvar"
+
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // fastFree is MEMDOORLLM_GGML_FAST_FREE=1: the device's free memory is read
@@ -80,3 +82,15 @@ func (b *Backend) quickFree() int64 {
 	}
 	return b.devFree() - lateBytes()
 }
+
+// LaidOut is engine.LayoutMeter: what a graph asked of the device, with the
+// batches laid out beside it.
+func (b *Backend) LaidOut(more bool) int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := b.laidOut
+	b.laidOut, b.metering = 0, more
+	return n
+}
+
+var _ engine.LayoutMeter = (*Backend)(nil)

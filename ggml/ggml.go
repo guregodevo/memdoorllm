@@ -222,14 +222,16 @@ type Backend struct {
 	gdnMMAPatched    bool                              // scripts/ggml-patches/gdn-mma.py is in
 	samplePatched    bool                              // scripts/ggml-patches/sample.py is in
 	cellIns          map[*engine.CellTable]*cellInputs // cellStore: a recorded step's inputs, shared by its layers
-	rowsHeld         int                               // WriteRowsTogether: row writes wait for one flush
-	rowsFreed        []*tensor                         // WriteRowsTogether: freed after its flush
-	rowsToHost       []hostAfterRows                   // WriteRowsTogether: copied to host after its flush
-	noRoom           func() []engine.Tensor            // OnNoRoom
-	roomCount        func() []engine.Tensor            // OnRoomCount
-	convSkips        bool                              // the patch skips rows (memdoorllm_conv_update_v2)
-	convPlus         bool                              // the window mode adds a residual (memdoorllm_conv_update_v4)
-	convWindows      bool                              // the patch shifts windows of K inputs (memdoorllm_conv_update_v3)
+	laidOut          int64                             // the largest graph laid out since LaidOut, kept while metering
+	metering         bool
+	rowsHeld         int                    // WriteRowsTogether: row writes wait for one flush
+	rowsFreed        []*tensor              // WriteRowsTogether: freed after its flush
+	rowsToHost       []hostAfterRows        // WriteRowsTogether: copied to host after its flush
+	noRoom           func() []engine.Tensor // OnNoRoom
+	roomCount        func() []engine.Tensor // OnRoomCount
+	convSkips        bool                   // the patch skips rows (memdoorllm_conv_update_v2)
+	convPlus         bool                   // the window mode adds a residual (memdoorllm_conv_update_v4)
+	convWindows      bool                   // the patch shifts windows of K inputs (memdoorllm_conv_update_v3)
 	gdnInPlaceOK     bool
 	// kvQ8 is MEMDOORLLM_KV=q8_0, read at New: the caches that can be are Q8_0
 	// (cacheType).
@@ -1534,7 +1536,7 @@ func (b *Backend) flushLocked() {
 	}
 	b.lastBatch.bytes, b.lastBatch.results, b.lastBatch.held = C.ggml_gallocr_get_buffer_size(galloc, 0), len(pending), len(live)
 	b.notePeak(g, galloc, pending)
-	if b.chunk.asked > 0 {
+	if b.chunk.asked > 0 || b.metering {
 		need := b.askNeed
 		if need == 0 {
 			need = int64(b.lastBatch.bytes) // a new allocator, nothing padded
@@ -1544,8 +1546,11 @@ func (b *Backend) flushLocked() {
 		// in chunks of 1,024 asked 1,019 MiB beside a slice's 810 MiB and
 		// found no room (RTX 3090, 2026-12-23).
 		need += b.liveBatches(galloc)
-		b.chunk.peak = max(b.chunk.peak, need)
-		b.chunk.cpeak = max(b.chunk.cpeak, need)
+		b.laidOut = max(b.laidOut, need)
+		if b.chunk.asked > 0 {
+			b.chunk.peak = max(b.chunk.peak, need)
+			b.chunk.cpeak = max(b.chunk.cpeak, need)
+		}
 	}
 	b.noteGalloc(galloc, heldBatches)
 	b.logResident()

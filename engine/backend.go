@@ -39,6 +39,10 @@ type HostKeeper interface {
 // cannot tell (the CPU).
 type DeviceMemory interface{ DeviceFree() int64 }
 
+// LayoutMeter is a backend that tells the memory its graphs take: LaidOut is
+// the largest since the call before, which asked for it with more.
+type LayoutMeter interface{ LaidOut(more bool) int64 }
+
 // ConvUpdater convolves one decode token a row with the row's stored conv
 // inputs and shifts them in place, in one op: pool [N, K-1, width] holds the
 // stored inputs, x's rows the new ones at x[..., off:off+width], w is the
