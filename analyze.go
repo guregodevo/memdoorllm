@@ -33,9 +33,17 @@ type AnalyzeShape struct {
 // long context is read from loads, not drawn out of short ones. Short
 // replies. Run from the smallest; none at least as large as one the device
 // had no room for is tried.
-func analyzeShapes(window int) []AnalyzeShape {
+//
+// streams is the most the caller will serve (MEMDOORLLM_PARALLEL, 0: no
+// cap): a server told 8 streams has no use for a load of 16, and that load
+// can be the one that runs a 24 GB card out of memory before it answers
+// (memdoorllm#526, a 2× RTX 3090 at 32k).
+func analyzeShapes(window, streams int) []AnalyzeShape {
 	var s []AnalyzeShape
 	for _, n := range []int{1, 2, 4, 8, 16, 24, 32} {
+		if streams > 0 && n > streams {
+			continue
+		}
 		for _, t := range []int{256, 2048, 8192, 32768, 131072} {
 			if window <= 0 || t+analyzeReply <= window {
 				s = append(s, AnalyzeShape{Streams: n, Tokens: t, Reply: analyzeReply})
@@ -82,7 +90,7 @@ func AnalyzeParams(modelDir string, names []string, log io.Writer) (PlanStats, e
 func analyze(modelDir string, shapes []AnalyzeShape, params []string, log io.Writer) (PlanStats, error) {
 	look := shapes != nil
 	if len(shapes) == 0 {
-		shapes = analyzeShapes(ContextLength(modelDir))
+		shapes = analyzeShapes(ContextLength(modelDir), parallel)
 	}
 	most := 0
 	for _, s := range shapes {
