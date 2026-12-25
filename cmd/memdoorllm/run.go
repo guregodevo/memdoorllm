@@ -487,7 +487,7 @@ func uptime(d time.Duration) string {
 	}
 }
 
-// A server behind an endpoint that holds the keys (hyperscalr's pool with
+// A server behind an endpoint that holds the keys (gpudoor's pool with
 // --redirect) is started with the endpoint's public key and this host's
 // name there: it then answers a model call only to a grant the endpoint
 // signed for this host (serve/grant.go). Set in the environment, so a

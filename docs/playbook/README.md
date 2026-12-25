@@ -12,6 +12,7 @@ What memdoorllm's experiments taught about making LLM inference fast and cheap, 
 | [06 Kernels](06-kernels.md) | What ggml-cuda does, and how to change it |
 | [07 Correctness](07-correctness.md) | How a faster path is proven to give the same answers |
 | [08 Architectures](08-architectures.md) | What each family needs, and the checklist for a new one |
+| [09 Serving with gpudoor](09-serving-with-gpudoor.md) | How a change reaches a person on a rented card, and what proves it did |
 | [Flags](../flags.md) | Each fast path's switch, what it measured, and its default on each host |
 
 ## Rules for any model

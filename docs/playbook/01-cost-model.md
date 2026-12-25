@@ -4,7 +4,7 @@
 
 | # | Principle | Evidence |
 |---|---|---|
-| 1.1 | Decode is bound by the bytes a step reads, not by arithmetic. Compute the ceiling before measuring: bytes a step ÷ the card's bandwidth. | `docs/performance.md` "The ceiling"; `hyperscalr speed MODEL --batch N --context C` |
+| 1.1 | Decode is bound by the bytes a step reads, not by arithmetic. Compute the ceiling before measuring: bytes a step ÷ the card's bandwidth. | `docs/performance.md` "The ceiling"; `gpudoor speed MODEL --batch N --context C` |
 | 1.2 | A dense model reads its weights once for all B conversations of a step: batching multiplies throughput until memory runs out. A mixture of experts touches more experts as B grows (u(B)), so it gains less. | finding 20 (experts read at the card's bandwidth); the 27B with the same flags: 12 → 20 streams 450.5 → 557.0 tok/s (r13) |
 | 1.3 | Report a speed as a share of its ceiling, and a cost as $/M out against the cheapest API host. A tok/s alone says nothing about how much is left. | `AGENTS.md` rule 5; "Against OpenRouter" |
 | 1.4 | Measure the best other server on the same box before choosing what to change. vLLM's numbers separated a decode problem from a ramp problem in one run. | finding 42 (vLLM 2.1–2.5× memdoorllm); finding 43 (memdoorllm's steady decode was already vLLM's rate) |

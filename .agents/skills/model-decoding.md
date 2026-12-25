@@ -18,7 +18,7 @@ A step makes one token for each of the B conversations decoding together. It rea
 | cache read a conversation | full attention: 2 · kv heads · head dim · bytes · context; sliding: up to the window; linear: the state, read and written |
 | step time, the ceiling | bytes ÷ the card's bandwidth (vast's measured `gpu_mem_bw`) |
 
-`hyperscalr speed MODEL --batch N --context C --gpu "CARD"` computes it from the model's safetensors headers and the card's offer. The engine's share is measured tok/s ÷ that ceiling.
+`gpudoor speed MODEL --batch N --context C --gpu "CARD"` computes it from the model's safetensors headers and the card's offer. The engine's share is measured tok/s ÷ that ceiling.
 
 Consequences for memdoorllm:
 
@@ -60,11 +60,11 @@ A check that the tests catch a broken batch: read one conversation's cache for a
 
 | Step | How |
 |---|---|
-| Card | one on-demand vast box, `hyperscalr up --with memdoorllm --model M --memdoorllm-ref BRANCH`, under $1 an hour, reused across checks: stopped between them, not destroyed (`perf-ab.md`, The host) |
+| Card | one on-demand vast box, `gpudoor up --with memdoorllm --model M --memdoorllm-ref BRANCH`, under $1 an hour, reused across checks: stopped between them, not destroyed (`perf-ab.md`, The host) |
 | Requests | N at once, `MEMDOORLLM_PARALLEL=N`, each its own prompt, the same `max_tokens`, streamed |
 | Rate | each stream from its first token to its last; the box's is tokens ÷ wall time |
 | Together or queued | time to first token growing by a fixed step per request means queued |
-| Ceiling | `hyperscalr speed M --batch N --context C`, C = prompt + half the output |
+| Ceiling | `gpudoor speed M --batch N --context C`, C = prompt + half the output |
 | Report | card, `MEMDOORLLM_PARALLEL`, measured, ceiling, share, GPU memory used |
 
 ## Measured: why rows are pooled and the step recorded

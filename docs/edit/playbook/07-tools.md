@@ -15,6 +15,6 @@
 | Read wrong answers | `memdoorllm eval failures SCORE.json` | memdoorllm #74 |
 | Leave the think block to the model | `MEMDOORLLM_OPEN_THINK=0` | memdoorllm #114 |
 | The whole protocol as a workflow | `memdoor workflow run weight-edit` (settings, checkpoint, optional ceiling, control, edit, judge, held-out on a PASS, report) | memdoor #413, #416, #424 |
-| Rent a host with memdoorllm and the model | `hyperscalr up --with memdoorllm --memdoorllm-ref COMMIT --model … --replace-after 15m` | hyperscalr #24 |
+| Rent a host with memdoorllm and the model | `gpudoor up --with memdoorllm --memdoorllm-ref COMMIT --model … --replace-after 15m` | gpudoor #24 |
 
 Sampling defaults of `memdoorllm eval`: temperature 0.6, top_p 0.95, top_k 20, effort high (the paper's settings).
