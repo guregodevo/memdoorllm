@@ -3,20 +3,23 @@ package qwen35
 import (
 	"math"
 	"strconv"
+	"strings"
 
 	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/envvar"
 	"github.com/guregodevo/memdoorllm/qwen"
 )
 
-// CellsAuto is CellsWanted's size worked out from the device (CellsFor).
+// CellsAuto is CellsWanted's size worked out from the device (PlanCells).
 const CellsAuto = -1
 
 // CellsWanted is MEMDOORLLM_CELLS=N or auto: the conversations a batch decodes keep
 // their indexed layers' keys and values in one store a layer of N tokens
 // for all of them, made when the model opens, in blocks that lie anywhere
-// in it (engine.CellTable). 0, the default, pools them in rows
-// (engine.KVPooler), made again when a reply outgrows them.
+// in it (engine.CellTable); auto's grows and shrinks between two steps
+// (ResizeCells). auto is the default for Qwen4 on CUDA from two streams. 0
+// pools them in rows (engine.KVPooler), made again when a reply outgrows
+// them.
 func CellsWanted() int {
 	v := envvar.Getenv("MEMDOORLLM_CELLS")
 	if v == "auto" {
@@ -31,41 +34,134 @@ func CellsWanted() int {
 // (Qwen4-35B-A3B, RTX 3090, 2026-12-25), and the store a third fewer tokens.
 const cellsChunk = 512
 
-// chunkRoom is what a prompt's chunk of cellsChunk tokens takes on the
-// device: base bytes, and slope more for each token of its context.
+// smallChunk is the chunk read where the store has taken the room of a
+// larger one: half the room, for more of one conversation.
+const smallChunk = 256
+
+// chunkRoom is what a chunk of a prompt takes on the device: base bytes, and
+// slope more for each token of its context.
 type chunkRoom struct{ base, slope float64 }
 
-// measureChunk reads a prompt through a small store of cells at two lengths
-// past the indexers' budget and takes the graphs' sizes as the backend laid
-// them out: what a chunk takes is the model's, its weights' types and the
-// kernels', not a constant. The store is let go. False where the model takes
-// no store or the backend does not tell its graphs' sizes.
-func (m *Model) measureChunk(b engine.Backend) (r chunkRoom, ok bool) {
+func (r chunkRoom) at(n int) float64 { return r.base + r.slope*float64(n) }
+
+// CellsPlan is what the stores of cells are sized by: the bytes free on the
+// device before there is one, and what a prompt's chunks take beside it.
+type CellsPlan struct {
+	free       int64
+	per        float64 // a token's bytes in the stores
+	big, small chunkRoom
+}
+
+// chunk is what a chunk takes, and how many times that it is left. The big
+// one is planned into three quarters of the room it has (ggml's
+// prefillChunkFor); no chunk is smaller than the small one, which needs a
+// result or two beside it.
+func (p *CellsPlan) chunk(small bool) (r chunkRoom, over float64) {
+	if small {
+		return p.small, 7. / 6
+	}
+	return p.big, 4. / 3
+}
+
+// Fit is the most tokens, in whole blocks, whose store fits beside states
+// bytes of recurrent states and a prompt's chunk, the small one or the big;
+// 0 for none.
+func (p *CellsPlan) Fit(states int64, small bool) int {
+	r, over := p.chunk(small)
+	left := float64(p.free-states) - r.base*over
+	if p.per == 0 || left <= 0 {
+		return 0
+	}
+	return int(left/(p.per+r.slope*over)) / engine.CellBlock * engine.CellBlock
+}
+
+// Room is the bytes a prompt's chunk is left at a context of n tokens.
+func (p *CellsPlan) Room(n int, small bool) int64 {
+	r, over := p.chunk(small)
+	return int64(r.at(n) * over)
+}
+
+// PlanCells measures a prompt's chunks and returns what the store is sized
+// by: what a chunk takes is the model's, its weights' types and the
+// kernels', not a constant, so its graphs' sizes are taken as the backend
+// laid them out, at a quarter and a half of the context the device has room
+// for. No prompt that long is read: the conversation is made that long over
+// cells nothing wrote. At 2,560 and 6,656 tokens the chunk of Qwen4-35B-A3B
+// takes the same 424 MiB, and 2 MiB more for every 512 tokens past ~12,000
+// (RTX 3090, 2026-12-25): measured there, long prompts found no room. The
+// measure's store is let go. Nil where the model takes no store or the
+// backend does not tell its graphs' sizes.
+func (m *Model) PlanCells(b engine.Backend) *CellsPlan {
 	lm, isMeter := b.(engine.LayoutMeter)
 	sw, isSweeper := b.(engine.Sweeper)
+	dm, isMemory := b.(engine.DeviceMemory)
 	near := (m.KeysBudget()/cellsChunk + 2) * cellsChunk
-	far := near + 8*cellsChunk
-	if !isMeter || !isSweeper || !m.SetCells(b, far+2*engine.CellBlock) {
-		return r, false
+	if !isMeter || !isSweeper || !isMemory {
+		return nil
 	}
-	ids := make([]int32, far)
-	for i := range ids {
-		ids[i] = int32((100 + i*7) % min(m.Cfg.Vocab, 5000))
-	}
-	s := m.NewSession()
-	s.PrefillChunk = cellsChunk
-	at := func(n int) float64 { // the chunk that ends at n tokens
-		s.Prefill(b, ids[:n-cellsChunk], nil)
+	// took is the bytes the chunk of n tokens took at a context of at.
+	var s *qwen.Session
+	var ids []int32
+	took := func(at, n int) float64 {
+		if at > len(s.IDs) {
+			for _, c := range s.Caches {
+				switch c := c.(type) {
+				case *qwen.KVCache:
+					if p, _ := c.Lent(); p != nil {
+						c.Grow(at)
+					}
+				case *LinearCache:
+					c.steps = at
+				case *histCache:
+					c.toks = append(c.toks, ids[len(c.toks):at]...)
+				}
+			}
+			s.IDs = append([]int32(nil), ids[:at]...)
+		}
+		s.PrefillChunk = n
 		lm.LaidOut(true)
-		s.Prefill(b, ids[:n], nil)
+		s.Prefill(b, ids[:len(s.IDs)+n], nil)
 		return float64(lm.LaidOut(false))
 	}
-	x, y := at(near), at(far)
-	s.Reset(b)
-	m.dropCells(sw)
-	r.slope = max(0, (y-x)/float64(far-near))
-	r.base = x - r.slope*float64(near)
-	return r, x > 0
+	start := func(tokens int) bool {
+		if !m.SetCells(b, tokens+4*cellsChunk) {
+			return false
+		}
+		ids = make([]int32, tokens+4*cellsChunk)
+		for i := range ids {
+			ids[i] = int32((100 + i*7) % min(m.Cfg.Vocab, 5000))
+		}
+		s = m.NewSession()
+		s.PrefillChunk = cellsChunk
+		s.Prefill(b, ids[:near], nil)
+		return true
+	}
+	end := func() {
+		s.Reset(b)
+		m.dropCells(sw)
+	}
+	if !start(near) {
+		return nil
+	}
+	x := took(near, cellsChunk)
+	end()
+	p := &CellsPlan{free: dm.DeviceFree(), per: float64(m.CellBytes()), big: chunkRoom{base: x}}
+	n := p.Fit(0, false)
+	lo, hi := max(near, n/4/cellsChunk*cellsChunk), max(near+4*cellsChunk, n/2/cellsChunk*cellsChunk)
+	if x <= 0 || n < hi+4*cellsChunk || !start(hi) {
+		p.small = p.big
+		return p
+	}
+	line := func(a, z float64) chunkRoom {
+		slope := max(0, (z-a)/float64(hi-lo))
+		return chunkRoom{max(a, z) - slope*float64(hi), slope}
+	}
+	bigLo, smallLo := took(lo, cellsChunk), took(lo, smallChunk)
+	bigHi, smallHi := took(hi, cellsChunk), took(hi, smallChunk)
+	end()
+	p.big, p.small = line(bigLo, bigHi), line(smallLo, smallHi)
+	p.free = dm.DeviceFree()
+	return p
 }
 
 // dropCells lets the store go, no conversation in it.
@@ -81,34 +177,51 @@ func (m *Model) dropCells(sw engine.Sweeper) {
 	sw.Sweep()
 }
 
-// CellsFit is the tokens of the store of cells that fits on b beside states
-// bytes of the conversations' recurrent states and a prompt's chunk at the
-// store's end, as measured (measureChunk); and that chunk's bytes. 0 when
-// none fit.
-func (m *Model) CellsFit(b engine.Backend, states int64) (tokens int, chunk int64) {
-	r, ok := m.measureChunk(b)
-	if !ok {
-		return 0, 0
-	}
-	n := m.cellsFor(b.(engine.DeviceMemory).DeviceFree()-states, r)
-	return n, int64(r.base + r.slope*float64(n))
-}
-
-// cellsFor is the most tokens n, in whole blocks, whose store and a chunk
-// with n tokens of context fit in room bytes. The chunk is planned into three
-// quarters of the room it has (ggml's prefillChunkFor).
-func (m *Model) cellsFor(room int64, r chunkRoom) int {
-	per := 0.0
+// CellBytes is what a token takes in the stores of cells.
+func (m *Model) CellBytes() int64 {
+	per := 0
 	for _, l := range m.Blocks {
 		if l.indexed != nil {
-			per += float64(2 * (2*l.Attn.NKVHeads*l.Attn.HeadDim + l.indexed.Idx.Dim)) // f16
+			per += 2 * (2*l.Attn.NKVHeads*l.Attn.HeadDim + l.indexed.Idx.Dim) // f16
 		}
 	}
-	left := float64(room) - r.base*4/3
-	if per == 0 || left <= 0 {
-		return 0
+	return int64(per)
+}
+
+// Cells is the tokens of the model's store and the blocks of it no
+// conversation holds.
+func (m *Model) Cells() (tokens, free int) {
+	if m.cells == nil {
+		return 0, 0
 	}
-	return int(left/(per+r.slope*4/3)) / engine.CellBlock * engine.CellBlock
+	return m.cells.table.Cells(), m.cells.table.Free()
+}
+
+// ResizeCells makes the store n tokens long between two steps, none recorded
+// over it: the conversations stay in it, a layer copied at a time. False,
+// the store as it was, when they hold more than n tokens or, growing, the
+// device has no room for a layer's.
+func (m *Model) ResizeCells(b engine.Backend, n int) (ok bool) {
+	n = n / engine.CellBlock * engine.CellBlock
+	grows := n > m.cells.table.Cells()
+	defer func() {
+		if r := recover(); r != nil {
+			// The layers grown keep their larger buffers, which hold what
+			// the others' do.
+			if s, isRoom := r.(string); !grows || !isRoom || !strings.HasPrefix(s, "ggml: no room on the device") {
+				panic(r)
+			}
+			ok = false
+		}
+	}()
+	return m.cells.table.Resize(n, func(from []int32) {
+		for _, l := range m.Blocks {
+			if l.indexed != nil {
+				l.Attn.cells.Resize(n, from)
+				l.indexed.Idx.cells.Resize(n, from)
+			}
+		}
+	})
 }
 
 // cellPool is a layer's engine.CellStore as the pool its caches are lent

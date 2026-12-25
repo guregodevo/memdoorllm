@@ -39,6 +39,10 @@ type HostKeeper interface {
 // cannot tell (the CPU).
 type DeviceMemory interface{ DeviceFree() int64 }
 
+// Reclaimer is a backend that gives its device back what nothing holds now,
+// not when the collector finds it, and returns the bytes then free.
+type Reclaimer interface{ Reclaim() int64 }
+
 // LayoutMeter is a backend that tells the memory its graphs take: LaidOut is
 // the largest since the call before, which asked for it with more.
 type LayoutMeter interface{ LaidOut(more bool) int64 }

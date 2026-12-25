@@ -158,6 +158,9 @@ func (g *Gen) Reread(b engine.Backend) bool {
 	return true
 }
 
+// End ends a reply between two steps, its last token given.
+func (g *Gen) End() { g.done = true }
+
 // EndIfCancelled ends a reply no step decodes when Cancel fired.
 func (g *Gen) EndIfCancelled() bool {
 	if g.p.Cancel != nil && g.p.Cancel() {

@@ -562,7 +562,13 @@ func TestQwen4RepliesThatFillTheStoreArePausedAndGoOn(t *testing.T) {
 	}
 	// run decodes the three with a store of blocks blocks; the reply cancel
 	// (-1 for none) is cancelled the first time it is paused.
-	run := func(blocks, cancel int) (got [][]int32, pauses, at2 int) {
+	// With most past blocks the store grows, up to that, on a device that has
+	// just the room.
+	oldFree, oldLeast, oldGrow := cellsFree, cellsLeast, cellsGrow
+	t.Cleanup(func() { cellsFree, cellsLeast, cellsGrow = oldFree, oldLeast, oldGrow })
+	cellsLeast, cellsGrow = engine.CellBlock, engine.CellBlock
+	var last *Engine
+	run := func(blocks, cancel, most int) (got [][]int32, pauses, at2 int) {
 		tokenBudget, stateTokens, cellsHeld = 0, 0, false
 		e := qwen4Engine(t)
 		if !e.q35.SetPooledKeys(e.bk, true) || !e.q35.SetCells(e.bk, blocks*engine.CellBlock) {
@@ -570,6 +576,15 @@ func TestQwen4RepliesThatFillTheStoreArePausedAndGoOn(t *testing.T) {
 		}
 		pinAll(e.bk)
 		tokenBudget, cellsHeld = (blocks-3)*engine.CellBlock, true
+		last = e
+		if most > blocks {
+			tokenBudget = (most - 1) * engine.CellBlock
+			e.elastic = &elasticCells{most: most * engine.CellBlock, room: func(int, bool) int64 { return 0 }}
+			cellsFree = func(engine.Backend, int64) int64 {
+				n, _ := e.q35.Cells()
+				return int64(most*engine.CellBlock-n) * e.q35.CellBytes()
+			}
+		}
 		mlxComputeMu.Lock()
 		e.slotSessions()
 		mlxComputeMu.Unlock()
@@ -625,16 +640,25 @@ func TestQwen4RepliesThatFillTheStoreArePausedAndGoOn(t *testing.T) {
 			s.Reset(e.bk)
 			e.slotFirst[i] = 0
 		}
-		if n := e.q35.CellsShort(nil, blocks*engine.CellBlock, nil); n > 0 {
-			t.Errorf("%d blocks: %d are held by no conversation", blocks, n)
+		if n, free := e.q35.Cells(); free != n/engine.CellBlock {
+			t.Errorf("%d blocks: %d of %d are held by no conversation", blocks, n/engine.CellBlock-free, n/engine.CellBlock)
 		}
 		return got, pauses, at2
 	}
-	want, none, _ := run(20, -1)
+	want, none, _ := run(20, -1, 0)
 	if none != 0 {
 		t.Fatalf("%d pauses with room for every reply", none)
 	}
-	got, n, k := run(9, -1)
+	grown, none, _ := run(3, -1, 20)
+	if n, _ := last.q35.Cells(); none != 0 || n < 12*engine.CellBlock || n > 14*engine.CellBlock {
+		t.Errorf("a store of 3 blocks grew to %d tokens for replies of 12 blocks, with %d pauses", n, none)
+	}
+	for i := range want {
+		if !slices.Equal(grown[i], want[i]) {
+			t.Errorf("reply %d in a store that grew under it is not the one with room", i)
+		}
+	}
+	got, n, k := run(9, -1, 0)
 	if n != 1 {
 		t.Fatalf("%d pauses in a store a block smaller than the replies, want 1", n)
 	}
@@ -664,13 +688,110 @@ func TestQwen4RepliesThatFillTheStoreArePausedAndGoOn(t *testing.T) {
 	if on := e.finishSlot(r.(*chatGen)); !slices.Equal(on, got[2][k:]) {
 		t.Errorf("the reply paused at %d tokens does not go on as from a prompt of them:\n%v\n%v", k, got[2][k:], on)
 	}
-	short, _, _ := run(9, 2)
+	short, _, _ := run(9, 2, 0)
 	if len(short[2]) >= len(want[2]) || !slices.Equal(short[2], want[2][:len(short[2])]) {
 		t.Errorf("a reply cancelled while paused has %d tokens of %d", len(short[2]), len(want[2]))
 	}
 	for i := range 2 {
 		if !slices.Equal(short[i], want[i]) {
 			t.Errorf("reply %d is not its own beside one cancelled", i)
+		}
+	}
+}
+
+// THE STORE GIVES ROOM BACK FOR ANOTHER REPLY'S STATES.
+//
+// One conversation decodes in a store grown to all the device has. A second
+// prompt finds no room for its states: the store shrinks to what is held,
+// its blocks moved, and both replies are those of a store that never changed.
+// With no block to give, the conversation that waits is dropped for it.
+func TestQwen4TheStoreShrinksForAnotherReply(t *testing.T) {
+	onCPU(t)
+	t.Setenv("MEMDOORLLM_GGML_JIT_TUNE", "0")
+	t.Setenv("MEMDOORLLM_GGML_INDEX_MASK", "1")
+	withParallel(t, 3)
+	oldMove, oldFixed, oldLate := engine.MoveRows, fixedRows, beginLate
+	oldBudget, oldState, oldHeld := tokenBudget, stateTokens, cellsHeld
+	oldFree, oldLeast, oldGrow := cellsFree, cellsLeast, cellsGrow
+	t.Cleanup(func() {
+		engine.MoveRows, fixedRows, beginLate = oldMove, oldFixed, oldLate
+		tokenBudget, stateTokens, cellsHeld = oldBudget, oldState, oldHeld
+		cellsFree, cellsLeast, cellsGrow = oldFree, oldLeast, oldGrow
+	})
+	engine.MoveRows, fixedRows, beginLate = true, false, true
+	cellsLeast, cellsGrow = engine.CellBlock, engine.CellBlock
+	const device, state = 16, 3 // in blocks of the store
+	run := func(elastic bool) (got [][]int32, sizes []int) {
+		e := qwen4Engine(t)
+		if !e.q35.SetPooledKeys(e.bk, true) || !e.q35.SetCells(e.bk, device*engine.CellBlock) {
+			t.Skip("this backend keeps no store of cells")
+		}
+		pinAll(e.bk)
+		tokenBudget, stateTokens, cellsHeld = 0, 0, true
+		block := engine.CellBlock * e.q35.CellBytes()
+		if elastic {
+			e.elastic = &elasticCells{start: (device - 2*state) * engine.CellBlock, most: device * engine.CellBlock, state: state * block, room: func(int, bool) int64 { return 0 }}
+			cellsFree = func(engine.Backend, int64) int64 {
+				n, _ := e.q35.Cells()
+				held := 0
+				for _, s := range e.slots {
+					if s != nil && s.Caches != nil && s.IDs != nil {
+						held++
+					}
+				}
+				return (device + state - int64(n/engine.CellBlock+held*state)) * block
+			}
+		}
+		mlxComputeMu.Lock()
+		e.slotSessions()
+		mlxComputeMu.Unlock()
+		begin := func(n, seed, reply int) Reply {
+			ids := make([]int32, n)
+			for i := range ids {
+				ids[i] = int32((i*seed + 3) % 120)
+			}
+			mlxComputeMu.Lock()
+			defer mlxComputeMu.Unlock()
+			r, err := e.beginEncoded(encodedChat{ids: ids, maxTok: reply}, nil)
+			if err != nil {
+				t.Fatalf("a prompt of %d tokens: %v", n, err)
+			}
+			size, _ := e.q35.Cells()
+			sizes = append(sizes, size/engine.CellBlock)
+			return r
+		}
+		end := func(rs ...Reply) {
+			for steps := 0; len(rs) > 0 && steps < 500; steps++ {
+				e.StepChats(rs)
+				for i := 0; i < len(rs); i++ {
+					if rs[i].Done() {
+						got = append(got, e.finishSlot(rs[i].(*chatGen)))
+						rs = slices.Delete(rs, i, i+1)
+						i--
+					}
+				}
+			}
+		}
+		// The first prompt lies in the store's first blocks, the second past
+		// them; the first gone, the second is what must move.
+		first := begin(400, 7, 2)
+		long := begin(300, 11, 60)
+		end(first)
+		e.StepChats([]Reply{long})
+		end(long, begin(200, 13, 20), begin(150, 17, 30))
+		return got, sizes
+	}
+	want, _ := run(false)
+	got, sizes := run(true)
+	if small := slices.Min(sizes); small >= device {
+		t.Errorf("the store stayed at %v blocks", sizes)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("%d replies, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if !slices.Equal(got[i], want[i]) {
+			t.Errorf("reply %d, stores of %v blocks: %v, want %v", i, sizes, got[i], want[i])
 		}
 	}
 }

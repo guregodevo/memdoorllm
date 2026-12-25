@@ -94,3 +94,18 @@ func (b *Backend) LaidOut(more bool) int64 {
 }
 
 var _ engine.LayoutMeter = (*Backend)(nil)
+
+// Reclaim gives the device back what nothing holds and returns its free
+// bytes (engine.Reclaimer).
+func (b *Backend) Reclaim() int64 {
+	if b.cpu {
+		return -1
+	}
+	b.mu.Lock()
+	b.flushLocked()
+	b.reclaimRound()
+	b.mu.Unlock()
+	return b.DeviceFree()
+}
+
+var _ engine.Reclaimer = (*Backend)(nil)

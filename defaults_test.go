@@ -9,6 +9,7 @@ import (
 	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/hostfit"
 	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/qwen35"
 )
 
 // THE FAST PATHS ARE ON BY DEFAULT ONLY WHERE THEY WERE MEASURED BETTER
@@ -68,8 +69,8 @@ func TestTheFastPathsAreOnByDefaultOnlyWhereTheyWereMeasuredBetter(t *testing.T)
 		{false, arch{hyper: true}, 1, map[string]string{}},
 		// Several replies: rows moved and the waiting requests begun
 		// together; not the Qwen3.5 family's fixed rows, which lost on it.
-		{true, arch{hyper: true}, 2, with(map[string]string{"MEMDOORLLM_GGML_TOPK_WARP": "1", "MEMDOORLLM_GGML_MEAN_POOL": "1", "MEMDOORLLM_GGML_INDEX_MASK": "1", "MEMDOORLLM_POOLED_KEYS": "1", "MEMDOORLLM_GGML_SPARSE_DECODE": "1", "MEMDOORLLM_GGML_PROMPT_PICKS": "1", "MEMDOORLLM_GGML_STAGE_INPUTS": "1", "MEMDOORLLM_GGML_EXPERT_SUM": "1", "MEMDOORLLM_MMQ_FEW_ROWS": "40", "MEMDOORLLM_GGML_HC_OPS": "1", "MEMDOORLLM_GGML_LAZY_SLICES": "1", "MEMDOORLLM_MOVE_ROWS": "1"})},
-		{true, arch{hyper: true}, 40, with(map[string]string{"MEMDOORLLM_GGML_TOPK_WARP": "1", "MEMDOORLLM_GGML_MEAN_POOL": "1", "MEMDOORLLM_GGML_INDEX_MASK": "1", "MEMDOORLLM_POOLED_KEYS": "1", "MEMDOORLLM_GGML_SPARSE_DECODE": "1", "MEMDOORLLM_GGML_PROMPT_PICKS": "1", "MEMDOORLLM_GGML_STAGE_INPUTS": "1", "MEMDOORLLM_GGML_EXPERT_SUM": "1", "MEMDOORLLM_MMQ_FEW_ROWS": "40", "MEMDOORLLM_GGML_HC_OPS": "1", "MEMDOORLLM_GGML_LAZY_SLICES": "1", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_PREFILL_ALL": "20"})},
+		{true, arch{hyper: true}, 2, with(map[string]string{"MEMDOORLLM_GGML_TOPK_WARP": "1", "MEMDOORLLM_GGML_MEAN_POOL": "1", "MEMDOORLLM_GGML_INDEX_MASK": "1", "MEMDOORLLM_POOLED_KEYS": "1", "MEMDOORLLM_GGML_SPARSE_DECODE": "1", "MEMDOORLLM_GGML_PROMPT_PICKS": "1", "MEMDOORLLM_GGML_STAGE_INPUTS": "1", "MEMDOORLLM_GGML_EXPERT_SUM": "1", "MEMDOORLLM_MMQ_FEW_ROWS": "40", "MEMDOORLLM_GGML_HC_OPS": "1", "MEMDOORLLM_GGML_LAZY_SLICES": "1", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_CELLS": "auto"})},
+		{true, arch{hyper: true}, 40, with(map[string]string{"MEMDOORLLM_GGML_TOPK_WARP": "1", "MEMDOORLLM_GGML_MEAN_POOL": "1", "MEMDOORLLM_GGML_INDEX_MASK": "1", "MEMDOORLLM_POOLED_KEYS": "1", "MEMDOORLLM_GGML_SPARSE_DECODE": "1", "MEMDOORLLM_GGML_PROMPT_PICKS": "1", "MEMDOORLLM_GGML_STAGE_INPUTS": "1", "MEMDOORLLM_GGML_EXPERT_SUM": "1", "MEMDOORLLM_MMQ_FEW_ROWS": "40", "MEMDOORLLM_GGML_HC_OPS": "1", "MEMDOORLLM_GGML_LAZY_SLICES": "1", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_CELLS": "auto", "MEMDOORLLM_PREFILL_ALL": "20"})},
 	} {
 		if got := defaultFastPaths(c.cuda, c.model, c.parallel); !reflect.DeepEqual(got, c.want) {
 			t.Errorf("cuda %v, %+v, %d streams: %v; want %v", c.cuda, c.model, c.parallel, got, c.want)
@@ -392,5 +393,21 @@ func TestQwen4StreamsFitTheCard(t *testing.T) {
 		if got := hyperStreams(tok, state, c.total, c.used); got != c.want {
 			t.Errorf("%s: %d streams, want %d", c.name, got, c.want)
 		}
+	}
+}
+
+// The store of cells is on where the defaults say so: named among the fast
+// paths and not applied, a server printed MEMDOORLLM_CELLS=auto and kept its
+// pools.
+func TestTheStoreOfCellsIsOnByDefaultForQwen4(t *testing.T) {
+	t.Setenv("MEMDOORLLM_CELLS", "")
+	os.Unsetenv("MEMDOORLLM_CELLS")
+	for k, v := range unsetFastPaths(defaultFastPaths(true, arch{hyper: true}, 8), os.LookupEnv) {
+		if k == "MEMDOORLLM_CELLS" {
+			applyFastPath(k, v, 0)
+		}
+	}
+	if n := qwen35.CellsWanted(); n != qwen35.CellsAuto {
+		t.Errorf("%d tokens wanted, not auto's", n)
 	}
 }
