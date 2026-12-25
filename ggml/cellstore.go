@@ -85,6 +85,88 @@ func (s *cellStore) Tensors() []engine.Tensor {
 	return []engine.Tensor{s.k, s.v}
 }
 
+// cap is the cells of the buffers: the table's, or more where a larger store
+// was not wholly made (Resize).
+func (s *cellStore) cap() int { return int(s.k.grp.base.ne[1]) }
+
+// Resize copies the blocks into new buffers, the keys' old one freed before
+// the values' new one is made: no more than one of them is held twice.
+func (s *cellStore) Resize(cells int, from []int32) {
+	const c = engine.CellBlock
+	b := s.b
+	still := true // every block stays where it is
+	n := 0        // the blocks to copy, up to the last one held
+	for i, f := range from {
+		if f >= 0 {
+			still, n = still && int(f) == i, i+1
+		}
+	}
+	again := func(old *tensor, d int) *tensor {
+		base := old.grp.base // ne (d, cells, hk, 1)
+		was := int(base.ne[1])
+		out := b.poolBuffer([]int{1, s.hk, cells, d}, false, C.GGML_TYPE_F16)
+		if n > 0 {
+			// A block as a row of 32-bit words, as in Tokens.
+			words := func(ctx *C.struct_ggml_context, t *C.struct_ggml_tensor, room, h int) *C.struct_ggml_tensor {
+				w := C.ggml_view_2d(ctx, t, C.int64_t(d), C.int64_t(n), c*t.nb[1], C.size_t(h*room)*t.nb[1])
+				w._type = C.GGML_TYPE_I32
+				w.ne[0] = C.int64_t(d * c / 2)
+				w.nb[0] = 4
+				return w
+			}
+			var list *tensor
+			if !still {
+				l := make([]int32, 0, s.hk*n)
+				for h := 0; h < s.hk; h++ {
+					for _, f := range from[:n] {
+						l = append(l, int32(h*(was/c))+max(f, 0))
+					}
+				}
+				list = as(b.FromInt32(l, s.hk, n))
+			}
+			b.mu.Lock()
+			if b.rec == nil {
+				b.newRec()
+			}
+			ctx := b.rec
+			for h := 0; h < s.hk; h++ {
+				var src *C.struct_ggml_tensor
+				if still {
+					src = words(ctx, base, was, h)
+					C.ggml_backend_view_init(src)
+				} else {
+					all := C.ggml_view_2d(ctx, base, C.int64_t(d), C.int64_t(s.hk*(was/c)), c*base.nb[1], 0)
+					all._type = C.GGML_TYPE_I32
+					all.ne[0] = C.int64_t(d * c / 2)
+					all.nb[0] = 4
+					C.ggml_backend_view_init(all)
+					lt := contig(ctx, list.t) // ne (n, hk)
+					src = C.ggml_get_rows(ctx, all, C.ggml_view_1d(ctx, lt, C.int64_t(n), C.size_t(4*h*n)))
+				}
+				dst := words(ctx, out.grp.base, cells, h)
+				C.ggml_backend_view_init(dst)
+				b.extra = append(b.extra, C.ggml_cpy(ctx, src, dst))
+			}
+			b.extraDeps = append(b.extraDeps, old, out)
+			if list != nil {
+				b.extraDeps = append(b.extraDeps, list)
+			}
+			b.flushLocked()
+			b.mu.Unlock()
+		}
+		old.pin = false
+		old.free()
+		return out
+	}
+	b.mu.Lock()
+	b.flushLocked() // what was written, before it is copied
+	b.mu.Unlock()
+	s.k = again(s.k, s.d)
+	if s.v != nil {
+		s.v = again(s.v, s.dv)
+	}
+}
+
 // Append writes a cell a row in one set_rows for the keys and one for the
 // values. The token is given its cell here, before anything reads it.
 func (s *cellStore) Append(k, v engine.Tensor, at []int) {
@@ -169,7 +251,7 @@ func (s *cellStore) KeyGroups(at []int, r int, w engine.Tensor, eps float32, rop
 	}
 	ctx := b.rec
 	i64 := func(v int) C.int64_t { return C.int64_t(v) }
-	x := C.ggml_reshape_3d(ctx, C.ggml_get_rows(ctx, C.ggml_reshape_2d(ctx, s.k.grp.base, i64(D), i64(s.table.Cells())), contig(ctx, cells.t)), i64(D), i64(r), i64(B))
+	x := C.ggml_reshape_3d(ctx, C.ggml_get_rows(ctx, C.ggml_reshape_2d(ctx, s.k.grp.base, i64(D), i64(s.cap())), contig(ctx, cells.t)), i64(D), i64(r), i64(B))
 	x = C.ggml_mean(ctx, C.ggml_cont(ctx, C.ggml_permute(ctx, x, 1, 0, 2, 3))) // ne (1, D, B)
 	x = C.ggml_mul(ctx, C.ggml_rms_norm(ctx, C.ggml_reshape_3d(ctx, x, i64(D), 1, i64(B)), C.float(eps)), contig(ctx, tw.t))
 	x = C.ggml_rope_ext(ctx, x, contig(ctx, pos.t), nil, C.int(ropeDims), C.GGML_ROPE_TYPE_NEOX, 0, C.float(base), C.float(r), 1, 0, 0, 0)
@@ -481,7 +563,7 @@ func (s *cellStore) Tokens(id, from, to int) (k, v engine.Tensor) {
 		for _, r := range runs {
 			for i := 0; i < r[1]; i += c {
 				if at++; at > lo {
-					blocks = append(blocks, int32(h*(s.table.Cells()/c)+(r[0]+i)/c))
+					blocks = append(blocks, int32(h*(s.cap()/c)+(r[0]+i)/c))
 				}
 			}
 		}
@@ -492,7 +574,7 @@ func (s *cellStore) Tokens(id, from, to int) (k, v engine.Tensor) {
 			// A block of f16 as a row of 32-bit words: ggml_get_rows gives
 			// f16 back as f32, and i32 as it is.
 			base := x.grp.base // ne (d, cells, hk, 1)
-			words := C.ggml_view_2d(ctx, base, C.int64_t(d), C.int64_t(s.hk*(s.table.Cells()/c)), c*base.nb[1], 0)
+			words := C.ggml_view_2d(ctx, base, C.int64_t(d), C.int64_t(s.hk*(s.cap()/c)), c*base.nb[1], 0)
 			words._type = C.GGML_TYPE_I32
 			words.ne[0] = C.int64_t(d * c / 2)
 			words.nb[0] = 4

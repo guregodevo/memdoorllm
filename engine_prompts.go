@@ -440,6 +440,19 @@ func (e *Engine) beginGroup(g *promptGroup, rs []Reply, errs []error, at map[*ch
 	}
 	t := time.Now()
 	gens, together, err := e.lateRowsOrNoRoom(sessions, g)
+	if err != nil && len(sessions) == 1 {
+		s, slot := sessions[0], g.replies[0].slot
+		s.Reset(e.bk)
+		if sw, ok := e.bk.(engine.Sweeper); ok {
+			sweepAfterNoRoom(sw)
+		}
+		if e.smallerChunk(slot, g.prompts[0]) {
+			was := s.MaxChunk
+			s.MaxChunk = leastChunk
+			gens, together, err = e.lateRowsOrNoRoom(sessions, g)
+			s.MaxChunk = was
+		}
+	}
 	if together {
 		e.slotStats.add("prefill together", time.Since(t))
 		e.readTogether += len(sessions)

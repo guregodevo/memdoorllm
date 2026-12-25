@@ -224,6 +224,8 @@ func (e *Engine) stepBetweenOwn() {
 		return
 	}
 	t := time.Now()
+	e.between = true
+	defer func() { e.between = false }()
 	e.stepChats(live)
 	// A step launched ahead (engine.GPUPipe) is collected before the prompt
 	// goes on: nothing but StepChats runs beside a step in flight.
@@ -302,6 +304,8 @@ type chatGen struct {
 	g      *qwen.Gen
 	opened bool // the prompt ended inside the think block
 	order  int  // the replies' order of arrival
+	// onBudget is Options.OnBudget.
+	onBudget func(int)
 	// onPaused is Options.OnPaused.
 	onPaused func()
 }
@@ -724,9 +728,10 @@ func (e *Engine) lateSlotTooWide(slot, f int) bool {
 }
 
 // setCells gives Qwen4 its store of cells (MEMDOORLLM_CELLS): its memory is
-// taken here, once, and no conversation asks the device for more of it.
+// taken here, and only the store as a whole asks the device for more or gives
+// some back (engine_elastic.go), never a conversation.
 // Sized from the device, a prompt is read before, for what its graph takes
-// (qwen35.Model.CellsFit) and because the first forward takes memory the
+// (qwen35.Model.PlanCells) and because the first forward takes memory the
 // model keeps (4,953 MiB free before it, 2,457 after, Qwen4-35B-A3B-4bit-text
 // on an RTX 3090).
 func (e *Engine) setCells(b engine.Backend, a arch) {
@@ -740,14 +745,21 @@ func (e *Engine) setCells(b engine.Backend, a arch) {
 			log.Printf("memdoorllm: MEMDOORLLM_CELLS=auto: the device does not tell its free memory; conversations are kept in pools")
 			return
 		}
-		states, chunk := int64(e.Slots())*a.stateBytes*hyperStateCopies/2, int64(0)
-		if n, chunk = e.q35.CellsFit(b, states); n == 0 {
+		state := a.stateBytes * hyperStateCopies / 2
+		plan := e.q35.PlanCells(b)
+		if plan == nil || plan.Fit(state, true) < cellsLeast {
 			log.Printf("memdoorllm: MEMDOORLLM_CELLS=auto: no store fits in %d MiB free; conversations are kept in pools", dm.DeviceFree()>>20)
 			return
 		}
-		log.Printf("memdoorllm: a store of %d tokens for all conversations, of %d MiB free, %d kept for their states and %d for a prompt's chunk, as measured", n, dm.DeviceFree()>>20, states>>20, chunk>>20)
+		// Room for every slot's states to begin with; one reply alone may
+		// take what the others' would (growCells).
+		most := plan.Fit(state, true)
+		n = min(max(plan.Fit(int64(e.Slots())*state, false), cellsLeast), most)
+		e.elastic = &elasticCells{start: n, most: most, state: state, room: plan.Room}
+		log.Printf("memdoorllm: a store of %d tokens for all conversations, up to %d for one alone, of %d MiB free; %d MiB kept for a prompt's chunk, as measured, %d at its largest, and %d a reply for its states", n, most, dm.DeviceFree()>>20, plan.Room(n, false)>>20, plan.Room(most, true)>>20, state>>20)
 	}
 	if !e.q35.SetCells(b, n) {
+		e.elastic = nil
 		log.Printf("memdoorllm: MEMDOORLLM_CELLS: this model or backend keeps its conversations in pools")
 		return
 	}
@@ -755,6 +767,9 @@ func (e *Engine) setCells(b engine.Backend, a arch) {
 	// finds it full: a block each for the last one's end, and no state
 	// counted, which lie beside it.
 	budget := max(1, n-e.Slots()*engine.CellBlock)
+	if e.elastic != nil {
+		budget = e.elastic.most - engine.CellBlock
+	}
 	if _, set := envvar.Lookup("MEMDOORLLM_TOKEN_BUDGET"); !set || tokenBudget <= 0 || tokenBudget > budget {
 		tokenBudget = budget
 	}
@@ -785,31 +800,46 @@ func (e *Engine) cellsRoom(s *qwen.Session, tokens int, others []*qwen.Session) 
 	if e.q35 == nil {
 		return true
 	}
-	for e.q35.CellsShort(s, tokens, others) > 0 {
-		lru := -1
-		for i, w := range e.slots {
-			if e.slotBusy[i] || i == e.beginning || w == nil || w == e.startsFrom || !w.InPlace() || (w.Lent() && e.beginning >= 0) {
-				continue
-			}
-			if lru < 0 || e.slotUsed[i] < e.slotUsed[lru] {
-				lru = i
-			}
+	for {
+		short := e.q35.CellsShort(s, tokens, others)
+		if short == 0 {
+			return true
 		}
-		if lru < 0 {
+		if e.growCells(short) {
+			continue
+		}
+		if !e.dropWaiting() {
 			return false
 		}
-		w, n := e.slots[lru], len(e.slots[lru].IDs)
-		if w.Lent() {
-			qwen.DropRow(e.bk, e.slots, lru)
-		} else {
-			w.Reset(e.bk)
-		}
-		e.slotFirst[lru] = 0
-		if e.slotStats != nil {
-			e.slotStats.dropped++
-		}
-		log.Printf("memdoorllm: the store of cells is full: the conversation waiting on slot %d (%d tokens) is dropped, and read again at its next call", lru, n)
 	}
+}
+
+// dropWaiting drops the least recently used conversation that waits in the
+// store for its next call, false for none.
+func (e *Engine) dropWaiting() bool {
+	lru := -1
+	for i, w := range e.slots {
+		if e.slotBusy[i] || i == e.beginning || w == nil || w == e.startsFrom || !w.InPlace() || (w.Lent() && e.beginning >= 0) {
+			continue
+		}
+		if lru < 0 || e.slotUsed[i] < e.slotUsed[lru] {
+			lru = i
+		}
+	}
+	if lru < 0 {
+		return false
+	}
+	w, n := e.slots[lru], len(e.slots[lru].IDs)
+	if w.Lent() {
+		qwen.DropRow(e.bk, e.slots, lru)
+	} else {
+		w.Reset(e.bk)
+	}
+	e.slotFirst[lru] = 0
+	if e.slotStats != nil {
+		e.slotStats.dropped++
+	}
+	log.Printf("memdoorllm: the store of cells is full: the conversation waiting on slot %d (%d tokens) is dropped, and read again at its next call", lru, n)
 	return true
 }
 
@@ -1139,7 +1169,11 @@ func (e *Engine) beginEncoded(q encodedChat, grp *promptGroup) (Reply, error) {
 	if err := e.poolRoom(slot, need); err != nil {
 		return nil, err
 	}
-	if !e.cellsRoom(e.slots[slot], len(ids)+1+grp.tokens()+e.cellsMargin(len(ids)), e.decoding()) {
+	room := len(ids) + 1 + grp.tokens() + e.cellsMargin(len(ids))
+	if !e.stateRoom(slot, room) && replies > 0 {
+		return nil, fmt.Errorf("%w: no room for one more reply's states beside %d", ErrNoRoom, replies)
+	}
+	if !e.cellsRoom(e.slots[slot], room, e.decoding()) {
 		if replies == 0 && grp.tokens() == 0 {
 			return nil, fmt.Errorf("%w: a prompt of %d tokens, more than the store of cells holds (MEMDOORLLM_CELLS)", ErrTooLong, len(ids))
 		}
@@ -1151,7 +1185,7 @@ func (e *Engine) beginEncoded(q encodedChat, grp *promptGroup) (Reply, error) {
 	if grp != nil && !grp.takes(e, slot, ids, maxTok) {
 		grp.flush() // the prompts set aside are read before this one
 	} else if grp != nil {
-		c := &chatGen{grp: e, slot: slot, opened: e.opensThinking(opts), order: e.nextOrder(), onPaused: opts.OnPaused}
+		c := &chatGen{grp: e, slot: slot, opened: e.opensThinking(opts), order: e.nextOrder(), onPaused: opts.OnPaused, onBudget: opts.OnBudget}
 		read, on := e.leftToRead(slot, ids)
 		if on {
 			grp.inPlace = e.readsInPlace(slot)
@@ -1181,7 +1215,7 @@ func (e *Engine) beginEncoded(q encodedChat, grp *promptGroup) (Reply, error) {
 	if g == nil {
 		return nil, nil
 	}
-	return &chatGen{grp: e, slot: slot, g: g, opened: e.opensThinking(opts), order: e.nextOrder(), onPaused: opts.OnPaused}, nil
+	return &chatGen{grp: e, slot: slot, g: g, opened: e.opensThinking(opts), order: e.nextOrder(), onPaused: opts.OnPaused, onBudget: opts.OnBudget}, nil
 }
 
 // beginSlotOrNoRoom is beginSlot, or ErrNoRoom when the device had no room
@@ -1191,6 +1225,13 @@ func (e *Engine) beginEncoded(q encodedChat, grp *promptGroup) (Reply, error) {
 // mlxComputeMu.
 func (e *Engine) beginSlotOrNoRoom(slot int, ids []int32, maxTok int, p qwen.SampleParams) (g *qwen.Gen, err error) {
 	g, err = e.beginSlotCaught(slot, ids, maxTok, p)
+	if err != nil && e.smallerChunk(slot, ids) {
+		s := e.slots[slot]
+		was := s.MaxChunk
+		s.MaxChunk = leastChunk
+		g, err = e.beginSlotCaught(slot, ids, maxTok, p)
+		s.MaxChunk = was
+	}
 	k, ok := e.slotDecoder.(interface{ DropEmpty() })
 	if err == nil || !ok || !e.fixedRowsOn() {
 		return g, err
@@ -1213,6 +1254,24 @@ func (e *Engine) beginSlotOrNoRoom(slot int, ids []int32, maxTok int, p qwen.Sam
 	e.permShort = len(ids)
 	log.Printf("memdoorllm: no room on the device for the prompt on slot %d (%d tokens): the empty pools are let go and it is read again", slot, len(ids))
 	return e.beginSlotCaught(slot, ids, maxTok, p)
+}
+
+// leastChunk is the chunk a prompt is read in when a larger one found no
+// room on the device.
+const leastChunk = 256
+
+// smallerChunk says that a prompt that found no room is read once more, in
+// chunks of leastChunk, and makes what room there is for it. A chunk is
+// planned from the memory free before it, and the prompt's own states come
+// after: two prompts of 12,000 words of Qwen4-35B-A3B, the second asked 694
+// MiB for a chunk of 1,024 tokens with 681 free and was refused (RTX 3090,
+// 2026-12-25).
+func (e *Engine) smallerChunk(slot int, ids []int32) bool {
+	if e.q35 == nil || len(ids) <= leastChunk || (e.slots[slot].MaxChunk > 0 && e.slots[slot].MaxChunk <= leastChunk) {
+		return false
+	}
+	log.Printf("memdoorllm: no room on the device for the prompt on slot %d (%d tokens): it is read again in chunks of %d", slot, len(ids), leastChunk)
+	return e.stateRoom(slot, len(ids)+1) && e.cellsRoom(e.slots[slot], len(ids)+1, e.decoding())
 }
 
 // beginSlotCaught is beginSlot with the backend's no-room panic as ErrNoRoom.

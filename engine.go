@@ -201,7 +201,12 @@ type Engine struct {
 	startsFrom *qwen.Session
 	// paused is the replies whose cells were given to those that began before
 	// them (pauseFor), and resuming the one being read again, nil for none.
-	paused   []*chatGen
+	paused []*chatGen
+	// elastic is how the store of cells grows and shrinks, nil for one of a
+	// size set by hand; between is set in a step between a prompt's slices,
+	// which leaves the store as it is.
+	elastic  *elasticCells
+	between  bool
 	resuming *qwen.Gen
 	// arrivals counts the replies begun (chatGen.order).
 	arrivals int
@@ -913,7 +918,9 @@ func (e *Engine) replyBudget(opts Options, maxTok, promptLen int) int {
 	// RTX 3090 ran 93,696 tokens under a budget of 82,901 and ended in
 	// "no room on the device for a batch of 2 results" (#515); it now
 	// ends with finish_reason length.
-	if room := tokenBudget - stateTokens - promptLen; tokenBudget > 0 && room >= 1 && maxTok > room {
+	// A store that grows ends the reply itself, where the device is full
+	// (pauseFor).
+	if room := tokenBudget - stateTokens - promptLen; tokenBudget > 0 && e.elastic == nil && room >= 1 && maxTok > room {
 		maxTok = room
 	}
 	if opts.OnBudget != nil {

@@ -1757,7 +1757,16 @@ func (b *Backend) askRoom(g *C.struct_ggml_cgraph) {
 		tw := time.Now()
 		if reuseBatch {
 			var short int64
-			b.reuseGalloc, short = takeLateGalloc(int64(size))
+			most := int64(math.MaxInt64)
+			if free < edgeRoom {
+				// A buffer far larger than the layout is what the next
+				// allocation lacks: read on in chunks of 256, a prompt kept
+				// the 475 MiB of its chunks of 512 for layouts of 285, and
+				// a result of 63 MiB found no room beside it (RTX 3090,
+				// 2026-12-25).
+				most = int64(size) * 5 / 4
+			}
+			b.reuseGalloc, short = takeLateGalloc(int64(size), most)
 			if short > 0 && short < int64(size)/2 {
 				// The batch before was this layout's but shorter: a prompt's
 				// chunks grow with the context they read (~9 MB a chunk of

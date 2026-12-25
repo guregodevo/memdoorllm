@@ -62,8 +62,8 @@ func (e *Engine) pauseFor(rs []Reply) ([]Reply, bool) {
 		return nil, false
 	}
 	rs = slices.DeleteFunc(slices.Clone(rs), func(r Reply) bool { return e.isPaused(r.(*chatGen).slot) })
-	for !e.cellsRoom(nil, 0, e.decoding()) {
-		if e.beginning >= 0 {
+	for e.q35.CellsShort(nil, 0, e.decoding()) > 0 {
+		if e.between {
 			return nil, false
 		}
 		e.drainSteps()
@@ -76,10 +76,21 @@ func (e *Engine) pauseFor(rs []Reply) ([]Reply, bool) {
 				last = i
 			}
 		}
-		if len(rs) < 2 {
-			break // alone it is held to the store (replyBudget)
+		if e.cellsRoom(nil, 0, e.decoding()) {
+			break
 		}
-		e.pause(rs[last].(*chatGen))
+		c := rs[last].(*chatGen)
+		if len(rs) < 2 {
+			// Alone, and the device holds no more than it has: it ends as one
+			// that reached its budget does, whole so far.
+			log.Printf("memdoorllm: the reply on slot %d ends at %d tokens, all this device holds of one conversation", c.slot, c.g.Size())
+			if c.onBudget != nil {
+				c.onBudget(c.g.Len())
+			}
+			c.g.End()
+			return nil, false
+		}
+		e.pause(c)
 		rs = slices.Delete(rs, last, last+1)
 	}
 	return rs, true
@@ -106,7 +117,8 @@ func (e *Engine) resumePaused() {
 		}
 		n := c.g.Size()
 		e.beginning = c.slot
-		fits := e.cellsRoom(e.slots[c.slot], n+1+e.cellsMargin(n), e.decoding())
+		room := n + 1 + e.cellsMargin(n)
+		fits := e.stateRoom(c.slot, room) && e.cellsRoom(e.slots[c.slot], room, e.decoding())
 		if fits {
 			e.drainSteps()
 			e.resuming = c.g

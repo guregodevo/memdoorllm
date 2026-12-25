@@ -12,7 +12,7 @@ import (
 )
 
 // THE STORE LEAVES A PROMPT'S CHUNK THE ROOM IT TAKES, on a published
-// checkpoint: the store is sized from a chunk's graph measured at two short
+// checkpoint: the store is sized from a chunk's graph measured at two
 // lengths, then a prompt as long as the store is read, and the chunks along
 // it are held to what the measure told of them.
 //
@@ -48,12 +48,13 @@ func TestLiveTheStoreLeavesAChunkItsRoom(t *testing.T) {
 	}
 	var dm engine.DeviceMemory = b
 	const states = 315 << 20
-	r, ok := m.measureChunk(b)
-	if !ok {
+	p := m.PlanCells(b)
+	if p == nil {
 		t.Fatal("the chunk was not measured")
 	}
-	free := dm.DeviceFree()
-	n := m.cellsFor(free-states, r)
+	free, r := dm.DeviceFree(), p.big
+	n := p.Fit(states, false)
+	t.Logf("a chunk of %d takes %.0f MiB and %.0f bytes a token of context: %d tokens beside it", smallChunk, p.small.base/(1<<20), p.small.slope, p.Fit(states, true))
 	t.Logf("%d MiB free: a store of %d tokens; a chunk takes %.0f MiB and %.0f bytes a token of context", free>>20, n, r.base/(1<<20), r.slope)
 	if n == 0 || !m.SetCells(b, n) {
 		t.Fatal("no store")

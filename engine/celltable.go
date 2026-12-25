@@ -49,6 +49,51 @@ func CellBlocks(n int) int { return (n + CellBlock - 1) / CellBlock }
 // Free is the blocks no conversation holds.
 func (t *CellTable) Free() int { return len(t.free) }
 
+// Resize makes the stores cells long, a whole number of blocks: move is
+// given, for each block of the new store, the block of the old one it holds,
+// -1 for none, and copies them; then the conversations' blocks are the new
+// ones. Growing moves nothing. False, and nothing done, when the
+// conversations hold more blocks than that.
+func (t *CellTable) Resize(cells int, move func(from []int32)) bool {
+	was, now := t.cells/CellBlock, cells/CellBlock
+	if was-len(t.free) > now {
+		return false
+	}
+	from := make([]int32, now)
+	for i := range from {
+		from[i] = -1
+	}
+	var out []*int32 // the blocks past the new end
+	for _, r := range t.rows {
+		for i := range r.blocks {
+			if b := int(r.blocks[i]) / CellBlock; b < now {
+				from[b] = int32(b)
+			} else {
+				out = append(out, &r.blocks[i])
+			}
+		}
+	}
+	to := make([]int32, len(out))
+	at := 0
+	for i, b := range out {
+		for from[at] >= 0 {
+			at++
+		}
+		from[at], to[i] = *b/CellBlock, int32(at)*CellBlock
+	}
+	move(from)
+	for i, b := range out {
+		*b = to[i]
+	}
+	t.cells, t.free = now*CellBlock, t.free[:0]
+	for i := now - 1; i >= 0; i-- {
+		if from[i] < 0 {
+			t.free = append(t.free, int32(i*CellBlock))
+		}
+	}
+	return true
+}
+
 // Add makes a conversation of n tokens and returns its id, false when too
 // few blocks are free.
 func (t *CellTable) Add(n int) (id int, ok bool) {
@@ -197,6 +242,9 @@ type CellStore interface {
 	On(ids []int)
 	// Tensors hold the store (for Pin/Unpin).
 	Tensors() []Tensor
+	// Resize makes the store cells long, block i of it a copy of block
+	// from[i] of what it was, or of none when that is -1 (CellTable.Resize).
+	Resize(cells int, from []int32)
 	// Append writes k, v [B, hk, 1, d|dv] at row j's token at[j].
 	Append(k, v Tensor, at []int)
 	// KeyGroups puts, in the last cell of the group of r cells row j's token
