@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"errors"
+	"github.com/guregodevo/memdoorllm/chat"
 	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
 	"os"
@@ -168,6 +169,22 @@ func TestDecideLive(t *testing.T) {
 		}
 		if math.Abs(sum-1) > 1e-6 {
 			t.Errorf("probs %v do not sum to 1", d.Probs)
+		}
+	}
+}
+
+// A decision is read from the next token, so its prompt never opens a think
+// block, though a chat turn thinks by default.
+func TestADecisionNeverThinks(t *testing.T) {
+	for _, env := range []string{"", "0", "1"} {
+		t.Setenv("MLX_ENABLE_THINKING", env)
+		for mt, end := range map[string]string{
+			chat.Qwen4: "<|im_start|>assistant\n<think></think>",
+			"qwen3_5":  "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+		} {
+			if got := decidePrompt(mt, "state", Question{}); !strings.HasSuffix(got, end) {
+				t.Errorf("%s env=%q: the prompt ends %q", mt, env, got[max(0, len(got)-60):])
+			}
 		}
 	}
 }

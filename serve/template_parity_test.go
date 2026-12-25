@@ -12,7 +12,8 @@ import (
 // The prompt memdoorllm writes for a Qwen3.5-family model is the one the model's
 // own chat template writes, byte for byte: a conversation with tools, calls
 // and results; a plain request; a system prompt with no tools. The .txt
-// files are the template's output (testdata/qwen3_5/render.py).
+// files are the template's output with thinking off
+// (testdata/qwen3_5/render.py).
 func TestTheQwen35PromptIsItsTemplates(t *testing.T) {
 	for _, name := range []string{"tools", "plain", "sysonly"} {
 		t.Run(name, func(t *testing.T) {
@@ -28,7 +29,7 @@ func TestTheQwen35PromptIsItsTemplates(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got := chat.ApplyTemplate("qwen3_5", renderChatFor(req, true))
+			got := chat.ApplyTemplateEffort("qwen3_5", renderChatFor(req, true), "none")
 			if got != string(want) {
 				i := 0
 				for i < len(got) && i < len(want) && got[i] == want[i] {

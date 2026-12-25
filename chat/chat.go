@@ -9,12 +9,11 @@ import (
 	"github.com/guregodevo/memdoorllm/envvar"
 )
 
-// thinkingEnabled reports whether Qwen3-style reasoning blocks are allowed.
-// Default OFF: for grounded wiki/RAG answers the reasoning is wasted decode (a
-// ~370-token <think> block at long-context decode rates costs ~30s and doesn't
-// improve answers already present in the retrieved context). Re-enable with
-// MLX_ENABLE_THINKING=1.
-func thinkingEnabled() bool { return envvar.Getenv("MLX_ENABLE_THINKING") == "1" }
+// thinkingEnabled reports whether a turn whose request names no
+// reasoning_effort thinks. On by default, as Qwen4's own template has it
+// (effort high). MLX_ENABLE_THINKING=0 turns it off for the server;
+// reasoning_effort "none" turns it off for one request.
+func thinkingEnabled() bool { return envvar.Getenv("MLX_ENABLE_THINKING") != "0" }
 
 // qwenThinks reports whether a Qwen3 turn thinks: as the request's
 // reasoning_effort says ("none" off, any level on), else as

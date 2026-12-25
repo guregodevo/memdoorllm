@@ -82,7 +82,7 @@ type Config struct {
 	Temperature     float64
 	TopP            float64
 	TopK            int
-	ReasoningEffort string // "high" turns thinking on; empty leaves it off
+	ReasoningEffort string // "none" turns thinking off; empty is the server's default, on
 	// RepetitionPenalty, when above 0, is sent as repetition_penalty (memdoorllm:
 	// a token seen in the last 64 generated has its logit divided by it).
 	// 0 leaves the server's own.

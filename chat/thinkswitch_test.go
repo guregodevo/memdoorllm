@@ -10,8 +10,8 @@ import (
 // no empty think block; one with the switch keeps the block.
 func TestATemplateWithNoThinkSwitchOpensThePlainReply(t *testing.T) {
 	msgs := []Message{{Role: "user", Content: "Hi"}}
-	if !strings.HasSuffix(ApplyTemplate("qwen3_moe", msgs), "<|im_start|>assistant\n<think>\n\n</think>\n\n") {
-		t.Fatalf("with the switch: %q", ApplyTemplate("qwen3_moe", msgs))
+	if !strings.HasSuffix(ApplyTemplateEffort("qwen3_moe", msgs, "none"), "<|im_start|>assistant\n<think>\n\n</think>\n\n") {
+		t.Fatalf("with the switch: %q", ApplyTemplateEffort("qwen3_moe", msgs, "none"))
 	}
 	NoThinkSwitch("qwen3_moe")
 	defer func() {

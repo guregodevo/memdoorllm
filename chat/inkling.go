@@ -63,8 +63,8 @@ func ApplyTemplateEffort(modelType string, msgs []Message, effort string) string
 // inkling renders Inkling 2's chat template (chat_template.jinja of the
 // published checkpoints). The template opens no assistant turn: the model
 // writes its own <|message_model|> header. Before the first message that is
-// not a system one it states the thinking effort: the one asked for, else 0
-// unless thinking is enabled, then the template's default (0.9).
+// not a system one it states the thinking effort: the one asked for, else the
+// template's default (0.9), or 0 with MLX_ENABLE_THINKING=0.
 //
 // Tools reach it in the Hermes text the server renders for every family,
 // and leave in the model's own messages: the declarations as a tool_declare

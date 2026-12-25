@@ -8,6 +8,7 @@ import "testing"
 // rendered by transformers for this conversation, the assistant turn opened:
 // with no effort (the template's default, high), with low, and with off.
 func TestQwen4MatchesItsTemplate(t *testing.T) {
+	t.Setenv("MLX_ENABLE_THINKING", "")
 	msgs := []Message{
 		{Role: "system", Content: "Be brief."},
 		{Role: "user", Content: "Hi"},
@@ -17,6 +18,7 @@ func TestQwen4MatchesItsTemplate(t *testing.T) {
 	body := "<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n" +
 		"<|im_start|>assistant\n<think>greet</think>Hello.<|im_end|>\n<|im_start|>user\n2+2?<|im_end|>\n<|im_start|>assistant\n"
 	for _, c := range []struct{ effort, level, tail string }{
+		{"", "high", "<think>"},
 		{"high", "high", "<think>"},
 		{"low", "low", "<think>"},
 		{"none", "off", "<think></think>"},

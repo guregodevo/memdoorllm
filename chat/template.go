@@ -118,8 +118,8 @@ func tokenText(raw json.RawMessage) string {
 }
 
 // Render is the prompt for msgs with the assistant's turn opened. Thinking
-// is off unless effort asks for it, or MLX_ENABLE_THINKING with no effort:
-// enable_thinking false, which templates without it ignore. A template
+// is on unless effort is "none", or MLX_ENABLE_THINKING=0 with no effort:
+// enable_thinking, which templates without it ignore. A template
 // that reads reasoning_effort gets the effort, else the nearest one it
 // takes, the higher first (efforts), else none: Qwen4's takes xhigh, high,
 // low and off. A template that refuses a system message (Mistral's: "Only

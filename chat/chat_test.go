@@ -7,10 +7,10 @@ import (
 	"testing"
 )
 
-// Both Qwen3 variants must prime the closed think block by default — a
-// reasoning model without it spends the whole decode budget inside
-// <think>…</think>, which the provider strips to an empty (silent) reply.
+// With MLX_ENABLE_THINKING=0 both Qwen3 variants prime the closed think
+// block, the official enable_thinking=false.
 func TestApplyTemplateSuppressesThinkingForQwen3Family(t *testing.T) {
+	t.Setenv("MLX_ENABLE_THINKING", "0")
 	msgs := []Message{{Role: "user", Content: "hi"}}
 	for _, mt := range []string{"qwen3", "qwen3_moe"} {
 		out := ApplyTemplate(mt, msgs)
@@ -25,13 +25,13 @@ func TestApplyTemplateSuppressesThinkingForQwen3Family(t *testing.T) {
 	}
 }
 
-// MLX_ENABLE_THINKING=1 re-enables reasoning for both variants.
-func TestApplyTemplateThinkingOptIn(t *testing.T) {
-	t.Setenv("MLX_ENABLE_THINKING", "1")
+// A turn thinks by default: nothing set, nothing closed.
+func TestApplyTemplateThinksByDefault(t *testing.T) {
+	t.Setenv("MLX_ENABLE_THINKING", "")
 	msgs := []Message{{Role: "user", Content: "hi"}}
 	for _, mt := range []string{"qwen3", "qwen3_moe"} {
 		if out := ApplyTemplate(mt, msgs); strings.Contains(out, "<think>\n\n</think>") {
-			t.Errorf("%s: opt-in thinking must not pre-close the think block", mt)
+			t.Errorf("%s: a turn that thinks must not pre-close the think block", mt)
 		}
 	}
 }
@@ -41,6 +41,7 @@ func TestApplyTemplateThinkingOptIn(t *testing.T) {
 // token sequence at the first assistant turn and destroys prefix reuse (total
 // re-prefill on hybrid qwen3_5 sessions, whose state cannot truncate).
 func TestChatmlHistoryAssistantTurnsMatchPriming(t *testing.T) {
+	t.Setenv("MLX_ENABLE_THINKING", "0")
 	turn1 := []Message{{Role: "user", Content: "hi"}}
 	p1 := ApplyTemplate("qwen3_5", turn1)
 	reply := "hello"
@@ -62,8 +63,8 @@ func TestChatmlHistoryAssistantTurnsMatchPriming(t *testing.T) {
 //
 // testdata/inkling2_template.json holds, for a few conversations, the output
 // of the chat_template.jinja published with the checkpoints: with
-// reasoning_effort "none" (thinking off, memdoorllm's default) and with the
-// template's default effort (thinking on).
+// reasoning_effort "none" (thinking off) and with the template's default
+// effort (thinking on, memdoorllm's default).
 func TestInklingPromptIsWhatItsTemplateRenders(t *testing.T) {
 	raw, err := os.ReadFile("testdata/inkling2_template.json")
 	if err != nil {
@@ -81,11 +82,11 @@ func TestInklingPromptIsWhatItsTemplateRenders(t *testing.T) {
 		t.Fatal("no cases")
 	}
 	for name, c := range cases {
-		t.Setenv("MLX_ENABLE_THINKING", "")
+		t.Setenv("MLX_ENABLE_THINKING", "0")
 		if got := ApplyTemplate("inkling2_loop", c.Messages); got != c.None {
 			t.Errorf("%s, thinking off:\n got %q\nwant %q", name, got, c.None)
 		}
-		t.Setenv("MLX_ENABLE_THINKING", "1")
+		t.Setenv("MLX_ENABLE_THINKING", "")
 		if got := ApplyTemplate("inkling2_loop", c.Messages); got != c.Default {
 			t.Errorf("%s, thinking on:\n got %q\nwant %q", name, got, c.Default)
 		}
@@ -131,7 +132,7 @@ func TestInklingReplyIsReadMessageByMessage(t *testing.T) {
 }
 
 // A request's reasoning_effort turns Qwen's thinking on or off; with none
-// the server's MLX_ENABLE_THINKING decides, as before.
+// it thinks, unless the server has MLX_ENABLE_THINKING=0.
 func TestQwenThinksAsTheRequestSays(t *testing.T) {
 	msgs := []Message{{Role: "user", Content: "hi"}}
 	primed := func(out string) bool { return strings.HasSuffix(out, "<think>\n\n</think>\n\n") }
@@ -139,8 +140,11 @@ func TestQwenThinksAsTheRequestSays(t *testing.T) {
 		env, effort string
 		thinks      bool
 	}{
-		{"", "", false},
+		{"", "", true},
 		{"1", "", true},
+		{"0", "", false},
+		{"0", "high", true},
+		{"", "none", false},
 		{"", "high", true},
 		{"", "low", true},
 		{"1", "none", false},
@@ -197,7 +201,7 @@ func TestQwen35OpensTheThinkBlock(t *testing.T) {
 	}{
 		{"qwen3_5", "", "high", true},
 		{"qwen3_5", "", "none", false},
-		{"qwen3_5", "", "", false},
+		{"qwen3_5", "", "", true},
 		{"qwen3_5", "0", "high", false},
 		{"qwen3", "", "high", false},
 		{"qwen3_moe", "", "high", false},
