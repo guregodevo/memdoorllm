@@ -52,3 +52,33 @@ func TestAReplyIsHeldToWhatTheDeviceHoldsOfOneConversation(t *testing.T) {
 		t.Errorf("no budget set: %d, want 970", got)
 	}
 }
+
+// A REPLY WITH NO MAX_TOKENS IS SEATED WITH THE SHARE OF THE PLAN A SLOT
+// HAS, NOT WITH THE WHOLE WINDOW (memdoorllm#516).
+//
+// A budget of 100 tokens, 8 streams, 5 a reply's states: the share is
+// 100 - 8*5 = 60 tokens, and a prompt of 30 leaves 30 of that. The window
+// (1,000) is what the reply would otherwise take. A named max_tokens is
+// kept to the one-conversation room as before, and with no budget set
+// (0) the seat share does not apply.
+func TestANoMaxTokensReplyIsSeatedWithThePlanShare(t *testing.T) {
+	oldBudget, oldState, oldParallel := tokenBudget, stateTokens, parallel
+	t.Cleanup(func() { tokenBudget, stateTokens, parallel = oldBudget, oldState, oldParallel })
+	parallel = 8
+	tokenBudget, stateTokens = 100, 5
+	e := &Engine{window: 1000}
+	if got := e.replyBudget(Options{ToWindow: true}, 512, 30); got != 30 {
+		t.Errorf("no max_tokens, prompt of 30: %d, want the share's rest 30", got)
+	}
+	if got := e.replyBudget(Options{ToWindow: true}, 512, 10); got != 50 {
+		t.Errorf("no max_tokens, prompt of 10: %d, want 50", got)
+	}
+	// A named max_tokens is not the seat share: only the one-conversation room.
+	if got := e.replyBudget(Options{MaxTokens: 400}, 400, 30); got != 65 {
+		t.Errorf("a named max_tokens of 400: %d, want the one-conversation room 65", got)
+	}
+	tokenBudget, stateTokens = 0, 0
+	if got := e.replyBudget(Options{ToWindow: true}, 512, 30); got != 970 {
+		t.Errorf("no budget set: %d, want 970", got)
+	}
+}

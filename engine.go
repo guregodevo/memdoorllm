@@ -916,6 +916,19 @@ func (e *Engine) replyBudget(opts Options, maxTok, promptLen int) int {
 		if e.window > 0 {
 			maxTok = max(e.window-promptLen, 1)
 		}
+		// A reply with no max_tokens is seated with the share of the plan
+		// a slot has, not with the whole window: 8 streams on
+		// Qwen4-35B-A3B hold 14,957 tokens between them less a reply's
+		// states, where the window is 1,048,576 — one request took the
+		// lot and the other seven waited (memdoorllm#516). The plan's
+		// share is the token budget less every stream's states, the
+		// prompt taking its part of it. A store that grows (elastic)
+		// seats a reply by its cells instead, and is left alone.
+		if tokenBudget > 0 && e.elastic == nil && parallel > 0 {
+			if share := tokenBudget - parallel*stateTokens - promptLen; share >= 1 && maxTok > share {
+				maxTok = share
+			}
+		}
 	}
 	// No reply is given more than the device holds of one conversation
 	// alone (beginEncoded's count): past it the next step finds no room
