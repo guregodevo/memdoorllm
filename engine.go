@@ -202,6 +202,9 @@ type Engine struct {
 	// paused is the replies whose cells were given to those that began before
 	// them (pauseFor), and resuming the one being read again, nil for none.
 	paused []*chatGen
+	// pausedBeside is what the first of them last found no room beside
+	// (besidePaused).
+	pausedBeside []int
 	// elastic is how the store of cells grows and shrinks, nil for one of a
 	// size set by hand; between is set in a step between a prompt's slices,
 	// which leaves the store as it is.

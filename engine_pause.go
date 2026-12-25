@@ -107,6 +107,21 @@ func (e *Engine) pause(c *chatGen) {
 	log.Printf("memdoorllm: the store of cells is full: the reply on slot %d (%d tokens) is paused until there is room", c.slot, n)
 }
 
+// besidePaused is the first paused reply and the replies decoding, by their
+// order: what its room depends on. Those decoding only take more, so a reply
+// that found no room is not tried again until one of them leaves. Tried
+// before every step, each try asked the device to give back the memory the
+// steps reuse.
+func (e *Engine) besidePaused() []int {
+	at := []int{e.paused[0].slot, e.paused[0].order}
+	for i := range e.slots {
+		if e.slotBusy[i] && !e.isPaused(i) {
+			at = append(at, i)
+		}
+	}
+	return at
+}
+
 // resumePaused reads the paused replies again, the first to have begun
 // first, while they fit beside those decoding.
 func (e *Engine) resumePaused() {
@@ -114,6 +129,10 @@ func (e *Engine) resumePaused() {
 		c := e.paused[0]
 		if c.g.EndIfCancelled() {
 			return // the caller finishes it
+		}
+		beside := e.besidePaused()
+		if len(beside) > 2 && slices.Equal(beside, e.pausedBeside) {
+			return // no reply left since it found no room; with none decoding it is tried until it fits
 		}
 		n := c.g.Size()
 		e.beginning = c.slot
@@ -134,6 +153,9 @@ func (e *Engine) resumePaused() {
 			}
 		}
 		e.beginning, e.startsFrom = -1, nil
+		if !fits {
+			e.pausedBeside = beside
+		}
 		if !fits || c.g.Done() {
 			return
 		}
