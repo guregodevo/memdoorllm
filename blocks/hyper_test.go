@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/guregodevo/memdoorllm/blocks"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"github.com/guregodevo/memdoorllm/hostfit"
 	"github.com/guregodevo/memdoorllm/safetensors"
 )
@@ -18,8 +19,11 @@ import (
 // attention layer's f16 keys and values and its indexer's key, once.
 func TestQwen4IsItsDescription(t *testing.T) {
 	dirs := []string{filepath.Join("..", "qwen35", "testdata", "qwen4", "tiny-f32")}
-	installed, _ := filepath.Glob(filepath.Join(hostfit.CacheDir(), "models--mlx-community--Qwen4-*", "snapshots", "*"))
-	for _, dir := range append(dirs, installed...) {
+	if envvar.Getenv("MEMDOORLLM_DESCRIBE_E2E") == "1" {
+		installed, _ := filepath.Glob(filepath.Join(hostfit.CacheDir(), "models--mlx-community--Qwen4-*", "snapshots", "*"))
+		dirs = append(dirs, installed...)
+	}
+	for _, dir := range dirs {
 		d, err := blocks.InferDir(dir)
 		if err != nil {
 			t.Errorf("%s: %v", dir, err)
