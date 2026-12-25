@@ -192,6 +192,29 @@ const normLateMargin = 0.02
 // a model without it (LFM3) 1.14.
 const attnMargin = 2
 
+// offsetMargin is the factor by which the norms read by their weight plus one
+// must read the text better than by their weight as loaded to be taken. A
+// checkpoint that stores weight - 1 has weights near 0, and read as loaded
+// reads nothing: Gemma 3 91,590,335 against 73, Muse Glimmer 1.5 159,462
+// against 144. Weights near 1 read about as well either way: Qwen4-35B-A3B
+// 6.39 as loaded and 6.76 plus one, a gap a rounding turns round, and plus
+// one, kept by a self-check, its replies repeated themselves until they were
+// cut (2026-12-25).
+const offsetMargin = 2
+
+// offsetBeats is whether a reading at perplexity p, its norms by their weight
+// plus one or not, replaces the best at bestPPL.
+func offsetBeats(offset bool, p float64, bestOffset bool, bestPPL float64) bool {
+	if offset && !bestOffset {
+		return p < bestPPL/offsetMargin
+	}
+	return p < bestPPL
+}
+
+// selfCheckRules is the version of the rules a verdict is chosen by: one kept
+// under other rules is searched again.
+const selfCheckRules = "norms plus one past offsetMargin"
+
 // maxLongPerplexity is the most a reading may read the long text at to
 // replace the usual one: a forward that reads it as a model does reads it
 // near 1 (1.12 to 3.3 measured), and a model that does not read a user's
@@ -273,8 +296,8 @@ const keptMargin = 0.02
 
 // selfCheckKept is the file a checkpoint's self-check verdict is kept in,
 // beside the JIT's plans: by its directory, its description and the text,
-// so that another checkpoint, a description read otherwise or another text
-// searches again. "" when there is no cache directory.
+// so that another checkpoint, a description read otherwise, another text or
+// other rules (selfCheckRules) search again. "" when there is no cache directory.
 func selfCheckKept(modelDir, modelType string, desc blocks.Model) string {
 	d := envvar.Getenv("MEMDOORLLM_JIT_CACHE")
 	if d == "" {
@@ -289,7 +312,7 @@ func selfCheckKept(modelDir, modelType string, desc blocks.Model) string {
 	if err != nil {
 		return ""
 	}
-	h := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s", abs, modelType, dj, selfCheckText)))
+	h := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s", abs, modelType, dj, selfCheckText, selfCheckRules)))
 	return filepath.Join(d, fmt.Sprintf("selfcheck-%x.json", h[:8]))
 }
 
@@ -372,7 +395,7 @@ func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer
 		try := func(r reading) {
 			p := ppl(r)
 			tried = append(tried, fmt.Sprintf("%.2f", p))
-			if p < bestPPL || math.IsNaN(bestPPL) {
+			if offsetBeats(r.offset, p, best.offset, bestPPL) || math.IsNaN(bestPPL) {
 				best, bestPPL = r, p
 			}
 		}
@@ -409,10 +432,10 @@ func fitDescribed(b engine.Backend, m fittable, modelType string, tok *tokenizer
 					}
 					p := ppl(r)
 					tried = append(tried, fmt.Sprintf("%.2f", p))
-					if p < plain/attnMargin && p < a.p {
+					if p < plain/attnMargin && offsetBeats(r.offset, p, a.r.offset, a.p) {
 						a = alt{r, p}
 					}
-					if p < plain/attnMargin && p < bestPPL {
+					if p < plain/attnMargin && offsetBeats(r.offset, p, best.offset, bestPPL) {
 						best, bestPPL = r, p
 					}
 				}
