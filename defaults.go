@@ -1052,8 +1052,8 @@ func recountStreams(b engine.Backend, a arch, cfg qwen.Config, peak int64) {
 		return
 	}
 	total, free := d.DeviceTotal(), d.DeviceFree()
-	if total <= 0 || free < 0 {
-		return
+	if total <= 0 || free < 0 || cellsHeld {
+		return // cellsHeld: the store was sized from the device, and is in use on it
 	}
 	used := total - free
 	if a.hyper && a.stateBytes > 0 {

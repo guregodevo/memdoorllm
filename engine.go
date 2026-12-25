@@ -475,9 +475,7 @@ func open(modelDir string, planned bool) (*Engine, error) {
 		if !e.q35.SetPooledKeys(b, true) {
 			log.Printf("memdoorllm: MEMDOORLLM_POOLED_KEYS=1: this backend cannot keep the indexers' blocks keyed")
 		}
-		if n := qwen35.CellsWanted(); n > 0 && !e.q35.SetCells(b, n) {
-			log.Printf("memdoorllm: MEMDOORLLM_CELLS=%d: this model or backend keeps its conversations in pools", n)
-		}
+		e.setCells(b, a)
 	}
 	if w, ok := sm.(interface{ WarmRows(tokens int) }); ok {
 		w.WarmRows(promptRowsTokens)

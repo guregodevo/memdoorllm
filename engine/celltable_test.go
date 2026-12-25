@@ -56,7 +56,7 @@ func TestACellTableGivesEachTokenACellOfItsOwn(t *testing.T) {
 			if tb.Len(id) != n {
 				t.Fatalf("conversation %d: %d tokens, want %d", id, tb.Len(id), n)
 			}
-			held += blocksFor(n)
+			held += CellBlocks(n)
 			at := 0
 			for _, r := range tb.Runs(id, n) {
 				for c := r[0]; c < r[0]+r[1]; c++ {
@@ -89,23 +89,21 @@ func TestACellTableGivesEachTokenACellOfItsOwn(t *testing.T) {
 	}
 }
 
-// THE GROUPS AN INDEXER MAY PICK are the whole ones of the conversation, at
-// their cells in the store.
-func TestACellTablesDoneGroupsAreTheConversationsWholeOnes(t *testing.T) {
+// THE GROUPS AN INDEXER MAY PICK are the whole ones of the conversation, in
+// the order of its tokens, at their cells in the store.
+func TestACellTablesGroupsAreTheConversationsWholeOnes(t *testing.T) {
 	const r = 4
 	tb := NewCellTable(8 * CellBlock)
 	a, _ := tb.Add(CellBlock)
 	b, _ := tb.Add(1)
 	tb.Extend(a, 2*CellBlock+7) // its blocks do not follow one another
-	out := make([]float32, tb.Cells()/r)
-	tb.Done(a, tb.Len(a), r, out)
-	want := map[int32]bool{}
-	for i := 0; i+r <= tb.Len(a); i += r {
-		want[tb.Cell(a, i)/r] = true
+	out := make([]int32, tb.Cells()/r)
+	if n := tb.Groups(a, tb.Len(a), r, out); n != tb.Len(a)/r {
+		t.Errorf("%d groups of %d tokens", n, tb.Len(a))
 	}
-	for g, v := range out {
-		if (v == 1) != want[int32(g)] {
-			t.Errorf("group %d: %v, want %v", g, v, want[int32(g)])
+	for i := 0; i < tb.Len(a)/r; i++ {
+		if want := tb.Cell(a, i*r) / r; out[i] != want {
+			t.Errorf("group %d of the conversation: %d of the store, want %d", i, out[i], want)
 		}
 	}
 	if tb.Cell(b, 0) == tb.Cell(a, CellBlock) {

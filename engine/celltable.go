@@ -44,7 +44,10 @@ func (t *CellTable) Blocks() (used, total int) {
 	return total - len(t.free), total
 }
 
-func blocksFor(n int) int { return (n + CellBlock - 1) / CellBlock }
+func CellBlocks(n int) int { return (n + CellBlock - 1) / CellBlock }
+
+// Free is the blocks no conversation holds.
+func (t *CellTable) Free() int { return len(t.free) }
 
 // Add makes a conversation of n tokens and returns its id, false when too
 // few blocks are free.
@@ -76,7 +79,7 @@ func (t *CellTable) Len(id int) int { return t.row(id).n }
 // changed, when too few blocks are free.
 func (t *CellTable) Extend(id, n int) bool {
 	r := t.row(id)
-	more := blocksFor(n) - len(r.blocks)
+	more := CellBlocks(n) - len(r.blocks)
 	if more > len(t.free) {
 		return false
 	}
@@ -95,7 +98,7 @@ func (t *CellTable) Short(ids []int) int {
 	need := 0
 	for _, id := range ids {
 		r := t.row(id)
-		need += blocksFor(r.n+1) - len(r.blocks)
+		need += CellBlocks(r.n+1) - len(r.blocks)
 	}
 	return max(0, need-len(t.free))
 }
@@ -107,7 +110,7 @@ func (t *CellTable) Truncate(id, n int) {
 	if n >= r.n {
 		return
 	}
-	keep := blocksFor(n)
+	keep := CellBlocks(n)
 	for i := len(r.blocks) - 1; i >= keep; i-- {
 		t.free = append(t.free, r.blocks[i])
 	}
@@ -165,21 +168,16 @@ func (t *CellTable) Runs(id, n int) [][2]int {
 	return runs
 }
 
-// Done writes into out, a zero a group of r cells of the store, 1 for each
-// whole group of conversation id's first n tokens: the blocks an indexer
-// may pick for its next token.
-func (t *CellTable) Done(id, n, r int, out []float32) {
-	row, left := t.row(id), n/r
-	for _, c := range row.blocks {
-		if left <= 0 {
-			return
-		}
-		g := out[int(c)/r:][:min(left, CellBlock/r)]
-		for i := range g {
-			g[i] = 1
-		}
-		left -= len(g)
+// Groups writes into out the whole groups of r cells of conversation id's
+// first n tokens, in the order of its tokens, each its place among the
+// store's: the blocks an indexer may pick for its next token. It returns how
+// many they are.
+func (t *CellTable) Groups(id, n, r int, out []int32) int {
+	row, m := t.row(id), n/r
+	for i := range out[:m] {
+		out[i] = (row.blocks[i*r/CellBlock] + int32(i*r%CellBlock)) / int32(r)
 	}
+	return m
 }
 
 // CellPooler is a backend whose attention reads the conversations of a
@@ -207,6 +205,9 @@ type CellStore interface {
 	// Write copies k, v [1, hk, n, d|dv] into conversation id's tokens from
 	// token from on.
 	Write(id, from int, k, v Tensor)
+	// Tokens is conversation id's tokens from up to to side by side, for an
+	// op of the graph they are read in. Nil for none.
+	Tokens(id, from, to int) (k, v Tensor)
 	// Read is conversation id's first n tokens as caches of their own.
 	Read(id, n int) (k, v Tensor)
 	// GroupScores is q [B, H, d] against the key in the last cell of every
@@ -223,9 +224,11 @@ type CellStore interface {
 	AttendAll(q Tensor, lens []int, scale float32, n int) Tensor
 }
 
-// GroupPicks are a step's picks of groups of R cells: Groups [B, K] and the
-// scores [B, cells/R] they were made by, -Inf for a group that is not the
-// row's.
+// GroupPicks are a step's picks of groups of R cells, for Attend of a store
+// of the same table: Groups [B, K] and the scores [B, cells/R] they were made
+// by, -Inf for a group that is not the row's. The attention reads them in the
+// order of the row's tokens, and that order tells tied scores apart, so a
+// reply is the same wherever its blocks lie.
 type GroupPicks struct {
 	Groups, Scores Tensor
 	R, K           int

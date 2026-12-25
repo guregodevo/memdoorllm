@@ -691,11 +691,15 @@ func (m *Model) newCache(layer int) qwen.LayerCache {
 // (see LinearCache); prefix extension — the multi-turn case — reuses fully.
 func (m *Model) NewSession() *qwen.Session {
 	n, k := qwen.LookupFromEnv()
+	newCache := m.newCache
+	if m.cells != nil {
+		newCache = m.cells.newCaches(m)
+	}
 	s := &qwen.Session{
 		NLayers:  m.nCaches(),
 		Vocab:    m.Cfg.Vocab,
 		Forward:  m.forwardCachedT,
-		NewCache: m.newCache,
+		NewCache: newCache,
 	}
 	if m.hc != nil && m.hc.budget > 0 {
 		// Past the indexers' budget a step's keys are picked on the host.

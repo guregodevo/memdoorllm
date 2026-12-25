@@ -53,7 +53,7 @@ func (x *Indexer) poolChunk(b engine.Backend, raw engine.Tensor, st *qwen.KVCach
 	lead := offset - first*r // the first block's cells before the chunk
 	cells := b.Slice(raw, 2, 0, nc*r-offset)
 	if lead > 0 {
-		cells = b.Concat(b.Cast(b.Slice(st.K, 2, first*r, offset), engine.F32), cells, 2)
+		cells = b.Concat(b.Cast(st.KeysIn(b, first*r, offset), engine.F32), cells, 2)
 	}
 	n := nc - first
 	rows := b.Reshape(cells, 1, n, r, x.Dim)
