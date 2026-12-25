@@ -599,16 +599,21 @@ func (b *Backend) WriteRowsTogether(f func()) {
 	b.rowsHeld++
 	b.mu.Unlock()
 	defer func() {
-		b.mu.Lock()
-		b.rowsHeld--
 		var freed []*tensor
 		var toHost []hostAfterRows
-		if b.rowsHeld == 0 {
-			freed, b.rowsFreed = b.rowsFreed, nil
-			toHost, b.rowsToHost = b.rowsToHost, nil
-			b.flushLocked()
-		}
-		b.mu.Unlock()
+		func() {
+			// The flush panics when the device has no room for it: the lock
+			// goes back all the same, or the reset that follows waits for it
+			// for ever.
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			b.rowsHeld--
+			if b.rowsHeld == 0 {
+				freed, b.rowsFreed = b.rowsFreed, nil
+				toHost, b.rowsToHost = b.rowsToHost, nil
+				b.flushLocked()
+			}
+		}()
 		for _, c := range toHost {
 			b.fillHost(c.h, c.x)
 		}
