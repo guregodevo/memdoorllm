@@ -72,6 +72,8 @@ func (d *BatchDecoder) joinLayers(b engine.Backend, sw engine.Sweeper, kp engine
 				c.lent = &lentRow{b: b, conv: conv, state: state, row: j}
 				kept = append(kept, c.Tensors()...)
 			}
+		case blk.Attn != nil && blk.Attn.cells != nil:
+			continue // joined (cells.join)
 		case blk.Attn != nil && pools:
 			col := make([]*qwen.KVCache, B)
 			for j := range caches {

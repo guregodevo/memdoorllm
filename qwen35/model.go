@@ -444,6 +444,7 @@ func (bl *Block) ForwardBatch(b engine.Backend, x engine.Tensor, caches []qwen.L
 // Model is the Qwen3.5 text stack: embedding, hybrid decoder blocks, final
 // norm, and an untied quantized lm_head.
 type Model struct {
+	cells *cells // SetCells
 	// place is the device of each layer on a backend that holds several
 	// (layerDevices), nil on one.
 	place  []int

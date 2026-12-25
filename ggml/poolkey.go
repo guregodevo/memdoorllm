@@ -27,6 +27,8 @@ var poolKey = envvar.Getenv("MEMDOORLLM_GGML_POOL_KEY") != "0"
 // for: Mean over the block's R keys, RMSNorm by src2 (F32 [D]) and eps
 // p[0], ggml_rope_ext NEOX over NROPE dimensions at the block's index with
 // freq_base p[1] and freq_scale p[2], an f16 write over the block's last.
+// With CELLS the pool is a store of cells (cellStore): block j begins at
+// cell src3[j] (I32) of its one row.
 const poolKeyBody = `
 #include <cuda_fp16.h>
 extern "C" __global__ void mdj_pool_key(const mdj_args a) {
@@ -41,11 +43,15 @@ extern "C" __global__ void mdj_pool_key(const mdj_args a) {
 	}
 	const int blk = p / R;
 	const bool live = d < DIM; // the block is whole warps
-	char * row = (char *) a.src[0] + (mdj_i64) j * a.nb[0][3];
 	const mdj_i64 s1 = a.nb[0][1];
+#if CELLS
+	char * at = (char *) a.src[0] + (mdj_i64) ((const int *) a.src[3])[j] * s1; // the block's first cell
+#else
+	char * at = (char *) a.src[0] + (mdj_i64) j * a.nb[0][3] + (mdj_i64) (blk * R) * s1;
+#endif
 	float m = 0.0f;
 	if (live) {
-		for (int i = 0; i < R; ++i) m += __half2float(((const __half *) (row + (mdj_i64) (blk * R + i) * s1))[d]);
+		for (int i = 0; i < R; ++i) m += __half2float(((const __half *) (at + (mdj_i64) i * s1))[d]);
 		m = m / (float) R;
 	}
 	const int lane = d & 31, warp = d >> 5, nw = blockDim.x / 32;
@@ -73,12 +79,12 @@ extern "C" __global__ void mdj_pool_key(const mdj_args a) {
 		const float c = cosf(theta), s = sinf(theta);
 		out = d < half ? ys[d] * c - ys[d + half] * s : ys[d - half] * s + ys[d] * c;
 	}
-	((__half *) (row + (mdj_i64) (blk * R + R - 1) * s1))[d] = __float2half_rn(out);
+	((__half *) (at + (mdj_i64) (R - 1) * s1))[d] = __float2half_rn(out);
 	MDJ_LAUNCH_NEXT();
 }
 `
 
-var poolKeyKernels sync.Map // [3]int{r, dim, nrope} -> *JITKernel
+var poolKeyKernels sync.Map // [4]int{r, dim, nrope, cells} -> *JITKernel
 
 // poolKeyWeights are the norms' weights as f32 leaves, made once.
 var poolKeyWeights sync.Map // *tensor -> *tensor
@@ -87,34 +93,35 @@ var poolKeyWeights sync.Map // *tensor -> *tensor
 // of one head of at most 1,024 dimensions, on a backend that compiles
 // kernels.
 func (p *kvPool) KeyBlocks(offsets []int, r int, w engine.Tensor, eps float32, ropeDims int, base float32) bool {
-	b := p.b
-	B, D := len(offsets), p.d
-	if !poolKey || !b.JITAvailable() || p.hk != 1 || D > 1024 || ropeDims > D || ropeDims%2 != 0 ||
-		p.k.kv8() || p.k.grp == nil || p.k.grp.base == nil || p.k.grp.base._type != C.GGML_TYPE_F16 {
+	if p.hk != 1 {
 		return false
 	}
-	key := [3]int{r, D, ropeDims}
+	return p.b.keyBlocks(p.k, offsets, nil, r, w, eps, ropeDims, base)
+}
+
+// keyBlocks runs poolKeyBody over the keys k: block j in row j, or at cell
+// first(offsets)[j] of a store of cells.
+func (b *Backend) keyBlocks(keys *tensor, offsets []int, first func(offsets []int) []int32, r int, w engine.Tensor, eps float32, ropeDims int, base float32) bool {
+	B, D := len(offsets), keys.shape[3]
+	if !poolKey || !b.JITAvailable() || D > 1024 || ropeDims > D || ropeDims%2 != 0 ||
+		keys.kv8() || keys.grp == nil || keys.grp.base == nil || keys.grp.base._type != C.GGML_TYPE_F16 {
+		return false
+	}
+	key := [4]int{r, D, ropeDims, 0}
+	if first != nil {
+		key[3] = 1
+	}
 	var k *JITKernel
 	if c, ok := poolKeyKernels.Load(key); ok {
 		k = c.(*JITKernel)
 	} else {
 		var err error
-		if k, err = b.JIT(JITSource{Name: "mdj_pool_key", Body: poolKeyBody, Defines: map[string]int{"R": r, "DIM": D, "NROPE": ropeDims}}); err != nil {
+		if k, err = b.JIT(JITSource{Name: "mdj_pool_key", Body: poolKeyBody, Defines: map[string]int{"R": r, "DIM": D, "NROPE": ropeDims, "CELLS": key[3]}}); err != nil {
 			return false
 		}
 		poolKeyKernels.Store(key, k)
 	}
-	tw := as(w)
-	if tw.dt != engine.F32 {
-		if c, ok := poolKeyWeights.Load(tw); ok {
-			tw = c.(*tensor)
-		} else {
-			f := as(b.FromFloats(b.Floats(w), D))
-			f.pin = true
-			poolKeyWeights.Store(tw, f)
-			tw = f
-		}
-	}
+	tw := b.keyWeight(w, D)
 	b.mu.Lock()
 	rs := b.rec0
 	b.mu.Unlock()
@@ -128,6 +135,10 @@ func (p *kvPool) KeyBlocks(offsets []int, r int, w engine.Tensor, eps float32, r
 		}
 		pos = as(b.FromInt32(v, B))
 	}
+	in := []*tensor{pos, tw}
+	if first != nil {
+		in = append(in, as(b.StepRowInts(offsets, first, B)))
+	}
 	launch := JITLaunch{Grid: [3]int{B, 1, 1}, Block: [2]int{(D + 31) / 32 * 32, 1},
 		Params: [6]int32{JITFloat(eps), JITFloat(base), JITFloat(float32(r))}}
 	b.mu.Lock()
@@ -136,10 +147,29 @@ func (p *kvPool) KeyBlocks(offsets []int, r int, w engine.Tensor, eps float32, r
 		b.newRec()
 	}
 	ctx := b.rec
-	nd := jitNode(ctx, k, launch, C.GGML_TYPE_I32, [4]int64{1, 1, 1, 1}, []*C.struct_ggml_tensor{p.k.grp.base, contig(ctx, pos.t), contig(ctx, tw.t)})
+	src := []*C.struct_ggml_tensor{keys.grp.base}
+	for _, t := range in {
+		src = append(src, contig(ctx, t.t))
+	}
+	nd := jitNode(ctx, k, launch, C.GGML_TYPE_I32, [4]int64{1, 1, 1, 1}, src)
 	b.extra = append(b.extra, nd) // after the step's append (Append), before what reads the pool
-	b.extraDeps = append(b.extraDeps, pos, tw)
+	b.extraDeps = append(b.extraDeps, in...)
 	return true
+}
+
+// keyWeight is the norm's weight w as an f32 leaf, made once.
+func (b *Backend) keyWeight(w engine.Tensor, D int) *tensor {
+	tw := as(w)
+	if tw.dt == engine.F32 {
+		return tw
+	}
+	if c, ok := poolKeyWeights.Load(tw); ok {
+		return c.(*tensor)
+	}
+	f := as(b.FromFloats(b.Floats(w), D))
+	f.pin = true
+	poolKeyWeights.Store(tw, f)
+	return f
 }
 
 var _ engine.BlockKeyer = (*kvPool)(nil)

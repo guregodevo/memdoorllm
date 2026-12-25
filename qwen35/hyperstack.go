@@ -185,7 +185,7 @@ func (m *Model) hyperForward(b engine.Backend, idsT engine.Tensor, S, offset int
 // the picks made on b's device (RowsPastBudget). Else past it a row's keys
 // are picked on the host.
 func (m *Model) RecordsAt(b engine.Backend, offsets []int) bool {
-	if m.hc == nil || RowsPastBudget(b) {
+	if m.hc == nil || m.cells != nil || RowsPastBudget(b) {
 		return true
 	}
 	return RecordsUnder(m.hc.budget, offsets)
@@ -422,7 +422,7 @@ func (m *Model) hyperJoinLayers() []JoinLayer {
 		case kindLayer:
 			out[at] = JoinLayer{Linear: l.Linear, Attn: l.Attn}
 		case kindIdx:
-			out[at] = JoinLayer{Attn: &Attention{NKVHeads: 1, HeadDim: l.indexed.Idx.Dim, KeysOnly: true}}
+			out[at] = JoinLayer{Attn: &Attention{NKVHeads: 1, HeadDim: l.indexed.Idx.Dim, KeysOnly: true, cells: l.indexed.Idx.cells}}
 		case kindTail:
 			out[at] = JoinLayer{Linear: TailLayer((l.ple.Kernel-1)*l.ple.Dilation, l.ple.HC*l.ple.D)}
 		}

@@ -1,0 +1,232 @@
+package engine
+
+import "fmt"
+
+// CellBlock is the cells a conversation takes at a time from a CellTable. It
+// is a multiple of every indexer's block of tokens, so such a block lies in
+// cells that follow one another.
+const CellBlock = 128
+
+// CellTable says where the tokens of every conversation lie in the stores
+// of keys and values, as vLLM's block pool does: a store is one row of
+// Cells cells that the conversations share, a token is at the same cell in
+// the store of every layer, and a conversation holds the blocks its tokens
+// need and no more. A reply that ends keeps its blocks where they are, a
+// conversation cut back or dropped gives them back, and nothing is copied
+// for either. It is the engine thread's alone.
+type CellTable struct {
+	cells int
+	free  []int32 // the first cell of each free block, the next to take last
+	rows  map[int]*cellRow
+	next  int
+}
+
+type cellRow struct {
+	blocks []int32
+	n      int
+}
+
+// NewCellTable is a table of the whole blocks in cells cells, all free.
+func NewCellTable(cells int) *CellTable {
+	t := &CellTable{cells: cells / CellBlock * CellBlock, rows: map[int]*cellRow{}}
+	for c := t.cells - CellBlock; c >= 0; c -= CellBlock {
+		t.free = append(t.free, int32(c))
+	}
+	return t
+}
+
+// Cells is the cells of a store.
+func (t *CellTable) Cells() int { return t.cells }
+
+// Blocks is the blocks conversations hold, and all of them.
+func (t *CellTable) Blocks() (used, total int) {
+	total = t.cells / CellBlock
+	return total - len(t.free), total
+}
+
+func blocksFor(n int) int { return (n + CellBlock - 1) / CellBlock }
+
+// Add makes a conversation of n tokens and returns its id, false when too
+// few blocks are free.
+func (t *CellTable) Add(n int) (id int, ok bool) {
+	t.rows[t.next] = &cellRow{}
+	if !t.Extend(t.next, n) {
+		delete(t.rows, t.next)
+		return 0, false
+	}
+	t.next++
+	return t.next - 1, true
+}
+
+func (t *CellTable) row(id int) *cellRow {
+	r := t.rows[id]
+	if r == nil {
+		panic(fmt.Sprintf("engine: conversation %d holds no cells", id))
+	}
+	return r
+}
+
+// Has reports whether conversation id is in the table.
+func (t *CellTable) Has(id int) bool { return t.rows[id] != nil }
+
+// Len is conversation id's tokens.
+func (t *CellTable) Len(id int) int { return t.row(id).n }
+
+// Extend makes conversation id at least n tokens long. False, and nothing
+// changed, when too few blocks are free.
+func (t *CellTable) Extend(id, n int) bool {
+	r := t.row(id)
+	more := blocksFor(n) - len(r.blocks)
+	if more > len(t.free) {
+		return false
+	}
+	for ; more > 0; more-- {
+		last := len(t.free) - 1
+		r.blocks = append(r.blocks, t.free[last])
+		t.free = t.free[:last]
+	}
+	r.n = max(r.n, n)
+	return true
+}
+
+// Short is the blocks missing for each conversation of ids to take one
+// token more, 0 when they all can.
+func (t *CellTable) Short(ids []int) int {
+	need := 0
+	for _, id := range ids {
+		r := t.row(id)
+		need += blocksFor(r.n+1) - len(r.blocks)
+	}
+	return max(0, need-len(t.free))
+}
+
+// Truncate cuts conversation id to its first n tokens and frees the blocks
+// past them.
+func (t *CellTable) Truncate(id, n int) {
+	r := t.row(id)
+	if n >= r.n {
+		return
+	}
+	keep := blocksFor(n)
+	for i := len(r.blocks) - 1; i >= keep; i-- {
+		t.free = append(t.free, r.blocks[i])
+	}
+	r.blocks, r.n = r.blocks[:keep], n
+}
+
+// Drop frees conversation id's blocks and forgets it; nothing when it is
+// not in the table.
+func (t *CellTable) Drop(id int) {
+	if t.rows[id] == nil {
+		return
+	}
+	t.Truncate(id, 0)
+	delete(t.rows, id)
+}
+
+// Keep drops every conversation not in ids and returns how many it
+// dropped: a session let go by any path gives its blocks back here.
+func (t *CellTable) Keep(ids map[int]bool) int {
+	n := 0
+	for id := range t.rows {
+		if !ids[id] {
+			t.Drop(id)
+			n++
+		}
+	}
+	return n
+}
+
+// Cell is the cell of token i of conversation id.
+func (t *CellTable) Cell(id, i int) int32 {
+	r := t.row(id)
+	if i < 0 || i >= r.n {
+		panic(fmt.Sprintf("engine: token %d of a conversation of %d", i, r.n))
+	}
+	return r.blocks[i/CellBlock] + int32(i%CellBlock)
+}
+
+// Runs is conversation id's first n tokens as runs of cells that follow one
+// another: each its first cell and its length.
+func (t *CellTable) Runs(id, n int) [][2]int {
+	r := t.row(id)
+	if n > r.n {
+		panic(fmt.Sprintf("engine: %d tokens of a conversation of %d", n, r.n))
+	}
+	var runs [][2]int
+	for i := 0; i < n; i += CellBlock {
+		c, l := int(r.blocks[i/CellBlock]), min(CellBlock, n-i)
+		if k := len(runs) - 1; k >= 0 && runs[k][0]+runs[k][1] == c {
+			runs[k][1] += l
+			continue
+		}
+		runs = append(runs, [2]int{c, l})
+	}
+	return runs
+}
+
+// Done writes into out, a zero a group of r cells of the store, 1 for each
+// whole group of conversation id's first n tokens: the blocks an indexer
+// may pick for its next token.
+func (t *CellTable) Done(id, n, r int, out []float32) {
+	row, left := t.row(id), n/r
+	for _, c := range row.blocks {
+		if left <= 0 {
+			return
+		}
+		g := out[int(c)/r:][:min(left, CellBlock/r)]
+		for i := range g {
+			g[i] = 1
+		}
+		left -= len(g)
+	}
+}
+
+// CellPooler is a backend whose attention reads the conversations of a
+// batch through a CellTable, from one store of keys and values a layer that
+// they share.
+type CellPooler interface {
+	// CellStore is an empty store of t's cells: hk heads of keys d wide and
+	// values dv wide, dv 0 for keys alone.
+	CellStore(t *CellTable, hk, d, dv int) CellStore
+}
+
+// CellStore is one layer's keys and values in the cells of a CellTable. A
+// step is over the conversations On names, the j-th of them the step's row
+// j; what a recorded step reads of them (their cells) is an input of it.
+type CellStore interface {
+	// On sets the conversations of the steps from now on.
+	On(ids []int)
+	// Tensors hold the store (for Pin/Unpin).
+	Tensors() []Tensor
+	// Append writes k, v [B, hk, 1, d|dv] at row j's token at[j].
+	Append(k, v Tensor, at []int)
+	// KeyGroups puts, in the last cell of the group of r cells row j's token
+	// at[j] ends, the group's key: BlockKeyer's, over a store of one head.
+	KeyGroups(at []int, r int, w Tensor, eps float32, ropeDims int, base float32)
+	// Write copies k, v [1, hk, n, d|dv] into conversation id's tokens from
+	// token from on.
+	Write(id, from int, k, v Tensor)
+	// Read is conversation id's first n tokens as caches of their own.
+	Read(id, n int) (k, v Tensor)
+	// GroupScores is q [B, H, d] against the key in the last cell of every
+	// group of r cells of the store: [B, H, cells/r].
+	GroupScores(q Tensor, r int) Tensor
+	// PickGroups are the k best groups of r cells by s [B, cells/r] among
+	// those row j has whole at lens[j] tokens.
+	PickGroups(s Tensor, lens []int, r, k int) GroupPicks
+	// Attend is attention for q [B, H, 1, d], row j over the cells of its
+	// picks and of its own unfinished group: [B, H, 1, dv].
+	Attend(q Tensor, lens []int, scale float32, p GroupPicks) Tensor
+	// AttendAll is attention over all of row j's lens[j] tokens, at most n:
+	// one step for every length up to it.
+	AttendAll(q Tensor, lens []int, scale float32, n int) Tensor
+}
+
+// GroupPicks are a step's picks of groups of R cells: Groups [B, K] and the
+// scores [B, cells/R] they were made by, -Inf for a group that is not the
+// row's.
+type GroupPicks struct {
+	Groups, Scores Tensor
+	R, K           int
+}
