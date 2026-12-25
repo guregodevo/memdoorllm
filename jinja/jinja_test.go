@@ -53,6 +53,7 @@ func TestRender(t *testing.T) {
 		{"{{ nums|sort|join }} {{ nums|reverse|list }} {{ nums|first }}{{ nums|last }}", "123 [2, 1, 3] 32"},
 		{"{% for k, v in tool.args|items %}{{ k }}={{ v }};{% endfor %}", "city=Paris;days=3;"},
 		{"{% macro f(a, b='B') %}[{{ a }}{{ b }}]{% endmacro %}{{ f('x') }}{{ f('y', b='z') }}", "[xB][yz]"},
+		{"{% macro g(v) %}<{{ v }}{{ w }}>{% endmacro %}{% macro f(a) %}{{ g(a)|replace('<', '(') }}{% endmacro %}{% set w = '!' %}{{ f('x') }}", "(x!>"},
 		{"{% for i in range(5) %}{% if i == 1 %}{% continue %}{% endif %}{% if i == 3 %}{% break %}{% endif %}{{ i }}{% endfor %}", "02"},
 		{"{% set c %}in {{ n }}{% endset %}[{{ c }}]", "[in 3]"},
 		{"{{ 'user' in ['user', 'tool'] }} {{ 'x' not in 'abc' }}", "True True"},

@@ -73,9 +73,13 @@ type method struct {
 	name string
 }
 
+// macro is a macro of the template, called with the names of the frame it is
+// defined in: another macro's (Muse Glimmer 1.5's), those set before it is
+// called.
 type macro struct {
-	n *macroNode
-	r *renderer
+	n  *macroNode
+	r  *renderer
+	in *frame
 }
 
 // FromGo turns a Go value (from JSON: map[string]any, []any, float64,

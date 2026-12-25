@@ -315,8 +315,8 @@ func TestAPlansCostIsTheBytesAStepReads(t *testing.T) {
 	if want := 4 * 1792e9 / float64(p.StepBytes); p.Ceiling != want || !strings.Contains(p.String(), "tok/s") {
 		t.Errorf("ceiling %v, want %v:\n%s", p.Ceiling, want, p)
 	}
-	// What lies outside the text stack is not read.
-	in.weights = &layerWeights{experts: 12.8e9, other: 1e9}
+	// What lies outside the text stack is not loaded, so not read.
+	in.weights, in.hostBytes = &layerWeights{experts: 12.8e9, other: 1e9}, 1e9
 	if q := planFor(a, moe, in); q.StepBytes != p.StepBytes-1e9 {
 		t.Errorf("1 GB of a vision tower: a step reads %d, want %d", q.StepBytes, p.StepBytes-int64(1e9))
 	}
