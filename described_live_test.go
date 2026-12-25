@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/guregodevo/memdoorllm/envvar"
 	"github.com/guregodevo/memdoorllm/hostfit"
 	"github.com/guregodevo/memdoorllm/qwen"
 )
@@ -27,6 +28,9 @@ func holdDefaults(t *testing.T) {
 // description, passes its self-check, and answers; or is refused, naming
 // what the library lacks.
 func TestModelsWithNoFamilyRunFromTheirDescription(t *testing.T) {
+	if envvar.Getenv("MEMDOORLLM_DESCRIBE_E2E") != "1" {
+		t.Skip("set MEMDOORLLM_DESCRIBE_E2E=1 to run (loads every installed model without a family)")
+	}
 	holdDefaults(t)
 	dirs, _ := filepath.Glob(filepath.Join(hostfit.CacheDir(), "models--mlx-community--*/snapshots/*"))
 	ran := 0
@@ -55,6 +59,9 @@ func TestModelsWithNoFamilyRunFromTheirDescription(t *testing.T) {
 // and chats in its own format (hasFamily: its layout and chat are written,
 // no self-check picks them).
 func TestAFamilyOnItsDescriptionChats(t *testing.T) {
+	if envvar.Getenv("MEMDOORLLM_DESCRIBE_E2E") != "1" {
+		t.Skip("set MEMDOORLLM_DESCRIBE_E2E=1 to run (loads every installed model)")
+	}
 	holdDefaults(t)
 	dirs, _ := filepath.Glob(filepath.Join(hostfit.CacheDir(), "models--mlx-community--*", "snapshots", "*"))
 	for _, dir := range dirs {
