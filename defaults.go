@@ -110,6 +110,7 @@ func archFor(cfg qwen.Config, desc blocks.Model, onDescription bool) arch {
 	if onDescription {
 		a.tokenBytes = desc.TokenBytes()
 	}
+	rowTokenBytes = a.tokenBytes
 	if onDescription && !a.hyper && !a.deltaNet && !a.relAttn { // on qwen35's stack
 		// A model of a measured architecture keeps it, family or not: as
 		// plain, Qwen4 took another's fast paths and 34 streams, one
@@ -1148,6 +1149,10 @@ func (a arch) hyperCounts(total, used int64, streams, budget int, streamsSet, bu
 // bound: a request past it waits for a reply to end. Set when a model opens
 // (resolveTokenBudget), MEMDOORLLM_TOKEN_BUDGET=N sets it, 0 turns it off.
 var tokenBudget int
+
+// rowTokenBytes is the open model's cache bytes a token (archDefaults's
+// tokenBytes), 0 when its description does not say.
+var rowTokenBytes int64
 
 // stateTokens is the tokens of tokenBudget one reply's states take beside
 // its own tokens, where the budget comes from the memory measured

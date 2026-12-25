@@ -1018,6 +1018,14 @@ func Reclaim(b engine.Backend, sessions []*Session, j int) {
 	})
 }
 
+// DropRow takes session j out of the batch's stacks with nothing copied:
+// its conversation is dropped, and the other sessions' rows stay where they
+// are. For a reply that ended where the device has no room for Reclaim's
+// copy beside the stacks.
+func DropRow(b engine.Backend, sessions []*Session, j int) {
+	restack(b, sessions, func() { sessions[j].Forget() })
+}
+
 // Relend writes session j's caches into its row of the stacks the other
 // sessions decode in, and lends them there: the batch's stacks and its
 // recorded step stay as they are. False, changing nothing, when a layer

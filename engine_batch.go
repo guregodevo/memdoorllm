@@ -1894,11 +1894,74 @@ func (e *Engine) everyReplyDone() bool {
 	return true
 }
 
+// rowCopySpare is the device memory left free beside a row's copy, with an
+// eighth of the copy: the graph that copies computes nothing else.
+const rowCopySpare = 64 << 20
+
+// takeRowBack takes the row of slot's reply, which ended, out of the batch,
+// and reports whether its conversation was dropped for it. The row's copy
+// is for the conversation's next turn, and needs its size beside the stacks
+// it is copied from: a Qwen4-35B-A3B reply that ended at the 75,428 tokens an
+// RTX 3090 holds asked 1,720 MiB of 237, and the engine failed with the
+// reply whole and not yet sent (#515). Without that room the row comes back
+// a few layers at a time when no other reply decodes (settleSlots), and
+// without room for that the conversation is dropped, to be read again.
+func (e *Engine) takeRowBack(slot int) (dropped bool) {
+	tokens := e.slotTokensHeld(slot)
+	need, free := int64(tokens)*rowTokenBytes, stackFree(e.bk)
+	if need == 0 || free < 0 || need+need/8+rowCopySpare <= free+e.waitingBytes() {
+		e.settleStep(slot)
+		return false
+	}
+	alone := true
+	for i, busy := range e.slotBusy {
+		alone = alone && (!busy || i == slot)
+	}
+	if layers := len(e.slots[slot].Caches); alone && layers > 0 && 4*qwen.MoveChunk+need/int64(layers) <= free {
+		log.Printf("memdoorllm: the reply on slot %d ended whole; its conversation (%d tokens, %d MiB) comes back a few layers at a time, %d MiB are free",
+			slot, tokens, need>>20, free>>20)
+		e.settleSlots()
+		return false
+	}
+	log.Printf("memdoorllm: the reply on slot %d ended whole; its conversation (%d tokens) is dropped, and read again at its next call: keeping it takes %d MiB, %d are free",
+		slot, tokens, need>>20, free>>20)
+	e.slotDecoder.Settle()
+	qwen.DropRow(e.bk, e.slots, slot)
+	e.slotStep = nil
+	return true
+}
+
+// slotTokensHeld is how many tokens slot's caches hold.
+func (e *Engine) slotTokensHeld(slot int) int {
+	n := 0
+	for _, c := range e.slots[slot].Caches {
+		if kv, ok := c.(*qwen.KVCache); ok {
+			n = max(n, kv.Len())
+		}
+	}
+	return n
+}
+
+// waitingBytes is at least what giveUpWaiting can free, counted at two
+// bytes an element, the least a cache holds on a device.
+func (e *Engine) waitingBytes() int64 {
+	var n int64
+	for _, t := range e.waitingHeld() {
+		k := int64(2)
+		for _, d := range t.Shape() {
+			k *= int64(d)
+		}
+		n += k
+	}
+	return n
+}
+
 // finishSlot is FinishChat's part on the engine: the reply's tokens.
 func (e *Engine) finishSlot(c *chatGen) []int32 {
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
 	e.drainSteps()
+	dropped := false
 	if e.moveRowsOn() {
 		t := time.Now()
 		qwen.LogPipe(fmt.Sprintf("engine: finish slot %d", c.slot))
@@ -1915,7 +1978,7 @@ func (e *Engine) finishSlot(c *chatGen) []int32 {
 			e.settleSlots()
 			e.allReleased = true
 		default:
-			e.settleStep(c.slot) // the batch loses this row; the others stay stacked
+			dropped = e.takeRowBack(c.slot) // the batch loses this row; the others stay stacked
 		}
 		e.slotStats.add("settle", time.Since(t))
 	} else if !e.fixedRowsOn() {
@@ -1927,6 +1990,10 @@ func (e *Engine) finishSlot(c *chatGen) []int32 {
 	e.slotTokens[c.slot] = 0
 	e.slotPrompt[c.slot] = nil
 	toks := c.g.Finish()
+	if dropped {
+		e.slots[c.slot].IDs = nil // Finish named the tokens of caches it no longer has
+		e.slotFirst[c.slot] = 0
+	}
 	if e.moveRowsOn() && !slices.Contains(e.slotBusy, true) {
 		// The last reply of the batch: its stacks and pools have no row
 		// left and went unfreed until the next request's first sweep. 20
