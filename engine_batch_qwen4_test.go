@@ -446,3 +446,86 @@ func TestQwen4APromptLongerThanTheDeviceHoldsAloneIsRefusedBeforeItIsRead(t *tes
 		}
 	}
 }
+
+// A REPLY THAT ENDS WITH NO ROOM TO KEEP ITS CONVERSATION IS WHOLE.
+//
+// Three replies on moving rows, the shortest ending first beside two that
+// decode, the last ending alone. With a device that has no room for a row's
+// copy, each conversation is dropped as its reply ends and nothing is
+// copied; the replies are those of a device with room, and a prompt that
+// goes on from the dropped conversation gets the same reply too.
+func TestQwen4AReplyThatEndsWithNoRoomToKeepItsConversationIsWhole(t *testing.T) {
+	withParallel(t, 3)
+	oldMove, oldFixed, oldFree, oldBytes := engine.MoveRows, fixedRows, stackFree, rowTokenBytes
+	t.Cleanup(func() { engine.MoveRows, fixedRows, stackFree, rowTokenBytes = oldMove, oldFixed, oldFree, oldBytes })
+	engine.MoveRows, fixedRows, rowTokenBytes = true, false, 1000
+	prompt := func(n, seed int) []int32 {
+		ids := make([]int32, n)
+		for i := range ids {
+			ids[i] = int32((i*seed + 3) % 120)
+		}
+		return ids
+	}
+	run := func(free int64) (got [][]int32, kept int) {
+		stackFree = func(engine.Backend) int64 { return free }
+		e := qwen4Engine(t)
+		mlxComputeMu.Lock()
+		e.slotSessions()
+		mlxComputeMu.Unlock()
+		begin := func(ids []int32, n int) Reply {
+			mlxComputeMu.Lock()
+			defer mlxComputeMu.Unlock()
+			r, err := e.beginEncoded(encodedChat{ids: ids, maxTok: n}, nil)
+			if err != nil {
+				t.Fatalf("%d bytes free: begin: %v", free, err)
+			}
+			return r
+		}
+		live := []Reply{begin(prompt(4, 7), 3), begin(prompt(3, 8), 6), begin(prompt(5, 9), 9)}
+		var next []int32
+		for steps := 0; len(live) > 0; steps++ {
+			if steps > 100 {
+				t.Fatal("the replies do not end")
+			}
+			e.StepChats(live)
+			for i := len(live) - 1; i >= 0; i-- {
+				c := live[i].(*chatGen)
+				if !c.Done() {
+					continue
+				}
+				toks := e.finishSlot(c)
+				got = append(got, toks)
+				if s := e.slots[c.slot]; s.Caches != nil {
+					kept++
+				} else if s.IDs != nil {
+					t.Errorf("%d bytes free: a dropped conversation still names %d tokens", free, len(s.IDs))
+				}
+				if next == nil {
+					next = append(append(prompt(4, 7), toks...), 5, 6)
+				}
+				live = append(live[:i], live[i+1:]...)
+			}
+		}
+		live = []Reply{begin(next, 3)}
+		for !live[0].Done() {
+			e.StepChats(live)
+		}
+		return append(got, e.finishSlot(live[0].(*chatGen))), kept
+	}
+	want, all := run(1 << 40)
+	if _, small := run(rowCopySpare + 1<<20); small != 3 {
+		t.Errorf("conversations of a few KB kept with 65 MiB free: %d; want 3", small)
+	}
+	got, none := run(1)
+	if all != 3 || none != 0 {
+		t.Errorf("conversations kept: %d with room and %d without; want 3 and 0", all, none)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("%d replies without room, %d with", len(got), len(want))
+	}
+	for i := range want {
+		if !slices.Equal(got[i], want[i]) {
+			t.Errorf("reply %d: %v without room, %v with", i, got[i], want[i])
+		}
+	}
+}
