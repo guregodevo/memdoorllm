@@ -94,6 +94,9 @@ func analyze(modelDir string, shapes []AnalyzeShape, params []string, log io.Wri
 		"MEMDOORLLM_PARALLEL":     strconv.Itoa(most),
 		"MEMDOORLLM_TOKEN_BUDGET": "0",
 		"MEMDOORLLM_PLAN_STATS":   "0",
+		// Pools: a store of cells is sized from the device when the model
+		// opens, and its memory does not grow with a load's tokens.
+		"MEMDOORLLM_CELLS": "0",
 	})()
 	keepParallel, keepBudget := parallel, tokenBudget
 	parallel, tokenBudget = most, 0

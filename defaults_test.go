@@ -47,11 +47,11 @@ func TestTheFastPathsAreOnByDefaultOnlyWhereTheyWereMeasuredBetter(t *testing.T)
 		want     map[string]string
 	}{
 		{true, deltaNet, 1, with(nil)},
-		{true, deltaNet, 2, with(map[string]string{"MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_ROOMY_ROWS": "1", "MEMDOORLLM_HOST_MARKS": "1", "MEMDOORLLM_SLICE_ALWAYS": "1",
+		{true, deltaNet, 2, with(map[string]string{"MEMDOORLLM_CELLS": "auto", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_ROOMY_ROWS": "1", "MEMDOORLLM_HOST_MARKS": "1", "MEMDOORLLM_SLICE_ALWAYS": "1",
 			"MEMDOORLLM_FIXED_ROWS": "1", "MEMDOORLLM_HOLD_BY_GATE": "1", "MEMDOORLLM_ROW_PREFIX": "1", "MEMDOORLLM_PREFILL_SLICE": "512", "MEMDOORLLM_GGML_REPLAY_AHEAD": "32"})},
-		{true, deltaNet, 12, with(map[string]string{"MEMDOORLLM_PREFILL_ALL": "20", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_ROOMY_ROWS": "1", "MEMDOORLLM_HOST_MARKS": "1", "MEMDOORLLM_SLICE_ALWAYS": "1",
+		{true, deltaNet, 12, with(map[string]string{"MEMDOORLLM_PREFILL_ALL": "20", "MEMDOORLLM_CELLS": "auto", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_ROOMY_ROWS": "1", "MEMDOORLLM_HOST_MARKS": "1", "MEMDOORLLM_SLICE_ALWAYS": "1",
 			"MEMDOORLLM_FIXED_ROWS": "1", "MEMDOORLLM_HOLD_BY_GATE": "1", "MEMDOORLLM_ROW_PREFIX": "1", "MEMDOORLLM_PREFILL_SLICE": "512", "MEMDOORLLM_GGML_REPLAY_AHEAD": "32"})},
-		{true, deltaNet, 20, with(map[string]string{"MEMDOORLLM_PREFILL_ALL": "20", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_ROOMY_ROWS": "1", "MEMDOORLLM_HOST_MARKS": "1", "MEMDOORLLM_SLICE_ALWAYS": "1",
+		{true, deltaNet, 20, with(map[string]string{"MEMDOORLLM_PREFILL_ALL": "20", "MEMDOORLLM_CELLS": "auto", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_ROOMY_ROWS": "1", "MEMDOORLLM_HOST_MARKS": "1", "MEMDOORLLM_SLICE_ALWAYS": "1",
 			"MEMDOORLLM_FIXED_ROWS": "1", "MEMDOORLLM_HOLD_BY_GATE": "1", "MEMDOORLLM_ROW_PREFIX": "1", "MEMDOORLLM_PREFILL_SLICE": "512", "MEMDOORLLM_GGML_REPLAY_AHEAD": "32"})},
 		{false, deltaNet, 20, map[string]string{}},
 		{true, inkling, 1, map[string]string{"MEMDOORLLM_GGML_FLATCONV": "1", "MEMDOORLLM_GGML_SHORTDOTS": "1", "MEMDOORLLM_GGML_REL_FA": "1", "MEMDOORLLM_GGML_MXFP8": "q8_0",
@@ -399,7 +399,15 @@ func TestQwen4StreamsFitTheCard(t *testing.T) {
 // The store of cells is on where the defaults say so: named among the fast
 // paths and not applied, a server printed MEMDOORLLM_CELLS=auto and kept its
 // pools.
-func TestTheStoreOfCellsIsOnByDefaultForQwen4(t *testing.T) {
+func TestTheStoreOfCellsIsOnByDefaultForEveryDescribedModel(t *testing.T) {
+	for _, a := range []arch{{hyper: true}, {plain: true}, {deltaNet: true}} {
+		if v := defaultFastPaths(true, a, 8)["MEMDOORLLM_CELLS"]; v != "auto" {
+			t.Errorf("%+v: %q", a, v)
+		}
+		if v, on := defaultFastPaths(true, a, 1)["MEMDOORLLM_CELLS"]; on {
+			t.Errorf("%+v, one reply at a time: %q", a, v)
+		}
+	}
 	t.Setenv("MEMDOORLLM_CELLS", "")
 	os.Unsetenv("MEMDOORLLM_CELLS")
 	for k, v := range unsetFastPaths(defaultFastPaths(true, arch{hyper: true}, 8), os.LookupEnv) {

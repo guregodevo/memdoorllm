@@ -575,7 +575,7 @@ func TestQwen4RepliesThatFillTheStoreArePausedAndGoOn(t *testing.T) {
 			t.Skip("this backend keeps no store of cells")
 		}
 		pinAll(e.bk)
-		tokenBudget, cellsHeld = (blocks-3)*engine.CellBlock, true
+		tokenBudget, cellsHeld, e.inCells = (blocks-3)*engine.CellBlock, true, true
 		last = e
 		if most > blocks {
 			tokenBudget = (most - 1) * engine.CellBlock
@@ -727,7 +727,7 @@ func TestQwen4TheStoreShrinksForAnotherReply(t *testing.T) {
 			t.Skip("this backend keeps no store of cells")
 		}
 		pinAll(e.bk)
-		tokenBudget, stateTokens, cellsHeld = 0, 0, true
+		tokenBudget, stateTokens, cellsHeld, e.inCells = 0, 0, true, true
 		block := engine.CellBlock * e.q35.CellBytes()
 		if elastic {
 			e.elastic = &elasticCells{start: (device - 2*state) * engine.CellBlock, most: device * engine.CellBlock, state: state * block, room: func(int, bool) int64 { return 0 }}
