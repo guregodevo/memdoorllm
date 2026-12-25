@@ -3686,7 +3686,9 @@ func (b *Backend) Mean(x engine.Tensor, axis int) engine.Tensor {
 		// that order over n to the bit when n is a power of two.
 		shape := append(append([]int(nil), tx.shape[:axis]...), tx.shape[axis+1:]...)
 		return b.op(engine.F32, shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
-			p := C.ggml_pool_2d(ctx, contig(ctx, f32(ctx, tx)), C.GGML_OP_POOL_AVG, 1, C.int(n), 1, C.int(n), 0, 0)
+			in := contig(ctx, f32(ctx, tx))
+			p := C.ggml_pool_2d(ctx, in, C.GGML_OP_POOL_AVG, 1, C.int(n), 1, C.int(n), 0, 0)
+			keepWidth(p, in.ne[0])
 			m := ne(shape)
 			return C.ggml_reshape_4d(ctx, p, m[0], m[1], m[2], m[3])
 		})
@@ -3709,6 +3711,18 @@ func (b *Backend) Mean(x engine.Tensor, axis int) engine.Tensor {
 		m := ne(shape)
 		return C.ggml_reshape_4d(ctx, C.ggml_mean(ctx, f32(ctx, tx)), m[0], m[1], m[2], m[3])
 	})
+}
+
+// keepWidth gives p, a pooling not yet allocated whose windows are 1 wide,
+// the width w of its input. ggml works the output's width out in f32, which
+// does not hold every integer past 2^24: the 23,990,043 scores of a chunk
+// of a 111,453 token prompt came back as another number, and ggml's assert
+// ended the server.
+func keepWidth(p *C.struct_ggml_tensor, w C.int64_t) {
+	p.ne[0] = w
+	for i := 1; i < len(p.nb); i++ {
+		p.nb[i] = p.nb[i-1] * C.size_t(p.ne[i-1])
+	}
 }
 
 // meanPool (MEMDOORLLM_GGML_MEAN_POOL=1) takes the mean over the axis before

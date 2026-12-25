@@ -46,3 +46,28 @@ func TestThePooledMeanIsTheMeanToRounding(t *testing.T) {
 		}
 	}
 }
+
+// A POOLED MEAN OF MORE VALUES THAN AN F32 COUNTS IS WHOLE. ggml works a
+// pooling's width out in f32: 23,990,043, the scores of the last 861 tokens
+// of a 111,453 token prompt, came back as another number, and ggml's assert
+// ended the server.
+func TestAPooledMeanWiderThanAnF32Counts(t *testing.T) {
+	b := New()
+	defer b.Close()
+	t.Setenv("MEMDOORLLM_GGML_MEAN_POOL", "1")
+	for _, w := range []int{1<<24 + 1, 861 * 27863} {
+		vals := make([]float32, 2*w)
+		for i := range vals {
+			vals[i] = float32(i % 4099)
+		}
+		m := b.Mean(b.FromFloats(vals, 2, w), 0)
+		if s := m.Shape(); len(s) != 1 || s[0] != w {
+			t.Fatalf("the mean of 2 rows of %d has shape %v", w, s)
+		}
+		for i, v := range b.Floats(m) {
+			if want := (vals[i] + vals[w+i]) / 2; v != want {
+				t.Fatalf("width %d, value %d: %v, want %v", w, i, v, want)
+			}
+		}
+	}
+}
