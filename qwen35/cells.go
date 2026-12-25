@@ -14,12 +14,12 @@ import (
 const CellsAuto = -1
 
 // CellsWanted is MEMDOORLLM_CELLS=N or auto: the conversations a batch decodes keep
-// their indexed layers' keys and values in one store a layer of N tokens
+// their attention layers' keys and values in one store a layer of N tokens
 // for all of them, made when the model opens, in blocks that lie anywhere
 // in it (engine.CellTable); auto's grows and shrinks between two steps
-// (ResizeCells). auto is the default for Qwen4 on CUDA from two streams. 0
-// pools them in rows (engine.KVPooler), made again when a reply outgrows
-// them.
+// (ResizeCells). auto is the default for a described model on CUDA from two
+// streams. 0 pools them in rows (engine.KVPooler), made again when a reply
+// outgrows them.
 func CellsWanted() int {
 	v := envvar.Getenv("MEMDOORLLM_CELLS")
 	if v == "auto" {
@@ -166,12 +166,9 @@ func (m *Model) PlanCells(b engine.Backend) *CellsPlan {
 
 // dropCells lets the store go, no conversation in it.
 func (m *Model) dropCells(sw engine.Sweeper) {
-	for _, l := range m.Blocks {
-		if l.indexed != nil {
-			sw.Unpin(l.Attn.cells.Stack()...)
-			sw.Unpin(l.indexed.Idx.cells.Stack()...)
-			l.Attn.cells, l.indexed.Idx.cells = nil, nil
-		}
+	for _, l := range m.cellLayers() {
+		sw.Unpin((*l.pool).Stack()...)
+		*l.pool = nil
 	}
 	m.cells = nil
 	sw.Sweep()
@@ -180,10 +177,8 @@ func (m *Model) dropCells(sw engine.Sweeper) {
 // CellBytes is what a token takes in the stores of cells.
 func (m *Model) CellBytes() int64 {
 	per := 0
-	for _, l := range m.Blocks {
-		if l.indexed != nil {
-			per += 2 * (2*l.Attn.NKVHeads*l.Attn.HeadDim + l.indexed.Idx.Dim) // f16
-		}
+	for _, l := range m.cellLayers() {
+		per += 2 * l.hk * (l.d + l.dv) // f16
 	}
 	return int64(per)
 }
@@ -215,11 +210,8 @@ func (m *Model) ResizeCells(b engine.Backend, n int) (ok bool) {
 		}
 	}()
 	return m.cells.table.Resize(n, func(from []int32) {
-		for _, l := range m.Blocks {
-			if l.indexed != nil {
-				l.Attn.cells.Resize(n, from)
-				l.indexed.Idx.cells.Resize(n, from)
-			}
+		for _, l := range m.cellLayers() {
+			(*l.pool).Resize(n, from)
 		}
 	})
 }
@@ -230,7 +222,7 @@ func (m *Model) ResizeCells(b engine.Backend, n int) (ok bool) {
 type cellPool struct {
 	engine.CellStore
 	of     *cells
-	budget int // the tokens a row reads all of
+	budget int // the tokens a row reads all of, 0 for no indexer
 }
 
 // cells is the table the model's stores share, and how many caches of each
@@ -240,37 +232,64 @@ type cells struct {
 	lent  map[int]int
 }
 
-// SetCells gives every indexed layer a store of n tokens (CellsWanted),
+// cellLayer is a layer's part of the stores: the pool its caches are lent to,
+// and what a token of it is.
+type cellLayer struct {
+	pool      **cellPool
+	attn      *Attention // nil for an indexer's raw keys
+	hk, d, dv int
+	budget    int // the tokens a row reads all of, 0 for no indexer
+}
+
+// cellLayers are the model's layers whose keys and values a store holds:
+// every attention its description gives, and an indexer's raw keys.
+func (m *Model) cellLayers() []cellLayer {
+	var out []cellLayer
+	for _, l := range m.Blocks {
+		if l.Attn == nil {
+			continue
+		}
+		c := cellLayer{pool: &l.Attn.cells, attn: l.Attn, hk: l.Attn.NKVHeads, d: l.Attn.HeadDim, dv: l.Attn.HeadDim}
+		if x := l.indexed; x != nil {
+			c.budget = x.Idx.Budget
+			out = append(out, c, cellLayer{pool: &x.Idx.cells, hk: 1, d: x.Idx.Dim, budget: x.Idx.Budget})
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+// SetCells gives every attention layer a store of n tokens (CellsWanted),
 // before any conversation is read. False, nothing changed, where it cannot:
-// a backend with no such store, a model whose blocks' keys are not kept
-// (Indexer.Pooled) or that lies on several devices, an attention that reads
-// all of its keys.
+// a backend with no such store or no kernel that reads one of the layers'
+// heads from it, a model whose blocks' keys are not kept (Indexer.Pooled) or
+// that lies on several devices.
 func (m *Model) SetCells(b engine.Backend, n int) bool {
 	cp, ok := b.(engine.CellPooler)
-	if !ok || m.hc == nil || m.place != nil || !engine.MoveRows {
+	if !ok || m.place != nil || !engine.MoveRows {
 		return false
 	}
-	any := false
 	for _, l := range m.Blocks {
-		switch {
-		case l.indexed != nil:
-			if x := l.indexed.Idx; !x.Pooled || x.KNorm.Layer || l.Attn.Window > 0 || l.Attn.Sinks != nil {
-				return false
-			}
-			any = true
-		case l.Attn != nil:
+		if l.indexed == nil {
+			continue
+		}
+		if x := l.indexed.Idx; !x.Pooled || x.KNorm.Layer || l.Attn.Window > 0 || l.Attn.Sinks != nil {
 			return false
 		}
 	}
-	if !any {
+	layers := m.cellLayers()
+	for _, l := range layers {
+		if l.attn != nil && !cp.ReadsCells(l.attn.NHeads, l.hk, l.d) {
+			return false
+		}
+	}
+	if len(layers) == 0 {
 		return false
 	}
 	c := &cells{table: engine.NewCellTable(n), lent: map[int]int{}}
-	for _, l := range m.Blocks {
-		if l.indexed != nil {
-			l.Attn.cells = &cellPool{cp.CellStore(c.table, l.Attn.NKVHeads, l.Attn.HeadDim, l.Attn.HeadDim), c, l.indexed.Idx.Budget}
-			l.indexed.Idx.cells = &cellPool{cp.CellStore(c.table, 1, l.indexed.Idx.Dim, 0), c, l.indexed.Idx.Budget}
-		}
+	for _, l := range layers {
+		*l.pool = &cellPool{cp.CellStore(c.table, l.hk, l.d, l.dv), c, l.budget}
 	}
 	m.cells = c
 	return true
@@ -331,11 +350,21 @@ func (c *cells) newCaches(m *Model) func(int) qwen.LayerCache {
 	}
 }
 
-// Attend is for rows under the indexer's budget, each reading all of its
-// keys.
+// Attend is each row's attention over all of its keys: on an indexed layer,
+// for rows under the budget, one step for every length up to it.
 func (p *cellPool) Attend(q engine.Tensor, lens []int, scale float32) engine.Tensor {
-	return p.AttendAll(q, lens, scale, p.budget)
+	if p.budget > 0 {
+		return p.AttendAll(q, lens, scale, p.budget)
+	}
+	return p.AttendLast(q, lens, 0, scale)
 }
+
+// AttendWindow is a layer with a window's (engine.WindowPool).
+func (p *cellPool) AttendWindow(q engine.Tensor, lens []int, w int, scale float32) engine.Tensor {
+	return p.AttendLast(q, lens, w, scale)
+}
+
+var _ engine.WindowPool = (*cellPool)(nil)
 
 // Hold and Leave count a conversation's caches in the stores
 // (qwen.PlacelessPool).

@@ -31,7 +31,7 @@ func (e *Engine) nextOrder() int {
 // the replies decoding write while it is read, a step between two slices
 // (stepBetween), and for the first block of its reply.
 func (e *Engine) cellsMargin(n int) int {
-	if !cellsHeld || e.q35 == nil {
+	if !e.inCells {
 		return 0
 	}
 	others := len(e.decoding())

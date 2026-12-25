@@ -376,7 +376,7 @@ func (e *Engine) drainSteps() {
 // (MEMDOORLLM_INKLING_ROWS=1 on ggml). Inkling 2's per-conversation batch holds
 // no row, and decodes as with MEMDOORLLM_FIXED_ROWS unset.
 func (e *Engine) fixedRowsOn() bool {
-	return fixedRows && !e.rowsApart && (e.deltaRows() || (e.ink2 != nil && e.ink2.PoolsRows()))
+	return fixedRows && !e.rowsApart && !e.inCells && (e.deltaRows() || (e.ink2 != nil && e.ink2.PoolsRows()))
 }
 
 // placeRows decides, before slot reads a prompt that with its reply holds
@@ -396,7 +396,7 @@ func (e *Engine) fixedRowsOn() bool {
 // and waits for them, as one the token budget holds back. Called under
 // mlxComputeMu, nothing in flight.
 func (e *Engine) placeRows(slot, need int) error {
-	if !fixedRows || !e.deltaRows() || rowsInPlaceTokens <= 0 {
+	if !fixedRows || e.inCells || !e.deltaRows() || rowsInPlaceTokens <= 0 {
 		return nil
 	}
 	hi, longest := slot+1, need
@@ -727,7 +727,7 @@ func (e *Engine) lateSlotTooWide(slot, f int) bool {
 		e.ink2.PoolBytes(len(e.slots), e.inklingLongest()) > e.poolBudget
 }
 
-// setCells gives Qwen4 its store of cells (MEMDOORLLM_CELLS): its memory is
+// setCells gives a model its store of cells (MEMDOORLLM_CELLS): its memory is
 // taken here, and only the store as a whole asks the device for more or gives
 // some back (engine_elastic.go), never a conversation.
 // Sized from the device, a prompt is read before, for what its graph takes
@@ -735,6 +735,7 @@ func (e *Engine) lateSlotTooWide(slot, f int) bool {
 // model keeps (4,953 MiB free before it, 2,457 after, Qwen4-35B-A3B-4bit-text
 // on an RTX 3090).
 func (e *Engine) setCells(b engine.Backend, a arch) {
+	cellsHeld = false // a model opened before this one may have had a store
 	n := qwen35.CellsWanted()
 	if n == 0 {
 		return
@@ -745,7 +746,7 @@ func (e *Engine) setCells(b engine.Backend, a arch) {
 			log.Printf("memdoorllm: MEMDOORLLM_CELLS=auto: the device does not tell its free memory; conversations are kept in pools")
 			return
 		}
-		state := a.stateBytes * hyperStateCopies / 2
+		state := max(a.stateBytes, e.q35.Desc.StateBytes()) * hyperStateCopies / 2
 		plan := e.q35.PlanCells(b)
 		if plan == nil || plan.Fit(state, true) < cellsLeast {
 			log.Printf("memdoorllm: MEMDOORLLM_CELLS=auto: no store fits in %d MiB free; conversations are kept in pools", dm.DeviceFree()>>20)
@@ -755,6 +756,13 @@ func (e *Engine) setCells(b engine.Backend, a arch) {
 		// take what the others' would (growCells).
 		most := plan.Fit(state, true)
 		n = min(max(plan.Fit(int64(e.Slots())*state, false), cellsLeast), most)
+		if n > 4*cellsGrow {
+			// Not all of the room: the first steps keep some of it, and the
+			// store shrank at the first request, 1.09 s to its first token
+			// against 0.28 to 0.38 (Qwen3-0.6B, RTX 3090, 2026-12-25). It
+			// grows when it runs out.
+			n -= cellsGrow
+		}
 		e.elastic = &elasticCells{start: n, most: most, state: state, room: plan.Room}
 		log.Printf("memdoorllm: a store of %d tokens for all conversations, up to %d for one alone, of %d MiB free; %d MiB kept for a prompt's chunk, as measured, %d at its largest, and %d a reply for its states", n, most, dm.DeviceFree()>>20, plan.Room(n, false)>>20, plan.Room(most, true)>>20, state>>20)
 	}
@@ -773,7 +781,8 @@ func (e *Engine) setCells(b engine.Backend, a arch) {
 	if _, set := envvar.Lookup("MEMDOORLLM_TOKEN_BUDGET"); !set || tokenBudget <= 0 || tokenBudget > budget {
 		tokenBudget = budget
 	}
-	stateTokens, cellsHeld = 0, true
+	stateTokens, cellsHeld, e.inCells = 0, true, true
+	engine.RowPrefix, engine.HoldByGate = 0, false // for rows that stay in place
 }
 
 // cellsHeld is whether the conversations' memory is a store of cells taken
@@ -1153,7 +1162,7 @@ func (e *Engine) beginEncoded(q encodedChat, grp *promptGroup) (Reply, error) {
 	if len(e.paused) > 0 {
 		return nil, fmt.Errorf("%w: %d replies are paused and go on first", ErrNoRoom, len(e.paused))
 	}
-	if cellsHeld {
+	if e.inCells {
 		// A reply is counted by the cells it holds, not by the most it may
 		// come to: one that outgrows the store pauses another (pauseFor).
 		need = len(ids) + 1
@@ -1520,7 +1529,7 @@ func (e *Engine) stepChats(rs []Reply) {
 			return
 		}
 	}
-	if cellsHeld {
+	if e.inCells {
 		if e.beginning < 0 {
 			e.resumePaused()
 			for _, r := range rs {

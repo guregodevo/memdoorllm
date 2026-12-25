@@ -11,6 +11,7 @@ import "C"
 import (
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/guregodevo/memdoorllm/engine"
 )
@@ -72,6 +73,25 @@ func (b *Backend) CellStore(t *engine.CellTable, hk, d, dv int) engine.CellStore
 		s.v = b.poolBuffer([]int{1, hk, t.Cells(), dv}, false, C.GGML_TYPE_F16)
 	}
 	return s
+}
+
+// ReadsCells asks the device for the attention's kernel, on tensors of no
+// memory: ggml-cuda compiles it for some widths of a head and not others.
+func (b *Backend) ReadsCells(h, hk, d int) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ctx := newCtx(64 * C.ggml_tensor_overhead())
+	defer C.ggml_free(ctx)
+	const n = replayBucket
+	i64 := func(v int) C.int64_t { return C.int64_t(v) }
+	q := C.ggml_new_tensor_4d(ctx, C.GGML_TYPE_F32, i64(d), 1, i64(h), 1)
+	k := C.ggml_new_tensor_4d(ctx, C.GGML_TYPE_F16, i64(d), n, i64(hk), 1)
+	v := C.ggml_new_tensor_4d(ctx, C.GGML_TYPE_F16, i64(d), n, i64(hk), 1)
+	mask := C.ggml_new_tensor_4d(ctx, C.GGML_TYPE_F16, n, 1, 1, 1)
+	list := C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_I32, n, 1)
+	o := C.ggml_flash_attn_ext_rows(ctx, q, k, v, mask, list, 1, 0, 0)
+	C.ggml_prec_set_acc(o, C.GGML_PREC_F32)
+	return bool(C.ggml_backend_supports_op(b.be, o))
 }
 
 var _ engine.CellPooler = (*Backend)(nil)
@@ -532,11 +552,89 @@ func (s *cellStore) AttendAll(q engine.Tensor, lens []int, scale float32, n int)
 	})
 }
 
+// AttendLast lists each row's own cells, its last w (engine.CellStore). A
+// layer with a window reads a list as long as the window whatever the reply's
+// length, where a pool masks what lies before it.
+func (s *cellStore) AttendLast(q engine.Tensor, lens []int, w int, scale float32) engine.Tensor {
+	if s.v == nil {
+		panic("ggml: attention over a store of keys alone")
+	}
+	b, tq := s.b, as(q)
+	B, H := tq.shape[0], tq.shape[1]
+	const tile = replayBucket // the kernel's key tile too (FATTN_KQ_STRIDE)
+	up := func(n int) int { return (n + tile - 1) / tile * tile }
+	longest := slices.Max(lens)
+	n := up(longest)
+	b.mu.Lock()
+	rs := b.rec0
+	recorded := rs != nil && rs.offs != nil && len(rs.offs) == B
+	if recorded {
+		n = up(longest + replayAhead)
+	} else if rs != nil {
+		rs.spoil("attention over a store of cells outside a batched step")
+	}
+	if w > 0 && n >= up(w) {
+		n = up(w)
+	} else if recorded {
+		for j := range rs.limits {
+			rs.limits[j] = min(rs.limits[j], n)
+			rs.soft[j] = min(rs.soft[j], n-replayAhead)
+		}
+	}
+	b.mu.Unlock()
+	from := func(p int) int { // the first token row j reads, its last being p
+		if w > 0 {
+			return max(0, p+1-w)
+		}
+		return 0
+	}
+	list := s.ints(fmt.Sprint("last", n, w), ends(lens), func(o []int) []int32 {
+		out := make([]int32, 0, len(o)*n)
+		for j, p := range o {
+			at, lo := 0, from(p)
+			for _, r := range s.table.Runs(s.on[j], p+1) {
+				for i := max(0, lo-at); i < r[1]; i++ {
+					out = append(out, int32(r[0]+i))
+				}
+				at += r[1]
+			}
+			out = out[:(j+1)*n]
+		}
+		return out
+	}, B, n)
+	mask := s.floats(fmt.Sprint("lastmask", n, w), ends(lens), func(o []int) []float32 {
+		out := make([]float32, len(o)*n)
+		for j, p := range o {
+			for i := p + 1 - from(p); i < n; i++ {
+				out[j*n+i] = float32(math.Inf(-1))
+			}
+		}
+		return out
+	}, B, n)
+	in := withSinks([]*tensor{tq, s.k, s.v, list, mask}, b.sinks)
+	sinks, softcap := b.sinks, b.softcap
+	i64 := func(v int) C.int64_t { return C.int64_t(v) }
+	return b.op(engine.F32, []int{B, H, 1, s.dv}, in, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		m := C.ggml_cast(ctx, C.ggml_reshape_4d(ctx, contig(ctx, mask.t), i64(n), 1, 1, i64(B)), C.GGML_TYPE_F16)
+		l := C.ggml_reshape_2d(ctx, contig(ctx, list.t), i64(n), i64(B))
+		return s.attendCapped(ctx, tq, m, l, B, H, scale, softcap, sinks)
+	})
+}
+
 // attend is each row's attention over its list of cells, ne (n, B).
 func (s *cellStore) attend(ctx *C.struct_ggml_context, tq *tensor, mask, list *C.struct_ggml_tensor, B, H int, scale float32) *C.struct_ggml_tensor {
+	return s.attendCapped(ctx, tq, mask, list, B, H, scale, 0, nil)
+}
+
+// attendCapped is attend with the scores capped at softcap, 0 for no cap, and
+// a sink a head, nil for none.
+func (s *cellStore) attendCapped(ctx *C.struct_ggml_context, tq *tensor, mask, list *C.struct_ggml_tensor, B, H int, scale, softcap float32, sinks *tensor) *C.struct_ggml_tensor {
 	qq := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tq)), C.int64_t(s.d), 1, C.int64_t(H), C.int64_t(B))
-	o := C.ggml_flash_attn_ext_rows(ctx, qq, s.k.grp.base, s.v.grp.base, mask, list, C.float(scale), 0, 0)
+	o := C.ggml_flash_attn_ext_rows(ctx, qq, s.k.grp.base, s.v.grp.base, mask, list, C.float(scale), 0, C.float(softcap))
 	C.ggml_prec_set_acc(o, C.GGML_PREC_F32)
+	if sinks != nil {
+		C.ggml_flash_attn_ext_set_sinks(o, sinks.t)
+	}
 	return C.ggml_reshape_4d(ctx, o, C.int64_t(s.dv), 1, C.int64_t(H), C.int64_t(B))
 }
 

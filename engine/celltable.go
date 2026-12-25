@@ -232,6 +232,9 @@ type CellPooler interface {
 	// CellStore is an empty store of t's cells: hk heads of keys d wide and
 	// values dv wide, dv 0 for keys alone.
 	CellStore(t *CellTable, hk, d, dv int) CellStore
+	// ReadsCells is whether the device attends over a store of hk heads of
+	// keys and values d wide with h heads of queries.
+	ReadsCells(h, hk, d int) bool
 }
 
 // CellStore is one layer's keys and values in the cells of a CellTable. A
@@ -270,6 +273,11 @@ type CellStore interface {
 	// AttendAll is attention over all of row j's lens[j] tokens, at most n:
 	// one step for every length up to it.
 	AttendAll(q Tensor, lens []int, scale float32, n int) Tensor
+	// AttendLast is attention over the last w of row j's lens[j] tokens, 0
+	// for all of them, with the backend's sinks and cap on the scores. A step
+	// recorded with it holds until a row fills the bucket of tokens it reads,
+	// and for good once that is the window.
+	AttendLast(q Tensor, lens []int, w int, scale float32) Tensor
 }
 
 // GroupPicks are a step's picks of groups of R cells, for Attend of a store

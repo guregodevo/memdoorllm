@@ -208,6 +208,9 @@ type Engine struct {
 	elastic  *elasticCells
 	between  bool
 	resuming *qwen.Gen
+	// inCells is whether the conversations are kept in a store of cells
+	// (setCells): no row of a batch is a place in it, so none is fixed.
+	inCells bool
 	// arrivals counts the replies begun (chatGen.order).
 	arrivals int
 	// forked counts the conversations started from another's shared prefix
@@ -489,6 +492,8 @@ func open(modelDir string, planned bool) (*Engine, error) {
 		if !e.q35.SetPooledKeys(b, true) {
 			log.Printf("memdoorllm: MEMDOORLLM_POOLED_KEYS=1: this backend cannot keep the indexers' blocks keyed")
 		}
+	}
+	if e.q35 != nil && e.Slots() > 1 {
 		e.setCells(b, a)
 	}
 	if w, ok := sm.(interface{ WarmRows(tokens int) }); ok {
