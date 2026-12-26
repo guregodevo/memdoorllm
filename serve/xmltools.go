@@ -3,11 +3,12 @@ package serve
 import (
 	"encoding/json"
 	"fmt"
-	"github.com/guregodevo/memdoorllm/chat"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/guregodevo/memdoorllm/chat"
 )
 
 // The Qwen3.5 family (Qwen3.5, Qwen3.8) is trained on tool calls in XML, its
