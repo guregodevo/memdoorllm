@@ -1564,9 +1564,7 @@ func (b *Backend) flushLocked() {
 		settle()
 		tWait := time.Now()
 		st = C.ggml_backend_graph_compute_async(b.be, g)
-		inflight.Lock()
-		inflight.be = b.be
-		inflight.Unlock()
+		launched(b.be)
 		if flushLog {
 			ms := func(a, z time.Time) float64 { return float64(z.Sub(a).Microseconds()) / 1000 }
 			now := time.Now()
@@ -2388,11 +2386,18 @@ func (b *Backend) ownLocked(x *tensor) {
 		C.ggml_free(ctx)
 		return
 	}
+	// ggml copies only between equal strides, an axis of one's too, which
+	// ggml_is_contiguous passes over: the cut of a single row keeps the stride
+	// of the rows it was cut from. That stride addresses nothing, so the copy
+	// is given t's.
+	src := *x.t
+	src.nb = t.nb
 	if asyncFlush {
-		C.ggml_backend_tensor_copy_async(b.be, b.be, x.t, t) // after the flush, on its stream
+		C.ggml_backend_tensor_copy_async(b.be, b.be, &src, t) // after the flush, on its stream
+		launched(b.be)
 	} else {
 		settle()
-		C.ggml_backend_tensor_copy(x.t, t)
+		C.ggml_backend_tensor_copy(&src, t)
 	}
 	runtime.KeepAlive(x)
 	memMu.Lock()
@@ -3395,13 +3400,25 @@ var (
 	asyncFlush = envvar.Getenv("MEMDOORLLM_GGML_ASYNC_FLUSH") != "0"
 )
 
-// inflight is the backend whose last flush may still be computing. ggml-cuda
-// reads, writes and copies a tensor on another stream than the one a graph
-// computes on, so a host access waits for it first (settle). A copy queued on
-// the compute stream (ownLocked) needs no wait.
+// inflight is the backend whose last flush, or a copy queued after it
+// (ownLocked), may still be running. ggml-cuda reads, writes and copies a
+// tensor on another stream than the one a graph computes on, so a host access
+// waits for it first (settle). A copy queued on the compute stream needs no
+// wait itself, but what reads its result does.
 var inflight struct {
 	sync.Mutex
 	be C.ggml_backend_t
+}
+
+// launched records that be was given work the host did not wait for. Another
+// backend's is waited for first: settle waits for one.
+func launched(be C.ggml_backend_t) {
+	inflight.Lock()
+	if inflight.be != nil && inflight.be != be {
+		C.ggml_backend_synchronize(inflight.be)
+	}
+	inflight.be = be
+	inflight.Unlock()
 }
 
 // settle waits for a flush still computing.
