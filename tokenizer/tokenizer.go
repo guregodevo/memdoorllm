@@ -21,6 +21,8 @@ package tokenizer
 import "C"
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -43,8 +45,37 @@ func New(modelDir string) (*Tokenizer, error) {
 			}
 			return &Tokenizer{sp: sp}, nil
 		}
+		if _, err := os.Stat(filepath.Join(modelDir, "tiktoken.model")); err == nil {
+			return newTiktoken(modelDir)
+		}
 	}
 	tk, err := tokenizers.FromFile(filepath.Join(modelDir, "tokenizer.json"))
+	if err != nil {
+		return nil, err
+	}
+	return &Tokenizer{tk: tk}, nil
+}
+
+// newTiktoken is the tokenizer of a checkpoint with tiktoken.model, a token
+// and its rank a line, and no tokenizer.json (Qwen4 as Qwen publishes it). The
+// special tokens are tokenizer_config.json's added_tokens_decoder, and the
+// pattern that splits a text before the merges its pretokenize_regex.
+func newTiktoken(modelDir string) (*Tokenizer, error) {
+	path := filepath.Join(modelDir, "tokenizer_config.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var cfg struct {
+		Pattern string `json:"pretokenize_regex"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if cfg.Pattern == "" {
+		return nil, fmt.Errorf("%s: no pretokenize_regex to split a text by, beside tiktoken.model and no tokenizer.json", path)
+	}
+	tk, err := tokenizers.FromTiktoken(filepath.Join(modelDir, "tiktoken.model"), path, cfg.Pattern)
 	if err != nil {
 		return nil, err
 	}
