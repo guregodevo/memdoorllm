@@ -16,7 +16,7 @@ import (
 // Qwen publishes it). The special tokens are tokenizer_config.json's
 // added_tokens_decoder, the pattern that splits a text before the merges its
 // pretokenize_regex. A rank file holds no merges: each token's is the last
-// one that makes it from its bytes, by the ranks under its own.
+// one that makes it from its bytes, by the ranks under its own, else by all.
 func tiktokenJSON(modelDir string) ([]byte, error) {
 	path := filepath.Join(modelDir, "tokenizer_config.json")
 	raw, err := os.ReadFile(path)
@@ -62,7 +62,11 @@ func tiktokenJSON(modelDir string) ([]byte, error) {
 		// A token no merge makes is read only as a whole piece of the split
 		// text, which ignore_merges looks up first, as tiktoken does (201 of
 		// Qwen4's).
-		if left, ok := lastMerge(ranks, t, r); ok {
+		left, ok := lastMerge(ranks, t, r)
+		if !ok { // a part of it may rank after it (31 of Qwen4's)
+			left, ok = lastMerge(ranks, t, len(tokens))
+		}
+		if ok {
 			merges = append(merges, [2]string{spell(t[:left]), spell(t[left:])})
 		}
 	}
