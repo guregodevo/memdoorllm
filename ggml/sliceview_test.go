@@ -36,6 +36,48 @@ func TestASliceViewIsTheSliceCopied(t *testing.T) {
 	diffOK(t, "the gate", 1e-6, v2, c2)
 }
 
+// A CUT OF A SINGLE ROW, PINNED, KEEPS ITS VALUES.
+//
+// The view of one row's inner axis is contiguous to ggml whatever its rows'
+// stride, and ggml's copy wants every stride the same: Pin, which gives a
+// held result memory of its own, aborted the process
+// (GGML_ASSERT(ggml_are_same_layout)).
+func TestACutOfASingleRowCanBePinned(t *testing.T) {
+	const from, to, width = 10, 58, 64
+	t.Setenv("MEMDOORLLM_GGML_SLICE_VIEWS", "1")
+	g := New()
+	defer g.Close()
+	x := g.FromFloats(rnd(width, 82), 1, 1, width)
+	y := g.Mul(x, g.FromFloats([]float32{2}, 1)) // a result, not a leaf
+	cut := g.SliceView(y, 2, from, to)
+	if cut == nil {
+		t.Fatal("no view")
+	}
+	want := g.Floats(g.Slice(y, 2, from, to)) // computes the cut too
+	g.Pin(cut)
+	diffOK(t, "the cut", 0, g.Floats(cut), want)
+}
+
+// A RESULT PINNED AFTER A READ IS READ ONCE ITS COPY IS DONE.
+//
+// Pin queues the copy on the device. The read before it had waited for all
+// there was, and nothing said the copy was new work: the next read could take
+// the buffer's bytes from before it.
+func TestAResultPinnedAfterAReadKeepsItsValues(t *testing.T) {
+	if !asyncFlush {
+		t.Skip("MEMDOORLLM_GGML_ASYNC_FLUSH=0: the copy is waited for")
+	}
+	g := New()
+	defer g.Close()
+	y := g.Mul(g.FromFloats(rnd(4096, 83), 1, 4096), g.FromFloats([]float32{2}, 1))
+	want := g.Floats(y)
+	g.Pin(y)
+	if !inFlight() {
+		t.Error("the copy is queued and nothing waits for it")
+	}
+	diffOK(t, "the result", 0, g.Floats(y), want)
+}
+
 // A RESHAPE IS A VIEW WHERE THE STRIDES ALLOW IT, AS NUMPY'S.
 func TestViewStridesAreNumpys(t *testing.T) {
 	for _, c := range []struct {
