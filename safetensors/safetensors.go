@@ -26,6 +26,13 @@ type entry struct {
 	Shape       []int    `json:"shape"`
 	DataOffsets [2]int64 `json:"data_offsets"`
 	shard       int      // index into File.shards holding this tensor's bytes
+
+	// How it is read, where not as its bytes are (views.go): made of rows
+	// of others (Join), plus a constant (AddOne), its values of bits each
+	// widened to 8 (Widen; Shape is the widened one's).
+	parts []part
+	plus  float32
+	bits  int
 }
 
 // shard is one backing .safetensors file: its handle plus the byte offset where
@@ -43,7 +50,7 @@ type File struct {
 	metadata map[string]string
 
 	mapMu sync.Mutex
-	maps  map[string]mapped // Map's mappings, by tensor
+	maps  map[mapKey]mapped // Map's mappings, by where the tensor lies
 
 	// stacks are tensors made of others of one shape, one a row (Stack),
 	// by name; parts are the tensors they hold, no longer listed.
@@ -75,6 +82,12 @@ func (s *File) Stack(stacks map[string][]string) {
 
 // mapped is a tensor's bytes within the mapping of the pages that hold it.
 type mapped struct{ region, data []byte }
+
+// mapKey is a tensor's place: its shard and its first byte there.
+type mapKey struct {
+	shard int
+	at    int64
+}
 
 // Metadata returns the __metadata__ string map merged across shards (nil when
 // none was present).
@@ -272,10 +285,8 @@ func (s *File) Get(name string) (dtype string, shape []int, raw []byte, err erro
 	if !ok {
 		return "", nil, nil, fmt.Errorf("tensor %q not found", name)
 	}
-	n := e.DataOffsets[1] - e.DataOffsets[0]
-	buf := make([]byte, n)
-	sh := s.shards[e.shard]
-	if _, err := sh.f.ReadAt(buf, sh.dataStart+e.DataOffsets[0]); err != nil {
+	buf, err := s.read(e)
+	if err != nil {
 		return "", nil, nil, fmt.Errorf("read tensor %q: %w", name, err)
 	}
 	return e.Dtype, e.Shape, buf, nil
@@ -319,19 +330,14 @@ func (s *File) StackedRow(name string, row int) (dtype string, rowShape []int, r
 	if row < 0 || row >= e.Shape[0] {
 		return "", nil, nil, fmt.Errorf("row %d out of range [0,%d) for %q", row, e.Shape[0], name)
 	}
-	esz := dtypeSize(e.Dtype)
-	if esz == 0 {
+	if dtypeSize(e.Dtype) == 0 {
 		return "", nil, nil, fmt.Errorf("unsupported dtype %q for %q", e.Dtype, name)
 	}
-	per := 1
-	for _, d := range e.Shape[1:] {
-		per *= d
+	buf := make([]byte, e.rowBytes())
+	if err := s.readRow(e, row, buf); err != nil {
+		return "", nil, nil, fmt.Errorf("read row %d of %q: %w", row, name, err)
 	}
-	rowBytes := int64(per * esz)
-	buf := make([]byte, rowBytes)
-	sh := s.shards[e.shard]
-	off := sh.dataStart + e.DataOffsets[0] + int64(row)*rowBytes
-	if _, err := sh.f.ReadAt(buf, off); err != nil {
+	if buf, err = e.as(buf); err != nil {
 		return "", nil, nil, fmt.Errorf("read row %d of %q: %w", row, name, err)
 	}
 	return e.Dtype, append([]int(nil), e.Shape[1:]...), buf, nil
@@ -346,7 +352,7 @@ func (s *File) Size(name string) int64 {
 	if !ok {
 		return 0
 	}
-	return e.DataOffsets[1] - e.DataOffsets[0]
+	return e.size()
 }
 
 func (s *File) Close() error {
@@ -398,9 +404,22 @@ func (s *File) Map(name string) ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("tensor %q not found", name)
 	}
+	if e.parts != nil || e.plus != 0 || e.bits != 0 {
+		return nil, fmt.Errorf("%s: its bytes are not in the file as they are read", name)
+	}
+	data, err := s.mapEntry(e)
+	if err != nil {
+		return nil, fmt.Errorf("map %q: %w", name, err)
+	}
+	return data, nil
+}
+
+// mapEntry is the bytes of an entry of the file, mapped once.
+func (s *File) mapEntry(e entry) ([]byte, error) {
 	s.mapMu.Lock()
 	defer s.mapMu.Unlock()
-	if m, ok := s.maps[name]; ok {
+	key := mapKey{e.shard, e.DataOffsets[0]}
+	if m, ok := s.maps[key]; ok {
 		return m.data, nil
 	}
 	sh := s.shards[e.shard]
@@ -409,13 +428,13 @@ func (s *File) Map(name string) ([]byte, error) {
 	lead := off % page
 	region, err := mapRegion(sh.f, off-lead, int(lead+n))
 	if err != nil {
-		return nil, fmt.Errorf("map %q: %w", name, err)
+		return nil, err
 	}
 	if s.maps == nil {
-		s.maps = map[string]mapped{}
+		s.maps = map[mapKey]mapped{}
 	}
 	m := mapped{region: region, data: region[lead : lead+n : lead+n]}
-	s.maps[name] = m
+	s.maps[key] = m
 	return m.data, nil
 }
 
@@ -430,15 +449,24 @@ func (s *File) ReadStackedRow(name string, row int, dst []byte) error {
 	if len(e.Shape) < 2 || row < 0 || row >= e.Shape[0] {
 		return fmt.Errorf("row %d is not in %q (shape %v)", row, name, e.Shape)
 	}
-	rowBytes := (e.DataOffsets[1] - e.DataOffsets[0]) / int64(e.Shape[0])
-	if int64(len(dst)) != rowBytes {
+	if e.plus != 0 || e.bits != 0 {
+		return fmt.Errorf("%s: its rows are not in the file as they are read", name)
+	}
+	if rowBytes := e.rowBytes(); int64(len(dst)) != rowBytes {
 		return fmt.Errorf("a row of %q is %d bytes, the buffer is %d", name, rowBytes, len(dst))
 	}
-	sh := s.shards[e.shard]
-	if _, err := sh.f.ReadAt(dst, sh.dataStart+e.DataOffsets[0]+int64(row)*rowBytes); err != nil {
+	if err := s.readRow(e, row, dst); err != nil {
 		return fmt.Errorf("read row %d of %q: %w", row, name, err)
 	}
 	return nil
+}
+
+// readRow is the file's bytes of a row of e.
+func (s *File) readRow(e entry, row int, dst []byte) error {
+	e, row = e.at(row)
+	sh := s.shards[e.shard]
+	_, err := sh.f.ReadAt(dst, sh.dataStart+e.DataOffsets[0]+int64(row)*int64(len(dst)))
+	return err
 }
 
 func equalInts(a, b []int) bool {

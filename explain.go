@@ -367,6 +367,9 @@ func Explain(modelDir string, t Target) (Plan, error) {
 		return Plan{}, err
 	}
 	defer st.Close()
+	if cfg, err = qwen.WidenBits(st, cfg, qwen35.HostTables(desc)); err != nil { // as the opening on a GPU does
+		return Plan{}, err
+	}
 	in := planIn{Target: t, checkpoint: weightBytes(modelDir), described: onDescription}
 	var host []string
 	if onDescription {

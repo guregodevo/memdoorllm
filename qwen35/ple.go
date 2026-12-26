@@ -1,6 +1,7 @@
 package qwen35
 
 import (
+	"encoding/binary"
 	"fmt"
 	"sync"
 
@@ -58,6 +59,9 @@ func loadPLE(b engine.Backend, st *safetensors.File, prefix string, d blocks.Mod
 		p.sizes = append(p.sizes, int64(t.rows))
 		dim += t.dim
 	}
+	if err := p.checkStored(prefix + ".ple_embedding."); err != nil {
+		return nil, err
+	}
 	if dim != p.Dim {
 		return nil, fmt.Errorf("%s: the n-gram tables hold %d values a token, ple_embed_dim is %d", prefix, dim, p.Dim)
 	}
@@ -97,6 +101,35 @@ func loadPLE(b engine.Backend, st *safetensors.File, prefix string, d blocks.Mod
 		p.taps = append(p.taps, b.Reshape(b.Slice(w, 1, j, j+1), C))
 	}
 	return p, nil
+}
+
+// checkStored compares what the hash is computed from with what the
+// checkpoint holds of it, where it holds it (the published layout): the
+// multipliers, the tables' rows, and a scale of the tables, which is 1.
+func (p *PLE) checkStored(at string) error {
+	for _, c := range []struct {
+		name string
+		want []int64
+	}{{"layer_multipliers", p.mults}, {"ngram_heads_vocab_sizes", p.sizes}} {
+		dt, _, raw, err := p.st.Get(at + c.name)
+		if err != nil {
+			continue
+		}
+		if dt != "I64" || len(raw) != 8*len(c.want) {
+			return fmt.Errorf("%s%s: %d bytes of %s, want %d of I64", at, c.name, len(raw), dt, 8*len(c.want))
+		}
+		for i, w := range c.want {
+			if got := int64(binary.LittleEndian.Uint64(raw[8*i:])); got != w {
+				return fmt.Errorf("%s%s: value %d is %d, computed as %d", at, c.name, i, got, w)
+			}
+		}
+	}
+	if dt, _, raw, err := p.st.Get(at + "ngram_embedding.weight_scale"); err == nil {
+		if v, err := safetensors.DecodeFloats(dt, raw); err != nil || len(v) != 1 || v[0] != 1 {
+			return fmt.Errorf("%sngram_embedding.weight_scale is %v (%v): the tables are read as they are, by a scale of 1", at, v, err)
+		}
+	}
+	return nil
 }
 
 // embed is the n-gram embedding of toks, [len(toks)*Dim] values read from

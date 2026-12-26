@@ -770,7 +770,7 @@ func affine8Values(st *safetensors.File, cfg qwen.Config) int64 {
 // where its checkpoint's 19.74 GB was counted and 11 streams ran out of
 // memory (#502).
 func heldSize(st *safetensors.File, cfg qwen.Config, name string) int64 {
-	n := st.Size(name)
+	n := st.HeldBytes(name)
 	i := strings.LastIndexByte(name, '.')
 	if i < 0 {
 		return n
@@ -807,14 +807,15 @@ func heldSize(st *safetensors.File, cfg qwen.Config, name string) int64 {
 // their bytes and their names or prefixes: the n-gram tables read on the
 // host, and what lies outside the text stack (other), a vision tower, which
 // nothing here loads. Muse Glimmer 1.5's 3.8 GB of it, counted, left a 24 GB
-// card room for one reply of 256 tokens. The draft layer (mtp.) has a file of
-// its own and is loaded.
+// card room for one reply of 256 tokens. A draft layer (mtp.) in
+// the model's own files is one: the one loaded has a file of its own
+// (qwen35.DraftFile), not in st.
 func notOnDevice(st *safetensors.File, d blocks.Model) (bytes, other int64, names []string) {
 	if d.NGram != nil {
 		bytes, names = qwen35.HostBytes(st, d), qwen35.HostTables(d)
 	}
 	for _, name := range st.Names() {
-		if !strings.HasPrefix(name, d.Prefix) && !strings.HasPrefix(name, "mtp.") {
+		if !strings.HasPrefix(name, d.Prefix) {
 			other += st.Size(name)
 			names = append(names, name)
 		}

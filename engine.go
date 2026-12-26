@@ -349,6 +349,11 @@ func open(modelDir string, planned bool) (*Engine, error) {
 	if onDescription {
 		hostBytes, _, host = notOnDevice(st, desc)
 	}
+	if w, ok := b.(interface{ WholeWords() bool }); ok && w.WholeWords() {
+		if cfg, err = qwen.WidenBits(st, cfg, host); err != nil {
+			return nil, err
+		}
+	}
 	weights := deviceWeightBytes(modelDir, st, cfg, host, hostBytes)
 	resolveStreams(b, a, weights)
 	resolveTokenBudget(b, a, cfg, weights)
