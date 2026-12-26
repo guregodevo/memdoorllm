@@ -1056,6 +1056,15 @@ func (e *Engine) startFromShared(slot int, ids []int32) {
 		if dst.ForkFrom(e.bk, e.slots[src], ids[:at]) {
 			e.startsFrom = e.slots[src]
 			e.forked++
+			if e.inCells && e.q35 != nil {
+				// Into the store, where the rest of the prompt is read.
+				// Left in buffers of its own, the first token read after it
+				// made them as long as the reply may get: 2.4 GiB for
+				// max_tokens 128,000, and prompts of 3,000 tokens found no
+				// room beside two long replies (Qwen4-35B-A3B, RTX 5090,
+				// 2026-12-26).
+				e.q35.IntoCells(e.bk, dst.Caches)
+			}
 			e.slotStats.add("from a shared prefix", time.Since(t))
 			return
 		}
