@@ -15,6 +15,7 @@ A person who rents a card never logs in to it. gpudoor rents it, installs memdoo
 | 9.7 | A crash that gpudoor restarts is still a fault. The replies in flight are lost, and the model loads again. | Qwen4-35B-A3B-4bit on an RTX 3090: 63 s to start again |
 | 9.8 | Prove which server answered, on one request, before a run. | a run meant for memdoorllm sent 94 of 100 problems to another provider's key |
 | 9.9 | A long run does not depend on one tunnel. Run the client on the host, or read the results as they are written. | a tunnel that ended 15 times in 36 minutes: 98 of 100 problems failed with 502 |
+| 9.10 | Where gpudoor has a command for a step, use it: a login is `gpudoor ssh ID`, not an address copied into `ssh`. Where it has none, the step by hand is written down as a gap in gpudoor. | a run of 100 problems on an RTX 5090, 2026-12-26: its speed, pauses and cost were first read by scripts over plain `ssh`, and `gpudoor stats` came of it (gpudoor #107). Two steps are still by hand there: the tunnel that lets a client on the host reach a pool elsewhere, and the record of the replies |
 
 ## A change, from branch to proof
 
@@ -24,10 +25,12 @@ A person who rents a card never logs in to it. gpudoor rents it, installs memdoo
 | A host with the branch | `gpudoor up --gpu "CARD" --with memdoorllm --model M --memdoorllm-ref COMMIT --slots S` | pin the commit, not the branch (finding 56). Returns once the server answers on the GPU |
 | The branch on a host already rented | `gpudoor deploy ID --with memdoorllm --memdoorllm-ref COMMIT --model M --slots S` | only what changed is installed |
 | Speed | `gpudoor bench ID --cells SPEC --seed N` | tok/s with its counter-metrics |
+| How a run goes | `gpudoor stats ID` | speed, first token, longest gap, pauses and $/M, now and since the server started. It sends the model nothing |
 | The same replies | `gpudoor bench ID --greedy` | length and md5 of four replies, to compare two builds |
 | Long replies | `scripts/ref/long_replies.py`, then `loop_ratio.py` | through the pool's address |
 | The pool | `gpudoor pool serve`, then `gpudoor pool add --slots S ID` | `http://127.0.0.1:18900/v1`, the address memdoor is given |
 | Log and setup | `gpudoor ssh ID 'tail /root/memdoorllm-8093.log'`, `/root/gpudoor-setup.log` | the versions installed: `/root/gpudoor-manifest` |
+| A script on the host | `gpudoor ssh ID 'bash -s' < script.sh` | nothing to quote, and no address to keep: gpudoor looks the host up by its id |
 | The end | `gpudoor stop ID --keep` or `gpudoor stop ID` | the second destroys the host and its disk |
 
 `--slots` starts a guard: the host destroys itself after 30 minutes with no model call. A host to keep needs `--guard 0`, at each `up` and each `deploy`.
