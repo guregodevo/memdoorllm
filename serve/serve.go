@@ -259,6 +259,7 @@ func contextLength(dir string) int { return llm.ContextLength(dir) }
 // loaded, else the first installed), swapping the engine when it differs.
 // Called with s.mu held.
 func (s *Server) ensure(name string) error {
+	name = modelName(name)
 	if name == "" || name == s.name {
 		if s.current != nil {
 			return nil
@@ -1197,6 +1198,7 @@ func (s *Server) handleDecide(w http.ResponseWriter, r *http.Request) {
 }
 
 func installed(name string) bool {
+	name = modelName(name)
 	if name == "" {
 		return false
 	}

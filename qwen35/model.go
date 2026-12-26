@@ -889,11 +889,35 @@ func (m *Model) SetRopeTraditional(pairs bool) {
 	}
 }
 
+// nllChunk is how many tokens NLL reads in one forward, the same on every
+// card. In one forward the self-check's 1,796-token text needed more than
+// the 7.2 GB that Qwen4-35B-A3B oQ4e leaves of an RTX 5090's 32, and the
+// server never started (2026-12-26).
+const nllChunk = 512
+
 // NLL is the mean negative log-likelihood of each of ids after the ones
-// before it: the log of the perplexity.
+// before it: the log of the perplexity. The ids are read nllChunk at a time
+// on one set of caches, as a prompt is.
 func (m *Model) NLL(b engine.Backend, ids []int32, from int) float64 {
-	logits := b.Floats(m.forwardAllT(b, b.FromInt32(ids, len(ids)), len(ids), 0, m.newCaches()))
-	return qwen.MeanNLLFrom(logits, ids, from)
+	return m.nllIn(b, ids, from, nllChunk)
+}
+
+func (m *Model) nllIn(b engine.Backend, ids []int32, from, chunk int) float64 {
+	caches := m.newCaches()
+	first, sum, n := max(from, 1)-1, 0.0, 0
+	for at := 0; at < len(ids); at += chunk {
+		end := min(at+chunk, len(ids))
+		logits := b.Floats(m.forwardAllT(b, b.FromInt32(ids[at:end], end-at), end-at, at, caches))
+		if start, last := max(first, at), min(end, len(ids)-1); start < last {
+			v := len(logits) / (end - at)
+			sum += qwen.SumNLL(logits[(start-at)*v:(last-at)*v], ids[start+1:last+1])
+			n += last - start
+		}
+	}
+	if n == 0 {
+		return math.NaN()
+	}
+	return sum / float64(n)
 }
 
 // embed is the embedding's rows of ids, scaled by EmbedScale.

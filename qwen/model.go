@@ -649,6 +649,17 @@ func MeanNLLFrom(logits []float32, ids []int32, from int) float64 {
 	if n <= 0 {
 		return math.NaN()
 	}
+	return SumNLL(logits[first*v:(len(ids)-1)*v], ids[first+1:]) / float64(n)
+}
+
+// SumNLL is the negative log-likelihood of next[t] under row t of logits
+// [len(next), vocab], summed over t.
+func SumNLL(logits []float32, next []int32) float64 {
+	n := len(next)
+	if n == 0 {
+		return 0
+	}
+	v := len(logits) / n
 	// Each token's term on its own core, added in order: the same sum.
 	// One core took 99 s of a 142 s open of Qwen4-35B (248,320 logits a
 	// token, ~42 readings of the self-check, finding 417).
@@ -660,8 +671,7 @@ func MeanNLLFrom(logits []float32, ids []int32, from int) float64 {
 		go func(w int) {
 			defer wg.Done()
 			for i := w; i < n; i += workers {
-				t := first + i
-				row := logits[t*v : (t+1)*v]
+				row := logits[i*v : (i+1)*v]
 				mx := float64(row[0])
 				for _, x := range row {
 					mx = max(mx, float64(x))
@@ -670,7 +680,7 @@ func MeanNLLFrom(logits []float32, ids []int32, from int) float64 {
 				for _, x := range row {
 					s += math.Exp(float64(x) - mx)
 				}
-				terms[i] = mx + math.Log(s) - float64(row[ids[t+1]])
+				terms[i] = mx + math.Log(s) - float64(row[next[i]])
 			}
 		}(w)
 	}
@@ -679,7 +689,7 @@ func MeanNLLFrom(logits []float32, ids []int32, from int) float64 {
 	for _, x := range terms {
 		sum += x
 	}
-	return sum / float64(n)
+	return sum
 }
 
 // MeanNLL is the mean negative log-likelihood of ids[t+1] under row t of

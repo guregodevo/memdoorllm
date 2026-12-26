@@ -143,6 +143,28 @@ func post(t *testing.T, url, body string) (*http.Response, map[string]any) {
 	return resp, v
 }
 
+// memdoorllm pull and serve's --model take a model with or without its
+// mlx-community/ prefix; the server's lookup took only the bare name, and
+// ended a start with "is not installed" on a model it had (2026-12-26).
+func TestAModelIsFoundByEitherOfItsNames(t *testing.T) {
+	installFake(t, "Qwen3-8B-4bit", 4096)
+	s := NewWithLoader(func(dir string) (Generator, error) { return &fakeEngine{}, nil })
+	s.logf = t.Logf
+	for _, c := range []struct {
+		name  string
+		found bool
+	}{{"Qwen3-8B-4bit", true}, {"mlx-community/Qwen3-8B-4bit", true}, {"other/Qwen3-8B-4bit", false}, {"mlx-community/None-1B", false}} {
+		var err error
+		s.onEngine(func() { err = s.ensure(c.name) })
+		if (err == nil) != c.found || installed(c.name) != c.found {
+			t.Errorf("%s: %v, installed %v; want found %v", c.name, err, installed(c.name), c.found)
+		}
+		if s.name != "Qwen3-8B-4bit" {
+			t.Errorf("%s: %q is loaded", c.name, s.name)
+		}
+	}
+}
+
 func TestModelsListTheInstalledOnesWithTheirWindow(t *testing.T) {
 	installFake(t, "Qwen3-8B-4bit", 40960)
 	// A snapshot without weights (a download that stopped) is not served.
