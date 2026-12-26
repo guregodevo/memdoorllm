@@ -4,14 +4,12 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/guregodevo/memdoorllm/blocks"
-	"github.com/guregodevo/memdoorllm/cpu"
 	"github.com/guregodevo/memdoorllm/qwen"
 	"github.com/guregodevo/memdoorllm/safetensors"
 )
@@ -139,59 +137,80 @@ func asPublished(t *testing.T, src string) string {
 	return dir
 }
 
+// openAsRead is dir's checkpoint with its tensors as the model reads them.
+func openAsRead(t *testing.T, dir string) (*safetensors.File, qwen.Config, blocks.Model) {
+	t.Helper()
+	st, err := safetensors.OpenModel(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	cfg, err := qwen.LoadConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := blocks.InferDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err = qwen.WidenBits(st, cfg, HostTables(d)); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err = readAs(st, cfg, d); err != nil {
+		t.Fatal(err)
+	}
+	return st, cfg, d
+}
+
 // QWEN4 IN THE LAYOUT IT IS PUBLISHED IN IS THE SAME MODEL. The tiny model
 // and itself in that layout give the same description, but for how the
-// tensors are read, and the same logits.
+// tensors are read, and every tensor of the one is the other's: the same
+// bytes, a norm within its rounding, the head's codes in 8 bits.
 func TestQwen4AsPublishedIsTheSameModel(t *testing.T) {
 	src := filepath.Join("testdata", "qwen4", "tiny-f32")
-	dir := asPublished(t, src)
-	b := cpu.New()
-	load := func(dir string) (*Model, blocks.Model, qwen.Config) {
-		t.Helper()
-		st, err := safetensors.OpenModel(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { st.Close() })
-		cfg, err := qwen.LoadConfig(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		d, err := blocks.InferDir(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if cfg, err = qwen.WidenBits(st, cfg, HostTables(d)); err != nil {
-			t.Fatal(err)
-		}
-		m, err := LoadDescribed(b, st, cfg, d)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return m, d, cfg
-	}
-	want, dw, _ := load(src)
-	got, dg, cfg := load(dir)
+	want, _, dw := openAsRead(t, src)
+	got, cfg, dg := openAsRead(t, asPublished(t, src))
 	if dg.Prefix != "language_model." || len(dg.Joins) == 0 || len(dg.PlusOne) == 0 {
 		t.Fatalf("prefix %q, %d joined, %d norms less one", dg.Prefix, len(dg.Joins), len(dg.PlusOne))
 	}
-	if _, bits := cfg.QuantFor("language_model.lm_head"); bits != 8 {
-		t.Errorf("the head is read at %d bits, want its 6 widened to 8", bits)
+	for name, bits := range map[string]int{"lm_head": 8, "model.layers.1.ple.ple_embedding.ngram_embedding.3": 4} {
+		if _, got := cfg.QuantFor("language_model." + name); got != bits {
+			t.Errorf("%s is read at %d bits, want %d", name, got, bits)
+		}
+	}
+	for _, n := range want.Names() {
+		dt, shape, raw, err := want.Get(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gdt, gshape, graw, err := got.Get("language_model." + n)
+		if err != nil {
+			t.Errorf("%s: %v", n, err)
+			continue
+		}
+		if n == "lm_head.weight" {
+			for i := range graw {
+				if c := raw[i/2] >> (4 * (i % 2)) & 15; graw[i] != c {
+					t.Fatalf("%s: value %d is %d, want %d", n, i, graw[i], c)
+				}
+			}
+			shape = []int{shape[0], 2 * shape[1]}
+		} else if string(graw) != string(raw) {
+			v, _ := safetensors.DecodeFloats(dt, raw)
+			g, _ := safetensors.DecodeFloats(gdt, graw)
+			if d, s := maxDiff(g, v); !strings.Contains(n, "norm") || len(v) != len(g) || d > 1e-6*s {
+				t.Errorf("%s: not the same values", n)
+			}
+		}
+		if gdt != dt || fmt.Sprint(gshape) != fmt.Sprint(shape) {
+			t.Errorf("%s: %s %v, want %s %v", n, gdt, gshape, dt, shape)
+		}
 	}
 	dg.Prefix, dg.Joins, dg.PlusOne = dw.Prefix, nil, nil
 	jw, _ := json.Marshal(dw)
 	jg, _ := json.Marshal(dg)
 	if string(jw) != string(jg) {
 		t.Errorf("described as\n%s\nwant\n%s", jg, jw)
-	}
-	ids := []int32{5, 17, 3, 99, 42, 7, 7, 64, 110, 1, 28, 56, 91, 12, 0, 33, 75, 118, 2, 60, 9, 120, 44, 44}
-	run := func(m *Model) []float32 {
-		return b.Floats(m.forwardAllT(b, b.FromInt32(ids, len(ids)), len(ids), 0, m.newCaches()))
-	}
-	lw, lg := run(want), run(got)
-	d, s := maxDiff(lg, lw)
-	if len(lg) != len(lw) || d > 1e-4*s || math.IsNaN(d) || s == 0 {
-		t.Errorf("the logits are off by %.3g (largest value %.3g)", d, s)
 	}
 }
 
