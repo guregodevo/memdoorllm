@@ -795,3 +795,90 @@ func TestQwen4TheStoreShrinksForAnotherReply(t *testing.T) {
 		}
 	}
 }
+
+// A CONVERSATION THAT STARTS FROM ANOTHER'S PREFIX IS READ IN THE STORE.
+//
+// The third prompt starts from the prefix the second is marked at, while the
+// first decodes. It holds no keys and values outside the store before its
+// first step, whatever its reply may come to, and every reply is the one of
+// prompts read whole.
+func TestQwen4AConversationFromASharedPrefixIsReadInTheStore(t *testing.T) {
+	onCPU(t)
+	t.Setenv("MEMDOORLLM_GGML_JIT_TUNE", "0")
+	t.Setenv("MEMDOORLLM_GGML_INDEX_MASK", "1")
+	withParallel(t, 4)
+	oldMove, oldFixed, oldLate, oldFork := engine.MoveRows, fixedRows, beginLate, forkPrefix
+	oldBudget, oldState, oldHeld := tokenBudget, stateTokens, cellsHeld
+	t.Cleanup(func() {
+		engine.MoveRows, fixedRows, beginLate, forkPrefix = oldMove, oldFixed, oldLate, oldFork
+		tokenBudget, stateTokens, cellsHeld = oldBudget, oldState, oldHeld
+	})
+	engine.MoveRows, fixedRows, beginLate = true, false, true
+	run := func(fork bool) (got [4][]int32, forked int) {
+		forkPrefix = fork
+		e := qwen4Engine(t)
+		if !e.q35.SetPooledKeys(e.bk, true) || !e.q35.SetCells(e.bk, 40*engine.CellBlock) {
+			t.Skip("this backend keeps no store of cells")
+		}
+		pinAll(e.bk)
+		tokenBudget, stateTokens, cellsHeld, e.inCells = 0, 0, true, true
+		mlxComputeMu.Lock()
+		e.slotSessions()
+		mlxComputeMu.Unlock()
+		var rs []Reply
+		at := []int{}
+		begin := func(i, shared, n, seed, maxTok int) {
+			ids := make([]int32, shared+n)
+			for j := range ids {
+				ids[j] = int32((j*7 + 5) % 120)
+				if j >= shared {
+					ids[j] = int32((j*seed + 3) % 120)
+				}
+			}
+			mlxComputeMu.Lock()
+			defer mlxComputeMu.Unlock()
+			r, err := e.beginEncoded(encodedChat{ids: ids, maxTok: maxTok}, nil)
+			if err != nil {
+				t.Fatalf("prompt %d: %v", i, err)
+			}
+			if held := e.bk.(engine.HeldReader).HeldBy()["caches"]; held != 0 {
+				t.Errorf("fork %v, prompt %d: %d bytes of keys and values outside the store", fork, i, held)
+			}
+			rs, at = append(rs, r), append(at, i)
+		}
+		step := func(n int) {
+			for ; n > 0 && len(rs) > 0; n-- {
+				e.StepChats(rs)
+				for i := 0; i < len(rs); i++ {
+					if rs[i].Done() {
+						got[at[i]] = e.finishSlot(rs[i].(*chatGen))
+						rs, at = slices.Delete(rs, i, i+1), slices.Delete(at, i, i+1)
+						i--
+					}
+				}
+			}
+		}
+		begin(0, 0, 100, 13, 60)
+		step(3)
+		begin(1, 600, 80, 11, 6)
+		step(3)
+		begin(2, 600, 90, 17, 40)
+		step(3)
+		begin(3, 600, 70, 19, 1500)
+		step(30)
+		for i, r := range rs {
+			got[at[i]] = e.finishSlot(r.(*chatGen))
+		}
+		return got, e.forked
+	}
+	want, none := run(false)
+	got, forked := run(true)
+	if none != 0 || forked == 0 {
+		t.Fatalf("%d and %d conversations started from another's prefix, want none and some", none, forked)
+	}
+	for i := range want {
+		if len(want[i]) == 0 || !slices.Equal(got[i], want[i]) {
+			t.Errorf("reply %d: %v, want %v", i, got[i], want[i])
+		}
+	}
+}

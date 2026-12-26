@@ -380,9 +380,9 @@ func (p *cellPool) Leave(id int) {
 var _ qwen.PlacelessPool = (*cellPool)(nil)
 
 // join lends the conversations' indexed layers to the model's stores:
-// those not in them yet are written there, a layer at a time, and every
-// store is told whose rows the step's are.
-func (c *cells) join(sw engine.Sweeper, b engine.Backend, layers []JoinLayer, caches [][]qwen.LayerCache) {
+// those not in them yet are written there, a layer at a time, and for a
+// step every store is told whose rows the step's are.
+func (c *cells) join(sw engine.Sweeper, b engine.Backend, layers []JoinLayer, caches [][]qwen.LayerCache, step bool) {
 	ids := make([]int, len(caches))
 	joins := false
 	for j, cs := range caches {
@@ -417,7 +417,9 @@ func (c *cells) join(sw engine.Sweeper, b engine.Backend, layers []JoinLayer, ca
 				continue
 			}
 			p := l.Attn.cells
-			p.On(ids)
+			if step {
+				p.On(ids)
+			}
 			var old []engine.Tensor
 			for j, cs := range caches {
 				kv := cs[i].(*qwen.KVCache)
@@ -443,6 +445,27 @@ func (c *cells) join(sw engine.Sweeper, b engine.Backend, layers []JoinLayer, ca
 	}
 	engine.RowsTogether(b, lend)
 	m.Done()
+}
+
+// IntoCells puts a conversation that has keys and values of its own in the
+// model's stores, so that its next tokens are read there. False, nothing
+// done, without a store, or when too few blocks are free.
+func (m *Model) IntoCells(b engine.Backend, caches []qwen.LayerCache) bool {
+	sw, ok := b.(engine.Sweeper)
+	if !ok || m.cells == nil {
+		return false
+	}
+	layers := m.JoinLayers()
+	for i, l := range layers {
+		if l.Attn != nil && l.Attn.cells != nil {
+			if m.cells.table.Free() < engine.CellBlocks(caches[i].(*qwen.KVCache).Len()) {
+				return false
+			}
+			m.cells.join(sw, b, layers, [][]qwen.LayerCache{caches}, false)
+			return true
+		}
+	}
+	return false
 }
 
 // forwardCells is ForwardBatch over the model's stores: each row's blocks
