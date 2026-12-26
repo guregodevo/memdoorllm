@@ -3,6 +3,7 @@ package serve
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/guregodevo/memdoorllm/chat"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -29,7 +30,7 @@ import (
 
 // usesXMLTools reports whether the model in modelDir is asked for tools the
 // XML way: its chat template (chat_template.jinja, else tokenizer_config's
-// chat_template) writes "<function=".
+// chat_template, else the built-in one) writes "<function=".
 func usesXMLTools(modelDir string) bool {
 	if b, err := os.ReadFile(filepath.Join(modelDir, "chat_template.jinja")); err == nil {
 		return strings.Contains(string(b), "<function=")
@@ -43,6 +44,9 @@ func usesXMLTools(modelDir string) bool {
 	}
 	if json.Unmarshal(b, &cfg) != nil {
 		return false
+	}
+	if len(cfg.ChatTemplate) == 0 {
+		return strings.Contains(chat.Builtin(modelDir), "<function=")
 	}
 	return strings.Contains(string(cfg.ChatTemplate), "<function=")
 }

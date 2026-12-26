@@ -75,7 +75,31 @@ func newTiktoken(modelDir string) (*Tokenizer, error) {
 	if cfg.Pattern == "" {
 		return nil, fmt.Errorf("%s: no pretokenize_regex to split a text by, beside tiktoken.model and no tokenizer.json", path)
 	}
-	tk, err := tokenizers.FromTiktoken(filepath.Join(modelDir, "tiktoken.model"), path, cfg.Pattern)
+	// The library takes no null, as Qwen4's bos_token is.
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	for k, v := range keys {
+		if string(v) == "null" {
+			delete(keys, k)
+		}
+	}
+	if raw, err = json.Marshal(keys); err != nil {
+		return nil, err
+	}
+	tmp, err := os.CreateTemp("", "tokenizer_config-*.json")
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err = tmp.Write(raw); err == nil {
+		err = tmp.Close()
+	}
+	if err != nil {
+		return nil, err
+	}
+	tk, err := tokenizers.FromTiktoken(filepath.Join(modelDir, "tiktoken.model"), tmp.Name(), cfg.Pattern)
 	if err != nil {
 		return nil, err
 	}
