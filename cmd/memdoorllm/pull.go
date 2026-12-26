@@ -2,8 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
-	"github.com/guregodevo/memdoorllm/envvar"
 	"io"
 	"net/http"
 	"os"
@@ -12,7 +12,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/guregodevo/memdoorllm/envvar"
 	"github.com/guregodevo/memdoorllm/hostfit"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/tokenizer"
 )
 
 // pull downloads an mlx-community model into the HuggingFace cache layout
@@ -67,7 +70,14 @@ func pull(args []string) error {
 		total += f.Size
 	}
 	fmt.Printf("%s → %s (%d files, %s)\n", repo, dir, len(meta.Files), hostfit.HumanSize(total))
+	checked := false
 	for _, f := range meta.Files {
+		if !checked && strings.HasSuffix(f.Name, ".safetensors") {
+			checked = true
+			if err := readable(dir); err != nil {
+				return fmt.Errorf("%s: its weights were not downloaded: %w", repo, err)
+			}
+		}
 		dst := filepath.Join(dir, f.Name)
 		if st, err := os.Stat(dst); err == nil && (f.Size == 0 || st.Size() == f.Size) {
 			continue
@@ -207,8 +217,33 @@ func repoFiles(client *http.Client, repo string) (repoMeta, error) {
 	// list as installed. In the Hub's order the tokenizer came after the
 	// shards, and gpt-oss-20b's stopped pull, its shards finished by hand,
 	// listed as installed and failed to open (no tokenizer.json, 2026-12-20).
-	sort.SliceStable(m.Files, func(i, j int) bool { return m.Files[i].Size < m.Files[j].Size })
+	weights := func(i int) bool { return strings.HasSuffix(m.Files[i].Name, ".safetensors") }
+	sort.SliceStable(m.Files, func(i, j int) bool {
+		if weights(i) != weights(j) {
+			return weights(j)
+		}
+		return m.Files[i].Size < m.Files[j].Size
+	})
 	return m, nil
+}
+
+// readable opens the tokenizer of the language model in dir, all but its
+// weights there: one memdoorllm cannot read is known before tens of GB are
+// fetched. A directory whose config is no language model's, or a build with
+// no tokenizer library, is not judged.
+func readable(dir string) error {
+	if cfg, err := qwen.LoadConfig(dir); err != nil || cfg.Layers == 0 {
+		return nil
+	}
+	tok, err := tokenizer.New(dir)
+	if errors.Is(err, tokenizer.ErrUnavailable) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	tok.Close()
+	return nil
 }
 
 func hfAuth(req *http.Request) {

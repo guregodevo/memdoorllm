@@ -311,6 +311,39 @@ func OpenPlanned(modelDir string, log io.Writer) (*Engine, error) {
 	return open(modelDir, true)
 }
 
+// openText is what turns a conversation into the model's tokens: the
+// tokenizer, and the chat template (nil where the family's own format is
+// used). It is opened before the device is: a checkpoint that lacks one is
+// refused in a second, not after its weights are loaded and measured.
+//
+// Every model is prompted by its checkpoint's own chat template, rendered in
+// Go, and stops where it ends a turn (Inkling 2 by its family's chat, which
+// reads pictures). A template the renderer cannot run would prompt a model
+// with no family (described) in ChatML, another model's format: refused, as a
+// block is; a family's falls back to the format written for it.
+func openText(modelDir, modelType string, described bool) (*tokenizer.Tokenizer, *chat.ModelTemplate, error) {
+	tok, err := tokenizer.New(modelDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	if inkling2.Handles(modelType) {
+		return tok, nil, nil
+	}
+	mt, err := chat.LoadModelTemplate(modelDir)
+	if err == nil {
+		_, err = mt.Render([]chat.Message{{Role: "system", Content: "Be brief."}, {Role: "user", Content: "Hello."}}, "")
+	}
+	switch {
+	case err == nil:
+		return tok, mt, nil
+	case described:
+		tok.Close()
+		return nil, nil, fmt.Errorf("%s: its chat template does not render: %w", modelType, err)
+	}
+	log.Printf("memdoorllm: %s chat template: %v; prompting in the format written for %s", modelDir, err, modelType)
+	return tok, nil, nil
+}
+
 func open(modelDir string, planned bool) (*Engine, error) {
 	// Inkling 2's config nests under text_config in a layout of its own; the
 	// shared loader refuses it, so it is read first.
@@ -325,8 +358,17 @@ func open(modelDir string, planned bool) (*Engine, error) {
 	} else if cfg, err = qwen.LoadConfig(modelDir); err != nil {
 		return nil, err
 	}
-	bk := newBackend()
 	described := !hasFamily(cfg.ModelType)
+	tok, mt, err := openText(modelDir, cfg.ModelType, described)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if tok != nil { // no engine took it
+			tok.Close()
+		}
+	}()
+	bk := newBackend()
 	setVecdotF32(described)
 	onDescription := onDescription(cfg.ModelType)
 	var desc blocks.Model
@@ -479,9 +521,7 @@ func open(modelDir string, planned bool) (*Engine, error) {
 		e.indexParams(pl.Params())
 	}
 	pinAll(e.bk) // protect the weights across requests (no-op on GC backends)
-	if e.tok, err = tokenizer.New(modelDir); err != nil {
-		return nil, err
-	}
+	e.tok, tok = tok, nil
 	// Before any step is recorded: a recorded step keeps the kernels it was
 	// launched with.
 	measureScales(b, sm, e.tok)
@@ -499,27 +539,6 @@ func open(modelDir string, planned bool) (*Engine, error) {
 		// conversation being recorded cannot key a block at its position).
 		if !e.q35.SetPooledKeys(b, true) {
 			log.Printf("memdoorllm: MEMDOORLLM_POOLED_KEYS=1: this backend cannot keep the indexers' blocks keyed")
-		}
-	}
-	// Every model is prompted by its checkpoint's own chat template,
-	// rendered in Go, and stops where it ends a turn (Inkling 2 by its
-	// family's chat, which reads pictures). A template the renderer cannot
-	// run would prompt a model with no family in ChatML, another model's
-	// format: refused, as a block is; a family's falls back to the format
-	// written for it.
-	var mt *chat.ModelTemplate
-	if !inkling2.Handles(cfg.ModelType) {
-		t, err := chat.LoadModelTemplate(modelDir)
-		if err == nil {
-			_, err = t.Render([]chat.Message{{Role: "system", Content: "Be brief."}, {Role: "user", Content: "Hello."}}, "")
-		}
-		switch {
-		case err == nil:
-			mt = t
-		case describedModel != nil:
-			return nil, fmt.Errorf("%s: its chat template does not render: %w", cfg.ModelType, err)
-		default:
-			log.Printf("memdoorllm: %s chat template: %v; prompting in the format written for %s", modelDir, err, cfg.ModelType)
 		}
 	}
 	var peak int64 // the largest graph of the self-check
