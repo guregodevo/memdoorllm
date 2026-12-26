@@ -44,7 +44,8 @@ For finding 467 check 4 was run before check 3, and found nothing.
 
 | Check | Why |
 |---|---|
-| List the bits by tensor family | the experts and the n-gram table hold most of the bytes. 8 bits for the rest (projections, hyper-connections, output head) costs little memory. Whether it ends the loops of finding 467 is not measured yet |
+| List the bits by tensor family | the experts and the n-gram table hold most of the bytes. 8 bits for the rest (projections, hyper-connections, output head) costs little memory. With those at 8 bits, 0 of 8 long replies looped against 5 of 8 (finding 469) |
 | Compare it with the original weights | `scripts/ref/weight_error.py CHECKPOINT HF_REPO REGEX`: single tensors by HTTP range, the relative error, the columns far off. `Qwen4-35B-A3B-oQ4e-mtp` is 0.7–2.3% off where 4 bits are 9–12%, but its `input_mix_weight_up` is 41–43% off in layers 4, 10 and 13: 10 to 20 of 256 columns, by a method weighted by activations |
 | Its size against the card | weights on the device, caches for the longest reply and the working reserve; a table read on the host does not count |
+| How its tensors are laid out | Qwen's own layout and mlx-lm's differ in names, splits and norms (`blocks/published.go`). Compare every tensor as memdoorllm reads it with a conversion made apart from it, before a GPU is used: 2,223 tensors took 10 s on the host's CPU |
 | Run check 2 on it | a lower weight error is a reason to try a checkpoint, not a result |

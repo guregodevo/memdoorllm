@@ -473,13 +473,38 @@ type Model struct {
 	mtp *mtp
 }
 
+// readAs has st give the tensors the description reads, by its names, and
+// cfg their quantization.
+func readAs(st *safetensors.File, cfg qwen.Config, d blocks.Model) (qwen.Config, error) {
+	if err := st.Join(d.Joins); err != nil { // tensors the checkpoint holds in parts
+		return cfg, err
+	}
+	if err := st.AddOne(d.PlusOne); err != nil { // norms it holds less one
+		return cfg, err
+	}
+	st.Rename(d.Renames) // the names the description reads
+	st.Stack(d.Stacks)   // numbered experts read stacked
+	return cfg.RenameQuant(nil, firstParts(d.Joins)).RenameQuant(d.Renames, d.Stacks), nil
+}
+
+// firstParts is each joined tensor's first part, whose quantization is the
+// whole's (qwen.Config.RenameQuant).
+func firstParts(joins map[string][]safetensors.Rows) map[string][]string {
+	out := make(map[string][]string, len(joins))
+	for name, rows := range joins {
+		out[name] = []string{rows[0].Name}
+	}
+	return out
+}
+
 // LoadDescribed loads the stack the description a checkpoint gives
 // (blocks.InferDir), under the description's root.
 func LoadDescribed(b engine.Backend, st *safetensors.File, cfg qwen.Config, d blocks.Model) (*Model, error) {
 	prefix := d.Prefix
-	st.Rename(d.Renames) // the names the description reads
-	st.Stack(d.Stacks)   // numbered experts read stacked
-	cfg = cfg.RenameQuant(d.Renames, d.Stacks)
+	cfg, err := readAs(st, cfg, d)
+	if err != nil {
+		return nil, err
+	}
 	// The stack's layers as the description pairs them (Nemotron-H's mixer
 	// and MLP, two layers in the checkpoint, are one).
 	cfg.Layers = len(d.Layers)

@@ -50,9 +50,9 @@ type ngramTable struct {
 	dtype           string // the scales' and biases'
 	wRow, sRow      int    // bytes a row
 	// The table's three tensors as mappings of the file
-	// (safetensors.File.Map): a row is read where it lies. nil where the
+	// (safetensors.File.MapRows): a row is read where it lies. nil where the
 	// file could not be mapped, and each row is read from it.
-	w, s, b []byte
+	w, s, b *safetensors.MappedRows
 }
 
 func openNGramTable(st *safetensors.File, name string, groupSize, bits int) (ngramTable, error) {
@@ -76,10 +76,10 @@ func openNGramTable(st *safetensors.File, name string, groupSize, bits int) (ngr
 		return ngramTable{}, fmt.Errorf("%s: %w", name, err)
 	}
 	t.sRow = ss[1] * len(probe)
-	w, errW := st.Map(name + ".weight")
-	sc, errS := st.Map(name + ".scales")
-	bi, errB := st.Map(name + ".biases")
-	if errW == nil && errS == nil && errB == nil && len(w) == t.rows*t.wRow && len(sc) == t.rows*t.sRow && len(bi) == t.rows*t.sRow {
+	w, errW := st.MapRows(name + ".weight")
+	sc, errS := st.MapRows(name + ".scales")
+	bi, errB := st.MapRows(name + ".biases")
+	if errW == nil && errS == nil && errB == nil && len(w.Row(0)) == t.wRow && len(sc.Row(0)) == t.sRow && len(bi.Row(0)) == t.sRow && bi.Row(t.rows-1) != nil {
 		t.w, t.s, t.b = w, sc, bi
 	}
 	return t, nil
@@ -92,7 +92,7 @@ func (t ngramTable) row(st *safetensors.File, r int, dst []float32) error {
 		if r < 0 || r >= t.rows {
 			return fmt.Errorf("row %d is not in %s (%d rows)", r, t.name, t.rows)
 		}
-		w, s, bi = t.w[r*t.wRow:(r+1)*t.wRow], t.s[r*t.sRow:(r+1)*t.sRow], t.b[r*t.sRow:(r+1)*t.sRow]
+		w, s, bi = t.w.Row(r), t.s.Row(r), t.b.Row(r)
 	} else {
 		w, s, bi = make([]byte, t.wRow), make([]byte, t.sRow), make([]byte, t.sRow)
 		if err := st.ReadStackedRow(t.name+".weight", r, w); err != nil {

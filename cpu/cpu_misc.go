@@ -122,6 +122,9 @@ func (b *Backend) Argmax(x engine.Tensor, axis int) engine.Tensor {
 
 func (b *Backend) Close() {}
 
+// WholeWords: see ggml's.
+func (b *Backend) WholeWords() bool { return true }
+
 // ---- 4-bit affine quantization (MLX-compatible) ---------------------------
 // MLX packs valsPerWord = 32/bits sub-values into each uint32, LSB first, along
 // the last axis; per group of `groupSize` sub-values there is one scale + bias,

@@ -15,6 +15,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // Kind is a block of the library.
@@ -452,6 +454,11 @@ type Model struct {
 	// Stacks are tensors the description reads stacked from the
 	// checkpoint's numbered experts' (stackExperts), by name.
 	Stacks map[string][]string
+	// Joins are tensors the description reads whole and the checkpoint
+	// holds in parts, PlusOne the norms it holds as their weight less one
+	// (published), by the checkpoint's names: before Renames and Stacks.
+	Joins   map[string][]safetensors.Rows `json:",omitempty"`
+	PlusOne []string                      `json:",omitempty"`
 	// PerLayer are the per-layer inputs, nil for none.
 	PerLayer *PerLayerInputs
 	// AltUpStreams is the stream's parallel copies (altup_num_inputs, Gemma

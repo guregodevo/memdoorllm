@@ -21,6 +21,7 @@ package tokenizer
 import "C"
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -33,7 +34,8 @@ type Tokenizer struct {
 	sp *spTokenizer // a checkpoint with tokenizer.model and no tokenizer.json
 }
 
-// New loads the tokenizer.json from a model directory.
+// New loads a model directory's tokenizer: its tokenizer.json, else its
+// tokenizer.model (SentencePiece), else its tiktoken.model (tiktokenJSON).
 func New(modelDir string) (*Tokenizer, error) {
 	if _, err := os.Stat(filepath.Join(modelDir, "tokenizer.json")); os.IsNotExist(err) {
 		if _, err := os.Stat(filepath.Join(modelDir, "tokenizer.model")); err == nil {
@@ -43,6 +45,18 @@ func New(modelDir string) (*Tokenizer, error) {
 			}
 			return &Tokenizer{sp: sp}, nil
 		}
+		if _, err := os.Stat(filepath.Join(modelDir, "tiktoken.model")); err == nil {
+			raw, err := tiktokenJSON(modelDir)
+			if err != nil {
+				return nil, err
+			}
+			tk, err := tokenizers.FromBytes(raw)
+			if err != nil {
+				return nil, err
+			}
+			return &Tokenizer{tk: tk}, nil
+		}
+		return nil, fmt.Errorf("%s has no tokenizer: none of tokenizer.json, tokenizer.model and tiktoken.model", modelDir)
 	}
 	tk, err := tokenizers.FromFile(filepath.Join(modelDir, "tokenizer.json"))
 	if err != nil {

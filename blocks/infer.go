@@ -111,6 +111,10 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 	if n := cfg.Int("num_hidden_layers"); n != 0 && n != layers {
 		return Model{}, fmt.Errorf("%d layers under %q, config.json says %d", layers, root, n)
 	}
+	shapes, joins, plusOne, err := published(cfg, shapes)
+	if err != nil {
+		return Model{}, err
+	}
 	// Names the library reads by other spellings.
 	shapes, renames := respell(shapes, root)
 	if len(renames) == 0 {
@@ -169,6 +173,8 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 		Prefix:  prefix,
 		Renames: renames,
 		Stacks:  stacks,
+		Joins:   joins,
+		PlusOne: plusOne,
 		Dims: Dims{
 			KVHeads: kvHeads, HeadDim: headDim, KVBytes: 2,
 			LinKHeads: cfg.Int("linear_num_key_heads"), LinVHeads: cfg.Int("linear_num_value_heads"),
@@ -176,7 +182,6 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 			ConvKernel: cfg.Int("linear_conv_kernel_dim"),
 		},
 	}
-	var err error
 	if m.Act, err = activation(cfg); err != nil {
 		return Model{}, err
 	}

@@ -10,6 +10,11 @@ import (
 
 // IsCUDA reports whether the backend runs on an NVIDIA GPU (ggml-cuda), where
 // memdoorllm's fast paths were measured.
+// WholeWords: a quantized weight's 32-bit words each hold whole values here,
+// so 3, 5 and 6 bits, packed across words, are widened as they are read
+// (qwen.WidenBits).
+func (b *Backend) WholeWords() bool { return true }
+
 func (b *Backend) IsCUDA() bool { return strings.HasPrefix(b.name, "CUDA") }
 
 // SetFastPath sets one of the switches this package reads from the

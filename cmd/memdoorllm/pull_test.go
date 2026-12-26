@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/guregodevo/memdoorllm/hostfit"
+	"github.com/guregodevo/memdoorllm/tokenizer"
 )
 
 // pull writes the Hub's files into the cache layout hostfit reads, through a
@@ -249,5 +251,37 @@ func TestPullFetchesTheSmallFilesBeforeTheWeights(t *testing.T) {
 	}
 	if len(order) != 3 || order[2] != "model.safetensors" {
 		t.Fatalf("fetched %v, want the weights last", order)
+	}
+}
+
+// A MODEL WITH NO TOKENIZER MEMDOORLLM READS IS REFUSED BEFORE ITS WEIGHTS:
+// tens of GB fetched for a model that cannot start.
+func TestPullStopsBeforeTheWeightsOfAModelItCannotRead(t *testing.T) {
+	if _, err := tokenizer.New(t.TempDir()); errors.Is(err, tokenizer.ErrUnavailable) {
+		t.Skip("built without cgo: no tokenizer to judge by")
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("HF_TOKEN", "")
+	fetched := false
+	config := `{"model_type":"qwen3","num_hidden_layers":2,"hidden_size":8,"num_attention_heads":2,"vocab_size":16}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/models/mlx-community/Tiny-1B-4bit":
+			fmt.Fprintf(w, `{"sha":"abc123","siblings":[{"rfilename":"model.safetensors","size":5},{"rfilename":"config.json","size":%d}]}`, len(config))
+		case strings.HasSuffix(r.URL.Path, "/config.json"):
+			_, _ = w.Write([]byte(config))
+		default:
+			fetched = true
+			_, _ = w.Write([]byte("12345"))
+		}
+	}))
+	defer srv.Close()
+	saved := hubBase
+	hubBase = srv.URL
+	defer func() { hubBase = saved }()
+
+	err := pull([]string{"mlx-community/Tiny-1B-4bit"})
+	if err == nil || !strings.Contains(err.Error(), "no tokenizer") || fetched {
+		t.Fatalf("pull: %v, weights fetched %v", err, fetched)
 	}
 }

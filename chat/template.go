@@ -38,7 +38,7 @@ type ModelTemplate struct {
 
 // LoadModelTemplate reads dir's chat_template.jinja, else the
 // chat_template of its tokenizer_config.json: a text, or named texts
-// ("default", "tool_use").
+// ("default", "tool_use"); else the one built in for it (Builtin).
 func LoadModelTemplate(dir string) (*ModelTemplate, error) {
 	var cfg struct {
 		ChatTemplate json.RawMessage `json:"chat_template"`
@@ -84,6 +84,9 @@ func LoadModelTemplate(dir string) (*ModelTemplate, error) {
 				}
 			}
 		}
+	}
+	if src == "" {
+		src = Builtin(dir)
 	}
 	if src == "" {
 		return nil, fmt.Errorf("%s: no chat template (chat_template.jinja, or chat_template in tokenizer_config.json)", dir)

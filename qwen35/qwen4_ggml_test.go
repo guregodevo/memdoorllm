@@ -5,11 +5,14 @@ package qwen35
 import (
 	"fmt"
 	"math"
+	"path/filepath"
 	"testing"
 
+	"github.com/guregodevo/memdoorllm/blocks"
 	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/ggml"
 	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // THE GGML BACKEND FOLLOWS THE REFERENCE.
@@ -57,6 +60,55 @@ func TestGGMLMatchesTheReference(t *testing.T) {
 	}
 	if got := m.NewSession().Generate(b, ids[:8], 24, qwen.SampleParams{}); len(got) != 24 {
 		t.Errorf("generated %v, want 24 tokens", got)
+	}
+}
+
+// ON GGML, QWEN4 IN THE LAYOUT IT IS PUBLISHED IN COMPUTES THE SAME. The
+// streams after the last layer are the tiny model's to a norm's rounding;
+// the head, its 6-bit codes read in 8, to the kernels' own rounding (4-bit
+// and 8-bit weights have one each).
+func TestGGMLQwen4AsPublished(t *testing.T) {
+	b := ggml.New()
+	t.Cleanup(b.Close)
+	src := filepath.Join("testdata", "qwen4", "tiny-f32")
+	ids := []int32{5, 17, 3, 99, 42, 7, 7, 64, 110, 1, 28, 56, 91, 12, 0, 33, 75, 118, 2, 60, 9, 120, 44, 44}
+	run := func(dir string) (mixed, logits []float32) {
+		t.Helper()
+		st, err := safetensors.OpenModel(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		cfg, err := qwen.LoadConfig(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := blocks.InferDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg, err = qwen.WidenBits(st, cfg, HostTables(d)); err != nil {
+			t.Fatal(err)
+		}
+		m, err := LoadDescribed(b, st, cfg, d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.PinAll()
+		h := m.hyperStreams(b, b.FromInt32(ids, len(ids)), len(ids), 0, m.newCaches(), nil)
+		x, _ := m.hc.mixer.Forward(b, h)
+		mixed = append(mixed, b.Floats(x)...)
+		return mixed, append(logits, b.Floats(m.head(b, x))...)
+	}
+	mw, lw := run(src)
+	mg, lg := run(asPublished(t, src))
+	if d, s := maxDiff(mg, mw); d > 1e-4*s || math.IsNaN(d) || s == 0 {
+		t.Errorf("the streams mixed are off by %.3g (largest value %.3g)", d, s)
+	}
+	if d, s := maxDiff(lg, lw); d > 0.05*s || math.IsNaN(d) || s == 0 {
+		t.Errorf("the logits are off by %.3g (largest value %.3g)", d, s)
+	} else {
+		t.Logf("the logits are off by %.3g (largest value %.3g)", d, s)
 	}
 }
 
