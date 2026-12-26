@@ -10,14 +10,14 @@ import (
 	"time"
 )
 
-// Grant is the permit an endpoint in front of memdoorllm (hyperscalr's pool,
+// Grant is the permit an endpoint in front of memdoorllm (gpudoor's pool,
 // `pool serve --redirect`) gives a client for one call on this host: who
 // asks, for which model and run, until when, with what cap on output
 // tokens. The client carries it as `?grant=…`.
 //
 // On the wire it is two base64url parts (no padding) joined by a dot: the
 // JSON of this struct, and the endpoint's Ed25519 signature over the first
-// part's bytes as sent. hyperscalr's package grant writes it.
+// part's bytes as sent. gpudoor's package grant writes it.
 type Grant struct {
 	Key       string `json:"kid"`                  // the API key's id at the endpoint, never the key
 	Model     string `json:"model"`                // the model the call names
@@ -47,7 +47,7 @@ var (
 )
 
 // ParseGrantKey reads an endpoint's public key: 32 bytes, base64url without
-// padding, as `hyperscalr grant pubkey` prints it.
+// padding, as `gpudoor grant pubkey` prints it.
 func ParseGrantKey(s string) (ed25519.PublicKey, error) {
 	b, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(s))
 	if err != nil || len(b) != ed25519.PublicKeySize {

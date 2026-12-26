@@ -17,7 +17,7 @@ What each kind of layer costs, what it needs to batch, and the checklist for a n
 
 | Step | Check | Chapter |
 |---|---|---|
-| 1 | Bytes a step and the ceiling at 1, 8, 32 streams (`hyperscalr speed`) | 01 |
+| 1 | Bytes a step and the ceiling at 1, 8, 32 streams (`gpudoor speed`) | 01 |
 | 2 | State a stream from the config, in the one place the fit and the estimate read; recurrent marks counted | 03 |
 | 3 | Reference test (MLX) and ggml test on a tiny synthetic model | 07 |
 | 4 | Batched step: node count flat in B, recorded, alone equals batched on both backends | 04 |

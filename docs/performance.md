@@ -16,7 +16,7 @@ A decode step makes one token for each of the B conversations decoding together.
 | $/M | $/h ÷ (3,600 · box tok/s) · 10⁶ |
 | share | measured tok/s ÷ ceiling |
 
-`hyperscalr speed MODEL --batch N --context C --gpu "CARD"` computes it from the model's safetensors headers and the card's vast offer (measured `gpu_mem_bw`, `gpu_ram`). `--split tensor|layers` covers several GPUs; `--openrouter ID` prints the cheapest API host's prices beside it.
+`gpudoor speed MODEL --batch N --context C --gpu "CARD"` computes it from the model's safetensors headers and the card's vast offer (measured `gpu_mem_bw`, `gpu_ram`). `--split tensor|layers` covers several GPUs; `--openrouter ID` prints the cheapest API host's prices beside it.
 
 ## The models
 
@@ -893,7 +893,7 @@ Measured on 1× RTX 5090, ~1,400-token prompts (2026-11-29):
 
 | Note | Detail |
 |---|---|
-| Setup on a vast box | `hyperscalr up --with memdoorllm --model M --memdoorllm-ref REF`: 3 min 55 s to 7 min on 5090/A6000 hosts; one host took ~10 min to build ggml's CUDA kernels |
+| Setup on a vast box | `gpudoor up --with memdoorllm --model M --memdoorllm-ref REF`: 3 min 55 s to 7 min on 5090/A6000 hosts; one host took ~10 min to build ggml's CUDA kernels |
 | A host's network can fail | one RTX 5090 host timed out on GitHub and proxy.golang.org: replace the host, do not patch it |
 | Cut-off downloads | `make tokenizer-lib` keeps the archive only when whole (#78) |
 | `pkill -f "memdoorllm serve"` over ssh | kills the ssh shell running it (its command line matches): stop memdoorllm by `pgrep -x memdoorllm` in a script on the box |
