@@ -25,7 +25,7 @@ func TestTiktokenJSON(t *testing.T) {
 	for b := 0; b < 256; b++ {
 		add(string([]byte{byte(b)}))
 	}
-	for _, tok := range []string{"th", " a", "the", "abc", " the"} {
+	for _, tok := range []string{"th", " a", "the", "abc", " the", "xyz"} { // no merge makes xyz
 		if tok == "abc" {
 			add("bc") // abc is a and bc: bc ranks under ab, which is no token
 		}
@@ -38,7 +38,7 @@ func TestTiktokenJSON(t *testing.T) {
 	}
 	write("tiktoken.model", lines.String())
 	write("tokenizer_config.json", `{"bos_token": null, "pretokenize_regex": "\\s+|\\S+", "added_tokens_decoder": {
-		"263": {"content": "<think>", "special": false}, "262": {"content": "<|im_end|>", "special": true}}}`)
+		"264": {"content": "<think>", "special": false}, "263": {"content": "<|im_end|>", "special": true}}}`)
 	raw, err := tiktokenJSON(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -60,10 +60,10 @@ func TestTiktokenJSON(t *testing.T) {
 	if want := [][2]string{{"t", "h"}, {"Ġ", "a"}, {"th", "e"}, {"b", "c"}, {"a", "bc"}, {"Ġ", "the"}}; !reflect.DeepEqual(got.Model.Merges, want) {
 		t.Errorf("merges %q, want %q", got.Model.Merges, want)
 	}
-	if v := got.Model.Vocab; len(v) != 262 || v["Ġthe"] != 261 || v["Ċ"] != 10 {
+	if v := got.Model.Vocab; len(v) != 263 || v["Ġthe"] != 261 || v["Ċ"] != 10 {
 		t.Errorf("%d tokens, \" the\" is %d, a newline %d", len(v), v["Ġthe"], v["Ċ"])
 	}
-	if a := got.Added; len(a) != 2 || a[0].ID != 262 || a[0].Content != "<|im_end|>" || !a[0].Special || a[1].Special {
+	if a := got.Added; len(a) != 2 || a[0].ID != 263 || a[0].Content != "<|im_end|>" || !a[0].Special || a[1].Special {
 		t.Errorf("special tokens %+v", a)
 	}
 	write("tokenizer_config.json", `{}`)

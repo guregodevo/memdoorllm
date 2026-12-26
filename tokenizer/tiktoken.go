@@ -59,11 +59,12 @@ func tiktokenJSON(modelDir string) ([]byte, error) {
 		if len(t) == 1 {
 			continue
 		}
-		left, ok := lastMerge(ranks, t, r)
-		if !ok {
-			return nil, fmt.Errorf("tiktoken.model: token %d is made by no merge of those before it", r)
+		// A token no merge makes is read only as a whole piece of the split
+		// text, which ignore_merges looks up first, as tiktoken does (201 of
+		// Qwen4's).
+		if left, ok := lastMerge(ranks, t, r); ok {
+			merges = append(merges, [2]string{spell(t[:left]), spell(t[left:])})
 		}
-		merges = append(merges, [2]string{spell(t[:left]), spell(t[left:])})
 	}
 	added := make([]map[string]any, 0, len(cfg.Added))
 	for id, raw := range cfg.Added {
