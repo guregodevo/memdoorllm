@@ -166,6 +166,35 @@ func TestGGMLStepsGiveTheLogitsOfOnePass(t *testing.T) {
 
 const stepsTol = 2e-3
 
+// THE SELF-CHECK'S SCORE IS THE SAME READ IN PIECES.
+//
+// In one forward the self-check's long text did not fit beside
+// Qwen4-35B-A3B oQ4e on an RTX 5090, and the server never started
+// (2026-12-26). NLL reads it in pieces: the score must be that of one pass
+// whatever the piece and wherever the scored tokens begin.
+func TestGGMLTheScoreOfATextIsTheSameInPieces(t *testing.T) {
+	b := ggml.New()
+	t.Cleanup(b.Close)
+	m, want := loadTiny(t, b, "f32")
+	b.PinAll()
+	ids := wantInts(t, want, "tokens")
+	S := len(ids)
+	logits := b.Floats(m.forwardAllT(b, b.FromInt32(ids, S), S, 0, m.newCaches()))
+	for _, from := range []int{0, 1, S / 2, S - 1} {
+		whole := qwen.MeanNLLFrom(logits, ids, from)
+		for _, chunk := range []int{S, S - 1, S / 2, S/2 - 1, 7} {
+			got := m.nllIn(b, ids, from, chunk)
+			t.Logf("from %d in pieces of %d: %.6f, one pass %.6f", from, chunk, got, whole)
+			if !(math.Abs(got-whole) <= stepsTol*math.Abs(whole)) {
+				t.Errorf("from %d in pieces of %d: %.6f, one pass %.6f", from, chunk, got, whole)
+			}
+		}
+	}
+	if got := m.nllIn(b, ids, S, 7); !math.IsNaN(got) {
+		t.Errorf("no token to score: %v, not NaN", got)
+	}
+}
+
 // THE N-GRAM GATE'S SIGNED ROOT HOLDS FOR A LARGE MATCH.
 //
 // A published checkpoint's match of a stream with its key reaches 34, the

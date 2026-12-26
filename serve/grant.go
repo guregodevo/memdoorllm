@@ -92,7 +92,7 @@ func (g *Grants) verify(s string) (Grant, error) {
 	return out, nil
 }
 
-// modelName is a model as a grant and a request compare it: without the
+// modelName is a model as a grant, a request and the cache compare it: without the
 // mlx-community/ prefix memdoorllm also accepts.
 func modelName(s string) string { return strings.TrimPrefix(s, "mlx-community/") }
 
