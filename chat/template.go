@@ -28,6 +28,13 @@ type ModelTemplate struct {
 	// false writes the empty think block a family primes a reply with.
 	// Qwen3-30B-A3B-Instruct-2507's has none: it never thinks.
 	ThinkSwitch bool
+	// Channels: a reply is a run of messages to recipients (Muse Glimmer's:
+	// to=self, to=user, a tool), and the template writes the tools, the
+	// calls and their results itself (channels.go).
+	Channels bool
+	// strength: the template reads reasoning_strength (Muse Glimmer's: low,
+	// medium, high).
+	strength bool
 	// levels: the template reads reasoning_effort (Qwen4's: xhigh, high,
 	// low, off).
 	levels bool
@@ -94,6 +101,8 @@ func LoadModelTemplate(dir string) (*ModelTemplate, error) {
 	mt.Thinks = strings.Contains(src, "</think>")
 	mt.ThinkSwitch = strings.Contains(src, "enable_thinking")
 	mt.levels = strings.Contains(src, "reasoning_effort")
+	mt.Channels = WritesChannels(src)
+	mt.strength = strings.Contains(src, "reasoning_strength")
 	var err error
 	if mt.tpl, err = jinja.Parse(src); err != nil {
 		return nil, fmt.Errorf("%s: chat template: %w", dir, err)
@@ -178,15 +187,44 @@ func (mt *ModelTemplate) renderFolding(msgs []Message, effort, level string) (st
 }
 
 func (mt *ModelTemplate) render(msgs []Message, effort, level string) (string, error) {
-	list := make([]jinja.Value, len(msgs))
-	for i, m := range msgs {
+	list := make([]jinja.Value, 0, len(msgs))
+	var tools jinja.Value // none, unless a message carries them
+	for _, m := range msgs {
+		if len(m.Tools) > 0 {
+			var ts []jinja.Value
+			for _, raw := range m.Tools {
+				if t, ok := jinja.FromJSON(raw); ok {
+					ts = append(ts, t)
+				}
+			}
+			tools = ts
+		}
 		d := jinja.NewDict()
 		d.Set("role", m.Role)
+		if m.ToolName != "" {
+			d.Set("name", m.ToolName)
+		}
+		if len(m.Calls) > 0 && m.Content != "" {
+			// A template that writes a turn's calls leaves its text out: the
+			// text is a message before them, the turn not ended.
+			said := jinja.NewDict()
+			said.Set("role", m.Role)
+			said.Set("content", m.Content)
+			said.Set("end_turn", false)
+			if m.Reasoning != "" {
+				said.Set("reasoning_content", m.Reasoning)
+			}
+			list = append(list, said)
+			m.Content, m.Reasoning = "", ""
+		}
+		if len(m.Calls) > 0 {
+			d.Set("tool_calls", templateCalls(m.Calls))
+		}
 		d.Set("content", m.Content)
 		if m.Reasoning != "" {
 			d.Set("reasoning_content", m.Reasoning)
 		}
-		list[i] = d
+		list = append(list, d)
 	}
 	vars := map[string]jinja.Value{
 		"messages":              list,
@@ -196,13 +234,54 @@ func (mt *ModelTemplate) render(msgs []Message, effort, level string) (string, e
 		"enable_thinking":       qwenThinks(effort),
 		// None, as transformers passes them when a request has none: a
 		// template may ask "tools is none" (OLMo 3's), false of undefined.
-		"tools":     nil,
+		"tools":     tools,
 		"documents": nil,
 	}
 	if level != "" {
 		vars["reasoning_effort"] = level
 	}
+	if s := strengthOf(effort); mt.strength && s != "" {
+		vars["reasoning_strength"] = s
+	}
 	return mt.tpl.Render(vars)
+}
+
+// strengthOf is effort as a reasoning_strength: "" keeps the template's own.
+// A model that always thinks has no off: "none" is its least.
+func strengthOf(effort string) string {
+	switch effort {
+	case "none", "minimal", "low":
+		return "low"
+	case "medium":
+		return "medium"
+	case "high", "xhigh", "max":
+		return "high"
+	}
+	return ""
+}
+
+// templateCalls is calls as OpenAI's messages have them, the arguments an
+// object: Muse Glimmer's template refuses a text. Arguments that are no JSON
+// object are kept under one key.
+func templateCalls(calls []Call) jinja.Value {
+	out := make([]jinja.Value, len(calls))
+	for i, c := range calls {
+		v, _ := jinja.FromJSON([]byte(c.Arguments))
+		args, ok := v.(*jinja.Dict)
+		if !ok {
+			args = jinja.NewDict()
+			if strings.TrimSpace(c.Arguments) != "" {
+				args.Set("arguments", c.Arguments)
+			}
+		}
+		fn, d := jinja.NewDict(), jinja.NewDict()
+		fn.Set("name", c.Name)
+		fn.Set("arguments", args)
+		d.Set("type", "function")
+		d.Set("function", fn)
+		out[i] = d
+	}
+	return out
 }
 
 // Opening is how the template opens a reply for effort, past the end of
@@ -369,6 +448,9 @@ func (mt *ModelTemplate) ReplyOpening() string {
 // Qwen3-Coder drew one under sampling in place of a one-word answer and
 // opened a new turn. "" when the template writes none.
 func (mt *ModelTemplate) TurnOpener() string {
+	if mt.Channels {
+		return "" // it opens each message of the model's own reply too
+	}
 	o := mt.Opening()
 	k := strings.LastIndex(o, "user")
 	if k < 0 {

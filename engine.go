@@ -628,7 +628,8 @@ func (e *Engine) reply(ids []int32, opened bool) (text, reasoning string) {
 }
 
 // replyMarkIDs is the tokens of the tags a reply is read by (<think>,
-// <tool_call> and their ends), each one token of the vocabulary, found once.
+// <tool_call> and their ends, a message's marks: chat.ReplyMarks), each one
+// token of the vocabulary, found once.
 type replyMarkIDs struct {
 	once sync.Once
 	text map[int32]string
@@ -644,7 +645,7 @@ type replyMarkIDs struct {
 func (e *Engine) decodeReply(ids []int32) string {
 	e.replyMarks.once.Do(func() {
 		e.replyMarks.text = map[int32]string{}
-		for _, m := range []string{"<think>", "</think>", "<tool_call>", "</tool_call>"} {
+		for _, m := range chat.ReplyMarks(e.mtype) {
 			if t := e.tok.Encode(m); len(t) == 1 {
 				e.replyMarks.text[t[0]] = m
 			}

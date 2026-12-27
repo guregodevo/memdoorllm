@@ -1,6 +1,8 @@
 package jinja
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
@@ -123,6 +125,39 @@ func FromGo(v any) Value {
 		return x
 	}
 	return fmt.Sprint(v)
+}
+
+// FromJSON is a JSON text as a template value, an object's keys in the order
+// the text has them. False when raw is not one JSON value.
+func FromJSON(raw []byte) (Value, bool) {
+	if !json.Valid(raw) {
+		return nil, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	return readJSON(dec), true
+}
+
+// readJSON reads the next value of a valid JSON text.
+func readJSON(dec *json.Decoder) Value {
+	t, _ := dec.Token()
+	switch t {
+	case json.Delim('['):
+		out := []Value{}
+		for dec.More() {
+			out = append(out, readJSON(dec))
+		}
+		dec.Token()
+		return out
+	case json.Delim('{'):
+		d := NewDict()
+		for dec.More() {
+			k, _ := dec.Token()
+			d.Set(k.(string), readJSON(dec))
+		}
+		dec.Token()
+		return d
+	}
+	return FromGo(t)
 }
 
 func truthy(v Value) bool {

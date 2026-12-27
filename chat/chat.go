@@ -3,6 +3,7 @@
 package chat
 
 import (
+	"encoding/json"
 	"strings"
 	"sync"
 
@@ -104,6 +105,9 @@ func thinksInline(modelType string) bool {
 // <think> a cut reply never closed. Leading whitespace is dropped from each,
 // so both only grow as the reply does. Another family's reply is the answer.
 func SplitThinking(modelType, reply string) (text, reasoning string) {
+	if writesChannels(modelType) {
+		return splitChannels(reply)
+	}
 	if !thinksInline(modelType) {
 		return reply, ""
 	}
@@ -130,7 +134,17 @@ type Message struct {
 	// back (reasoning_content). Qwen3.5's template writes it in the turn's
 	// think block.
 	Reasoning string `json:"-"`
+	// Tools are the request's tools, each {"type":"function","function":…},
+	// on the first message, Calls an assistant turn's calls and ToolName the
+	// tool a "tool" message answers for: a template that writes them itself
+	// (ModelTemplate.Channels) gets them as they are.
+	Tools    []json.RawMessage `json:"-"`
+	Calls    []Call            `json:"-"`
+	ToolName string            `json:"-"`
 }
+
+// Call is one call an assistant turn made, its arguments a JSON object.
+type Call struct{ Name, Arguments string }
 
 // ApplyTemplate renders messages into the prompt for the given model_type, with
 // the assistant turn opened.

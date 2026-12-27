@@ -78,6 +78,10 @@ type Server struct {
 	// xmlTools is whether the loaded model is asked for tools in its own
 	// XML form instead of the Hermes JSON one (xmltools.go).
 	xmlTools bool
+	// nativeTools is whether the loaded model's template writes the tools,
+	// the calls and their results itself (nativetools.go); its calls come
+	// back in the XML form, so xmlTools is set as well.
+	nativeTools bool
 	// sampling is what a request that names no temperature, top_p, top_k or
 	// repetition penalty is sampled with: the loaded model's own (sampling.go).
 	sampling sampling
@@ -207,7 +211,7 @@ func (s *Server) Close() {
 	s.onEngine(func() {
 		if s.current != nil {
 			s.current.Close()
-			s.current, s.name, s.xmlTools = nil, "", false
+			s.current, s.name, s.xmlTools, s.nativeTools = nil, "", false, false
 			s.setLoaded("")
 		}
 	})
@@ -300,7 +304,8 @@ func (s *Server) ensure(name string) error {
 		s.current.Close()
 	}
 	s.current, s.name = eng, pick.Name
-	s.xmlTools = usesXMLTools(pick.Path)
+	s.nativeTools = usesNativeTools(pick.Path)
+	s.xmlTools = s.nativeTools || usesXMLTools(pick.Path)
 	s.sampling = modelSampling(pick.Path)
 	llm.DrawCandidates(s.sampling.topK, s.sampling.repeatPenalty)
 	s.setLoaded(pick.Name)
@@ -452,6 +457,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		msgs := renderChatFor(req, s.xmlTools)
+		if s.nativeTools {
+			msgs = renderChatNative(req)
+		}
 		if err := s.checkImages(req, msgs); err != nil {
 			if st != nil {
 				st.send(map[string]any{"error": errorBody(http.StatusBadRequest, err.Error())})
