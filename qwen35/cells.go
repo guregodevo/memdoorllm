@@ -29,7 +29,7 @@ func CellsWanted() int {
 	return max(0, n)
 }
 
-// ShareBlocks is MEMDOORLLM_SHARE_BLOCKS=1, opt-in until measured on a GPU: a
+// ShareBlocks is MEMDOORLLM_SHARE_BLOCKS=1, opt-in (finding 472): a
 // conversation that starts from another's prefix holds the same whole blocks
 // of the store, not a copy of them.
 var ShareBlocks = envvar.Getenv("MEMDOORLLM_SHARE_BLOCKS") == "1"
