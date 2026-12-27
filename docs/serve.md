@@ -111,6 +111,10 @@ Qwen4-35B-A3B on an RTX 3090, two rounds each (finding 472 in
 | its slowest tenth of turns, from | 8.24, 8.36 s | 9.06, 8.98 s |
 | 7 agents, a prompt of 3,000 words | 169, 187 tok/s | 190, 187 tok/s |
 
+With more agents than slots the slowest turns take longer, probably because more
+replies are written at once, each a little slower. That is accepted: the box
+writes more in all, and the median turn ends sooner.
+
 The gain comes where the copies do not fit on the card. Where they fit, or
 nothing is shared, the speed is the same.
 
