@@ -801,23 +801,25 @@ func TestQwen4TheStoreShrinksForAnotherReply(t *testing.T) {
 // The third prompt starts from the prefix the second is marked at, while the
 // first decodes. It holds no keys and values outside the store before its
 // first step, whatever its reply may come to, and every reply is the one of
-// prompts read whole.
+// prompts read whole. With MEMDOORLLM_SHARE_BLOCKS=1 the replies are the same,
+// the third and the fourth prompt each take 4 blocks fewer (512 of the 600
+// tokens), and a store with no room for a copy of them holds all four.
 func TestQwen4AConversationFromASharedPrefixIsReadInTheStore(t *testing.T) {
 	onCPU(t)
 	t.Setenv("MEMDOORLLM_GGML_JIT_TUNE", "0")
 	t.Setenv("MEMDOORLLM_GGML_INDEX_MASK", "1")
 	withParallel(t, 4)
 	oldMove, oldFixed, oldLate, oldFork := engine.MoveRows, fixedRows, beginLate, forkPrefix
-	oldBudget, oldState, oldHeld := tokenBudget, stateTokens, cellsHeld
+	oldBudget, oldState, oldHeld, oldShare := tokenBudget, stateTokens, cellsHeld, qwen35.ShareBlocks
 	t.Cleanup(func() {
 		engine.MoveRows, fixedRows, beginLate, forkPrefix = oldMove, oldFixed, oldLate, oldFork
-		tokenBudget, stateTokens, cellsHeld = oldBudget, oldState, oldHeld
+		tokenBudget, stateTokens, cellsHeld, qwen35.ShareBlocks = oldBudget, oldState, oldHeld, oldShare
 	})
 	engine.MoveRows, fixedRows, beginLate = true, false, true
-	run := func(fork bool) (got [4][]int32, forked int) {
-		forkPrefix = fork
+	run := func(fork, share bool, blocks int) (got [4][]int32, forked, free int) {
+		forkPrefix, qwen35.ShareBlocks = fork, share
 		e := qwen4Engine(t)
-		if !e.q35.SetPooledKeys(e.bk, true) || !e.q35.SetCells(e.bk, 40*engine.CellBlock) {
+		if !e.q35.SetPooledKeys(e.bk, true) || !e.q35.SetCells(e.bk, blocks*engine.CellBlock) {
 			t.Skip("this backend keeps no store of cells")
 		}
 		pinAll(e.bk)
@@ -865,20 +867,40 @@ func TestQwen4AConversationFromASharedPrefixIsReadInTheStore(t *testing.T) {
 		begin(2, 600, 90, 17, 40)
 		step(3)
 		begin(3, 600, 70, 19, 1500)
+		_, free = e.q35.Cells()
 		step(30)
 		for i, r := range rs {
 			got[at[i]] = e.finishSlot(r.(*chatGen))
 		}
-		return got, e.forked
+		return got, e.forked, free
 	}
-	want, none := run(false)
-	got, forked := run(true)
-	if none != 0 || forked == 0 {
-		t.Fatalf("%d and %d conversations started from another's prefix, want none and some", none, forked)
+	want, none, _ := run(false, false, 40)
+	if none != 0 {
+		t.Fatalf("%d conversations started from another's prefix, want none", none)
 	}
-	for i := range want {
-		if len(want[i]) == 0 || !slices.Equal(got[i], want[i]) {
-			t.Errorf("reply %d: %v, want %v", i, got[i], want[i])
+	same := func(how string, got [4][]int32) {
+		t.Helper()
+		for i := range want {
+			if len(want[i]) == 0 || !slices.Equal(got[i], want[i]) {
+				t.Errorf("%s: reply %d: %v, want %v", how, i, got[i], want[i])
+			}
 		}
+	}
+	got, forked, copied := run(true, false, 40)
+	same("copied", got)
+	got, sharing, shared := run(true, true, 40)
+	same("shared", got)
+	if forked == 0 || sharing != forked {
+		t.Fatalf("%d and %d conversations started from another's prefix, want as many, and some", forked, sharing)
+	}
+	if saved := shared - copied; saved != 4*forked {
+		t.Errorf("%d blocks fewer held for %d conversations from a prefix of 600 tokens, want 4 each", saved, forked)
+	}
+	// One block more than the four take when the blocks are shared.
+	tight := 40 - shared + 3
+	got, sharing, _ = run(true, true, tight)
+	same("shared, in a store that has no room for copies", got)
+	if sharing != forked {
+		t.Errorf("a store of %d blocks: %d conversations started from another's prefix, want %d", tight, sharing, forked)
 	}
 }
