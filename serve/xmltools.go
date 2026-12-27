@@ -33,23 +33,29 @@ import (
 // XML way: its chat template (chat_template.jinja, else tokenizer_config's
 // chat_template, else the built-in one) writes "<function=".
 func usesXMLTools(modelDir string) bool {
+	return strings.Contains(templateSource(modelDir), "<function=")
+}
+
+// templateSource is the text of the model's chat template, as its file has
+// it (escaped, out of tokenizer_config.json).
+func templateSource(modelDir string) string {
 	if b, err := os.ReadFile(filepath.Join(modelDir, "chat_template.jinja")); err == nil {
-		return strings.Contains(string(b), "<function=")
+		return string(b)
 	}
 	b, err := os.ReadFile(filepath.Join(modelDir, "tokenizer_config.json"))
 	if err != nil {
-		return false
+		return ""
 	}
 	var cfg struct {
 		ChatTemplate json.RawMessage `json:"chat_template"`
 	}
 	if json.Unmarshal(b, &cfg) != nil {
-		return false
+		return ""
 	}
 	if len(cfg.ChatTemplate) == 0 {
-		return strings.Contains(chat.Builtin(modelDir), "<function=")
+		return chat.Builtin(modelDir)
 	}
-	return strings.Contains(string(cfg.ChatTemplate), "<function=")
+	return string(cfg.ChatTemplate)
 }
 
 // renderToolsXML is the tools block the Qwen3.5 template writes: each tool

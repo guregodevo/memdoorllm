@@ -22,7 +22,10 @@ A model that can think does, unless told otherwise:
 A small `max_tokens` may be spent thinking and return no answer. Send
 `reasoning_effort: "none"` with it.
 
-The thinking comes back as `reasoning_content`. For Qwen3.5 the
+The thinking comes back as `reasoning_content`. A model whose
+template writes a reply as messages to recipients (Muse Glimmer's `to=self`,
+`to=user`, a tool's name) has them parted the same way, and gets the request's
+tools, calls and results through that template. For Qwen3.5 the
 prompt opens the `<think>` block, as the model's own chat template does, so a
 turn that is asked to think does. `MEMDOORLLM_OPEN_THINK=0` leaves the choice to
 the model.
