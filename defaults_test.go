@@ -69,8 +69,8 @@ func TestTheFastPathsAreOnByDefaultOnlyWhereTheyWereMeasuredBetter(t *testing.T)
 		{false, arch{hyper: true}, 1, map[string]string{}},
 		// Several replies: rows moved and the waiting requests begun
 		// together; not the Qwen3.5 family's fixed rows, which lost on it.
-		{true, arch{hyper: true}, 2, with(map[string]string{"MEMDOORLLM_GGML_TOPK_WARP": "1", "MEMDOORLLM_GGML_MEAN_POOL": "1", "MEMDOORLLM_GGML_INDEX_MASK": "1", "MEMDOORLLM_POOLED_KEYS": "1", "MEMDOORLLM_GGML_SPARSE_DECODE": "1", "MEMDOORLLM_GGML_PROMPT_PICKS": "1", "MEMDOORLLM_GGML_STAGE_INPUTS": "1", "MEMDOORLLM_GGML_EXPERT_SUM": "1", "MEMDOORLLM_MMQ_FEW_ROWS": "40", "MEMDOORLLM_GGML_HC_OPS": "1", "MEMDOORLLM_GGML_LAZY_SLICES": "1", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_CELLS": "auto"})},
-		{true, arch{hyper: true}, 40, with(map[string]string{"MEMDOORLLM_GGML_TOPK_WARP": "1", "MEMDOORLLM_GGML_MEAN_POOL": "1", "MEMDOORLLM_GGML_INDEX_MASK": "1", "MEMDOORLLM_POOLED_KEYS": "1", "MEMDOORLLM_GGML_SPARSE_DECODE": "1", "MEMDOORLLM_GGML_PROMPT_PICKS": "1", "MEMDOORLLM_GGML_STAGE_INPUTS": "1", "MEMDOORLLM_GGML_EXPERT_SUM": "1", "MEMDOORLLM_MMQ_FEW_ROWS": "40", "MEMDOORLLM_GGML_HC_OPS": "1", "MEMDOORLLM_GGML_LAZY_SLICES": "1", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_CELLS": "auto", "MEMDOORLLM_PREFILL_ALL": "20"})},
+		{true, arch{hyper: true}, 2, with(map[string]string{"MEMDOORLLM_GGML_TOPK_WARP": "1", "MEMDOORLLM_GGML_MEAN_POOL": "1", "MEMDOORLLM_GGML_INDEX_MASK": "1", "MEMDOORLLM_POOLED_KEYS": "1", "MEMDOORLLM_GGML_SPARSE_DECODE": "1", "MEMDOORLLM_GGML_PROMPT_PICKS": "1", "MEMDOORLLM_GGML_STAGE_INPUTS": "1", "MEMDOORLLM_GGML_EXPERT_SUM": "1", "MEMDOORLLM_MMQ_FEW_ROWS": "40", "MEMDOORLLM_GGML_HC_OPS": "1", "MEMDOORLLM_GGML_LAZY_SLICES": "1", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_CELLS": "auto", "MEMDOORLLM_SHARE_BLOCKS": "1"})},
+		{true, arch{hyper: true}, 40, with(map[string]string{"MEMDOORLLM_GGML_TOPK_WARP": "1", "MEMDOORLLM_GGML_MEAN_POOL": "1", "MEMDOORLLM_GGML_INDEX_MASK": "1", "MEMDOORLLM_POOLED_KEYS": "1", "MEMDOORLLM_GGML_SPARSE_DECODE": "1", "MEMDOORLLM_GGML_PROMPT_PICKS": "1", "MEMDOORLLM_GGML_STAGE_INPUTS": "1", "MEMDOORLLM_GGML_EXPERT_SUM": "1", "MEMDOORLLM_MMQ_FEW_ROWS": "40", "MEMDOORLLM_GGML_HC_OPS": "1", "MEMDOORLLM_GGML_LAZY_SLICES": "1", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_CELLS": "auto", "MEMDOORLLM_SHARE_BLOCKS": "1", "MEMDOORLLM_PREFILL_ALL": "20"})},
 	} {
 		if got := defaultFastPaths(c.cuda, c.model, c.parallel); !reflect.DeepEqual(got, c.want) {
 			t.Errorf("cuda %v, %+v, %d streams: %v; want %v", c.cuda, c.model, c.parallel, got, c.want)
@@ -417,5 +417,35 @@ func TestTheStoreOfCellsIsOnByDefaultForEveryDescribedModel(t *testing.T) {
 	}
 	if n := qwen35.CellsWanted(); n != qwen35.CellsAuto {
 		t.Errorf("%d tokens wanted, not auto's", n)
+	}
+}
+
+// SHARED BLOCKS ARE ON BY DEFAULT WHERE THEY WERE MEASURED: Qwen4's
+// architecture on CUDA from two streams, applied and not only printed; 0 in
+// the environment keeps them off.
+func TestSharedBlocksAreOnByDefaultForQwen4(t *testing.T) {
+	const k = "MEMDOORLLM_SHARE_BLOCKS"
+	old := qwen35.ShareBlocks
+	t.Cleanup(func() { qwen35.ShareBlocks = old })
+	on := defaultFastPaths(true, arch{hyper: true}, 7)
+	if on[k] != "1" {
+		t.Fatalf("%s is %q for Qwen4 at 7 streams, want 1", k, on[k])
+	}
+	for _, a := range []arch{{plain: true}, {deltaNet: true}} {
+		if v, set := defaultFastPaths(true, a, 7)[k]; set {
+			t.Errorf("%s is %q for %+v, where it was not measured", k, v, a)
+		}
+	}
+	if _, set := defaultFastPaths(true, arch{hyper: true}, 1)[k]; set {
+		t.Errorf("%s is on for one stream, which keeps no store", k)
+	}
+	off := func(name string) (string, bool) { return "0", name == k }
+	if _, set := unsetFastPaths(on, off)[k]; set {
+		t.Errorf("%s=0 in the environment did not keep it off", k)
+	}
+	qwen35.ShareBlocks = false
+	applyFastPath(k, "1", 1)
+	if !qwen35.ShareBlocks {
+		t.Errorf("%s was printed and not applied", k)
 	}
 }
