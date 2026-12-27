@@ -68,3 +68,41 @@ func TestTextOpensFromThePublishedFiles(t *testing.T) {
 		t.Errorf("decoded as %q", got)
 	}
 }
+
+// A REPLY KEEPS THE TAGS IT IS READ BY when the tokenizer marks them special,
+// as Qwen4's does: Decode skips special tokens, and the server finds a tool
+// call by its tags (serve/xmltools.go).
+func TestAReplyKeepsItsTagsWhenTheTokenizerMarksThemSpecial(t *testing.T) {
+	dir := t.TempDir()
+	var ranks strings.Builder
+	for b := 0; b < 256; b++ {
+		fmt.Fprintf(&ranks, "%s %d\n", base64.StdEncoding.EncodeToString([]byte{byte(b)}), b)
+	}
+	for name, text := range map[string]string{
+		"config.json":       `{"model_type": "qwen4_moe"}`,
+		"tiktoken.model":    ranks.String(),
+		"encoding_qwen4.py": "",
+		"tokenizer_config.json": `{"bos_token": null, "eos_token": "<|im_end|>", "pretokenize_regex": "\\s+|\\S+", "added_tokens_decoder": {
+			"256": {"content": "<|im_start|>", "special": true}, "257": {"content": "<|im_end|>", "special": true},
+			"258": {"content": "<tool_call>", "special": true}, "259": {"content": "</tool_call>", "special": true},
+			"260": {"content": "<think>", "special": true}, "261": {"content": "</think>", "special": true}}}`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tok, _, err := openText(dir, "qwen4_moe", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tok.Close()
+	e := &Engine{tok: tok}
+	const reply = "<think>\nlook\n</think>\n\nReading.\n<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>"
+	ids := tok.Encode(reply)
+	if got := tok.Decode(ids); strings.Contains(got, "tool_call>") {
+		t.Fatalf("the tokenizer keeps its special tokens, so this proves nothing: %q", got)
+	}
+	if got := e.decodeReply(append(ids, tok.Encode("<|im_end|>")...)); got != reply {
+		t.Fatalf("got %q, want %q", got, reply)
+	}
+}

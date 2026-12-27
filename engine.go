@@ -143,7 +143,7 @@ type Engine struct {
 	session     *qwen.Session
 	utilSession *qwen.Session
 	tok         *tokenizer.Tokenizer
-	thinkMarks  thinkMarkIDs // the think markers' tokens, put back by decodeReply
+	replyMarks  replyMarkIDs // the think and tool-call tags' tokens, put back by decodeReply
 	mtype       string
 	stops       map[int32]bool
 	vocab       int
@@ -627,31 +627,33 @@ func (e *Engine) reply(ids []int32, opened bool) (text, reasoning string) {
 	return chat.InklingReply(ids, *e.ink, e.tok.Decode)
 }
 
-// thinkMarkIDs is the tokens of <think> and </think>, each one token of the
-// vocabulary, found once.
-type thinkMarkIDs struct {
+// replyMarkIDs is the tokens of the tags a reply is read by (<think>,
+// <tool_call> and their ends), each one token of the vocabulary, found once.
+type replyMarkIDs struct {
 	once sync.Once
 	text map[int32]string
 }
 
-// decodeReply is the text of a reply's tokens with its think markers kept:
+// decodeReply is the text of a reply's tokens with its tags kept:
 // Decode skips special tokens, and a tokenizer may mark them special
 // (Qwen4's </think> is 248069, special): the reply's thinking then never
 // closed (splitThinking), and every answer went out as reasoning_content
-// with no content (Qwen4-35B-A3B, 100 problems: 0 scored).
+// with no content (Qwen4-35B-A3B, 100 problems: 0 scored). Its <tool_call>
+// is special too: a call without its tags is text to the server, and an
+// agent's turn ended at its first call (2026-12-27, 14 calls of 14).
 func (e *Engine) decodeReply(ids []int32) string {
-	e.thinkMarks.once.Do(func() {
-		e.thinkMarks.text = map[int32]string{}
-		for _, m := range []string{"<think>", "</think>"} {
+	e.replyMarks.once.Do(func() {
+		e.replyMarks.text = map[int32]string{}
+		for _, m := range []string{"<think>", "</think>", "<tool_call>", "</tool_call>"} {
 			if t := e.tok.Encode(m); len(t) == 1 {
-				e.thinkMarks.text[t[0]] = m
+				e.replyMarks.text[t[0]] = m
 			}
 		}
 	})
 	var b strings.Builder
 	from := 0
 	for i, id := range ids {
-		if m, ok := e.thinkMarks.text[id]; ok {
+		if m, ok := e.replyMarks.text[id]; ok {
 			b.WriteString(e.tok.Decode(ids[from:i]))
 			b.WriteString(m)
 			from = i + 1
