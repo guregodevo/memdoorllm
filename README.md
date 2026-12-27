@@ -106,6 +106,10 @@ More: the CUDA build, `start`, `stop`, `status`, `upgrade` in [docs/install.md](
 - **Coding agents on one GPU.** On an RTX 5090 it led vLLM on one stream and
   on a burst of 40 for all three models measured, and on every load measured
   for Muse Glimmer 30B.
+- **A team on one system prompt.** Conversations that begin alike hold one copy
+  of that beginning in GPU memory. 7 agents on a 9,000-word prompt went from
+  147 to 206 tokens a second on an RTX 3090
+  ([how](docs/serve.md#agents-that-share-a-prompt)).
 - **Large models on small machines.** N-gram tables are read from the host
   and MoE experts from RAM or disk when the GPU cannot hold them: Qwen4-35B-A3B
   runs on a 32 GB card, Inkling 2 Mini on a host with less memory than the model.
@@ -134,6 +138,7 @@ other row: [docs/benchmarks.md](docs/benchmarks.md).
 | Qwen3.8-27B, RTX 5090: 8 coding agents, calls in 300 s | 144–149 | vLLM 0.34.0: 80–83 |
 | Inkling 2 Mini, RTX 5090: one stream | 199.0 tok/s | vLLM 0.34.1rc0: 171.2 |
 | Inkling 2 Mini, RTX 5090: 64 short prompts at once | 1,083.9 tok/s | vLLM 0.34.1rc0: 2,453.3 |
+| Qwen4-35B-A3B, RTX 3090: 7 agents on one 9,000-word prompt | 206 tok/s | memdoorllm with a copy each: 147 |
 | Qwen3.8-27B, A100: one stream | 55.2 tok/s | llama.cpp: 51.2 |
 | Qwen3-8B, M4 Mac 16 GB: decode | 22.8 tok/s | llama.cpp: 19.9, Ollama: 20.3 |
 

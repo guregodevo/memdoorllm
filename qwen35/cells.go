@@ -29,6 +29,12 @@ func CellsWanted() int {
 	return max(0, n)
 }
 
+// ShareBlocks is MEMDOORLLM_SHARE_BLOCKS=1, on by default for Qwen4's
+// architecture on CUDA from two streams, 0 to turn it off (finding 472): a
+// conversation that starts from another's prefix holds the same whole blocks
+// of the store, not a copy of them.
+var ShareBlocks = envvar.Getenv("MEMDOORLLM_SHARE_BLOCKS") == "1"
+
 // cellsChunk is the prompt chunk a store of cells leaves room for. One of
 // 1,024 takes twice the room for a first token 0.4 s sooner at 12,028 tokens
 // (Qwen4-35B-A3B, RTX 3090, 2026-12-25), and the store a third fewer tokens.
@@ -230,6 +236,26 @@ type cellPool struct {
 type cells struct {
 	table *engine.CellTable
 	lent  map[int]int
+	pools []*cellPool // every layer's
+}
+
+// copyTail copies tokens lo to hi of conversation from to conversation to's,
+// in every store. own, if set, runs between the reads and the writes: the
+// tokens of a conversation moved to another block of its own.
+func (c *cells) copyTail(from, to, lo, hi int, own func()) {
+	if lo == hi {
+		return
+	}
+	ks, vs := make([]engine.Tensor, len(c.pools)), make([]engine.Tensor, len(c.pools))
+	for i, p := range c.pools {
+		ks[i], vs[i] = p.CellStore.Tokens(from, lo, hi)
+	}
+	if own != nil {
+		own()
+	}
+	for i, p := range c.pools {
+		p.Write(to, lo, ks[i], vs[i])
+	}
 }
 
 // cellLayer is a layer's part of the stores: the pool its caches are lent to,
@@ -290,6 +316,7 @@ func (m *Model) SetCells(b engine.Backend, n int) bool {
 	c := &cells{table: engine.NewCellTable(n), lent: map[int]int{}}
 	for _, l := range layers {
 		*l.pool = &cellPool{cp.CellStore(c.table, l.hk, l.d, l.dv), c, l.budget}
+		c.pools = append(c.pools, *l.pool)
 	}
 	m.cells = c
 	return true
@@ -321,7 +348,35 @@ func (p *cellPool) Keys(id, from, to int) engine.Tensor {
 	return k
 }
 
-func (p *cellPool) Cut(id, n int) { p.of.table.Truncate(id, n) }
+// Cut inside a block another conversation holds, the tokens it keeps of it
+// are copied to a block of its own, in every store: its next token is
+// written after them.
+func (p *cellPool) Cut(id, n int) {
+	t := p.of.table
+	t.Truncate(id, n)
+	if !t.TailShared(id) {
+		return
+	}
+	n = t.Len(id)
+	p.of.copyTail(id, id, n/engine.CellBlock*engine.CellBlock, n, func() {
+		if !t.OwnTail(id) {
+			panic("ggml: no room on the device for the block of a conversation cut back in the store of cells")
+		}
+	})
+}
+
+// Share is a conversation of the first n tokens of id, on the same blocks
+// but the last one if it is not whole, whose tokens are copied.
+func (p *cellPool) Share(id, n int) (to int, ok bool) {
+	if !ShareBlocks {
+		return -1, false
+	}
+	if to, ok = p.of.table.Share(id, n); !ok {
+		return -1, false
+	}
+	p.of.copyTail(id, to, n/engine.CellBlock*engine.CellBlock, n, nil)
+	return to, true
+}
 
 // newCaches is a session's qwen.Session.NewCache: each time its first
 // indexed layer's cache is asked for, a conversation is added to the table,
@@ -500,28 +555,42 @@ func (p *cellPool) AttendPicked(q engine.Tensor, lens []int, scale float32, pick
 
 // CellsShort is how many blocks more than are free the model's store needs
 // for conversation s, nil for none, to be of tokens, and each of others to
-// take one token more; 0 without a store.
-func (m *Model) CellsShort(s *qwen.Session, tokens int, others []*qwen.Session) int {
+// take one token more; 0 without a store. s is cut to its first keep tokens
+// before it grows, or, with share, starts again from share tokens of another
+// conversation, whose whole blocks it holds too (ShareBlocks).
+func (m *Model) CellsShort(s *qwen.Session, keep, share, tokens int, others []*qwen.Session) int {
 	if m.cells == nil {
 		return 0
 	}
-	held := func(s *qwen.Session) int {
+	t := m.cells.table
+	// held is a conversation's row of the store and its length, -1 for none.
+	held := func(s *qwen.Session) (id, n int) {
 		if s == nil {
-			return 0
+			return -1, 0
 		}
 		for _, c := range s.Caches {
 			if kv, ok := c.(*qwen.KVCache); ok {
-				if p, _ := kv.Lent(); p != nil {
-					return kv.Len()
+				if p, id := kv.Lent(); p != nil {
+					return id, kv.Len()
 				}
 			}
 		}
-		return 0
+		return -1, 0
 	}
-	need := engine.CellBlocks(tokens) - engine.CellBlocks(held(s))
+	if share > 0 {
+		keep = 0
+	}
+	need := engine.CellBlocks(tokens)
+	if id, _ := held(s); id >= 0 {
+		need = t.Need(id, keep, tokens)
+	}
+	need -= share / engine.CellBlock
 	for _, o := range others {
-		n := held(o)
+		_, n := held(o)
 		need += engine.CellBlocks(n+1) - engine.CellBlocks(n)
 	}
-	return max(0, need-m.cells.table.Free())
+	// What is not whole of the shared tokens is copied before s lets go of
+	// what it held.
+	first := engine.CellBlocks(share % engine.CellBlock)
+	return max(0, need-t.Free(), first-t.Free())
 }

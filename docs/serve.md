@@ -80,6 +80,46 @@ MEMDOORLLM_PARALLEL=12 memdoorllm serve --model Qwen3.8-27B-4bit
 
 On an NVIDIA GPU the Qwen3.5 family decodes on rows that stay in place: a conversation keeps its row between calls. Conversations too long for the rows' pools decode on moving rows. `MEMDOORLLM_FIXED_ROWS=0` turns the mode off ([flags.md](flags.md), finding 157).
 
+## Agents that share a prompt
+
+A conversation's tokens are kept on the GPU as keys and values, in one store
+cut into blocks of 128 tokens. Agents of one team begin with the same system
+prompt. Each used to hold a copy of it; now they hold the same blocks:
+
+```
+before   agent 1  [prompt][own]      after   agent 1  ┐          ┌ [own]
+         agent 2  [prompt][own]              agent 2  ├ [prompt] ┼ [own]
+         agent 3  [prompt][own]              agent 3  ┘          └ [own]
+```
+
+| Case | What happens |
+|---|---|
+| A new conversation begins like another one | it points to that one's whole blocks and copies only the tokens left over, fewer than 128 |
+| A conversation ends or is dropped | a block is free once no conversation holds it |
+| A turn is edited back to inside a shared block | that block is copied first, so the others keep theirs |
+| A new prompt asks for room | it is not charged for the blocks it will share |
+
+Qwen4-35B-A3B on an RTX 3090, two rounds each (finding 472 in
+[performance.md](performance.md)):
+
+| Load | A copy each | Shared |
+|---|---|---|
+| 7 agents, a prompt of 9,000 words | 149, 145 tok/s | 207, 205 tok/s |
+| its first token, median | 1.32, 1.63 s | 0.67, 0.67 s |
+| its conversations dropped for room | 27, 29 | 2, 3 |
+| 10 agents on 7 slots, the same length | 175, 173 tok/s | 203, 200 tok/s |
+| its slowest tenth of turns, from | 8.24, 8.36 s | 9.06, 8.98 s |
+| 7 agents, a prompt of 3,000 words | 169, 187 tok/s | 190, 187 tok/s |
+
+The gain comes where the copies do not fit on the card. Where they fit, or
+nothing is shared, the speed is the same.
+
+It is on by default for Qwen4's architecture on CUDA from two streams, and
+`MEMDOORLLM_SHARE_BLOCKS=0` turns it off. Other models in the store take it with
+`MEMDOORLLM_SHARE_BLOCKS=1`, not measured. The first two conversations each read
+and hold the prompt; the third is the first to share. The one shared from must
+still be in a slot. Recurrent states are not shared.
+
 ## Metrics
 
 `GET /metrics` answers the server's counts since it started, in the

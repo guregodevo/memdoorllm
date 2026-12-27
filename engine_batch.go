@@ -800,17 +800,32 @@ func (e *Engine) decoding() []*qwen.Session {
 	return ss
 }
 
-// cellsRoom makes room in the store of cells (MEMDOORLLM_CELLS) for
-// conversation s, nil for none, to be of tokens and each of others to take
+// cellsRoom makes room in the store of cells (MEMDOORLLM_CELLS) for the
+// prompt ids on slot, -1 for none, to be of tokens and each of others to take
 // one more: the conversations that wait for their next call stay in the
 // store, and the least recently used are dropped, to be read again at that
-// call. False when too few blocks are free with none left to drop.
-func (e *Engine) cellsRoom(s *qwen.Session, tokens int, others []*qwen.Session) bool {
+// call. False when too few blocks are free with none left to drop. The
+// blocks the prompt will share with another conversation (startFromShared)
+// are not asked for, and that conversation is kept until the prompt has
+// started from it, unless only its own blocks make the room.
+func (e *Engine) cellsRoom(slot int, ids []int32, tokens int, others []*qwen.Session) bool {
 	if e.q35 == nil {
 		return true
 	}
+	var s *qwen.Session
+	keep, share := 0, 0
+	if slot >= 0 {
+		s = e.slots[slot]
+		if e.inCells && qwen35.ShareBlocks && len(ids) > 1 {
+			var src, at int
+			src, at, keep, _ = e.sharedSource(slot, ids)
+			if forkPrefix && src >= 0 && e.slots[src].InPlace() {
+				share, e.startsFrom = at, e.slots[src]
+			}
+		}
+	}
 	for {
-		short := e.q35.CellsShort(s, tokens, others)
+		short := e.q35.CellsShort(s, keep, share, tokens, others)
 		if short == 0 {
 			return true
 		}
@@ -818,7 +833,10 @@ func (e *Engine) cellsRoom(s *qwen.Session, tokens int, others []*qwen.Session) 
 			continue
 		}
 		if !e.dropWaiting() {
-			return false
+			if share == 0 {
+				return false
+			}
+			share, e.startsFrom = 0, nil
 		}
 	}
 }
@@ -1026,31 +1044,15 @@ func (e *Engine) forgetParkedOver(keep int) []engine.Tensor {
 // conversation gives as much (its next turn). 8 agents of the 27B whose
 // conversations begin with one system prompt of 8,004 tokens read it again
 // at each new conversation: ~100k of the ~350k prompt tokens of 150 calls
-// (RTX 5090, 2026-12-05). MEMDOORLLM_FORK_PREFIX=0 turns it off.
+// (RTX 5090, 2026-12-05). MEMDOORLLM_FORK_PREFIX=0 turns it off. With
+// MEMDOORLLM_SHARE_BLOCKS=1 the keys and values in a store of cells are not
+// copied: both conversations hold the same whole blocks.
 func (e *Engine) startFromShared(slot int, ids []int32) {
 	if !forkPrefix || len(ids) < 2 {
 		return
 	}
 	dst := e.slots[slot]
-	own := sharedPrefix(dst.IDs, ids)
-	if own < len(dst.IDs) {
-		own = dst.MarkAtOrBelow(own) // not its next turn: what it can return to
-	}
-	src, at, shared := -1, own, 0
-	for i, s := range e.slots {
-		if i == slot || s == nil {
-			continue
-		}
-		have := s.IDs
-		if e.slotBusy[i] && e.slotPrompt[i] != nil {
-			have = e.slotPrompt[i] // a reply decodes: the prompt it answers
-		}
-		n := min(sharedPrefix(have, ids), len(ids)-1)
-		shared = max(shared, n)
-		if m := s.MarkAtOrBelow(n); m > at {
-			src, at = i, m
-		}
-	}
+	src, at, own, shared := e.sharedSource(slot, ids)
 	if src >= 0 {
 		t := time.Now()
 		if dst.ForkFrom(e.bk, e.slots[src], ids[:at]) {
@@ -1072,6 +1074,34 @@ func (e *Engine) startFromShared(slot int, ids []int32) {
 	if shared > own {
 		dst.MarkAt = shared
 	}
+}
+
+// sharedSource is the slot whose conversation a prompt on slot starts from,
+// -1 when the slot's own gives as much, and the tokens it starts with; own is
+// what the slot's own conversation gives, and shared the most tokens the
+// prompt shares with another one.
+func (e *Engine) sharedSource(slot int, ids []int32) (src, at, own, shared int) {
+	dst := e.slots[slot]
+	own = sharedPrefix(dst.IDs, ids)
+	if own < len(dst.IDs) {
+		own = dst.MarkAtOrBelow(own) // not its next turn: what it can return to
+	}
+	src, at = -1, own
+	for i, s := range e.slots {
+		if i == slot || s == nil {
+			continue
+		}
+		have := s.IDs
+		if e.slotBusy[i] && e.slotPrompt[i] != nil {
+			have = e.slotPrompt[i] // a reply decodes: the prompt it answers
+		}
+		n := min(sharedPrefix(have, ids), len(ids)-1)
+		shared = max(shared, n)
+		if m := s.MarkAtOrBelow(n); m > at {
+			src, at = i, m
+		}
+	}
+	return src, at, own, shared
 }
 
 // sameConversation is whether a prompt that shares n tokens with slot i is
@@ -1191,7 +1221,7 @@ func (e *Engine) beginEncoded(q encodedChat, grp *promptGroup) (Reply, error) {
 	if !e.stateRoom(slot, room) && replies > 0 {
 		return nil, fmt.Errorf("%w: no room for one more reply's states beside %d", ErrNoRoom, replies)
 	}
-	if !e.cellsRoom(e.slots[slot], room, e.decoding()) {
+	if !e.cellsRoom(slot, ids, room, e.decoding()) {
 		if replies == 0 && grp.tokens() == 0 {
 			return nil, fmt.Errorf("%w: a prompt of %d tokens, more than the store of cells holds (MEMDOORLLM_CELLS)", ErrTooLong, len(ids))
 		}
@@ -1289,7 +1319,7 @@ func (e *Engine) smallerChunk(slot int, ids []int32) bool {
 		return false
 	}
 	log.Printf("memdoorllm: no room on the device for the prompt on slot %d (%d tokens): it is read again in chunks of %d", slot, len(ids), leastChunk)
-	return e.stateRoom(slot, len(ids)+1) && e.cellsRoom(e.slots[slot], len(ids)+1, e.decoding())
+	return e.stateRoom(slot, len(ids)+1) && e.cellsRoom(slot, ids, len(ids)+1, e.decoding())
 }
 
 // beginSlotCaught is beginSlot with the backend's no-room panic as ErrNoRoom.

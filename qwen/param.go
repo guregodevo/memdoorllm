@@ -51,7 +51,8 @@ func (s *Session) MarkAtOrBelow(n int) int {
 
 // ForkFrom starts this session from the first tokens of src's conversation,
 // prefix, a length src is marked at (MarkAtOrBelow): each cache from src's
-// (Forker), the tokens, and the mark there, so that the next conversation
+// (Forker; those in a PlacelessPool that shares hold the same blocks), the
+// tokens, and the mark there, so that the next conversation
 // can start from this one as well. The caller gives the tokens: while src
 // decodes a reply its IDs are still its last turn's. What the session held
 // is dropped. src stays as it is, its mark used. False, with nothing
@@ -62,12 +63,25 @@ func (s *Session) ForkFrom(b engine.Backend, src *Session, prefix []int32) bool 
 		return false
 	}
 	caches := make([]LayerCache, len(src.Caches))
+	row, shares := -1, true // src's row shared, for every cache in a PlacelessPool
 	for i, c := range src.Caches {
-		f, ok := c.(Forker)
-		if !ok {
-			return false
+		if kv, ok := c.(*KVCache); ok && shares && kv.placeless() != nil && n <= kv.Len() {
+			if row < 0 {
+				row, shares = kv.placeless().Share(kv.row, n)
+			}
+			if shares {
+				to := &KVCache{}
+				to.Lend(kv.pool, row, n)
+				caches[i] = to
+				continue
+			}
 		}
-		if caches[i], ok = f.Fork(b, n); !ok {
+		f, ok := c.(Forker)
+		if ok {
+			caches[i], ok = f.Fork(b, n)
+		}
+		if !ok {
+			leaveAll(caches[:i])
 			return false
 		}
 	}

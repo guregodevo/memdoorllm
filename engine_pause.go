@@ -62,7 +62,7 @@ func (e *Engine) pauseFor(rs []Reply) ([]Reply, bool) {
 		return nil, false
 	}
 	rs = slices.DeleteFunc(slices.Clone(rs), func(r Reply) bool { return e.isPaused(r.(*chatGen).slot) })
-	for e.q35.CellsShort(nil, 0, e.decoding()) > 0 {
+	for e.q35.CellsShort(nil, 0, 0, 0, e.decoding()) > 0 {
 		if e.between {
 			return nil, false
 		}
@@ -76,7 +76,7 @@ func (e *Engine) pauseFor(rs []Reply) ([]Reply, bool) {
 				last = i
 			}
 		}
-		if e.cellsRoom(nil, 0, e.decoding()) {
+		if e.cellsRoom(-1, nil, 0, e.decoding()) {
 			break
 		}
 		c := rs[last].(*chatGen)
@@ -137,7 +137,7 @@ func (e *Engine) resumePaused() {
 		n := c.g.Size()
 		e.beginning = c.slot
 		room := n + 1 + e.cellsMargin(n)
-		fits := e.stateRoom(c.slot, room) && e.cellsRoom(e.slots[c.slot], room, e.decoding())
+		fits := e.stateRoom(c.slot, room) && e.cellsRoom(c.slot, c.g.Tokens(), room, e.decoding())
 		if fits {
 			e.drainSteps()
 			e.resuming = c.g

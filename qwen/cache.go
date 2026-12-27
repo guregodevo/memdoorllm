@@ -196,6 +196,10 @@ type PlacelessPool interface {
 	Keys(row, from, to int) engine.Tensor
 	// Cut keeps the row's first n tokens.
 	Cut(row, n int)
+	// Share is a new row of the row's first n tokens, for every cache of
+	// the conversation: the caches of one conversation are the same row of
+	// their pools. False when the pool copies instead (Row).
+	Share(row, n int) (to int, ok bool)
 }
 
 // placeless is the PlacelessPool the cache lives in, nil when it does not.

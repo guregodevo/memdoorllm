@@ -14,11 +14,17 @@ const CellBlock = 128
 // need and no more. A reply that ends keeps its blocks where they are, a
 // conversation cut back or dropped gives them back, and nothing is copied
 // for either. It is the engine thread's alone.
+//
+// Conversations that begin with the same tokens may hold the same blocks
+// (Share). A block of several is whole in each of them, so none writes in
+// it: only a conversation cut back inside one would, and it takes a block of
+// its own first (OwnTail).
 type CellTable struct {
 	cells int
 	free  []int32 // the first cell of each free block, the next to take last
 	rows  map[int]*cellRow
 	next  int
+	more  map[int32]int // the conversations past the first that hold a block
 }
 
 type cellRow struct {
@@ -28,7 +34,7 @@ type cellRow struct {
 
 // NewCellTable is a table of the whole blocks in cells cells, all free.
 func NewCellTable(cells int) *CellTable {
-	t := &CellTable{cells: cells / CellBlock * CellBlock, rows: map[int]*cellRow{}}
+	t := &CellTable{cells: cells / CellBlock * CellBlock, rows: map[int]*cellRow{}, more: map[int32]int{}}
 	for c := t.cells - CellBlock; c >= 0; c -= CellBlock {
 		t.free = append(t.free, int32(c))
 	}
@@ -63,27 +69,38 @@ func (t *CellTable) Resize(cells int, move func(from []int32)) bool {
 	for i := range from {
 		from[i] = -1
 	}
-	var out []*int32 // the blocks past the new end
+	var out []int32 // the blocks past the new end, each once
+	to := map[int32]int32{}
 	for _, r := range t.rows {
-		for i := range r.blocks {
-			if b := int(r.blocks[i]) / CellBlock; b < now {
+		for _, c := range r.blocks {
+			if b := int(c) / CellBlock; b < now {
 				from[b] = int32(b)
-			} else {
-				out = append(out, &r.blocks[i])
+			} else if _, seen := to[c]; !seen {
+				to[c] = -1
+				out = append(out, c)
 			}
 		}
 	}
-	to := make([]int32, len(out))
 	at := 0
-	for i, b := range out {
+	for _, c := range out {
 		for from[at] >= 0 {
 			at++
 		}
-		from[at], to[i] = *b/CellBlock, int32(at)*CellBlock
+		from[at], to[c] = c/CellBlock, int32(at)*CellBlock
 	}
 	move(from)
-	for i, b := range out {
-		*b = to[i]
+	for _, r := range t.rows {
+		for i, c := range r.blocks {
+			if n, moved := to[c]; moved {
+				r.blocks[i] = n
+			}
+		}
+	}
+	for _, c := range out {
+		if n := t.more[c]; n > 0 {
+			delete(t.more, c)
+			t.more[to[c]] = n
+		}
 	}
 	t.cells, t.free = now*CellBlock, t.free[:0]
 	for i := now - 1; i >= 0; i-- {
@@ -104,6 +121,84 @@ func (t *CellTable) Add(n int) (id int, ok bool) {
 	}
 	t.next++
 	return t.next - 1, true
+}
+
+// Share makes a conversation of the first n tokens of conversation id and
+// returns its id: the whole blocks of them are the same blocks, held by
+// both, and the tokens left, fewer than a block, have a block of its own the
+// caller copies them to. False, and nothing changed, when none is free.
+func (t *CellTable) Share(id, n int) (to int, ok bool) {
+	r := t.row(id)
+	if n > r.n {
+		panic(fmt.Sprintf("engine: %d tokens shared of a conversation of %d", n, r.n))
+	}
+	whole := n / CellBlock
+	if CellBlocks(n)-whole > len(t.free) {
+		return 0, false
+	}
+	to = t.next
+	t.next++
+	t.rows[to] = &cellRow{blocks: append([]int32(nil), r.blocks[:whole]...), n: whole * CellBlock}
+	for _, c := range r.blocks[:whole] {
+		t.more[c]++
+	}
+	t.Extend(to, n)
+	return to, true
+}
+
+// TailShared reports whether conversation id ends inside a block another one
+// holds too: its next token would be written over the other's.
+func (t *CellTable) TailShared(id int) bool {
+	r := t.row(id)
+	return r.n%CellBlock != 0 && t.more[r.blocks[len(r.blocks)-1]] > 0
+}
+
+// OwnTail gives conversation id a block of its own in the place of its last
+// one, whose tokens the caller copies. False, and nothing changed, when none
+// is free.
+func (t *CellTable) OwnTail(id int) bool {
+	last := len(t.free) - 1
+	if last < 0 {
+		return false
+	}
+	r := t.row(id)
+	was := r.blocks[len(r.blocks)-1]
+	r.blocks[len(r.blocks)-1] = t.free[last]
+	t.free = t.free[:last]
+	t.giveBack(was)
+	return true
+}
+
+// giveBack is a conversation letting go of the block at cell c, free once no
+// other holds it.
+func (t *CellTable) giveBack(c int32) {
+	switch n := t.more[c]; {
+	case n > 1:
+		t.more[c] = n - 1
+	case n == 1:
+		delete(t.more, c)
+	default:
+		t.free = append(t.free, c)
+	}
+}
+
+// Need is the free blocks conversation id takes to be cut to its first keep
+// tokens and then grow to n: fewer than none when it gives some back. The
+// blocks it shares are not given back to anyone by the cut.
+func (t *CellTable) Need(id, keep, n int) int {
+	r := t.row(id)
+	keep = min(keep, r.n)
+	k := CellBlocks(keep)
+	need := CellBlocks(n) - k
+	for _, c := range r.blocks[k:] {
+		if t.more[c] == 0 {
+			need--
+		}
+	}
+	if keep%CellBlock != 0 && t.more[r.blocks[k-1]] > 0 {
+		need++ // OwnTail
+	}
+	return need
 }
 
 func (t *CellTable) row(id int) *cellRow {
@@ -149,7 +244,8 @@ func (t *CellTable) Short(ids []int) int {
 }
 
 // Truncate cuts conversation id to its first n tokens and frees the blocks
-// past them.
+// past them that no other holds. Cut inside a block another holds
+// (TailShared), it needs one of its own before its next token (OwnTail).
 func (t *CellTable) Truncate(id, n int) {
 	r := t.row(id)
 	if n >= r.n {
@@ -157,7 +253,7 @@ func (t *CellTable) Truncate(id, n int) {
 	}
 	keep := CellBlocks(n)
 	for i := len(r.blocks) - 1; i >= keep; i-- {
-		t.free = append(t.free, r.blocks[i])
+		t.giveBack(r.blocks[i])
 	}
 	r.blocks, r.n = r.blocks[:keep], n
 }
