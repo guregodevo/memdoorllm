@@ -29,8 +29,9 @@ func CellsWanted() int {
 	return max(0, n)
 }
 
-// ShareBlocks is MEMDOORLLM_SHARE_BLOCKS=1, on by default for Qwen4's
-// architecture on CUDA from two streams, 0 to turn it off (finding 472): a
+// ShareBlocks is MEMDOORLLM_SHARE_BLOCKS=1, on by default for every
+// model in the store on CUDA from two streams, 0 to turn it off (findings
+// 472 and 473): a
 // conversation that starts from another's prefix holds the same whole blocks
 // of the store, not a copy of them.
 var ShareBlocks = envvar.Getenv("MEMDOORLLM_SHARE_BLOCKS") == "1"

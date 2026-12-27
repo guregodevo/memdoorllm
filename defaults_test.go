@@ -47,11 +47,11 @@ func TestTheFastPathsAreOnByDefaultOnlyWhereTheyWereMeasuredBetter(t *testing.T)
 		want     map[string]string
 	}{
 		{true, deltaNet, 1, with(nil)},
-		{true, deltaNet, 2, with(map[string]string{"MEMDOORLLM_CELLS": "auto", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_ROOMY_ROWS": "1", "MEMDOORLLM_HOST_MARKS": "1", "MEMDOORLLM_SLICE_ALWAYS": "1",
+		{true, deltaNet, 2, with(map[string]string{"MEMDOORLLM_CELLS": "auto", "MEMDOORLLM_SHARE_BLOCKS": "1", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_ROOMY_ROWS": "1", "MEMDOORLLM_HOST_MARKS": "1", "MEMDOORLLM_SLICE_ALWAYS": "1",
 			"MEMDOORLLM_FIXED_ROWS": "1", "MEMDOORLLM_HOLD_BY_GATE": "1", "MEMDOORLLM_ROW_PREFIX": "1", "MEMDOORLLM_PREFILL_SLICE": "512", "MEMDOORLLM_GGML_REPLAY_AHEAD": "32"})},
-		{true, deltaNet, 12, with(map[string]string{"MEMDOORLLM_PREFILL_ALL": "20", "MEMDOORLLM_CELLS": "auto", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_ROOMY_ROWS": "1", "MEMDOORLLM_HOST_MARKS": "1", "MEMDOORLLM_SLICE_ALWAYS": "1",
+		{true, deltaNet, 12, with(map[string]string{"MEMDOORLLM_PREFILL_ALL": "20", "MEMDOORLLM_CELLS": "auto", "MEMDOORLLM_SHARE_BLOCKS": "1", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_ROOMY_ROWS": "1", "MEMDOORLLM_HOST_MARKS": "1", "MEMDOORLLM_SLICE_ALWAYS": "1",
 			"MEMDOORLLM_FIXED_ROWS": "1", "MEMDOORLLM_HOLD_BY_GATE": "1", "MEMDOORLLM_ROW_PREFIX": "1", "MEMDOORLLM_PREFILL_SLICE": "512", "MEMDOORLLM_GGML_REPLAY_AHEAD": "32"})},
-		{true, deltaNet, 20, with(map[string]string{"MEMDOORLLM_PREFILL_ALL": "20", "MEMDOORLLM_CELLS": "auto", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_ROOMY_ROWS": "1", "MEMDOORLLM_HOST_MARKS": "1", "MEMDOORLLM_SLICE_ALWAYS": "1",
+		{true, deltaNet, 20, with(map[string]string{"MEMDOORLLM_PREFILL_ALL": "20", "MEMDOORLLM_CELLS": "auto", "MEMDOORLLM_SHARE_BLOCKS": "1", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_ROOMY_ROWS": "1", "MEMDOORLLM_HOST_MARKS": "1", "MEMDOORLLM_SLICE_ALWAYS": "1",
 			"MEMDOORLLM_FIXED_ROWS": "1", "MEMDOORLLM_HOLD_BY_GATE": "1", "MEMDOORLLM_ROW_PREFIX": "1", "MEMDOORLLM_PREFILL_SLICE": "512", "MEMDOORLLM_GGML_REPLAY_AHEAD": "32"})},
 		{false, deltaNet, 20, map[string]string{}},
 		{true, inkling, 1, map[string]string{"MEMDOORLLM_GGML_FLATCONV": "1", "MEMDOORLLM_GGML_SHORTDOTS": "1", "MEMDOORLLM_GGML_REL_FA": "1", "MEMDOORLLM_GGML_MXFP8": "q8_0",
@@ -420,10 +420,10 @@ func TestTheStoreOfCellsIsOnByDefaultForEveryDescribedModel(t *testing.T) {
 	}
 }
 
-// SHARED BLOCKS ARE ON BY DEFAULT WHERE THEY WERE MEASURED: Qwen4's
-// architecture on CUDA from two streams, applied and not only printed; 0 in
-// the environment keeps them off.
-func TestSharedBlocksAreOnByDefaultForQwen4(t *testing.T) {
+// SHARED BLOCKS ARE ON BY DEFAULT FOR EVERY MODEL IN THE STORE OF CELLS, on
+// CUDA from two streams, applied and not only printed; 0 in the environment
+// keeps them off. Inkling 2's own store does not share.
+func TestSharedBlocksAreOnByDefaultForEveryModelInTheStore(t *testing.T) {
 	const k = "MEMDOORLLM_SHARE_BLOCKS"
 	old := qwen35.ShareBlocks
 	t.Cleanup(func() { qwen35.ShareBlocks = old })
@@ -431,13 +431,19 @@ func TestSharedBlocksAreOnByDefaultForQwen4(t *testing.T) {
 	if on[k] != "1" {
 		t.Fatalf("%s is %q for Qwen4 at 7 streams, want 1", k, on[k])
 	}
-	for _, a := range []arch{{plain: true}, {deltaNet: true}} {
-		if v, set := defaultFastPaths(true, a, 7)[k]; set {
-			t.Errorf("%s is %q for %+v, where it was not measured", k, v, a)
+	for _, a := range []arch{{hyper: true}, {plain: true}, {deltaNet: true}} {
+		if v := defaultFastPaths(true, a, 7)[k]; v != "1" {
+			t.Errorf("%s is %q for %+v at 7 streams, want 1", k, v, a)
+		}
+		if _, set := defaultFastPaths(true, a, 1)[k]; set {
+			t.Errorf("%s is on for %+v at one stream, which keeps no store", k, a)
+		}
+		if _, set := defaultFastPaths(false, a, 7)[k]; set {
+			t.Errorf("%s is on for %+v off CUDA, which keeps no store", k, a)
 		}
 	}
-	if _, set := defaultFastPaths(true, arch{hyper: true}, 1)[k]; set {
-		t.Errorf("%s is on for one stream, which keeps no store", k)
+	if _, set := defaultFastPaths(true, arch{relAttn: true}, 7)[k]; set {
+		t.Errorf("%s is on for Inkling 2, whose store does not share", k)
 	}
 	off := func(name string) (string, bool) { return "0", name == k }
 	if _, set := unsetFastPaths(on, off)[k]; set {
