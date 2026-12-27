@@ -121,9 +121,9 @@ writes more in all, and the median turn ends sooner.
 The gain comes where the copies do not fit on the card. Where they fit, or
 nothing is shared, the speed is the same.
 
-It is on by default for Qwen4's architecture on CUDA from two streams, and
-`MEMDOORLLM_SHARE_BLOCKS=0` turns it off. Other models in the store take it with
-`MEMDOORLLM_SHARE_BLOCKS=1`, not measured. The first two conversations each read
+It is on by default on CUDA from two streams for every model but Inkling 2,
+whose store of its own does not share. `MEMDOORLLM_SHARE_BLOCKS=0` turns it off.
+The speed was compared on Qwen4 only (finding 473). The first two conversations each read
 and hold the prompt; the third is the first to share. The one shared from must
 still be in a slot. Recurrent states are not shared.
 

@@ -234,15 +234,19 @@ var fastPaths = func() []fastPath {
 	// 75,341, 8 prompts of 4,000 words 19 to 24% faster, short loads within 4%
 	// of their rate (finding 462). Every model on its description keeps them
 	// there (finding 463): what a layer holds is read from the description.
-	out = append(out, fastPath{"MEMDOORLLM_CELLS", "auto", func(a arch, cuda bool, parallel int) bool {
+	inStore := func(a arch, cuda bool, parallel int) bool {
 		return cuda && (a.hyper || a.plain || a.deltaNet) && parallel >= 2
-	}})
+	}
+	out = append(out, fastPath{"MEMDOORLLM_CELLS", "auto", inStore})
 	// Conversations that begin with the same tokens hold the same blocks of
 	// that store: 7 agents on a prompt of 9,000 words 148.7, 144.9 -> 206.7,
 	// 205.1 tok/s, 10 on 7 slots 174.9, 172.5 -> 202.9, 200.3 with a turn's
 	// p90 8.24, 8.36 -> 9.06, 8.98 s, the loads that share nothing the same
-	// (RTX 3090, finding 472). Qwen4's architecture, the one measured.
-	out = append(out, fastPath{"MEMDOORLLM_SHARE_BLOCKS", "1", hyperFrom(2)})
+	// (RTX 3090, finding 472: Qwen4). On for every model in the store, by
+	// decision and not by a measurement on each (finding 473): copies are
+	// what fills the card, whatever the model. Inkling 2 keeps a store of
+	// its own (inkling2/cells.go), which does not share.
+	out = append(out, fastPath{"MEMDOORLLM_SHARE_BLOCKS", "1", inStore})
 	// A model with no family on the delta net architecture's stack: the
 	// paths of its rows, prompts and draws that read no delta net.
 	// Mistral-7B-Instruct v0.3 4-bit on an RTX 5090, 40 slots, arms one

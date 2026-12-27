@@ -29,7 +29,12 @@ func onCPU(t *testing.T) {
 
 func qwen4Engine(t *testing.T) *Engine {
 	t.Helper()
-	dir := filepath.Join("qwen35", "testdata", "qwen4", "tiny-f32")
+	return describedEngine(t, filepath.Join("qwen35", "testdata", "qwen4", "tiny-f32"))
+}
+
+// describedEngine is qwen4Engine for the tiny model in dir.
+func describedEngine(t *testing.T, dir string) *Engine {
+	t.Helper()
 	cfg, err := qwen.LoadConfig(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -805,6 +810,12 @@ func TestQwen4TheStoreShrinksForAnotherReply(t *testing.T) {
 // the third and the fourth prompt each take 4 blocks fewer (512 of the 600
 // tokens), and a store with no room for a copy of them holds all four.
 func TestQwen4AConversationFromASharedPrefixIsReadInTheStore(t *testing.T) {
+	checkSharedPrefixInTheStore(t, qwen4Engine)
+}
+
+// checkSharedPrefixInTheStore is that test on the model open gives.
+func checkSharedPrefixInTheStore(t *testing.T, open func(*testing.T) *Engine) {
+	t.Helper()
 	onCPU(t)
 	t.Setenv("MEMDOORLLM_GGML_JIT_TUNE", "0")
 	t.Setenv("MEMDOORLLM_GGML_INDEX_MASK", "1")
@@ -818,8 +829,9 @@ func TestQwen4AConversationFromASharedPrefixIsReadInTheStore(t *testing.T) {
 	engine.MoveRows, fixedRows, beginLate = true, false, true
 	run := func(fork, share bool, blocks int) (got [4][]int32, forked, free int) {
 		forkPrefix, qwen35.ShareBlocks = fork, share
-		e := qwen4Engine(t)
-		if !e.q35.SetPooledKeys(e.bk, true) || !e.q35.SetCells(e.bk, blocks*engine.CellBlock) {
+		e := open(t)
+		e.q35.SetPooledKeys(e.bk, true) // an indexed layer's; SetCells refuses without
+		if !e.q35.SetCells(e.bk, blocks*engine.CellBlock) {
 			t.Skip("this backend keeps no store of cells")
 		}
 		pinAll(e.bk)
