@@ -916,3 +916,62 @@ func checkSharedPrefixInTheStore(t *testing.T, open func(*testing.T) *Engine) {
 		t.Errorf("a store of %d blocks: %d conversations started from another's prefix, want %d", tight, sharing, forked)
 	}
 }
+
+// AFTER A FAILURE THE STORE IS THE ONE IT BEGAN WITH, EMPTY.
+//
+// The server drops every conversation when the engine fails under a request
+// (serve.engineFailed). A store that had grown over the whole device stayed
+// as it was, and failed the next request as it did the last (#552).
+func TestAStoreIsMadeAgainAfterAFailure(t *testing.T) {
+	onCPU(t)
+	t.Setenv("MEMDOORLLM_GGML_JIT_TUNE", "0")
+	t.Setenv("MEMDOORLLM_GGML_INDEX_MASK", "1")
+	withParallel(t, 2)
+	oldMove, oldFixed, oldLate := engine.MoveRows, fixedRows, beginLate
+	oldBudget, oldState, oldHeld := tokenBudget, stateTokens, cellsHeld
+	t.Cleanup(func() {
+		engine.MoveRows, fixedRows, beginLate = oldMove, oldFixed, oldLate
+		tokenBudget, stateTokens, cellsHeld = oldBudget, oldState, oldHeld
+	})
+	engine.MoveRows, fixedRows, beginLate = true, false, true
+	e := qwen4Engine(t)
+	if !e.q35.SetPooledKeys(e.bk, true) || !e.q35.SetCells(e.bk, 8*engine.CellBlock) {
+		t.Skip("this backend keeps no store of cells")
+	}
+	pinAll(e.bk)
+	tokenBudget, stateTokens, cellsHeld, e.inCells = 0, 0, true, true
+	mlxComputeMu.Lock()
+	e.slotSessions()
+	mlxComputeMu.Unlock()
+	reply := func() []int32 {
+		ids := make([]int32, 300)
+		for i := range ids {
+			ids[i] = int32((i*7 + 3) % 120)
+		}
+		mlxComputeMu.Lock()
+		r, err := e.beginEncoded(encodedChat{ids: ids, maxTok: 12}, nil)
+		mlxComputeMu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for steps := 0; !r.Done() && steps < 50; steps++ {
+			e.StepChats([]Reply{r})
+		}
+		return e.finishSlot(r.(*chatGen))
+	}
+	want := reply()
+	if len(want) == 0 || !e.q35.ResizeCells(e.bk, 20*engine.CellBlock) {
+		t.Fatalf("a reply of %d tokens, and the store grown", len(want))
+	}
+	e.elastic = &elasticCells{start: 6 * engine.CellBlock, most: 20 * engine.CellBlock, room: func(int, bool) int64 { return 0 }}
+	oldFree := cellsFree
+	cellsFree = func(engine.Backend, int64) int64 { return 1 << 30 }
+	t.Cleanup(func() { cellsFree = oldFree })
+	e.ResetSessions()
+	if n, free := e.q35.Cells(); n != 6*engine.CellBlock || free != 6 {
+		t.Errorf("a store of %d tokens with %d blocks free, want %d and 6", n, free, 6*engine.CellBlock)
+	}
+	if got := reply(); !slices.Equal(got, want) {
+		t.Errorf("the reply after a failure %v, want %v", got, want)
+	}
+}

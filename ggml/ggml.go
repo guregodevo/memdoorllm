@@ -344,6 +344,7 @@ type Backend struct {
 	// and the causal mask of a shape. Uploaded once, pinned.
 	positions map[[2]int]*tensor
 	masks     map[[4]int]*tensor
+	masksMade int64 // the bytes of the masks made since the last Sweep
 	// seqIDs are 0..n-1 by n, the states ssm_scan reads (SSMScan).
 	seqIDs map[int]*tensor
 	// lagOrder holds, per (heads, kernel), the index that puts a dynamic
@@ -1546,6 +1547,8 @@ func (b *Backend) flushLocked() {
 		// in chunks of 1,024 asked 1,019 MiB beside a slice's 810 MiB and
 		// found no room (RTX 3090, 2026-12-23).
 		need += b.liveBatches(galloc)
+		// And the chunk's masks, which are leaves and not in the graph.
+		need += b.masksMade
 		b.laidOut = max(b.laidOut, need)
 		if b.chunk.asked > 0 {
 			b.chunk.peak = max(b.chunk.peak, need)
@@ -2437,6 +2440,7 @@ func (b *Backend) Sweep() {
 	func() {
 		defer func() { b.sweeping = false; b.mu.Unlock() }()
 		b.flushLocked()
+		b.dropMasks()
 	}()
 	if prof {
 		profPrint()
@@ -4553,6 +4557,7 @@ func (b *Backend) maskFor(Lq, Lk, Lkp, w int) *tensor {
 	}
 	t = b.kept(as(b.FromFloats(m, Lq, Lkp))) // the backend's, not a recorded step's (finding 399)
 	b.mu.Lock()
+	b.masksMade += int64(4 * Lq * Lkp)
 	if len(b.masks) > 64 {
 		b.flushHeld()
 		for _, old := range b.masks {
@@ -4563,6 +4568,42 @@ func (b *Backend) maskFor(Lq, Lk, Lkp, w int) *tensor {
 	b.masks[key] = t
 	b.mu.Unlock()
 	return t
+}
+
+// masksKept is the bytes of prompts' masks kept from one Sweep to the next,
+// for a prompt of the same length.
+const masksKept = 64 << 20
+
+// dropMasks frees the prompts' masks past masksKept, once nothing pending
+// reads them. A long prompt makes one or two a chunk, each for its own count
+// of keys, and none is asked for again: a prompt of 30,000 tokens in chunks
+// of 256 kept the last 64, 1.1 to 1.5 GiB on an RTX 3090 beside a store of
+// cells sized to leave 412 MiB (Muse Glimmer 30B, #552). Called with b.mu
+// held, after a flush.
+func (b *Backend) dropMasks() {
+	b.masksMade = 0
+	drop := func(masks map[[4]int]*tensor) {
+		n := 0
+		for k := range masks {
+			if k[0] > 1 {
+				n += 4 * k[0] * k[2]
+			}
+		}
+		if n <= masksKept {
+			return
+		}
+		for k, t := range masks {
+			if k[0] > 1 { // a decode step's stay, a recorded one may read them
+				t.pin = false
+				t.free()
+				delete(masks, k)
+			}
+		}
+	}
+	drop(b.masks)
+	for i := range b.devs {
+		drop(b.devs[i].masks) // the current device's is b.masks
+	}
 }
 
 // ---- affine 4-bit weights ----
