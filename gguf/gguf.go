@@ -59,6 +59,16 @@ const (
 	TensorQ8_0 TensorType = 8
 	TensorQ8_1 TensorType = 9
 	TensorBF16 TensorType = 30
+
+	// The types of 256 values a block (kquant.go, iquant.go).
+	TensorQ2_K    TensorType = 10
+	TensorQ5_K    TensorType = 13
+	TensorQ6_K    TensorType = 14
+	TensorIQ2_XXS TensorType = 16
+	TensorIQ2_XS  TensorType = 17
+	TensorIQ3_XXS TensorType = 18
+	TensorIQ1_S   TensorType = 19
+	TensorIQ2_S   TensorType = 22
 )
 
 // block describes how a type packs values: one block holds `values` numbers in
@@ -69,9 +79,10 @@ type block struct {
 }
 
 // typeBlock returns the block layout of a type, or ok=false when the type is
-// not one this reader can dequantize. K-quants and IQ-quants are intentionally
-// absent: naming them unsupported is honest, whereas mishandling them would
-// produce plausible numbers that are wrong.
+// not one this reader can dequantize. A type is added with its decoder and a
+// test against ggml's own (ggml/ggufdequant_test.go): naming a type unsupported
+// is honest, whereas mishandling it would produce plausible numbers that are
+// wrong.
 func typeBlock(t TensorType) (block, bool) {
 	switch t {
 	case TensorF32:
@@ -92,8 +103,32 @@ func typeBlock(t TensorType) (block, bool) {
 		return block{32, 2 + 16}, true
 	case TensorQ4_1:
 		return block{32, 2 + 2 + 16}, true
+	case TensorQ2_K:
+		return block{kValues, 16 + 64 + 2 + 2}, true
+	case TensorQ5_K:
+		return block{kValues, 2 + 2 + 12 + 32 + 128}, true
+	case TensorQ6_K:
+		return block{kValues, 128 + 64 + 16 + 2}, true
+	case TensorIQ2_XXS:
+		return block{kValues, 2 + 64}, true
+	case TensorIQ2_XS:
+		return block{kValues, 2 + 64 + 8}, true
+	case TensorIQ2_S:
+		return block{kValues, 2 + 64 + 8 + 8}, true
+	case TensorIQ3_XXS:
+		return block{kValues, 2 + 96}, true
+	case TensorIQ1_S:
+		return block{kValues, 2 + 32 + 16}, true
 	}
 	return block{}, false
+}
+
+// ggmlTypeNames are ggml's names (ggml.h, enum ggml_type) for the types
+// TypeName's first switch does not name.
+var ggmlTypeNames = map[TensorType]string{
+	10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 15: "Q8_K",
+	16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ3_XXS", 19: "IQ1_S", 20: "IQ4_NL", 21: "IQ3_S", 22: "IQ2_S", 23: "IQ4_XS",
+	24: "I8", 25: "I16", 26: "I32", 27: "I64", 28: "F64", 29: "IQ1_M", 34: "TQ1_0", 35: "TQ2_0", 39: "MXFP4", 40: "NVFP4",
 }
 
 // TypeName is the GGML name of a type, for messages and tests.
@@ -118,23 +153,10 @@ func TypeName(t TensorType) string {
 	case TensorQ4_1:
 		return "Q4_1"
 	}
-	// Types this reader recognizes but does not dequantize. Naming them keeps an
-	// error message useful ("Q4_K is not supported") instead of numeric noise.
-	switch t {
-	case 10:
-		return "Q2_K"
-	case 11:
-		return "Q3_K"
-	case 12:
-		return "Q4_K"
-	case 13:
-		return "Q5_K"
-	case 14:
-		return "Q6_K"
-	case 15:
-		return "Q8_K"
-	case 16, 17, 18, 19, 20, 21, 22, 23:
-		return "IQ" + fmt.Sprint(int(t)-15) + "_unsupported"
+	// The rest of ggml's types by name, read or not: an error then says
+	// "Q4_K is not a type this reader dequantizes" instead of a number.
+	if n, ok := ggmlTypeNames[t]; ok {
+		return n
 	}
 	return fmt.Sprintf("GGML_TYPE_%d", uint32(t))
 }

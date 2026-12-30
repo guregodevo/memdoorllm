@@ -28,4 +28,4 @@ a seed, a cancel hook and the tool-call grammar.
 | `grammar` | constrained decoding for tool calls |
 | `hostfit` | which model fits this host's RAM, and how well it will run |
 | `mlxc`, `ggml`, `cpu` | the backends |
-| `safetensors`, `gguf`, `tokenizer` | the loaders. `gguf` reads the container and the GGML quantization types and leaves the architecture to the caller. |
+| `safetensors`, `gguf`, `tokenizer` | the loaders. `gguf` reads the container (a model in one file or split into shards, `OpenSet`), decodes the GGML quantization types a build stores (the 32-value ones, and of the 256-value ones Q2_K, Q5_K, Q6_K, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, each held to ggml's own decoder bit for bit), reads rows of a table without the rest (`Rows`), and leaves the architecture to the caller. |

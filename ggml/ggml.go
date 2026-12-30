@@ -71,6 +71,10 @@ static int64_t memdoorllm_dev_total(ggml_backend_t be) {
 static void memdoorllm_dequant_q4k(const void * x, float * y, int64_t k) {
 	ggml_get_type_traits(GGML_TYPE_Q4_K)->to_float(x, y, k);
 }
+// memdoorllm_dequant is ggml's own decoding of k values of a quantized type.
+static void memdoorllm_dequant(int type, const void * x, float * y, int64_t k) {
+	ggml_get_type_traits((enum ggml_type) type)->to_float(x, y, k);
+}
 // memdoorllm_op_hist writes the graph's node count per op, most frequent first
 // ("MUL_MAT 520 ADD 410 ..."), for MEMDOORLLM_GGML_TIMING.
 static void memdoorllm_op_hist(struct ggml_cgraph * g, char * out, size_t cap) {
@@ -5076,6 +5080,15 @@ func packQ4KRow(words []int32, sc, bi []float32, groupSize int, out []byte) {
 func unpackQ4K(raw []byte, n int) []float32 {
 	out := make([]float32, n)
 	C.memdoorllm_dequant_q4k(unsafe.Pointer(&raw[0]), (*C.float)(unsafe.Pointer(&out[0])), C.int64_t(n))
+	return out
+}
+
+// dequantType is ggml's own decoding of n values of a quantized type (ggml's
+// type number, the one a GGUF file stores), for the tests that hold the gguf
+// package's decoders to it: cgo is not allowed in a test file.
+func dequantType(typ int, raw []byte, n int) []float32 {
+	out := make([]float32, n)
+	C.memdoorllm_dequant(C.int(typ), unsafe.Pointer(&raw[0]), (*C.float)(unsafe.Pointer(&out[0])), C.int64_t(n))
 	return out
 }
 
