@@ -170,21 +170,42 @@ them it builds the same from small ops. memdoorllm can call either.
 
 ## Order of work
 
-Each step ends with a test on a tiny synthetic model of this shape (rule 2), held to
-llama.cpp's logits for it: llama.cpp built on the CPU from the pinned tag, no GPU and
-no download.
+**Decided 2026-12-30 (the maintainer): the model goes through the description path**,
+as every model but Inkling 2 does: `blocks` describes it from what its file says, and
+the description's stack (`qwen35.LoadDescribed`) runs it. No pass of its own on the
+device.
 
-| # | Step | Done when | State |
-|---|---|---|---|
-| 1 | A tiny synthetic GGUF of this architecture, written by a script; llama.cpp's logits for fixed tokens kept as the reference | llama.cpp loads it and the logits are stored | **done**, below |
-| 2 | Open a model from a GGUF: metadata as the config, llama.cpp's tensor names, weights as `GGUFWeight` | the tiny model's tensors are all claimed, none unread | sizes and tensor list done (`deepseek41.ReadConfig`, `Config.Check`); weights on a device not |
-| 3 | The streams, the attention over the window, experts, head | logits match the reference for a model of window-only layers | **done on the host**, below; not on a device |
-| 4 | The lookup | the same, the lookup's layers included | |
-| 5 | Compressed rows, the indexer, candidate blocks | all 36 tokens match | |
-| 6 | Several conversations in one step | each gets the logits it gets alone | |
-| 7 | The real build on two cards | #560's own list | |
+The pass on the host (`deepseek41.Host`, below) stays as what the description's
+forward is held to, beside llama.cpp's logits. It is not extended into a second engine.
 
-Steps 1 to 5 need no GPU. Step 5 is the largest.
+How the description path runs today, read in the source:
+
+| Step | Where | Reads |
+|---|---|---|
+| Describe: config keys and tensor shapes to typed blocks | `blocks.Infer(cfg, shapes)` | `config.json`'s keys, Hugging Face tensor names |
+| Refuse what no block reads | `describe` in `described.go` | config keys unread, layers of a kind that does not run |
+| Load and run | `qwen35.LoadDescribed(backend, checkpoint, cfg, description)` | a `*safetensors.File` (`Info`, `Get`, `Names`, `Rename`, `Stack`, rows) |
+
+What it needs for this model, in order. Each step ends with a test on the tiny models
+(rule 2), held to llama.cpp's logits and to the host pass; none needs a GPU.
+
+| # | Step | Done when |
+|---|---|---|
+| 1 | A tiny model and llama.cpp's logits as the reference | **done** |
+| 2 | The arithmetic written once on the host and held to the reference, f32 and the build's weight types | **done for the window-only layers** |
+| 3 | A GGUF as a described model's source: the metadata read as the config's keys, llama.cpp's tensor names mapped to the ones the description reads (`Model.Renames`), and the loader reading a checkpoint through what it uses of `safetensors.File`, a GGUF behind it, its weights as `ggml.GGUFWeight` | `blocks` describes `window/` with no key and no tensor unread |
+| 4 | The blocks this model has in another form, each a kind or a variant in `blocks` and its forward in the stack: the streams' mix (24 numbers a block, Sinkhorn, the lagging read); the attention (one key that is the value, the rotation undone, the output in groups, sinks); the router's √softplus and this clamp; a shared expert with no gate | the described forward of `window/` and `quant/` gives the host pass's logits on ggml's CPU backend |
+| 5 | The lookup: this hash, one table with a range a head, the token map | the same with the lookup's layers, host pass extended to match first |
+| 6 | Compressed rows and their state, this indexer, candidate blocks | all 36 tokens of `tiny/` |
+| 7 | Several conversations in one step (rule 3) | each gets the logits it gets alone |
+| 8 | The real build on two cards | #560's own list |
+
+Step 6 is the largest. Steps 3 and 4 change `blocks` and the stack every other model
+runs on: every family's tests run with each.
+
+Open, to settle at step 3: whether the GGUF is read into `blocks` by translating its
+keys to the config's, or `blocks` learns llama.cpp's keys beside them. The first keeps
+one description; it is the one planned.
 
 ## The tiny models and their reference
 
@@ -222,8 +243,9 @@ committed, so the tests do not depend on it), and anything on a GPU.
 ## The pass on the host
 
 `deepseek41.Host` is the model with its weights decoded to f32 and its pass in plain
-Go, one token at a time (`pass.go`). It is the pass written to be read and held to
-llama.cpp, and what the pass on a device will be held to. It is no way to serve: the
+Go, one token at a time (`pass.go`): hand-written for this model, not built from a
+description. It is the pass written to be read and held to llama.cpp, and what the
+described forward will be held to. It is no way to serve: the
 real build does not fit decoded.
 
 It runs the window-only layers. `OpenHost` refuses a model with a layer of ratio 1 or
