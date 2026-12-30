@@ -251,7 +251,7 @@ func (k Kind) TokenBytes(d Dims) int64 {
 
 // Attends: the kind is softmax attention over cached keys and values.
 func (k Kind) Attends() bool {
-	return k == Attention || k == FusedAttention || k == GatedAttention || k == MLAttention || k == SharedAttention
+	return k == Attention || k == FusedAttention || k == GatedAttention || k == MLAttention || k == SharedAttention || k == RankAttention
 }
 
 // StateBytes is the bytes the kind holds for a conversation whatever its
@@ -355,6 +355,15 @@ type Layer struct {
 	// Shared a gated shared expert beside routed experts. Kind "" for
 	// none.
 	MixerHC, FFNHC, NGram, Indexer, Shared Block
+	// Ratio, RowsFrom and PickFrom are a RankAttention layer's compressed
+	// rows (Model.Rows): Ratio the tokens a row is made of, 0 for a layer
+	// that reads its window alone; RowsFrom the layer whose rows it reads
+	// and PickFrom the layer whose choice of them, each -1 for none and
+	// the layer's own index where it makes or picks them. Compressor is
+	// the block that makes the rows, Engram the lookup added to the streams
+	// before the layer; Kind "" for none.
+	Ratio, RowsFrom, PickFrom int
+	Compressor, Engram        Block
 }
 
 // PerLayerInputs are a model's per-layer inputs (Gemma 3n's): a token's
@@ -487,6 +496,28 @@ type Model struct {
 	// DeltaGate is the gated delta net's output gate: "sigmoid"
 	// (output_gate_type), "" for Qwen3.5's SiLU.
 	DeltaGate string
+	// DeepSeek V4.1's blocks (rows.go). HCSinkhorn and HCEps size the
+	// streams' mixes when the layers' hyper-connections are
+	// SinkhornHyperConnection (HC streams, no HCMixer: the head reads the
+	// streams through the last block's weights, then Norm). Rank sizes the
+	// layers' RankAttention, Rows their compressed rows and indexers,
+	// Engram the lookup, EngramTable its one table; nil and Kind "" for
+	// none.
+	HCSinkhorn  int
+	HCEps       float64
+	Rank        *RankDims
+	Rows        *RowDims
+	Engram      *EngramDims
+	EngramTable Block
+	// ExpertSqrtSoftplus: the router's scores are the square root of the
+	// softplus of its logits (scoring_func sqrtsoftplus), neither sigmoids
+	// nor a softmax. SwiGLUClamp: the experts' SwiGLU is clamped as
+	// DeepSeek V4's is, the gate at most the limit, the up projection
+	// within ±limit, silu(gate) · up; 0 for none. (SwiGLULimit is gpt-oss's
+	// form of the same key.) SwiGLUClampShared is the shared expert's,
+	// SwiGLUClamp unless a GGUF gives it its own.
+	ExpertSqrtSoftplus             bool
+	SwiGLUClamp, SwiGLUClampShared float64
 }
 
 // NGramDims are the n-gram embeddings' sizes: n-grams of 2..N tokens,
@@ -555,6 +586,9 @@ func (m Model) Blocks() []Block {
 	}
 	out = append(append(out, m.AltUpProj...), m.AltUpUnembed...)
 	out = append(out, m.Norm)
+	if m.EngramTable.Kind != "" {
+		out = append(out, m.EngramTable)
+	}
 	if m.HCMixer.Kind != "" {
 		out = append(out, m.HCMixer)
 	}
@@ -579,7 +613,7 @@ func (m Model) LayerBlocks(i int) []Block {
 		out = append(out, l.PostNorm)
 	}
 	for _, n := range []Block{l.MixerOutNorm, l.FFNOutNorm, l.Side, l.Router, l.SideNorm, l.FFNMidNorm, l.SideOutNorm, l.Laurel, l.AltUp, l.PerLayer,
-		l.MixerHC, l.FFNHC, l.NGram, l.Indexer, l.Shared} {
+		l.MixerHC, l.FFNHC, l.NGram, l.Indexer, l.Shared, l.Compressor, l.Engram} {
 		if n.Kind != "" {
 			out = append(out, n)
 		}

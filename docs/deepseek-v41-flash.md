@@ -199,7 +199,8 @@ What it needs for this model, in order. Each step ends with a test on the tiny m
 |---|---|---|
 | 1 | A tiny model and llama.cpp's logits as the reference | **done** |
 | 2 | The arithmetic written once on the host and held to the reference, f32 and the build's weight types | **done for the window-only layers** |
-| 3 | A GGUF as a described model's source: the metadata read as the config's keys, llama.cpp's tensor names mapped to the ones the description reads (`Model.Renames`), and the loader reading a checkpoint through what it uses of `safetensors.File`, a GGUF behind it, its weights as `ggml.GGUFWeight` | `blocks` describes `window/` with no key and no tensor unread |
+| 3a | A GGUF read as a description: the metadata as the config's keys, llama.cpp's tensor names mapped to the ones the description reads (`Model.Renames`), this model's blocks as kinds in `blocks` | **done**: `blocks` describes `window/`, `quant/` and `tiny/` with no key unread and no tensor but the one the text model does not read |
+| 3b | The loader reading a checkpoint through what it uses of `safetensors.File`, a GGUF behind it, its weights as `ggml.GGUFWeight` | the loader opens `window/` and holds every tensor the description names |
 | 4 | The blocks this model has in another form, each a kind or a variant in `blocks` and its forward in the stack: the streams' mix (24 numbers a block, Sinkhorn, the lagging read); the attention (one key that is the value, the rotation undone, the output in groups, sinks); the router's √softplus and this clamp; a shared expert with no gate | the described forward of `window/` and `quant/` gives the host pass's logits on ggml's CPU backend |
 | 5 | The lookup: this hash, one table with a range a head, the token map | the same with the lookup's layers, host pass extended to match first |
 | 6 | Compressed rows and their state, this indexer, candidate blocks | all 36 tokens of `tiny/` |
@@ -209,9 +210,41 @@ What it needs for this model, in order. Each step ends with a test on the tiny m
 Step 6 is the largest. Steps 3 and 4 change `blocks` and the stack every other model
 runs on: every family's tests run with each.
 
-Open, to settle at step 3: whether the GGUF is read into `blocks` by translating its
-keys to the config's, or `blocks` learns llama.cpp's keys beside them. The first keeps
-one description; it is the one planned.
+### The description from a GGUF (step 3a)
+
+`blocks.InferGGUF(metadata, shapes)` gives the same `blocks.Model` a checkpoint's
+`config.json` and tensors give, so one description serves both. `blocks.FromGGUF`
+translates: llama.cpp's metadata keys become the publisher's config keys
+(`hc_mult`, `compress_ratios`, `kv_source_layer_ids`, `index_topk`, `engram_layer_ids`,
+... as llama.cpp's converter reads them), its tensor names become names under
+`model.layers.N.` (`blk.3.attn_q_a.weight` is `model.layers.3.self_attn.wq_a.weight`),
+and each shape is turned round (a GGUF's is [in, out]). `blocks/rows.go` then reads the
+model's own blocks:
+
+| Kind | What it is | Sized by |
+|---|---|---|
+| `rank_attention` | the attention: ranked queries, one key that is the value, sinks, the output in groups | `Model.Rank` |
+| `sinkhorn_hyper_connection` | a block's read of the streams and write back | `Model.HC`, `HCSinkhorn`, `HCEps` |
+| `compressor` | makes a layer's compressed rows | `Layer.Ratio`, `Model.Rows` |
+| `row_indexer` | picks the rows a query reads | `Model.Rows` |
+| `engram` | the lookup before a layer | `Model.Engram`, `Model.EngramTable` |
+
+The experts are the library's `routed_experts`, with two variants: `ExpertSqrtSoftplus`
+and `SwiGLUClamp`. Each layer says its ratio, whose rows it reads (`RowsFrom`) and whose
+choice of them (`PickFrom`). Every tensor's shape is checked against the config's sizes.
+
+| Check (2026-12-30) | Result |
+|---|---|
+| `window/`, `quant/`, `tiny/` described | no config key unread; every tensor a block's, but `exp_probs_b_vl`, named as unread |
+| `tiny/`: rows and lookup by layer | as its config says (which layers make rows, pick them, read another's; lookups before 1 and 4) |
+| 14 changes to `tiny/` (a tensor missing, a wrong shape, an unknown tensor, a clamp differing by layer, another architecture, ...) | each refused, the tensor or key named |
+| The real build's metadata and its 1,043 tensor shapes (not in the repo) | described: 40 layers (2 of ratio 0, 18 of 2, 20 of 1), 1,003 tensors renamed, 40 unread |
+| Every other family | `go vet` and `go test ./...` pass |
+
+A description is not a forward: outside the tests nothing runs it yet, and a checkpoint
+with these blocks is still refused at load, by name. llama.cpp gives the shared expert a
+clamp of its own; the publisher's config has one key, so the translation carries it as
+`swiglu_limit_shared`, a key of this repo's. A clamp that differs by layer is refused.
 
 ## The tiny models and their reference
 
