@@ -1,11 +1,14 @@
 package blocks
 
 import (
+	"bytes"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
 	"github.com/guregodevo/memdoorllm/gguf"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 func ggufModel(t *testing.T, dir string) (map[string]any, map[string][]int) {
@@ -123,5 +126,143 @@ func TestGGUFRefusesWhatItDoesNotDescribe(t *testing.T) {
 			continue
 		}
 		t.Logf("%s: %v", name, err)
+	}
+}
+
+// A GGUF opened as a described model: every tensor the description names is
+// in the checkpoint under that name, with the shape Infer read, and the
+// bytes and values the GGUF reader gives for it; a row is read by itself,
+// a quantized one too.
+func TestOpenGGUFHoldsEveryTensorTheDescriptionNames(t *testing.T) {
+	for _, dir := range []string{"window", "quant", "tiny"} {
+		path := "../deepseek41/testdata/" + dir + "/model.gguf"
+		m, _, st, err := OpenGGUF(path)
+		if err != nil {
+			t.Fatalf("%s: %v", dir, err)
+		}
+		defer st.Close()
+		set, err := gguf.OpenSet(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer set.Close()
+		back := map[string]string{}
+		for from, to := range m.Renames {
+			back[to] = from
+		}
+		missing, unclaimed := m.Check(st.Names())
+		unread := 0 // the tensors the text model does not read
+		for _, n := range st.Names() {
+			if strings.HasSuffix(n, ".exp_probs_b_vl.bias") {
+				unread++
+			}
+		}
+		if len(st.Names()) != len(set.TensorNames()) {
+			t.Errorf("%s: %d tensors in the checkpoint, %d in the GGUF", dir, len(st.Names()), len(set.TensorNames()))
+		}
+		if len(missing) > 0 || len(unclaimed) != unread {
+			t.Errorf("%s: missing %v, unclaimed %v", dir, missing, unclaimed)
+		}
+		read, quantized, rows := 0, 0, 0
+		for _, b := range m.Blocks() {
+			for _, suffix := range append(append([]string(nil), tensors[b.Kind]...), optional[b.Kind]...) {
+				name := b.Path + "." + suffix
+				dtype, shape, err := st.Info(name)
+				if err != nil {
+					continue // an optional tensor the model has not; Check named the others
+				}
+				from := back[name]
+				gt, gshape, raw, err := set.Raw(from)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if fmt.Sprint(shape) != fmt.Sprint(gguf.RowMajorShape(gshape)) {
+					t.Errorf("%s %s: shape %v, the GGUF's %v the other way round", dir, name, shape, gshape)
+				}
+				if tt, ok := gguf.TypeOf(dtype); !ok || tt != gt {
+					t.Errorf("%s %s: dtype %s is type %v, the GGUF's %s", dir, name, dtype, tt, gguf.TypeName(gt))
+				}
+				_, _, got, err := st.Get(name)
+				if err != nil || !bytes.Equal(got, raw) {
+					t.Errorf("%s %s: its bytes are not the GGUF's (%v)", dir, name, err)
+				}
+				if mapped, err := st.Map(name); err != nil || !bytes.Equal(mapped, raw) {
+					t.Errorf("%s %s: its mapped bytes are not the GGUF's (%v)", dir, name, err)
+				}
+				read++
+				if _, _, foreign := safetensors.Foreign(dtype); foreign {
+					quantized++
+				} else {
+					vals, err := safetensors.DecodeFloats(dtype, got)
+					want, _, err2 := set.F32(from)
+					if err != nil || err2 != nil || len(vals) != len(want) {
+						t.Fatalf("%s %s: %v %v", dir, name, err, err2)
+					}
+					for i := range want {
+						if vals[i] != want[i] && !(math.IsNaN(float64(vals[i])) && math.IsNaN(float64(want[i]))) {
+							t.Fatalf("%s %s: value %d is %v, the GGUF's %v", dir, name, i, vals[i], want[i])
+						}
+					}
+				}
+				// A row by itself: the last one's bytes.
+				if len(shape) >= 2 {
+					row := make([]byte, len(raw)/shape[0])
+					if err := st.ReadStackedRow(name, shape[0]-1, row); err != nil || !bytes.Equal(row, raw[len(raw)-len(row):]) {
+						t.Errorf("%s %s: its last row is not the GGUF's (%v)", dir, name, err)
+					}
+					rows++
+				}
+			}
+		}
+		t.Logf("%s: %d tensors read, %d of them quantized, %d by a row", dir, read, quantized, rows)
+		if read != len(st.Names())-unread {
+			t.Errorf("%s: %d tensors read of %d", dir, read, len(st.Names())-unread)
+		}
+		if (dir == "quant") != (quantized > 0) {
+			t.Errorf("%s: %d quantized tensors", dir, quantized)
+		}
+	}
+}
+
+// A quantized row read through the checkpoint decodes to the values the GGUF
+// reader gives for that row.
+func TestOpenGGUFQuantizedRowDecodes(t *testing.T) {
+	path := "../deepseek41/testdata/quant/model.gguf"
+	_, _, st, err := OpenGGUF(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	set, _ := gguf.OpenSet(path)
+	defer set.Close()
+	const name, from, expert = "model.layers.1.mlp.switch_mlp.gate_proj.weight", "blk.1.ffn_gate_exps.weight", 4
+	dtype, shape, err := st.Info(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	typ, ok := gguf.TypeOf(dtype)
+	if !ok || dtype != "GGUF/IQ2_XXS" {
+		t.Fatalf("dtype %s", dtype)
+	}
+	row := make([]byte, st.Size(name)/int64(shape[0]))
+	if err := st.ReadStackedRow(name, expert, row); err != nil {
+		t.Fatal(err)
+	}
+	got, err := gguf.Dequantize(typ, row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all, _, err := set.F32(from)
+	if err != nil {
+		t.Fatal(err)
+	}
+	per := len(all) / shape[0]
+	for i, v := range got {
+		if v != all[expert*per+i] {
+			t.Fatalf("value %d of expert %d is %v, the GGUF's %v", i, expert, v, all[expert*per+i])
+		}
+	}
+	if len(got) != per || per != shape[1]*shape[2] {
+		t.Errorf("%d values a row, shape %v", len(got), shape)
 	}
 }

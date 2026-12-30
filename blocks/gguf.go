@@ -5,6 +5,8 @@ import (
 	"regexp"
 
 	"github.com/guregodevo/memdoorllm/deepseek41"
+	"github.com/guregodevo/memdoorllm/gguf"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // FromGGUF reads a GGUF's metadata and tensor shapes as Infer reads a
@@ -194,4 +196,35 @@ func InferGGUF(meta map[string]any, shapes map[string][]int) (m Model, cfg Confi
 		}
 	}
 	return m, cfg, unread, nil
+}
+
+// OpenGGUF opens a GGUF (the first file of a split one) as a described
+// model: its description, its config, and its tensors as the checkpoint
+// the loaders read, each under the name the description reads it by, none
+// read yet. A quantized tensor's dtype is "GGUF/" and its type
+// (gguf.TypeOf), its bytes the packed blocks. Close the checkpoint.
+func OpenGGUF(path string) (Model, Config, *safetensors.File, error) {
+	set, err := gguf.OpenSet(path)
+	if err != nil {
+		return Model{}, nil, nil, err
+	}
+	defer set.Close() // the checkpoint has its own handles
+	shapes := map[string][]int{}
+	for _, n := range set.TensorNames() {
+		_, _, shape, err := set.Info(n)
+		if err != nil {
+			return Model{}, nil, nil, err
+		}
+		shapes[n] = shape
+	}
+	m, cfg, _, err := InferGGUF(set.Metadata(), shapes)
+	if err != nil {
+		return Model{}, nil, nil, fmt.Errorf("%s: %w", path, err)
+	}
+	st, err := set.Checkpoint()
+	if err != nil {
+		return Model{}, nil, nil, fmt.Errorf("%s: %w", path, err)
+	}
+	st.Rename(m.Renames)
+	return m, cfg, st, nil
 }

@@ -200,7 +200,7 @@ What it needs for this model, in order. Each step ends with a test on the tiny m
 | 1 | A tiny model and llama.cpp's logits as the reference | **done** |
 | 2 | The arithmetic written once on the host and held to the reference, f32 and the build's weight types | **done for the window-only layers** |
 | 3a | A GGUF read as a description: the metadata as the config's keys, llama.cpp's tensor names mapped to the ones the description reads (`Model.Renames`), this model's blocks as kinds in `blocks` | **done**: `blocks` describes `window/`, `quant/` and `tiny/` with no key unread and no tensor but the one the text model does not read |
-| 3b | The loader reading a checkpoint through what it uses of `safetensors.File`, a GGUF behind it, its weights as `ggml.GGUFWeight` | the loader opens `window/` and holds every tensor the description names |
+| 3b | A GGUF's tensors as the checkpoint the loaders read (`safetensors.File`), under the description's names, none read at open | **done**: the checkpoint of `window/`, `quant/` and `tiny/` holds every tensor the description names, with the GGUF's bytes |
 | 4 | The blocks this model has in another form, each a kind or a variant in `blocks` and its forward in the stack: the streams' mix (24 numbers a block, Sinkhorn, the lagging read); the attention (one key that is the value, the rotation undone, the output in groups, sinks); the router's √softplus and this clamp; a shared expert with no gate | the described forward of `window/` and `quant/` gives the host pass's logits on ggml's CPU backend |
 | 5 | The lookup: this hash, one table with a range a head, the token map | the same with the lookup's layers, host pass extended to match first |
 | 6 | Compressed rows and their state, this indexer, candidate blocks | all 36 tokens of `tiny/` |
@@ -245,6 +245,29 @@ A description is not a forward: outside the tests nothing runs it yet, and a che
 with these blocks is still refused at load, by name. llama.cpp gives the shared expert a
 clamp of its own; the publisher's config has one key, so the translation carries it as
 `swiglu_limit_shared`, a key of this repo's. A clamp that differs by layer is refused.
+
+### The checkpoint from a GGUF (step 3b)
+
+`blocks.OpenGGUF(path)` gives the description, the config and a `safetensors.File`: the
+type all 84 loader functions already take, so none of them changes and nothing of a
+family's loading is written a second time. `gguf.Set.Checkpoint` lists each tensor with
+its row-major shape and where its bytes lie in the GGUF's files (`safetensors.FromLocated`);
+no byte is read or copied at open, and `Get`, `Map` and `ReadStackedRow` then read them
+as they read a safetensors file's. A float tensor keeps its dtype (`F32`, `BF16`). A
+quantized one has the dtype `GGUF/` and its type (`GGUF/IQ2_XXS`, `gguf.TypeOf`), its
+bytes the packed blocks `ggml.GGUFWeight` takes; ggml quantizes each row by itself, so
+one expert of a stack is read alone, as the families read theirs.
+
+| Check (2026-12-30) | Result |
+|---|---|
+| Every tensor the description names, in `window/` (147), `quant/` (75, 35 quantized) and `tiny/` (167) | in the checkpoint under that name; shape, type, bytes (read and mapped) and, for floats, values are the GGUF reader's |
+| The last row of each tensor of two dimensions or more (86, 44, 102) | the GGUF's bytes for that row |
+| One expert of an `IQ2_XXS` stack read as a row and decoded | the values the GGUF reader gives for that expert |
+| A tensor past its file's end, of a size its shape does not give, of an unknown dtype, named twice, in a missing file | each refused |
+
+Not checked: the real build through `OpenGGUF` (it needs all six files, 165 GB; its
+description was checked from the metadata and shapes alone). The loaders that decode a
+weight refuse a `GGUF/` dtype until step 4 gives them the quantized weight.
 
 ## The tiny models and their reference
 
