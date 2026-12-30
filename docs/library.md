@@ -24,6 +24,7 @@ a seed, a cancel hook and the tool-call grammar.
 | `memdoorllm` (the root package) | load a model, chat, stream, decide, swap the loaded model live |
 | `engine` | the tensor interface every backend implements |
 | `qwen`, `qwen35`, `inkling2` | model families |
+| `deepseek41` | DeepSeek V4.1 Flash from a GGUF: its sizes and its tensors so far, not the pass ([deepseek-v41-flash.md](deepseek-v41-flash.md)) |
 | `whisper`, `bge`, `reranker` | speech to text, embeddings, reranking |
 | `grammar` | constrained decoding for tool calls |
 | `hostfit` | which model fits this host's RAM, and how well it will run |

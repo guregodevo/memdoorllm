@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""deepseek41/testdata/gen_fixture.py GGUF_PY OUT.gguf
+
+Writes a tiny model of DeepSeek V4.1 Flash's architecture ("deepseek41") as a
+GGUF: every kind of layer the real one has (window only, compressed rows of
+two tokens and of one, layers that make rows, layers that only pick them, a
+candidate-block layer, two lookup layers), every tensor under the name and
+shape llama.cpp reads, all f32, from a fixed seed. Its metadata keys are the
+real build's (unsloth/DeepSeek-V4.1-Flash-1214-GGUF, read 2026-12-30), with
+small values. GGUF_PY is llama.cpp's gguf-py directory at the pinned tag
+(ggml/third_party/build-*/llama.cpp-*/gguf-py after scripts/fetch-ggml.sh).
+reference.sh runs this.
+
+The sizes are chosen so that tiny/tokens.txt (36 tokens) passes the window
+(4), the rows a query may read (3), the candidate blocks (3 of 2 rows) and
+YaRN's original context (16).
+"""
+import sys
+
+import numpy as np
+
+sys.path.insert(0, sys.argv[1])
+import gguf  # noqa: E402
+
+A = "deepseek41"
+VOCAB, D, HC = 40, 32, 4
+HEADS, HD, ROT = 4, 16, 8
+QR, GROUPS, OR = 12, 2, 6
+IH, ID, TOPK = 2, 12, 3
+E, EK, FF = 6, 2, 24
+RATIOS = [0, 2, 2, 1, 1, 1]
+KV_SRC, IDX_SRC = [1, 3], [1, 3, 5]
+CAND_SRC, CAND_BLOCKS, CAND_BS = 3, 3, 2
+PLE_LAYERS, NGRAM, PER, PD = [1, 4], 4, 2, 4
+PRIMES = [11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53]
+L = len(RATIOS)
+MIX = (2 + HC) * HC
+
+rng = np.random.default_rng(41)
+w = gguf.GGUFWriter(sys.argv[2], A)
+
+
+def lin(out, inp, gain=1.0):
+    return (rng.standard_normal((out, inp)) * gain / np.sqrt(inp)).astype(np.float32)
+
+
+def norm(n):
+    return (1 + 0.2 * rng.standard_normal(n)).astype(np.float32)
+
+
+def arr(key, vals, typ):
+    """An array with the element type the real build stores it with."""
+    w.add_key_value(key, list(vals), gguf.GGUFValueType.ARRAY, sub_type=gguf.GGUFValueType[typ])
+
+
+w.add_name("deepseek41-tiny")
+w.add_uint32(f"{A}.block_count", L)
+w.add_uint32(f"{A}.context_length", 256)
+w.add_uint32(f"{A}.embedding_length", D)
+w.add_uint32(f"{A}.embedding_length_out", D * HC)
+w.add_uint32(f"{A}.vocab_size", VOCAB)
+w.add_uint32(f"{A}.attention.head_count", HEADS)
+w.add_uint32(f"{A}.attention.head_count_kv", 1)
+w.add_uint32(f"{A}.attention.key_length", HD)
+w.add_uint32(f"{A}.attention.value_length", HD)
+w.add_uint32(f"{A}.attention.q_lora_rank", QR)
+w.add_uint32(f"{A}.attention.sliding_window", 4)
+w.add_float32(f"{A}.attention.layer_norm_rms_epsilon", 1e-20)
+w.add_uint32(f"{A}.attention.output_group_count", GROUPS)
+w.add_uint32(f"{A}.attention.output_lora_rank", OR)
+arr(f"{A}.attention.compress_ratios", RATIOS, "INT32")
+w.add_float32(f"{A}.attention.compress_rope_freq_base", 160000.0)
+arr(f"{A}.attention.kv_source_layers", KV_SRC, "UINT32")
+w.add_uint32(f"{A}.attention.indexer.head_count", IH)
+w.add_uint32(f"{A}.attention.indexer.key_length", ID)
+w.add_uint32(f"{A}.attention.indexer.top_k", TOPK)
+arr(f"{A}.attention.indexer.source_layers", IDX_SRC, "UINT32")
+w.add_int32(f"{A}.attention.indexer.candidate_source_layer", CAND_SRC)
+w.add_uint32(f"{A}.attention.indexer.candidate_top_k_blocks", CAND_BLOCKS)
+w.add_uint32(f"{A}.attention.indexer.candidate_block_size", CAND_BS)
+w.add_uint32(f"{A}.rope.dimension_count", ROT)
+w.add_float32(f"{A}.rope.freq_base", 10000.0)
+w.add_string(f"{A}.rope.scaling.type", "yarn")
+w.add_float32(f"{A}.rope.scaling.factor", 16.0)
+w.add_uint32(f"{A}.rope.scaling.original_context_length", 16)
+w.add_float32(f"{A}.rope.scaling.yarn_beta_fast", 32.0)
+w.add_float32(f"{A}.rope.scaling.yarn_beta_slow", 1.0)
+w.add_uint32(f"{A}.expert_count", E)
+w.add_uint32(f"{A}.expert_used_count", EK)
+w.add_uint32(f"{A}.expert_gating_func", 4)
+w.add_uint32(f"{A}.expert_feed_forward_length", FF)
+w.add_uint32(f"{A}.expert_shared_count", 1)
+w.add_float32(f"{A}.expert_weights_scale", 1.5)
+w.add_bool(f"{A}.expert_weights_norm", True)
+arr(f"{A}.swiglu_clamp_exp", [10.0] * L, "FLOAT32")
+arr(f"{A}.swiglu_clamp_shexp", [10.0] * L, "FLOAT32")
+w.add_uint32(f"{A}.hyper_connection.count", HC)
+w.add_uint32(f"{A}.hyper_connection.sinkhorn_iterations", 20)
+w.add_float32(f"{A}.hyper_connection.epsilon", 1e-6)
+w.add_uint32(f"{A}.hash_layer_count", 0)
+arr(f"{A}.ple.layers", PLE_LAYERS, "UINT32")
+w.add_uint32(f"{A}.ple.ngram_size", NGRAM)
+w.add_uint32(f"{A}.ple.heads_per_ngram", PER)
+w.add_uint32(f"{A}.embedding_length_per_layer_input", PD)
+arr(f"{A}.ple.layer_multipliers",
+    [76632096046245, 4839876093313, 35959672319349, 73987337458391,
+     67716810739261, 51510806800915, 30921347202721, 82619226485591], "UINT64")
+arr(f"{A}.ple.head_offsets", [sum(PRIMES[:i]) for i in range(len(PRIMES))], "UINT64")
+arr(f"{A}.ple.head_vocab_sizes", PRIMES, "UINT64")
+w.add_uint32(f"{A}.engram.pad_token_id", 2)
+w.add_uint32(f"{A}.engram.compressed_vocab_size", 23)
+arr(f"{A}.engram.token_map", [t % 23 for t in range(VOCAB)], "INT32")
+w.add_string("tokenizer.ggml.model", "no_vocab")
+
+w.add_tensor("token_embd.weight", lin(VOCAB, D, np.sqrt(D)))
+w.add_tensor("output_norm.weight", norm(D))
+w.add_tensor("output.weight", lin(VOCAB, D, 3.0))
+w.add_tensor("per_layer_token_embd.weight", rng.standard_normal((sum(PRIMES), PD)).astype(np.float32))
+
+n_cols = (NGRAM - 1) * PER
+for i in range(L):
+    b = f"blk.{i}."
+    t = lambda name, a: w.add_tensor(b + name, a)  # noqa: E731
+    t("attn_norm.weight", norm(D))
+    t("attn_sinks.weight", rng.standard_normal(HEADS).astype(np.float32))
+    t("attn_q_a.weight", lin(QR, D))
+    t("attn_q_a_norm.weight", norm(QR))
+    t("attn_q_b.weight", lin(HEADS * HD, QR, 2.0))
+    t("attn_kv.weight", lin(HD, D))
+    t("attn_kv_a_norm.weight", norm(HD))
+    # each group's heads to its rank, the groups' rows one after another
+    t("attn_output_a.weight", lin(OR * GROUPS, HEADS * HD // GROUPS))
+    t("attn_output_b.weight", lin(D, OR * GROUPS))
+    for blk in ("attn", "ffn"):
+        t(f"hc_{blk}_fn.weight", lin(MIX, D * HC, 2.0))
+        t(f"hc_{blk}_base.weight", rng.standard_normal(MIX).astype(np.float32))
+        t(f"hc_{blk}_scale.weight", (0.5 + rng.random(3)).astype(np.float32))
+    if i in KV_SRC:
+        t("attn_compressor_kv.weight", lin(HD, D))
+        t("attn_compressor_norm.weight", norm(HD))
+        if RATIOS[i] > 1:
+            t("attn_compressor_gate.weight", lin(HD, D, 3.0))
+        t("indexer.attn_k.weight", lin(ID, HD))
+        t("indexer.k_norm.weight", norm(ID))
+    if i in IDX_SRC:
+        t("indexer.attn_q_b.weight", lin(IH * ID, QR, 2.0))
+        t("indexer.proj.weight", lin(IH, D, 2.0))
+    if i in PLE_LAYERS:
+        t("engram_kv.weight", lin(D * (HC + 1), n_cols * PD))
+        t("engram_gate.weight", (rng.standard_normal((HC, D)) * 3).astype(np.float32))
+    t("ffn_norm.weight", norm(D))
+    t("ffn_gate_inp.weight", lin(E, D, 2.0))
+    t("exp_probs_b.bias", (0.3 * rng.standard_normal(E)).astype(np.float32))
+    t("ffn_gate_exps.weight", (rng.standard_normal((E, FF, D)) / np.sqrt(D)).astype(np.float32))
+    t("ffn_up_exps.weight", (rng.standard_normal((E, FF, D)) / np.sqrt(D)).astype(np.float32))
+    t("ffn_down_exps.weight", (rng.standard_normal((E, D, FF)) / np.sqrt(FF)).astype(np.float32))
+    t("ffn_gate_shexp.weight", lin(FF, D))
+    t("ffn_up_shexp.weight", lin(FF, D))
+    t("ffn_down_shexp.weight", lin(D, FF))
+
+w.write_header_to_file()
+w.write_kv_data_to_file()
+w.write_tensors_to_file()
+w.close()

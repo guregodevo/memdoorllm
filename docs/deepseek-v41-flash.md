@@ -170,18 +170,44 @@ them it builds the same from small ops. memdoorllm can call either.
 
 ## Order of work
 
-Each step ends with a test on a tiny synthetic model of this shape (rule 2). The plan
-for the reference: llama.cpp built on the CPU from the pinned tag runs the same tiny
-GGUF and gives the logits to match, with no GPU and no download. Not tried yet.
+Each step ends with a test on a tiny synthetic model of this shape (rule 2), held to
+llama.cpp's logits for it: llama.cpp built on the CPU from the pinned tag, no GPU and
+no download.
 
-| # | Step | Done when |
-|---|---|---|
-| 1 | A tiny synthetic GGUF of this architecture, written by a script; llama.cpp's logits for fixed tokens kept as the reference | llama.cpp loads it and the logits are stored |
-| 2 | Open a model from a GGUF: metadata as the config, llama.cpp's tensor names, weights as `GGUFWeight` | the tiny model's tensors are all claimed, none unread |
-| 3 | Layers 0 and 1's shape: streams, the attention over the window, experts, head | logits match the reference on a prompt under 128 tokens with the lookup and layers of ratio 1 and 2 left out of the tiny model |
-| 4 | The lookup | the same with the lookup's layers |
-| 5 | Compressed rows, the indexer, candidate blocks | a prompt longer than the window and than 512 rows |
-| 6 | Several conversations in one step | each gets the logits it gets alone |
-| 7 | The real build on two cards | #560's own list |
+| # | Step | Done when | State |
+|---|---|---|---|
+| 1 | A tiny synthetic GGUF of this architecture, written by a script; llama.cpp's logits for fixed tokens kept as the reference | llama.cpp loads it and the logits are stored | **done**, below |
+| 2 | Open a model from a GGUF: metadata as the config, llama.cpp's tensor names, weights as `GGUFWeight` | the tiny model's tensors are all claimed, none unread | sizes and tensor list done (`deepseek41.ReadConfig`, `Config.Check`); weights on a device not |
+| 3 | The streams, the attention over the window, experts, head | logits match the reference on the first tokens, before any compressed row exists | |
+| 4 | The lookup | the same, the lookup's layers included | |
+| 5 | Compressed rows, the indexer, candidate blocks | all 36 tokens match | |
+| 6 | Several conversations in one step | each gets the logits it gets alone | |
+| 7 | The real build on two cards | #560's own list | |
 
 Steps 1 to 5 need no GPU. Step 5 is the largest.
+
+## The tiny model and its reference
+
+`deepseek41/testdata/reference.sh` writes both; `deepseek41/testdata/tiny/` holds them.
+Measured 2026-12-30 on this repo's CPU build of llama.cpp b13070.
+
+| | |
+|---|---|
+| Model | 6 layers, hidden 32, 4 streams, vocabulary 40, 6 experts (2 a token), a lookup table of 364 rows; 168 tensors, all f32, 676 KB |
+| Layers | ratios 0, 2, 2, 1, 1, 1; rows made in layers 1 and 3; picked in 1, 3 and 5; candidate blocks from 3; lookups in 1 and 4 |
+| Limits | window 4, 3 rows a query, 3 candidate blocks of 2 rows, YaRN's context 16 |
+| Tokens | 36, fixed (`tokens.txt`): past every limit above |
+| Reference | `logits.f32`: llama.cpp's 40 logits after each token, decoded in one batch, one thread |
+
+What was checked:
+
+| Check | Result |
+|---|---|
+| llama.cpp loads the model and decodes | yes; logits finite, within ±10.2 |
+| The reference against itself: one batch, 5 tokens at a time, 1 at a time | the same to 7e-5 |
+| Each of 47 kinds of tensor reversed in turn | the logits change every time: no part of the model is idle in the reference |
+| The script run twice | the same model, byte for byte |
+| `Config.Check` on the real build: its metadata and its 1,043 tensors' names and shapes | none missing, none of another shape, none unclaimed; 40 named as unread (`exp_probs_b_vl`, the router's bias for image tokens) |
+
+Not checked: that numpy of another version writes the same weights (the fixture is
+committed, so the tests do not depend on it), and anything on a GPU.
