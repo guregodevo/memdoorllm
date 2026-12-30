@@ -199,6 +199,14 @@ func LoadConfig(modelDir string) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("read config.json: %w", err)
 	}
+	return ParseConfig(raw, modelDir)
+}
+
+// ParseConfig is LoadConfig for a config's JSON that is not a model
+// directory's config.json (a GGUF's metadata as the config's keys,
+// blocks.FromGGUF): modelDir names the model in messages, and is where a
+// generation_config.json is looked for.
+func ParseConfig(raw []byte, modelDir string) (Config, error) {
 	var r rawConfig
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return Config{}, fmt.Errorf("parse config.json: %w", err)

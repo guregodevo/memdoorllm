@@ -42,7 +42,9 @@ func (b *Backend) GGUFWeight(typ int, raw []byte, shape ...int) (engine.Tensor, 
 	if want := numel(shape) / blk * size; len(raw) != want {
 		return nil, fmt.Errorf("a %s weight of shape %v is %d bytes, not %d", name, shape, want, len(raw))
 	}
-	return b.newWeight(t, append([]int(nil), shape...), raw, name+" weight"), nil
+	w := b.newWeight(t, append([]int(nil), shape...), raw, name+" weight")
+	w.native = true
+	return w, nil
 }
 
 // GatherWeightMatmul is the expert matmul over a stack GGUFWeight loaded,

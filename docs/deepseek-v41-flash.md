@@ -201,7 +201,7 @@ What it needs for this model, in order. Each step ends with a test on the tiny m
 | 2 | The arithmetic written once on the host and held to the reference, f32 and the build's weight types | **done for the window-only layers** |
 | 3a | A GGUF read as a description: the metadata as the config's keys, llama.cpp's tensor names mapped to the ones the description reads (`Model.Renames`), this model's blocks as kinds in `blocks` | **done**: `blocks` describes `window/`, `quant/` and `tiny/` with no key unread and no tensor but the one the text model does not read |
 | 3b | A GGUF's tensors as the checkpoint the loaders read (`safetensors.File`), under the description's names, none read at open | **done**: the checkpoint of `window/`, `quant/` and `tiny/` holds every tensor the description names, with the GGUF's bytes |
-| 4 | The blocks this model has in another form, each a kind or a variant in `blocks` and its forward in the stack: the streams' mix (24 numbers a block, Sinkhorn, the lagging read); the attention (one key that is the value, the rotation undone, the output in groups, sinks); the router's √softplus and this clamp; a shared expert with no gate | the described forward of `window/` and `quant/` gives the host pass's logits on ggml's CPU backend |
+| 4 | The window-only layers run in the stack, on the description: the streams' mix, the attention, the router's √softplus and this clamp, the shared expert, the build's weight types | **done on ggml's CPU backend**: `window/` and `quant/` give llama.cpp's top token for all 36 tokens, a token at a time, as a prompt, and three conversations on the batch decoder; `window/` on the block store too |
 | 5 | The lookup: this hash, one table with a range a head, the token map | the same with the lookup's layers, host pass extended to match first |
 | 6 | Compressed rows and their state, this indexer, candidate blocks | all 36 tokens of `tiny/` |
 | 7 | Several conversations in one step (rule 3) | each gets the logits it gets alone |
@@ -268,6 +268,77 @@ one expert of a stack is read alone, as the families read theirs.
 Not checked: the real build through `OpenGGUF` (it needs all six files, 165 GB; its
 description was checked from the metadata and shapes alone). The loaders that decode a
 weight refuse a `GGUF/` dtype until step 4 gives them the quantized weight.
+
+### The forward in the stack (step 4)
+
+`qwen35.LoadGGUF` loads the model on its description (`blocks.OpenGGUF`, then
+`LoadDescribed`, the loader every described model takes). No model code is written for
+DeepSeek: each block is a variant of one the stack has.
+
+| Block | In the stack |
+|---|---|
+| The streams | Qwen4's stream stack (`hyperstack.go`): the same caches, sessions, batch decoder. A `SinkhornHC` stands where Qwen4's hyper-connection does; the head reads the streams by the last block's weights, then the final norm |
+| The attention | the stack's `Attention`, its projections from a `Rank` as a latent attention's come from an `MLA`: one key head, the stack's RoPE, window, sinks, KV caches, pools and block store. The value is the key as rotated; the output is turned back with RoPE between two sign flips |
+| The experts | `Experts`, with `SqrtSoftplus`, `Clamp` and `SharedClamp` |
+| The weights | on the device in the file's types (`engine.NativeWeights`): a projection is read by the dense matmul, a stack of experts by `GatherWeightMatmul`, the embedding's rows by ggml's decoder |
+
+Qwen4 runs 4-bit weights the stack packs itself. This model's 1- and 2-bit types are
+ggml's own, multiplied by ggml's kernels for them: that part is new, and `quant/` is
+its test.
+
+Measured 2026-12-30 on this repo's CPU build of ggml (`-tags ggml`), 36 tokens. The
+stack keeps keys as half floats, as llama.cpp does by default; the reference logits are
+with f32 keys. So the stack is held to the host pass keeping half keys
+(`Host.HalfKeys`), which is the same arithmetic.
+
+| Run | `window/` (f32 weights) | `quant/` (the build's types) |
+|---|---|---|
+| A token at a time | 29 of 36 tokens within 5e-5 of the host pass, the furthest 1.3e-3; 6.9e-3 from llama.cpp | 0.26 from llama.cpp on the quantized weights, 0.35 from the host pass on them decoded |
+| One prompt | 28 of 36, the furthest 4.3e-4; 7.3e-3 | 0.26 and 0.35 |
+| A prompt of 11, then a reply | 32 of 36, the furthest 5.1e-4; 6.9e-3 | 0.26 and 0.35 |
+| Three sessions, 20 steps of the batch decoder | the furthest 1.3e-3; 7.0e-3 | 0.26 and 0.33 |
+| The same on the block store (`SetCells`) | the furthest 3.8e-4; 7.3e-3 | not run |
+| Top token against llama.cpp | the same for every token of every run | the same for every token of every run |
+
+Logits range over ±11. Three things explain the differences:
+
+- **Half keys.** The host pass with half keys is 6.9e-3 from llama.cpp's f32 logits on
+  `window/`: the cache's precision, not the forward's.
+- **A rounding boundary.** A key value that lies on a half float's boundary rounds the
+  other way after a difference of 1e-6, and the logits move by up to 1.3e-3 while that
+  key is in the window (found by comparing the streams after each layer: layers 0 to 2
+  agree to 1e-6 where layers 3 to 5 differ, for the 4 to 7 tokens after such a key).
+- **Quantized kernels.** ggml's kernels for a quantized weight round the activations
+  too; llama.cpp's own logits on `quant/` are 0.33 from the arithmetic.
+
+Ten deliberate breaks of the new code (the value not the rotated key, no turning back,
+the lag of the read taken away in either block, one Sinkhorn pass fewer, no square
+root, either clamp ignored, the output's groups in another order, the write's factor
+1.99) were each caught by these tests.
+
+Every other family: `go vet` and `go test ./...` pass. With `-tags ggml`, `./ggml` and
+`./qwen` pass; in `./qwen35` one test fails (`TestASplitModelGivesTheReplyOfOneDevice`)
+and in `./inkling2` four (`TestGGMLAStepPastABucketStaysRight` and three
+`TestGGMLOnFixedRows...`), the same five on this machine with this step's changes taken
+out. These DeepSeek tests are not in GitHub's CI, which runs `./inkling2` and `./ggml`
+with the tag.
+
+Found and fixed on the way: taking rows of an embedding stored `Q8_0` read the packed
+bytes as half floats (logits 3.5 off, 5 top tokens wrong); it now goes through ggml's
+decoder.
+
+Not done, and open:
+
+- Nothing ran on a GPU. ggml's CUDA kernels for these types, and its row lookup for the
+  real build's embedding type, are not checked.
+- Every batched step ran as a plain step: the decoder's recorded steps (replay) are not
+  taken by this path yet.
+- The Sinkhorn mix is 40 passes of small operations a block. It is correct; its cost is
+  not measured, and Qwen4's mix has a kernel of its own where this has none.
+- A window-only layer keeps every key of a conversation, as the stack's windows do; the
+  real model needs only the last 128.
+- The loader refuses the lookup and the compressed rows, by name (steps 5 and 6).
+- The engine does not open a GGUF yet (`memdoorllm serve` on one): step 8's start.
 
 ## The tiny models and their reference
 

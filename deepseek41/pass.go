@@ -2,6 +2,7 @@ package deepseek41
 
 import (
 	"fmt"
+	"github.com/guregodevo/memdoorllm/safetensors"
 	"math"
 	"sort"
 
@@ -26,6 +27,10 @@ type Source interface {
 type Host struct {
 	Config
 	w map[string][]float32
+	// HalfKeys: a conversation keeps each key as a half float, as the
+	// stack's caches do (and llama.cpp's by default): the key the token's
+	// own query reads too. False: f32, the reference's.
+	HalfKeys bool
 }
 
 // OpenHost decodes a model's weights.
@@ -222,6 +227,11 @@ func (m *Host) attention(cv *Conversation, l int, x []float32) []float32 {
 	}
 	kv := m.rms(matvec(m.w[b+"attn_kv.weight"], x, H), m.w[b+"attn_kv_a_norm.weight"])
 	m.rotate(kv, cv.pos, base, 1)
+	if m.HalfKeys {
+		if raw, err := safetensors.EncodeFloats("F16", kv); err == nil {
+			kv, _ = safetensors.DecodeFloats("F16", raw)
+		}
+	}
 	win := append(cv.window[l], kv)
 	if len(win) > m.Window {
 		win = win[len(win)-m.Window:]

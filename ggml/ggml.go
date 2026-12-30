@@ -590,11 +590,14 @@ func (b *Backend) Close() {
 // tensor is one ggml tensor in its own buffer. shape is memdoorllm's row-major
 // shape; ggml's ne is the same list reversed (ne0 innermost).
 type tensor struct {
-	t    *C.struct_ggml_tensor
-	ctx  *C.struct_ggml_context  // a leaf's own context and buffer …
-	buf  C.ggml_backend_buffer_t //
-	grp  *batch                  // … or the batch a computed result lives in
-	deps []*tensor               // the inputs a recorded node reads, held until it is computed
+	t *C.struct_ggml_tensor
+	// native: a weight in a type a GGUF stores, its bytes the file's
+	// (GGUFWeight): dt does not say its type, and ggml decodes its rows.
+	native bool
+	ctx    *C.struct_ggml_context  // a leaf's own context and buffer …
+	buf    C.ggml_backend_buffer_t //
+	grp    *batch                  // … or the batch a computed result lives in
+	deps   []*tensor               // the inputs a recorded node reads, held until it is computed
 	// via holds what a pending input reads, through that input's own holder
 	// rather than the input itself (which may be a temporary the model
 	// drops): a residual chain shares its ancestry by reference, not by copy
@@ -3657,17 +3660,21 @@ func (b *Backend) TakeAxis(a, indices engine.Tensor, axis int) engine.Tensor {
 	shape := append([]int{n}, ta.shape[1:]...)
 	rows := numel(ta.shape[1:])
 	var gather *gatherRef
-	if ti.host != nil && ta.grp == nil && ta.t != nil && ta.t.data != nil && len(ta.shape) == 2 {
+	if ti.host != nil && ta.grp == nil && ta.t != nil && ta.t.data != nil && len(ta.shape) == 2 && !ta.native {
 		gather = &gatherRef{src: ta, ids: ti}
 	}
-	out := b.op(ta.dt, shape, []*tensor{ta, ti}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+	dt := ta.dt
+	if ta.native {
+		dt = engine.F32 // ggml decodes the rows of a type a GGUF stores (GGUFWeight)
+	}
+	out := b.op(dt, shape, []*tensor{ta, ti}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		src := C.ggml_reshape_2d(ctx, ta.t, C.int64_t(rows), C.int64_t(ta.shape[0]))
 		idx := C.ggml_reshape_1d(ctx, ti.t, C.int64_t(n))
 		got := C.ggml_get_rows(ctx, src, idx) // F32 out for float types; same type for I32
 		m := ne(shape)
 		out := C.ggml_reshape_4d(ctx, got, m[0], m[1], m[2], m[3])
-		if ta.dt != engine.F32 && ta.dt != engine.I32 && ta.dt != engine.U32 {
-			return C.ggml_cast(ctx, out, ggmlType(ta.dt))
+		if dt != engine.F32 && dt != engine.I32 && dt != engine.U32 {
+			return C.ggml_cast(ctx, out, ggmlType(dt))
 		}
 		return C.ggml_cont(ctx, out)
 	})
