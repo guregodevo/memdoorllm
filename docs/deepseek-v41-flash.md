@@ -1,0 +1,187 @@
+# DeepSeek V4.1 Flash: the forward pass
+
+What the model computes for a token, part by part, and what memdoorllm has of each.
+For #560, step 2. Written 2026-12-30.
+
+**Read, not run.** The source is llama.cpp at the tag memdoorllm pins (b13070):
+`src/models/deepseek41.cpp` and `deepseek4.cpp`, which follow the publisher's
+`inference/model.py` and `engram.py`; and the metadata and tensor list of
+`unsloth/DeepSeek-V4.1-Flash-1214-GGUF`, folder `UD-IQ2_XXS`, read with `gguf.OpenSet`.
+No reply of this model has been produced by memdoorllm. A name in `code` is a GGUF
+tensor or metadata key.
+
+## Sizes
+
+| | | Key |
+|---|---|---|
+| Layers | 40 | `block_count` |
+| Hidden width | 5,120 | `embedding_length` |
+| Streams | 4, each 5,120 wide | `hyper_connection.count` |
+| Vocabulary | 129,280 | `token_embd` |
+| Attention heads | 64 of 512; one key a token, shared by the heads, which is its value too | `attention.head_count`, `key_length`, `head_count_kv` = 1 |
+| Rotated part of a head | the last 64 of 512 | `rope.dimension_count` |
+| Query rank | 1,280 | `attention.q_lora_rank` |
+| Output projection | 8 groups of 8 heads, rank 1,024 each | `attention.output_group_count`, `output_lora_rank` |
+| Window | the last 128 tokens | `attention.sliding_window` |
+| Indexer | 32 heads of 128; a query reads 512 compressed rows at most | `attention.indexer.*` |
+| Experts | 384 a layer, 6 a token, 1 shared; 2,304 wide; weights renormalized, times 1.5 | `expert_*` |
+| SwiGLU clamp | 10, experts and shared | `swiglu_clamp_exp`, `swiglu_clamp_shexp` |
+| Lookup table | 768,022,850 rows of 256, one tensor, Q5_K, 135 GB | `per_layer_token_embd.weight` |
+| Context | 1,048,576 | `context_length` |
+
+## The layers are of three kinds
+
+`attention.compress_ratios` gives each layer a ratio. A layer attends over its window
+of 128 raw keys and, when its ratio is not 0, over compressed rows too.
+
+| Layers | Ratio | Attends over | A compressed row is |
+|---|---|---|---|
+| 0, 1 | 0 | the window | none |
+| 2 to 19 | 2 | the window and 512 compressed rows | 2 tokens, weighed by a softmax of a gate |
+| 20 to 39 | 1 | the window and 512 compressed rows | 1 token |
+
+Compressed rows are made in 4 layers only, and the scores that pick them in 8. A layer
+reads those of the nearest such layer at or before it.
+
+| | Layers | Key |
+|---|---|---|
+| Make compressed rows | 2, 8, 14, 20 | `attention.kv_source_layers` |
+| Score and pick the 512 | 2, 8, 14, 20, 24, 28, 32, 36 | `attention.indexer.source_layers` |
+| Pick candidate blocks | 20: the 2,048 best blocks of 8 rows; 24 to 36 score inside them | `attention.indexer.candidate_*` |
+| Add a lookup of the last 4 tokens | 1, 14 | `ple.layers` |
+
+## A token's pass
+
+1. **Embed.** The token's row of `token_embd`, copied into each of the 4 streams.
+2. **For each layer:**
+   1. **Lookup** (layers 1 and 14). Below.
+   2. **Attention.** The 4 streams are mixed into one, 5,120 wide; normed (`attn_norm`);
+      attention gives 5,120; that is written back into the 4 streams.
+   3. **Experts.** The streams mixed into one again; normed (`ffn_norm`); the routed
+      experts' sum and the shared expert's output, added; written back into the 4.
+3. **Head.** The streams mixed into one with the last layer's weights, `output_norm`,
+   `output`.
+
+### Mixing the streams (hyper-connections)
+
+Before each of a layer's two blocks, 24 numbers a token are computed from the 4 streams
+laid end to end (20,480 values): an RMS norm with no weight, then `hc_attn_fn` or
+`hc_ffn_fn`, then a scale and a base (`hc_*_scale`, 3 values; `hc_*_base`, 24).
+
+| Of the 24 | They become | Used as |
+|---|---|---|
+| 4, **pre** | sigmoid + 1e-6 | the block's input: Σ stream × pre |
+| 4, **post** | 2 × sigmoid | how much of the block's output each stream takes |
+| 16, **comb** | a 4 × 4 matrix: softmax over its rows, + 1e-6, then columns and rows normalized in turn, 20 passes (Sinkhorn) | how the streams are remixed: stream′ = output × post + Σ stream × comb |
+
+The **pre** a block reads lags one block: a layer's attention is mixed with the pre the
+layer before computed for its experts, its experts with the pre computed for its own
+attention. The first layer's attention reads stream 0. The head reads with the last
+experts' pre.
+
+### Attention
+
+| Step | |
+|---|---|
+| Query | `attn_q_a` to 1,280, RMS norm (`attn_q_a_norm`), `attn_q_b` to 64 heads of 512; the last 64 of each rotated by position |
+| Key | `attn_kv` to 512, RMS norm (`attn_kv_norm`), the last 64 rotated. One a token. Written to the layer's window |
+| Scores | each head's query against the window's keys and the picked compressed rows, times 1/√512, a learned sink a head in the softmax (`attn_sinks`) |
+| Values | the keys themselves; so each head's output has its last 64 rotated back by the query's position |
+| Out | the 64 heads in 8 groups of 4,096; each group through its own `attn_output_a` to 1,024; the 8,192 through `attn_output_b` to 5,120 |
+
+Layers 2 to 39 rotate with their own base, 160,000, and YaRN's long-context scaling
+(`attention.compress_rope_freq_base`, `rope.scaling.*`); layers 0 and 1 with 10,000 and
+none.
+
+**A compressed row** (layers 2, 8, 14, 20), 640 values:
+
+- 512: the layer's input through `attn_compressor_wkv`; for ratio 2, two tokens' added
+  by the softmax of `attn_compressor_wgate`'s scores, value by value; RMS norm
+  (`attn_compressor_norm`); the last 64 rotated by the position of its first token.
+- 128, its index key: the 512 before rotation through `indexer_attn_k`, RMS norm
+  (`indexer_k_norm`), the last 64 rotated.
+
+For ratio 2 a token whose pair is not complete waits in a small state a conversation
+keeps.
+
+**Picking the 512** (the 8 index layers): 32 index queries of 128 from the query's
+rank-1,280 values (`indexer_attn_q_b`), rotated; a row's score is Σ over the 32 of
+relu(query · index key) × a weight a head (`indexer_proj` of the layer's input, times
+1/√4,096); rows the token may not see get −∞; the 512 highest. Under 512 visible rows,
+all of them.
+
+### Experts
+
+The router (`ffn_gate_inp`, computed in f32) scores the 384 experts: √softplus of each
+score. The 6 are chosen with a bias added (`exp_probs_b`), weighed without it, the 6
+weights divided by their sum and multiplied by 1.5. An expert is SwiGLU, 5,120 →
+2,304 → 5,120, clamped at 10. The shared expert is the same shape, always run.
+
+### Lookup (the engram, layers 1 and 14)
+
+On the host, a token:
+
+1. The token and the 3 before it, each mapped to one of 99,092 ids (`engram.token_map`,
+   which folds tokens together). Before a conversation's start, the pad id.
+2. A rolling hash: the id × a multiplier, XOR the next × its multiplier, and so on
+   (`ple.layer_multipliers`, 4 a layer). After the 2nd, 3rd and 4th token, the hash
+   modulo each of 8 primes of about 16,000,000, plus that head's offset
+   (`ple.head_vocab_sizes`, `ple.head_offsets`): 24 rows of the table a layer.
+3. The 24 rows read from disk, 176 bytes each: **48 rows a token, 8.4 KB**.
+
+On the device: the 24 rows, 6,144 values, through `engram_kv` to 25,600: a key for each
+stream and one value. A stream's gate is the sigmoid of the signed square root of
+(RMS-normed stream · RMS-normed key · `engram_gate`, summed, over √5,120). Each stream
+adds value × its gate.
+
+## What a conversation keeps
+
+Counted from the graph, in values; the bytes depend on the cache's type, not chosen yet.
+
+| | Values |
+|---|---|
+| The window, every layer | 40 × 128 × 512 = 2,621,440, whatever the length |
+| Compressed rows, a token | layers 2, 8, 14: half a row each; layer 20: one. 2.5 × 640 = 1,600 |
+| Its last 3 tokens, and the unpaired token of layers 2, 8 and 14 | small |
+
+At 2 bytes a value: 5.2 MB a conversation and 3.2 KB a token; 100,000 tokens, 325 MB.
+The publisher's card says 890 bytes a token: not reconciled with this count (a cache of
+fewer bits would do it).
+
+## What memdoorllm has of it
+
+| Part | Has | Missing |
+|---|---|---|
+| Reading the build | the 8 weight types, shards, rows of the table (`gguf`); a weight on the device as stored and its matmuls (`ggml.GGUFWeight`) | a model opened from a GGUF: every family opens safetensors by Hugging Face names, and these tensors carry llama.cpp's |
+| Embedding, RMS norms, head | yes | |
+| Routed experts | top-K, a selection bias, renormalizing, a scale, a clamped SwiGLU (gpt-oss's) | √softplus scoring; this clamp's form (`ggml_swiglu_clamp`) against gpt-oss's |
+| Shared expert | Qwen's, gated | this one, not gated |
+| Latent attention | DeepSeek V3's (`MLAttention`): a rank for the query, a latent for keys and values | one key a token that is its value too, the rotation undone on the output, the output in groups, sinks in this attention (Inkling 2's has them) |
+| Window of 128 | sliding windows a layer (Gemma's, `layerWindows`) | not checked against this attention's one key a token |
+| Compressed rows and their state | no | the largest part: a second store a layer, rows made of 1 or 2 tokens, read by other layers |
+| Indexer | Qwen4's (`Indexer`): scores blocks of keys' mean | this one: relu scores weighed a head, a top-512 of rows, candidate blocks. ggml has `ggml_lightning_indexer` and `ggml_top_k` on CUDA |
+| Streams | Qwen4's (`HyperConnection`): a low-rank mix, a mixer at the end | this form: 24 numbers a block, Sinkhorn, the lagging pre. ggml has `ggml_dsv4_hc_pre`, `_comb`, `_post` on CUDA |
+| Lookup | Qwen4's (`NGramEmbedding`): hashed n-grams, tables read on the host, a gated add | this hash, one table with 48 ranges, the token map, no convolution |
+| Tokenizer and chat template | from `tokenizer.json` | from the GGUF's arrays, or the publisher's files fetched beside the build |
+| Several conversations in one step (rule 3) | for every family | for this one: the window pooled over the rows; the picked rows differ a conversation |
+
+The reference fuses the stream mixes and the indexer into single CUDA kernels; without
+them it builds the same from small ops. memdoorllm can call either.
+
+## Order of work
+
+Each step ends with a test on a tiny synthetic model of this shape (rule 2). The plan
+for the reference: llama.cpp built on the CPU from the pinned tag runs the same tiny
+GGUF and gives the logits to match, with no GPU and no download. Not tried yet.
+
+| # | Step | Done when |
+|---|---|---|
+| 1 | A tiny synthetic GGUF of this architecture, written by a script; llama.cpp's logits for fixed tokens kept as the reference | llama.cpp loads it and the logits are stored |
+| 2 | Open a model from a GGUF: metadata as the config, llama.cpp's tensor names, weights as `GGUFWeight` | the tiny model's tensors are all claimed, none unread |
+| 3 | Layers 0 and 1's shape: streams, the attention over the window, experts, head | logits match the reference on a prompt under 128 tokens with the lookup and layers of ratio 1 and 2 left out of the tiny model |
+| 4 | The lookup | the same with the lookup's layers |
+| 5 | Compressed rows, the indexer, candidate blocks | a prompt longer than the window and than 512 rows |
+| 6 | Several conversations in one step | each gets the logits it gets alone |
+| 7 | The real build on two cards | #560's own list |
+
+Steps 1 to 5 need no GPU. Step 5 is the largest.
