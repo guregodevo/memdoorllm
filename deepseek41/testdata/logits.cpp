@@ -4,7 +4,7 @@
 //   logits MODEL.gguf OUT.f32 CHUNK TOKEN...
 //
 // The tokens are decoded CHUNK at a time (0: all at once) on the CPU, one
-// thread, and every position's logits are written as little-endian f32,
+// thread, in f32 throughout (see below), and every position's logits are written as little-endian f32,
 // [tokens, vocabulary].
 #include "llama.h"
 
@@ -35,6 +35,14 @@ int main(int argc, char ** argv) {
     cp.n_batch = 256;
     cp.n_threads = 1;
     cp.n_threads_batch = 1;
+    // The model's arithmetic in f32: the cached keys as computed, not
+    // rounded to f16, and the attention as plain ops, not ggml's fused
+    // kernel, which computes in f16 on the CPU whatever the cache's type
+    // (it moved these logits by 2e-3). A cache's type and a fused kernel
+    // are choices made on top of the arithmetic.
+    cp.type_k = GGML_TYPE_F32;
+    cp.type_v = GGML_TYPE_F32;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     llama_context * ctx = llama_init_from_model(model, cp);
     if (!ctx) {
         return 1;

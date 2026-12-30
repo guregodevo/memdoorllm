@@ -83,7 +83,7 @@ experts' pre.
 
 | Step | |
 |---|---|
-| Query | `attn_q_a` to 1,280, RMS norm (`attn_q_a_norm`), `attn_q_b` to 64 heads of 512; the last 64 of each rotated by position |
+| Query | `attn_q_a` to 1,280, RMS norm (`attn_q_a_norm`), `attn_q_b` to 64 heads of 512; the last 64 of each rotated by position, each value with the one after it |
 | Key | `attn_kv` to 512, RMS norm (`attn_kv_norm`), the last 64 rotated. One a token. Written to the layer's window |
 | Scores | each head's query against the window's keys and the picked compressed rows, times 1/√512, a learned sink a head in the softmax (`attn_sinks`) |
 | Values | the keys themselves; so each head's output has its last 64 rotated back by the query's position |
@@ -178,7 +178,7 @@ no download.
 |---|---|---|---|
 | 1 | A tiny synthetic GGUF of this architecture, written by a script; llama.cpp's logits for fixed tokens kept as the reference | llama.cpp loads it and the logits are stored | **done**, below |
 | 2 | Open a model from a GGUF: metadata as the config, llama.cpp's tensor names, weights as `GGUFWeight` | the tiny model's tensors are all claimed, none unread | sizes and tensor list done (`deepseek41.ReadConfig`, `Config.Check`); weights on a device not |
-| 3 | The streams, the attention over the window, experts, head | logits match the reference on the first tokens, before any compressed row exists | |
+| 3 | The streams, the attention over the window, experts, head | logits match the reference for a model of window-only layers | **done on the host**, below; not on a device |
 | 4 | The lookup | the same, the lookup's layers included | |
 | 5 | Compressed rows, the indexer, candidate blocks | all 36 tokens match | |
 | 6 | Several conversations in one step | each gets the logits it gets alone | |
@@ -186,28 +186,53 @@ no download.
 
 Steps 1 to 5 need no GPU. Step 5 is the largest.
 
-## The tiny model and its reference
+## The tiny models and their reference
 
-`deepseek41/testdata/reference.sh` writes both; `deepseek41/testdata/tiny/` holds them.
+`deepseek41/testdata/reference.sh` writes them; `deepseek41/testdata/` holds them.
 Measured 2026-12-30 on this repo's CPU build of llama.cpp b13070.
 
-| | |
-|---|---|
-| Model | 6 layers, hidden 32, 4 streams, vocabulary 40, 6 experts (2 a token), a lookup table of 364 rows; 168 tensors, all f32, 676 KB |
-| Layers | ratios 0, 2, 2, 1, 1, 1; rows made in layers 1 and 3; picked in 1, 3 and 5; candidate blocks from 3; lookups in 1 and 4 |
-| Limits | window 4, 3 rows a query, 3 candidate blocks of 2 rows, YaRN's context 16 |
-| Tokens | 36, fixed (`tokens.txt`): past every limit above |
-| Reference | `logits.f32`: llama.cpp's 40 logits after each token, decoded in one batch, one thread |
+| | `tiny/` | `window/` |
+|---|---|---|
+| Sizes | 6 layers, hidden 32, 4 streams, vocabulary 40, 6 experts (2 a token) | the same |
+| Layers | ratios 0, 2, 2, 1, 1, 1; rows made in layers 1 and 3; picked in 1, 3 and 5; candidate blocks from 3; lookups in 1 and 4 (a table of 364 rows) | every layer of ratio 0, no lookup: the streams, the window's attention, the experts, the head |
+| Limits | window 4, 3 rows a query, 3 candidate blocks of 2 rows, YaRN's context 16, clamps 1.5 and 1 (low enough to bite) | window 4, the same clamps |
+| Tensors | 168, all f32, 676 KB | 147, 660 KB |
+| Tokens | 36, fixed (`tokens.txt`): past every limit | the same |
+| Reference | `logits.f32`: llama.cpp's 40 logits after each token | the same |
+
+The reference is the model's arithmetic in f32: the cached keys kept in f32, and the
+attention as plain ops. With llama.cpp's defaults (an f16 cache, ggml's fused
+attention kernel, which computes in f16 on the CPU whatever the cache's type) the same
+logits moved by 2e-3. A cache's type and a fused kernel are choices made on top of
+the arithmetic, to be measured as such when the pass runs on a device.
 
 What was checked:
 
 | Check | Result |
 |---|---|
-| llama.cpp loads the model and decodes | yes; logits finite, within ±10.2 |
-| The reference against itself: one batch, 5 tokens at a time, 1 at a time | the same to 7e-5 |
-| Each of 47 kinds of tensor reversed in turn | the logits change every time: no part of the model is idle in the reference |
-| The script run twice | the same model, byte for byte |
+| llama.cpp loads each model and decodes | yes; logits finite, within ±11.5 |
+| The reference against itself: one batch, 1 token at a time | the same to 1.2e-5 |
+| Each kind of tensor reversed in turn | the logits change every time, 47 kinds in `tiny/`, 27 in `window/`: no part is idle in the reference |
+| The script run twice | the same models, byte for byte |
 | `Config.Check` on the real build: its metadata and its 1,043 tensors' names and shapes | none missing, none of another shape, none unclaimed; 40 named as unread (`exp_probs_b_vl`, the router's bias for image tokens) |
 
-Not checked: that numpy of another version writes the same weights (the fixture is
+Not checked: that numpy of another version writes the same weights (the fixtures are
 committed, so the tests do not depend on it), and anything on a GPU.
+
+## The pass on the host
+
+`deepseek41.Host` is the model with its weights decoded to f32 and its pass in plain
+Go, one token at a time (`pass.go`). It is the pass written to be read and held to
+llama.cpp, and what the pass on a device will be held to. It is no way to serve: the
+real build does not fit decoded.
+
+It runs the window-only layers. `OpenHost` refuses a model with a layer of ratio 1 or
+2, or a lookup, saying that part is not written.
+
+| Check | Result |
+|---|---|
+| `window/`, 36 tokens through a window of 4, against llama.cpp | largest difference 6.7e-6 of logits within ±11.5 (limit 1e-4); the highest logit the same at every token |
+| The pass broken 15 ways, one at a time (the mix's lag, a Sinkhorn pass, the sink, the rotation undone, the window's length, the clamp, the experts' scale, bias and weights, the output's groups, the mix's 1e-6) | 14 caught; the 1e-6 dropped from the mix is not, being under the limit |
+
+What the reference settled, that the source alone left open: the rotation pairs each
+value with the one after it, not with the one half a head away.

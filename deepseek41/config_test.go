@@ -140,12 +140,12 @@ func TestReadConfigRefusesWhatItDoesNotRead(t *testing.T) {
 	}
 }
 
-// The reference is llama.cpp's logits for testdata/tiny/tokens.txt, one row a
+// The reference is llama.cpp's logits for testdata/tokens.txt, one row a
 // token (testdata/reference.sh). The pass is held to them; here, that the
 // files are what the pass will read.
 func TestReferenceLogitsAreARowAToken(t *testing.T) {
 	_, c := tiny(t)
-	text, err := os.ReadFile("testdata/tiny/tokens.txt")
+	text, err := os.ReadFile("testdata/tokens.txt")
 	if err != nil {
 		t.Fatal(err)
 	}

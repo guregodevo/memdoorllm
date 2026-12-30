@@ -1,7 +1,7 @@
 // Package deepseek41 reads DeepSeek V4.1 Flash from a GGUF: llama.cpp's
 // "deepseek41" architecture. docs/deepseek-v41-flash.md describes the
-// model's forward pass; this package has its sizes and its tensors, not yet
-// the pass.
+// model's forward pass; this package has its sizes, its tensors and, in
+// plain Go on the host, the part of the pass Host says it runs.
 package deepseek41
 
 import (
@@ -123,20 +123,28 @@ func ReadConfig(meta map[string]any) (Config, error) {
 		ExpertNorm:  r.bool("expert_weights_norm"),
 		ClampExpert: r.floats("swiglu_clamp_exp"),
 		ClampShared: r.floats("swiglu_clamp_shexp"),
-
-		LookupLayers: r.ints("ple.layers"),
-		NGram:        r.int("ple.ngram_size"),
-		PerNGram:     r.int("ple.heads_per_ngram"),
-		LookupDim:    r.int("embedding_length_per_layer_input"),
-		Primes:       r.uints("ple.head_vocab_sizes"),
-		Offsets:      r.uints("ple.head_offsets"),
-		Multiplier:   r.uints("ple.layer_multipliers"),
-		Pad:          int32(r.int("engram.pad_token_id")),
 	}
-	for _, t := range r.ints("engram.token_map") {
-		c.TokenMap = append(c.TokenMap, int32(t))
+	// A model with no lookup has none of its keys.
+	if _, ok := meta[Arch+".ple.layers"]; ok {
+		c.LookupLayers = r.ints("ple.layers")
+		c.NGram = r.int("ple.ngram_size")
+		c.PerNGram = r.int("ple.heads_per_ngram")
+		c.LookupDim = r.int("embedding_length_per_layer_input")
+		c.Primes = r.uints("ple.head_vocab_sizes")
+		c.Offsets = r.uints("ple.head_offsets")
+		c.Multiplier = r.uints("ple.layer_multipliers")
+		c.Pad = int32(r.int("engram.pad_token_id"))
+		for _, t := range r.ints("engram.token_map") {
+			c.TokenMap = append(c.TokenMap, int32(t))
+		}
 	}
-	c.Vocab = len(c.TokenMap)
+	// The real build has no vocab_size: its tokenizer's list is the
+	// vocabulary.
+	if toks, ok := meta["tokenizer.ggml.tokens"].([]any); ok {
+		c.Vocab = len(toks)
+	} else {
+		c.Vocab = r.int("vocab_size")
+	}
 	if _, ok := meta[Arch+".attention.indexer.candidate_source_layer"]; ok {
 		if c.CandSource = r.int("attention.indexer.candidate_source_layer"); c.CandSource >= 0 {
 			c.CandBlocks = r.int("attention.indexer.candidate_top_k_blocks")

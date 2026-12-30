@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""deepseek41/testdata/gen_fixture.py GGUF_PY OUT.gguf
+"""deepseek41/testdata/gen_fixture.py GGUF_PY OUT.gguf [window]
 
 Writes a tiny model of DeepSeek V4.1 Flash's architecture ("deepseek41") as a
 GGUF: every kind of layer the real one has (window only, compressed rows of
@@ -11,10 +11,15 @@ small values. GGUF_PY is llama.cpp's gguf-py directory at the pinned tag
 (ggml/third_party/build-*/llama.cpp-*/gguf-py after scripts/fetch-ggml.sh).
 reference.sh runs this.
 
-The sizes are chosen so that tiny/tokens.txt (36 tokens) passes the window
+With "window", the model is the same sizes with every layer of ratio 0 and no
+lookup: the streams, the attention over the window, the experts and the head,
+and nothing else. The pass is written in that order, and held to each.
+
+The sizes are chosen so that tokens.txt (36 tokens) passes the window
 (4), the rows a query may read (3), the candidate blocks (3 of 2 rows) and
 YaRN's original context (16).
 """
+import struct
 import sys
 
 import numpy as np
@@ -33,11 +38,25 @@ KV_SRC, IDX_SRC = [1, 3], [1, 3, 5]
 CAND_SRC, CAND_BLOCKS, CAND_BS = 3, 3, 2
 PLE_LAYERS, NGRAM, PER, PD = [1, 4], 4, 2, 4
 PRIMES = [11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53]
+if sys.argv[3:] == ["window"]:
+    RATIOS, KV_SRC, IDX_SRC, CAND_SRC, PLE_LAYERS = [0] * 6, [], [], -1, []
 L = len(RATIOS)
 MIX = (2 + HC) * HC
 
 rng = np.random.default_rng(41)
-w = gguf.GGUFWriter(sys.argv[2], A)
+
+
+class Writer(gguf.GGUFWriter):
+    """GGUFWriter, and an array of no elements, which the format has and gguf-py refuses."""
+
+    def _pack_val(self, val, vtype, add_vtype, sub_type=None):
+        if vtype == gguf.GGUFValueType.ARRAY and len(val) == 0 and sub_type is not None:
+            head = struct.pack("<I", vtype) if add_vtype else b""
+            return head + struct.pack("<IQ", sub_type, 0)
+        return super()._pack_val(val, vtype, add_vtype, sub_type=sub_type)
+
+
+w = Writer(sys.argv[2], A)
 
 
 def lin(out, inp, gain=1.0):
@@ -75,9 +94,10 @@ w.add_uint32(f"{A}.attention.indexer.head_count", IH)
 w.add_uint32(f"{A}.attention.indexer.key_length", ID)
 w.add_uint32(f"{A}.attention.indexer.top_k", TOPK)
 arr(f"{A}.attention.indexer.source_layers", IDX_SRC, "UINT32")
-w.add_int32(f"{A}.attention.indexer.candidate_source_layer", CAND_SRC)
-w.add_uint32(f"{A}.attention.indexer.candidate_top_k_blocks", CAND_BLOCKS)
-w.add_uint32(f"{A}.attention.indexer.candidate_block_size", CAND_BS)
+if CAND_SRC >= 0:
+    w.add_int32(f"{A}.attention.indexer.candidate_source_layer", CAND_SRC)
+    w.add_uint32(f"{A}.attention.indexer.candidate_top_k_blocks", CAND_BLOCKS)
+    w.add_uint32(f"{A}.attention.indexer.candidate_block_size", CAND_BS)
 w.add_uint32(f"{A}.rope.dimension_count", ROT)
 w.add_float32(f"{A}.rope.freq_base", 10000.0)
 w.add_string(f"{A}.rope.scaling.type", "yarn")
@@ -92,30 +112,34 @@ w.add_uint32(f"{A}.expert_feed_forward_length", FF)
 w.add_uint32(f"{A}.expert_shared_count", 1)
 w.add_float32(f"{A}.expert_weights_scale", 1.5)
 w.add_bool(f"{A}.expert_weights_norm", True)
-arr(f"{A}.swiglu_clamp_exp", [10.0] * L, "FLOAT32")
-arr(f"{A}.swiglu_clamp_shexp", [10.0] * L, "FLOAT32")
+# Low enough that the tiny model's activations reach them (the real build's are 10).
+arr(f"{A}.swiglu_clamp_exp", [1.5] * L, "FLOAT32")
+arr(f"{A}.swiglu_clamp_shexp", [1.0] * L, "FLOAT32")
 w.add_uint32(f"{A}.hyper_connection.count", HC)
 w.add_uint32(f"{A}.hyper_connection.sinkhorn_iterations", 20)
 w.add_float32(f"{A}.hyper_connection.epsilon", 1e-6)
 w.add_uint32(f"{A}.hash_layer_count", 0)
-arr(f"{A}.ple.layers", PLE_LAYERS, "UINT32")
-w.add_uint32(f"{A}.ple.ngram_size", NGRAM)
-w.add_uint32(f"{A}.ple.heads_per_ngram", PER)
-w.add_uint32(f"{A}.embedding_length_per_layer_input", PD)
-arr(f"{A}.ple.layer_multipliers",
-    [76632096046245, 4839876093313, 35959672319349, 73987337458391,
-     67716810739261, 51510806800915, 30921347202721, 82619226485591], "UINT64")
-arr(f"{A}.ple.head_offsets", [sum(PRIMES[:i]) for i in range(len(PRIMES))], "UINT64")
-arr(f"{A}.ple.head_vocab_sizes", PRIMES, "UINT64")
-w.add_uint32(f"{A}.engram.pad_token_id", 2)
-w.add_uint32(f"{A}.engram.compressed_vocab_size", 23)
-arr(f"{A}.engram.token_map", [t % 23 for t in range(VOCAB)], "INT32")
+if PLE_LAYERS:
+    arr(f"{A}.ple.layers", PLE_LAYERS, "UINT32")
+    w.add_uint32(f"{A}.ple.ngram_size", NGRAM)
+    w.add_uint32(f"{A}.ple.heads_per_ngram", PER)
+    w.add_uint32(f"{A}.embedding_length_per_layer_input", PD)
+    arr(f"{A}.ple.layer_multipliers",
+        [76632096046245, 4839876093313, 35959672319349, 73987337458391,
+         67716810739261, 51510806800915, 30921347202721, 82619226485591], "UINT64")
+    arr(f"{A}.ple.head_offsets", [sum(PRIMES[:i]) for i in range(len(PRIMES))], "UINT64")
+    arr(f"{A}.ple.head_vocab_sizes", PRIMES, "UINT64")
+    w.add_uint32(f"{A}.engram.pad_token_id", 2)
+    w.add_uint32(f"{A}.engram.compressed_vocab_size", 23)
+    arr(f"{A}.engram.token_map", [t % 23 for t in range(VOCAB)], "INT32")
 w.add_string("tokenizer.ggml.model", "no_vocab")
 
 w.add_tensor("token_embd.weight", lin(VOCAB, D, np.sqrt(D)))
 w.add_tensor("output_norm.weight", norm(D))
 w.add_tensor("output.weight", lin(VOCAB, D, 3.0))
-w.add_tensor("per_layer_token_embd.weight", rng.standard_normal((sum(PRIMES), PD)).astype(np.float32))
+table = rng.standard_normal((sum(PRIMES), PD)).astype(np.float32)
+if PLE_LAYERS:
+    w.add_tensor("per_layer_token_embd.weight", table)
 
 n_cols = (NGRAM - 1) * PER
 for i in range(L):
