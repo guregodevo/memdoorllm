@@ -232,7 +232,18 @@ It runs the window-only layers. `OpenHost` refuses a model with a layer of ratio
 | Check | Result |
 |---|---|
 | `window/`, 36 tokens through a window of 4, against llama.cpp | largest difference 6.7e-6 of logits within ±11.5 (limit 1e-4); the highest logit the same at every token |
+| `quant/`: the same pass on a model in the real build's weight types (experts IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, Q2_K; projections Q8_0; head Q6_K), against llama.cpp on those weights decoded to f32 | largest difference 5.7e-6 (limit 1e-4); the highest logit the same at 36 of 36 tokens |
+| The same, against llama.cpp running the file with ggml's quantized kernels on the CPU | largest difference 0.33 of logits within ±11; the highest logit the same at 36 of 36. The kernels round the activations too: this is what a kernel adds, not an error in the arithmetic |
+| The IQ2_XXS decoder broken on purpose | caught: 5.7 away, another highest logit at 13 tokens |
 | The pass broken 15 ways, one at a time (the mix's lag, a Sinkhorn pass, the sink, the rotation undone, the window's length, the clamp, the experts' scale, bias and weights, the output's groups, the mix's 1e-6) | 14 caught; the 1e-6 dropped from the mix is not, being under the limit |
+
+`quant/` is 3 window-only layers, hidden 256 (the 256-value types need rows of 256),
+2.3 MB; ggml quantized its weights, with every value's importance 1. Its experts are
+random, not trained: how far 2 bits move a real model's replies is step 4's score, not
+this.
+
+What the 0.33 means for a GPU: CUDA's kernels for these types are other code than the
+CPU's, so their distance from the arithmetic is still to be measured, on a GPU.
 
 What the reference settled, that the source alone left open: the rotation pairs each
 value with the one after it, not with the one half a head away.

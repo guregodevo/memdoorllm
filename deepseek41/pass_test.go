@@ -11,8 +11,9 @@ import (
 	"github.com/guregodevo/memdoorllm/gguf"
 )
 
-// reference reads a fixture's tokens and llama.cpp's logits after each.
-func reference(t *testing.T, dir string, vocab int) ([]int, [][]float32) {
+// reference reads the fixtures' tokens and a file of llama.cpp's logits after
+// each.
+func reference(t *testing.T, file string, vocab int) ([]int, [][]float32) {
 	t.Helper()
 	text, err := os.ReadFile("testdata/tokens.txt")
 	if err != nil {
@@ -26,7 +27,7 @@ func reference(t *testing.T, dir string, vocab int) ([]int, [][]float32) {
 		}
 		tokens = append(tokens, id)
 	}
-	raw, err := os.ReadFile("testdata/" + dir + "/logits.f32")
+	raw, err := os.ReadFile("testdata/" + file)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +56,7 @@ func TestHostPassOverTheWindowIsLlamaCpps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tokens, want := reference(t, "window", m.Vocab)
+	tokens, want := reference(t, "window/logits.f32", m.Vocab)
 	if len(tokens) <= 2*m.Window {
 		t.Fatalf("%d tokens for a window of %d", len(tokens), m.Window)
 	}
@@ -95,5 +96,71 @@ func TestOpenHostRefusesThePartsNotWritten(t *testing.T) {
 	set, _ := tiny(t)
 	if _, err := OpenHost(set); err == nil || !strings.Contains(err.Error(), "not written") {
 		t.Fatalf("the whole tiny model opened: %v", err)
+	}
+}
+
+// against runs the tokens and returns the largest difference from the logits
+// wanted, and the tokens at which the highest logit is another.
+func against(t *testing.T, m *Host, tokens []int, want [][]float32) (worst float64, other int) {
+	t.Helper()
+	cv := m.New()
+	for i, tok := range tokens {
+		got, err := cv.Next(tok)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for j := range got {
+			worst = math.Max(worst, math.Abs(float64(got[j]-want[i][j])))
+		}
+		if argmax(got) != argmax(want[i]) {
+			other++
+		}
+	}
+	return worst, other
+}
+
+// The arithmetic holds on the real build's weight types: a model whose
+// experts are IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and Q2_K, its
+// projections Q8_0 and its head Q6_K, decoded by package gguf and run by the
+// same pass, gives the logits llama.cpp gives for those weights decoded.
+func TestHostPassOnTheBuildsWeightTypesIsLlamaCpps(t *testing.T) {
+	set, err := gguf.OpenSet("testdata/quant/model.gguf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer set.Close()
+	types := map[string]int{}
+	for _, name := range set.TensorNames() {
+		typ, _, _, err := set.Info(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		types[typ]++
+	}
+	for _, typ := range []string{"IQ1_S", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "Q2_K", "Q6_K", "Q8_0", "F32"} {
+		if types[typ] == 0 {
+			t.Errorf("no tensor of type %s in the model: it has %v", typ, types)
+		}
+	}
+	m, err := OpenHost(set)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tokens, decoded := reference(t, "quant/logits-decoded.f32", m.Vocab)
+	worst, other := against(t, m, tokens, decoded)
+	t.Logf("against llama.cpp on the weights decoded: largest difference %.2g, the highest logit another at %d of %d tokens", worst, other, len(tokens))
+	if worst > 1e-4 || other > 0 {
+		t.Errorf("largest difference %.3g (limit 1e-4), %d tokens with another highest logit", worst, other)
+	}
+
+	// ggml's quantized kernels on the CPU round the activations as well as
+	// the weights: the same model, 0.33 away at most when this was written.
+	// Not the arithmetic's reference; a bound on what a kernel may add.
+	_, kernels := reference(t, "quant/logits.f32", m.Vocab)
+	worst, other = against(t, m, tokens, kernels)
+	t.Logf("against llama.cpp's quantized kernels: largest difference %.2g, the highest logit another at %d of %d tokens", worst, other, len(tokens))
+	if worst > 0.5 {
+		t.Errorf("largest difference %.3g from ggml's quantized kernels, over 0.5", worst)
 	}
 }

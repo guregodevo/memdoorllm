@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""deepseek41/testdata/gen_fixture.py GGUF_PY OUT.gguf [window]
+"""deepseek41/testdata/gen_fixture.py GGUF_PY OUT.gguf [window | quant LIBGGML_BASE [decoded]]
 
 Writes a tiny model of DeepSeek V4.1 Flash's architecture ("deepseek41") as a
 GGUF: every kind of layer the real one has (window only, compressed rows of
@@ -14,6 +14,14 @@ reference.sh runs this.
 With "window", the model is the same sizes with every layer of ratio 0 and no
 lookup: the streams, the attention over the window, the experts and the head,
 and nothing else. The pass is written in that order, and held to each.
+
+With "quant", the model is window-only layers again, wide enough (256) for
+the 256-value weight types, its weights stored in the types the real build
+(UD-IQ2_XXS) stores them in: the experts in IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S,
+IQ3_XXS and Q2_K, the projections in Q8_0, the head in Q6_K, the rest f32.
+ggml quantizes them (LIBGGML_BASE is its libggml-base.so). With "decoded",
+the same quantized weights are written decoded to f32: the same model, with
+no quantized kernel between it and the logits.
 
 The sizes are chosen so that tokens.txt (36 tokens) passes the window
 (4), the rows a query may read (3), the candidate blocks (3 of 2 rows) and
@@ -40,6 +48,13 @@ PLE_LAYERS, NGRAM, PER, PD = [1, 4], 4, 2, 4
 PRIMES = [11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53]
 if sys.argv[3:] == ["window"]:
     RATIOS, KV_SRC, IDX_SRC, CAND_SRC, PLE_LAYERS = [0] * 6, [], [], -1, []
+QUANT = sys.argv[3:4] == ["quant"]
+DECODED = sys.argv[5:6] == ["decoded"]
+# A layer's experts' types (gate and up, down), as the real build mixes them.
+EXPERT_TYPES = [("IQ1_S", "Q2_K"), ("IQ2_XXS", "IQ2_XS"), ("IQ2_S", "IQ3_XXS")]
+if QUANT:
+    RATIOS, KV_SRC, IDX_SRC, CAND_SRC, PLE_LAYERS = [0] * 3, [], [], -1, []
+    D, FF, QR, OR = 256, 256, 32, 16
 L = len(RATIOS)
 MIX = (2 + HC) * HC
 
@@ -65,6 +80,38 @@ def lin(out, inp, gain=1.0):
 
 def norm(n):
     return (1 + 0.2 * rng.standard_normal(n)).astype(np.float32)
+
+
+def quantized(a, typ):
+    """a's rows in a ggml type, by ggml; then, for "decoded", back to f32."""
+    import ctypes
+    lib = ctypes.CDLL(sys.argv[4])
+    lib.ggml_quantize_chunk.restype = ctypes.c_size_t
+    lib.ggml_quantize_chunk.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+                                        ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p]
+    qt = gguf.GGMLQuantizationType[typ]
+    block, size = gguf.GGML_QUANT_SIZES[qt]
+    a = np.ascontiguousarray(a, dtype=np.float32)
+    per_row = a.shape[-1]
+    assert per_row % block == 0, (typ, a.shape)
+    out = np.zeros(a.size // block * size, dtype=np.uint8)
+    # The 1- and 2-bit types ask for an importance of each value of a row: all 1.
+    ones = np.ones(per_row, dtype=np.float32)
+    n = lib.ggml_quantize_chunk(int(qt), a.ctypes.data, out.ctypes.data, 0, a.size // per_row, per_row, ones.ctypes.data)
+    assert n == out.size, (typ, n, out.size)
+    return out.reshape(*a.shape[:-1], per_row // block * size), qt
+
+
+def put(name, a, typ=None):
+    """A tensor, in a ggml type when the model is the quantized one."""
+    if not QUANT or typ is None:
+        w.add_tensor(name, a)
+        return
+    raw, qt = quantized(a, typ)
+    if DECODED:
+        w.add_tensor(name, gguf.quants.dequantize(raw, qt).reshape(a.shape).astype(np.float32))
+    else:
+        w.add_tensor(name, raw, raw_dtype=qt)
 
 
 def arr(key, vals, typ):
@@ -134,9 +181,9 @@ if PLE_LAYERS:
     arr(f"{A}.engram.token_map", [t % 23 for t in range(VOCAB)], "INT32")
 w.add_string("tokenizer.ggml.model", "no_vocab")
 
-w.add_tensor("token_embd.weight", lin(VOCAB, D, np.sqrt(D)))
+put("token_embd.weight", lin(VOCAB, D, np.sqrt(D)), "Q8_0")
 w.add_tensor("output_norm.weight", norm(D))
-w.add_tensor("output.weight", lin(VOCAB, D, 3.0))
+put("output.weight", lin(VOCAB, D, 3.0), "Q6_K")
 table = rng.standard_normal((sum(PRIMES), PD)).astype(np.float32)
 if PLE_LAYERS:
     w.add_tensor("per_layer_token_embd.weight", table)
@@ -144,17 +191,18 @@ if PLE_LAYERS:
 n_cols = (NGRAM - 1) * PER
 for i in range(L):
     b = f"blk.{i}."
-    t = lambda name, a: w.add_tensor(b + name, a)  # noqa: E731
+    t = lambda name, a, typ=None: put(b + name, a, typ)  # noqa: E731
+    gate_up, down = EXPERT_TYPES[i % len(EXPERT_TYPES)]
     t("attn_norm.weight", norm(D))
     t("attn_sinks.weight", rng.standard_normal(HEADS).astype(np.float32))
-    t("attn_q_a.weight", lin(QR, D))
+    t("attn_q_a.weight", lin(QR, D), "Q8_0")
     t("attn_q_a_norm.weight", norm(QR))
-    t("attn_q_b.weight", lin(HEADS * HD, QR, 2.0))
-    t("attn_kv.weight", lin(HD, D))
+    t("attn_q_b.weight", lin(HEADS * HD, QR, 2.0), "Q8_0")
+    t("attn_kv.weight", lin(HD, D), "Q8_0")
     t("attn_kv_a_norm.weight", norm(HD))
     # each group's heads to its rank, the groups' rows one after another
-    t("attn_output_a.weight", lin(OR * GROUPS, HEADS * HD // GROUPS))
-    t("attn_output_b.weight", lin(D, OR * GROUPS))
+    t("attn_output_a.weight", lin(OR * GROUPS, HEADS * HD // GROUPS), "Q8_0")
+    t("attn_output_b.weight", lin(D, OR * GROUPS), "Q8_0")
     for blk in ("attn", "ffn"):
         t(f"hc_{blk}_fn.weight", lin(MIX, D * HC, 2.0))
         t(f"hc_{blk}_base.weight", rng.standard_normal(MIX).astype(np.float32))
@@ -175,12 +223,12 @@ for i in range(L):
     t("ffn_norm.weight", norm(D))
     t("ffn_gate_inp.weight", lin(E, D, 2.0))
     t("exp_probs_b.bias", (0.3 * rng.standard_normal(E)).astype(np.float32))
-    t("ffn_gate_exps.weight", (rng.standard_normal((E, FF, D)) / np.sqrt(D)).astype(np.float32))
-    t("ffn_up_exps.weight", (rng.standard_normal((E, FF, D)) / np.sqrt(D)).astype(np.float32))
-    t("ffn_down_exps.weight", (rng.standard_normal((E, D, FF)) / np.sqrt(FF)).astype(np.float32))
-    t("ffn_gate_shexp.weight", lin(FF, D))
-    t("ffn_up_shexp.weight", lin(FF, D))
-    t("ffn_down_shexp.weight", lin(D, FF))
+    t("ffn_gate_exps.weight", (rng.standard_normal((E, FF, D)) / np.sqrt(D)).astype(np.float32), gate_up)
+    t("ffn_up_exps.weight", (rng.standard_normal((E, FF, D)) / np.sqrt(D)).astype(np.float32), gate_up)
+    t("ffn_down_exps.weight", (rng.standard_normal((E, D, FF)) / np.sqrt(FF)).astype(np.float32), down)
+    t("ffn_gate_shexp.weight", lin(FF, D), "Q8_0")
+    t("ffn_up_shexp.weight", lin(FF, D), "Q8_0")
+    t("ffn_down_shexp.weight", lin(D, FF), "Q8_0")
 
 w.write_header_to_file()
 w.write_kv_data_to_file()
