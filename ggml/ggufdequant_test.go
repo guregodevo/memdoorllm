@@ -54,3 +54,35 @@ func TestGGUFDequantIsGGMLs(t *testing.T) {
 		}
 	}
 }
+
+// TestGGUFDequantOfRealWeightsIsGGMLs: the same on blocks of a real model's
+// weights (gguf/testdata/real: 16 blocks a type of DeepSeek V4.1 Flash's
+// UD-IQ2_XXS build), which hold the indices and scales a quantizer writes,
+// not every bit pattern.
+func TestGGUFDequantOfRealWeightsIsGGMLs(t *testing.T) {
+	for typ := range gguf.GoldenBlocks() {
+		name := gguf.TypeName(typ)
+		raw, err := os.ReadFile(filepath.Join("..", "gguf", "testdata", "real", name+".bin"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := gguf.Dequantize(typ, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 16*256 {
+			t.Fatalf("%s: %d values", name, len(got))
+		}
+		bad := 0
+		for i, w := range dequantType(int(typ), raw, len(got)) {
+			if math.Float32bits(got[i]) != math.Float32bits(w) {
+				if bad++; bad <= 3 {
+					t.Errorf("%s value %d: gguf decodes %g, ggml %g", name, i, got[i], w)
+				}
+			}
+		}
+		if bad > 0 {
+			t.Errorf("%s: %d of %d values differ", name, bad, len(got))
+		}
+	}
+}

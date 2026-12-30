@@ -59,3 +59,36 @@ func TestGoldenBlocksAreAFunctionOfTheType(t *testing.T) {
 		t.Errorf("block 3's scale reads %g, want %g", d, 11.0/8/64)
 	}
 }
+
+// TestRealBlocksDecodeToWeights: blocks of a real model's weights
+// (testdata/real) decode to finite numbers the size of weights, most of them
+// not zero. ggml/ggufdequant_test.go holds the same blocks to ggml's decoder.
+func TestRealBlocksDecodeToWeights(t *testing.T) {
+	for _, k := range goldenTypes {
+		name := TypeName(k.t)
+		raw, err := os.ReadFile(filepath.Join("testdata", "real", name+".bin"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		vals, err := Dequantize(k.t, raw)
+		if err != nil || len(vals) != 16*kValues {
+			t.Fatalf("%s: %d values, %v", name, len(vals), err)
+		}
+		var sum2 float64
+		zeros := 0
+		for _, v := range vals {
+			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				t.Fatalf("%s: a value is %g", name, v)
+			}
+			sum2 += float64(v) * float64(v)
+			if v == 0 {
+				zeros++
+			}
+		}
+		rms := math.Sqrt(sum2 / float64(len(vals)))
+		t.Logf("%s: rms %.4f, %d zeros of %d", name, rms, zeros, len(vals))
+		if rms < 1e-4 || rms > 1 || zeros > len(vals)/2 {
+			t.Errorf("%s: rms %g with %d zeros of %d is not a block of weights", name, rms, zeros, len(vals))
+		}
+	}
+}
