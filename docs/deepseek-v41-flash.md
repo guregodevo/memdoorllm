@@ -175,6 +175,12 @@ as every model but Inkling 2 does: `blocks` describes it from what its file says
 the description's stack (`qwen35.LoadDescribed`) runs it. No pass of its own on the
 device.
 
+The reason: the stack's optimizations are already there and are reused, not written
+again for one model: several conversations decoded in one step, the store of cached
+keys and values, the memory budget at launch, the experts' and attention's kernels.
+Which of them hold for this model's attention (a window, and rows picked a
+conversation) is checked at steps 6 and 7, not assumed.
+
 The pass on the host (`deepseek41.Host`, below) stays as what the description's
 forward is held to, beside llama.cpp's logits. It is not extended into a second engine.
 
