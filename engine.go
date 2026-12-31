@@ -298,17 +298,33 @@ func (e *Engine) stopsFor(opts Options) map[int32]bool {
 // budget are both set (MEMDOORLLM_PARALLEL, MEMDOORLLM_TOKEN_BUDGET), or
 // MEMDOORLLM_PLAN_STATS=0, opens as Open does.
 func OpenPlanned(modelDir string, log io.Writer) (*Engine, error) {
-	e, err := open(modelDir, true)
+	return openPlanned(log,
+		func(planned bool) (*Engine, error) { return open(modelDir, planned) },
+		func() error { _, err := Analyze(modelDir, nil, log); return err })
+}
+
+// openPlanned is OpenPlanned over its two steps. ANALYZE can end well and
+// leave statistics that give no memory model: a small model's peaks need
+// not grow with its loads (Marlin-4B on an RTX 3090 analyzed for 11
+// minutes, and the server then ended on "no statistics", 2026-12-31).
+// That is one more thing the planner cannot resolve: the defaults serve.
+func openPlanned(log io.Writer, open func(planned bool) (*Engine, error), analyze func() error) (*Engine, error) {
+	e, err := open(true)
 	if !errors.Is(err, ErrNoPlanStats) {
 		return e, err
 	}
 	fmt.Fprintf(log, "memdoorllm: %v: analyzing it before serving (memdoorllm analyze run)\n", err)
-	if _, err := Analyze(modelDir, nil, log); err != nil {
+	if err := analyze(); err != nil {
 		// What the planner cannot resolve takes its default.
 		fmt.Fprintf(log, "memdoorllm: analyze: %v: serving on the defaults (defaults.go)\n", err)
-		return open(modelDir, false)
+		return open(false)
 	}
-	return open(modelDir, true)
+	e, err = open(true)
+	if errors.Is(err, ErrNoPlanStats) {
+		fmt.Fprintf(log, "memdoorllm: analyzed, and %v: serving on the defaults (defaults.go)\n", err)
+		return open(false)
+	}
+	return e, err
 }
 
 // openText is what turns a conversation into the model's tokens: the
@@ -399,7 +415,7 @@ func open(modelDir string, planned bool) (*Engine, error) {
 	weights := deviceWeightBytes(modelDir, st, cfg, host, hostBytes)
 	resolveStreams(b, a, weights)
 	resolveTokenBudget(b, a, cfg, weights)
-	measured, fitted := resolveMeasured(b, a, modelDir, max(desc.StateBytes(), a.stateBytes))
+	measured, fitted, unfit := resolveMeasured(b, a, modelDir, max(desc.StateBytes(), a.stateBytes))
 	if cs, ok := b.(interface{ SetCacheTokenBytes(int64) }); ok && a.tokenBytes > 0 {
 		cs.SetCacheTokenBytes(a.tokenBytes) // a cache's reservation and growth, by the config's bytes a token
 	}
@@ -418,11 +434,16 @@ func open(modelDir string, planned bool) (*Engine, error) {
 		// memory), ANALYZE's loads would take it from the machine's other
 		// programs: the defaults serve, and the user runs it when the
 		// machine is free.
-		if hostShared() {
+		if strings.HasPrefix(unfit, unfitKept) {
+			// Analyzed already, and its loads give no memory model (a small
+			// model's peaks need not grow with them): analyzing again would
+			// take its minutes at every start and end the same.
+			log.Printf("memdoorllm: this checkpoint's statistics on this card give no memory model (%s): serving on the defaults (defaults.go)", strings.TrimPrefix(unfit, unfitKept))
+		} else if hostShared() {
 			log.Printf("memdoorllm: no statistics of this checkpoint on this machine: serving on the defaults (memdoorllm analyze run measures it, holding up to %.1f GB while it runs)", float64(b.(interface{ DeviceTotal() int64 }).DeviceTotal())/1e9)
 		} else {
 			b.Close()
-			return nil, fmt.Errorf("%w (%s)", ErrNoPlanStats, modelDir)
+			return nil, fmt.Errorf("%w (%s: %s)", ErrNoPlanStats, modelDir, unfit)
 		}
 	}
 	resolveFastPaths(b, a, cfg.ModelType)
