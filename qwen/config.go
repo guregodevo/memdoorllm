@@ -84,9 +84,9 @@ type QuantSpec struct {
 	Bits      int    `json:"bits"`
 }
 
-// UnmarshalJSON reads the quantization object: bits is a number in MLX's
-// conversions and a string in some others (dolphin-2.9.3-qwen2-0.5b-2bit has
-// "bits": "2"), and group_size likewise, so either is read as its number.
+// UnmarshalJSON reads the quantization object: bits and group_size are
+// numbers in MLX's conversions and strings in some others ("bits": "2"),
+// so either is read as its number.
 func (q *QuantSpec) UnmarshalJSON(b []byte) error {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(b, &raw); err != nil {

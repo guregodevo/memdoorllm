@@ -231,8 +231,8 @@ var configKeys = map[string]func(any) bool{
 	"moe_intermediate_size": nil, "n_shared_experts": nil, "num_dense_layers": nil, "first_k_dense_replace": nil,
 	"moe_layer_freq": func(v any) bool { return v == nil || v == 1.0 },
 	"swiglu_limit":   nil, "experts_per_token": nil,
-	// DeepSeek's training-time balance loss (DeepSeek-V2/V3 as published):
-	// nothing in the forward.
+	// A training-time auxiliary balance loss (published beside the MoE
+	// routing): nothing in the forward.
 	"aux_loss_alpha": nil, "seq_aux": nil,
 	// ERNIE 4.5's spellings: moe_num_experts, moe_k and moe_gate_act Infer
 	// reads; which layers have experts and the shared experts' count the

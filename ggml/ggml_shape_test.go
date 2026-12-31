@@ -91,7 +91,7 @@ func TestGatherQuantMatmulMatchesCPU(t *testing.T) {
 }
 
 // The MoE gather over dense weights (an fp8 checkpoint's experts decoded to
-// bf16 at load, DeepSeek V3 as published): one vector a token for gate/up,
+// bf16 at load): one vector a token for gate/up,
 // one a slot for down, against the CPU backend's gather.
 func TestGatherDenseMatmulMatchesCPU(t *testing.T) {
 	g := New()

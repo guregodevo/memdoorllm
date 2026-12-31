@@ -39,8 +39,7 @@ type Experts struct {
 	Mode string
 	// Dense: the experts' projections are kept dense (f16 or bf16), decoded
 	// at load from the checkpoint's fp8 weights with their block scales
-	// (DeepSeek V3/V3.2 as published), and multiplied by
-	// engine.DenseGatherer.GatherDenseMatmul.
+	// and multiplied by engine.DenseGatherer.GatherDenseMatmul.
 	Dense bool
 	// GateBias, UpBias, DownBias are each expert's projections' biases,
 	// f32 [experts, out], nil for none (gpt-oss).

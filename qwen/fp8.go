@@ -13,9 +13,9 @@ import (
 
 // isFP8Weight is whether the tensor called name (a ....weight) holds fp8
 // weights with a block scale each: an F8_E4M3 .weight beside its
-// .weight_scale_inv (DeepSeek V3/V3.2's layout as published). The dtype of
-// the tensor decides, so a checkpoint that keeps some weights wide reads
-// those as they are.
+// .weight_scale_inv (the block-scaled fp8 layout). The dtype of the tensor
+// decides, so a checkpoint that keeps some weights wide reads those as they
+// are.
 func isFP8Weight(st *safetensors.File, name string) bool {
 	dt, _, err := st.Info(name)
 	if err != nil || dt != "F8_E4M3" {
@@ -40,10 +40,10 @@ func blockScaleName(weight string) string {
 // same shape: value = e4m3(byte) × its block's scale (one f32 a block of
 // block×block weights; the last block of a row or column may be short).
 // The block side comes from the description (blocks.Model.FP8Block:
-// quantization_config.weight_block_size, 128 when it has none).
+// quantization_config.weight_block_size): 0 is refused, not assumed.
 func fp8BF16(st *safetensors.File, weight string, block int) ([]int, []byte, error) {
 	if block <= 0 {
-		block = 128
+		return nil, nil, fmt.Errorf("%s: fp8 weights need the checkpoint's weight_block_size (quantization_config), which its config does not give", weight)
 	}
 	dt, shape, raw, err := st.Get(weight)
 	if err != nil {

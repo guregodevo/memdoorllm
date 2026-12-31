@@ -64,8 +64,7 @@ type File struct {
 }
 
 // FP8BlockSize is the side of an fp8 weight block one .weight_scale_inv
-// covers (DeepSeek V3's 128), 0 when the checkpoint is not fp8 with block
-// scales.
+// covers, 0 when the checkpoint is not fp8 with block scales.
 func (s *File) FP8BlockSize() int { return s.fp8Block }
 
 // SetFP8Block sets the side of an fp8 weight block one weight_scale_inv

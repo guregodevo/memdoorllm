@@ -234,8 +234,8 @@ func TestALatentAttentionIsDescribedByItsTensors(t *testing.T) {
 		m.Dims.HeadDim != 12 || m.Dims.KVHeads != 2 || m.RotaryFraction != 2.0/12 {
 		t.Fatalf("mixer %s, widths %+v, head %d, key heads %d, rotary %v", m.Layers[0].Mixer.Kind, m.MLA, m.Dims.HeadDim, m.Dims.KVHeads, m.RotaryFraction)
 	}
-	// DeepSeek publishes qk_head_dim beside the parts and, by its class's
-	// default, head_dim 64: the parts say the head's width, and the summed
+	// qk_head_dim published beside the parts, and a class default's
+	// head_dim 64: the parts say the head's width, and the summed
 	// qk_head_dim is read as it is.
 	cfg["qk_head_dim"] = 12.0
 	cfg["head_dim"] = 64.0
@@ -251,9 +251,9 @@ func TestALatentAttentionIsDescribedByItsTensors(t *testing.T) {
 	}
 	delete(cfg, "qk_head_dim")
 	delete(cfg, "head_dim")
-	// fp8 weights with block scales (DeepSeek V3/V3.2): the description
-	// reads the block's side from quantization_config, square only, and
-	// refuses another format.
+	// fp8 weights with block scales: the description reads the block's
+	// side from quantization_config, square only, and refuses another
+	// format.
 	cfg["quantization_config"] = map[string]any{"quant_method": "fp8", "fmt": "e4m3", "weight_block_size": []any{128.0, 128.0}}
 	if m, err = Infer(cfg, shapes); err != nil {
 		t.Fatalf("fp8 weights with block scales: %v", err)
@@ -272,6 +272,11 @@ func TestALatentAttentionIsDescribedByItsTensors(t *testing.T) {
 	cfg["quantization_config"] = map[string]any{"quant_method": "fp8", "weight_block_size": []any{128.0, 64.0}}
 	if _, err := Infer(cfg, shapes); err == nil {
 		t.Error("fp8 weights with blocks 128 by 64")
+	}
+	// No block size in the config: not assumed from another checkpoint's.
+	cfg["quantization_config"] = map[string]any{"quant_method": "fp8", "fmt": "e4m3"}
+	if _, err := Infer(cfg, shapes); err == nil {
+		t.Error("fp8 weights with no weight_block_size")
 	}
 	delete(cfg, "quantization_config")
 	cfg["v_head_dim"] = 13.0

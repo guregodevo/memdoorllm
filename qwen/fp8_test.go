@@ -10,9 +10,9 @@ import (
 	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
-// An fp8 checkpoint's weights with block scales (DeepSeek V3's layout: an
-// F8_E4M3 .weight beside a .weight_scale_inv of one f32 a block) decode to
-// e4m3(byte) × the block's scale, in bf16.
+// An fp8 checkpoint's weights with block scales (an F8_E4M3 .weight beside
+// a .weight_scale_inv of one f32 a block) decode to e4m3(byte) × the
+// block's scale, in bf16.
 func TestFP8BlockScalesDecodeToTheirValues(t *testing.T) {
 	const E, out, in, block = 2, 8, 16, 4
 	q := make([]byte, E*out*in)

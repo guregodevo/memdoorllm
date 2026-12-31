@@ -1197,9 +1197,9 @@ type KernelTuner interface {
 	JITTuneAll(limit time.Duration) []KernelPlan
 }
 
-// DenseGatherer is the MoE expert matmul for weights kept dense (their
-// checkpoint's fp8 weights with block scales decoded to bf16, DeepSeek
-// V3/V3.2 as published): w is [E, out, in] in f16 or bf16, x is the rows
+// DenseGatherer is the MoE expert matmul for weights kept dense (a
+// checkpoint's block-scaled fp8 weights decoded to bf16 at load): w is
+// [E, out, in] in f16 or bf16, x is the rows
 // [..lead.., A, 1, in] (A one vector shared by the K slots, or one per
 // slot), rhsIndices [..lead.., K] the expert each slot takes -> [..lead..,
 // K, 1, out]. Nil where the backend has no such matmul.

@@ -2,9 +2,9 @@ package safetensors
 
 import "math"
 
-// E4M3 is a float8_e4m3fn's value as f32 (DeepSeek V3's and V3.2's weights):
-// one sign bit, four of exponent with bias 7, three of mantissa; the largest
-// with a fraction is 448, and 0x7F and 0xFF are NaN (no infinities).
+// E4M3 is a float8_e4m3fn's value as f32: one sign bit, four of
+// exponent with bias 7, three of mantissa; the largest with a fraction is
+// 448, and 0x7F and 0xFF are NaN (no infinities).
 func E4M3(x byte) float32 {
 	exp, man := int(x>>3)&0xF, x&7
 	var v float32

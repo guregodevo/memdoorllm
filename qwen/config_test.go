@@ -110,8 +110,8 @@ func TestQwen35NestedTextConfig(t *testing.T) {
 	}
 }
 
-// Some conversions publish bits as a string (dolphin-2.9.3-qwen2-0.5b-2bit:
-// "bits": "2"): a 2-bit checkpoint whose config would not parse.
+// Some conversions publish bits as a string ("bits": "2"): a 2-bit
+// checkpoint whose config would not parse.
 func TestQuantizationBitsAsAString(t *testing.T) {
 	dir := t.TempDir()
 	cfg := `{

@@ -15,10 +15,9 @@ import (
 )
 
 // A description's MoE experts of 2-bit affine weights (quantization bits 2,
-// group 64, as mlx-community publishes them): the whole stack loads and
-// reads the same logits on MLX as on ggml. The width is the checkpoint's own
-// and the description's (no family code): a synthetic DeepSeek-V3-shaped
-// checkpoint with stacked 2-bit experts under switch_mlp/experts.
+// group 64): the whole stack loads and reads the same logits on MLX as on
+// ggml. The width is the checkpoint's own and the description's (no family
+// code): a synthetic checkpoint with stacked 2-bit experts.
 func TestTwoBitMoEExpertsReadTheSameOnMLXAndGGML(t *testing.T) {
 	if testing.Short() {
 		t.Skip("synthetic checkpoint and two backends")
@@ -82,17 +81,17 @@ func TestTwoBitMoEExpertsReadTheSameOnMLXAndGGML(t *testing.T) {
 	}
 }
 
-// writeTinyTwoBitMoE writes a two-layer DeepSeek-V3-shaped checkpoint of
-// hidden 64, 4 routed experts and top-2, its layer 1's experts 2-bit affine
-// (group 64) and every other weight f32: enough for the description to read
-// the experts' width from its quantization object.
+// writeTinyTwoBitMoE writes a two-layer synthetic checkpoint of hidden 64, 4
+// routed experts and top-2, its layer 1's experts 2-bit affine (group 64) and
+// every other weight f32: enough for the description to read the experts'
+// width from its quantization object.
 func writeTinyTwoBitMoE(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	const hidden, V, inter, moeInter = 64, 64, 16, 64
 	const nope, rope, vd = 8, 4, 8
 	cfg := map[string]any{
-		"model_type": "deepseek_v3", "hidden_size": hidden, "num_attention_heads": 2, "num_key_value_heads": 2,
+		"model_type": "synthetic_moe", "hidden_size": hidden, "num_attention_heads": 2, "num_key_value_heads": 2,
 		"num_hidden_layers": 2, "vocab_size": V, "intermediate_size": inter, "moe_intermediate_size": moeInter,
 		"rms_norm_eps": 1e-6, "rope_theta": 10000, "tie_word_embeddings": false, "hidden_act": "silu",
 		"first_k_dense_replace": 1, "moe_layer_freq": 1, "n_routed_experts": 4, "num_experts_per_tok": 2,
