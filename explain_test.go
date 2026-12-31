@@ -336,9 +336,9 @@ func hasNote(p Plan, part string) bool {
 }
 
 // A MODEL WITH COMPRESSED ROWS IS PLANNED FROM ITS DESCRIPTION, PROMPT AND
-// STEP: the plan of DeepSeek V4.1's tiny model (a GGUF) says its step runs
-// its conversations one after another, unrecorded, by the rule the step
-// itself runs by (qwen35.RowsAlone), and refuses --recorded; its prompt is
+// STEP: the plan of DeepSeek V4.1's tiny model (a GGUF) says its step is
+// one forward of every row, recorded, each row attending over its window's
+// keys and its picks (qwen35.RowKeys), and holds --recorded; its prompt is
 // read in the chunk whose scores fit the room the streams leave: the
 // engine's 2,048 tokens where they do, fewer on a smaller device, none
 // where the streams leave no room.
@@ -355,16 +355,16 @@ func TestAPlanOfCompressedRowsSaysItsPromptAndItsStep(t *testing.T) {
 		return p
 	}
 	big := at("rows", 8<<30)
-	if !big.RowsAlone || big.Recorded() || len(big.Refused) == 0 {
-		t.Errorf("rows/: alone %v, recorded %v, refused %v: want alone, not recorded, --recorded refused", big.RowsAlone, big.Recorded(), big.Refused)
+	if !big.Rows || !big.Recorded() || len(big.Refused) != 0 || big.RowKeys != 4+3 {
+		t.Errorf("rows/: rows %v, recorded %v, refused %v, %d keys a row: want rows, recorded, nothing refused, a window of 4 and 3 picks", big.Rows, big.Recorded(), big.Refused, big.RowKeys)
 	}
 	if big.PromptChunk != promptRowsTokens || big.PromptBytes != big.PromptMost || big.PromptBytes <= 0 {
 		t.Errorf("rows/ on 8 GiB: a prompt read %d tokens a forward in %d bytes (the most %d)", big.PromptChunk, big.PromptBytes, big.PromptMost)
 	}
-	if !strings.Contains(big.Refused[0], "compressed rows") || strings.Contains(big.Arch, "delta net") {
-		t.Errorf("refused %q, architecture %q: this model's own", big.Refused[0], big.Arch)
+	if strings.Contains(big.Arch, "delta net") {
+		t.Errorf("architecture %q: this model's own", big.Arch)
 	}
-	if !strings.Contains(big.String(), "one after another, not recorded") {
+	if !strings.Contains(big.String(), "recorded once and replayed; a row attends over 7 keys") {
 		t.Errorf("the plan does not say how the step runs:\n%s", big)
 	}
 	// A device with room for a quarter of the engine's chunk's scores.
@@ -386,8 +386,8 @@ func TestAPlanOfCompressedRowsSaysItsPromptAndItsStep(t *testing.T) {
 		t.Errorf("no room past the streams, and a prompt read %d tokens a forward", none.PromptChunk)
 	}
 	w := at("window", 8<<30)
-	if w.RowsAlone || !w.Recorded() || len(w.Refused) != 0 || w.PromptChunk != 0 {
-		t.Errorf("window/: alone %v, recorded %v, refused %v, chunk %d: a model without rows", w.RowsAlone, w.Recorded(), w.Refused, w.PromptChunk)
+	if w.Rows || !w.Recorded() || len(w.Refused) != 0 || w.PromptChunk != 0 {
+		t.Errorf("window/: rows %v, recorded %v, refused %v, chunk %d: a model without rows", w.Rows, w.Recorded(), w.Refused, w.PromptChunk)
 	}
 	l := at("lookup", 8<<30)
 	if l.HostBytes <= 0 || l.HostBytes >= l.Checkpoint {

@@ -285,13 +285,29 @@ type rowStepper interface {
 // row outside the candidate blocks scores 1e30 lower, under every row in
 // them and still above one not made yet, which is never read.
 func (r *Rows) pickOn(b engine.Backend, bp engine.BlockPicker, s engine.Tensor, offset, L, T, nb int) engine.Tensor {
-	d, p := r.Dims, r.pass
 	inf := float32(math.Inf(-1))
 	pos := positions(offset, L)
+	picks, sv := r.picksOf(b, bp, s, pos, nb)
+	slot := make([]float32, T)
+	for t := range slot {
+		if t%r.Ratio != r.Ratio-1 {
+			slot[t] = inf
+		}
+	}
+	return b.Add(bp.PickedMask(picks, sv, pos, T, r.Ratio), b.FromFloats(slot, 1, T))
+}
+
+// picksOf is the picks [L, k] of L queries at pos from the rows' scores s
+// [L, nb], and the scores they were picked by, -Inf for a row not made
+// (engine.BlockPicker.PickBlocks), the candidate blocks kept or applied.
+func (r *Rows) picksOf(b engine.Backend, bp engine.BlockPicker, s engine.Tensor, pos []int, nb int) (picks, sv engine.Tensor) {
+	d, p := r.Dims, r.pass
+	inf := float32(math.Inf(-1))
+	L := len(pos)
 	if d.CandFrom >= 0 && d.CandFrom < r.layer && p.candMask != nil {
 		s = b.Add(s, p.candMask)
 	}
-	picks, sv := bp.PickBlocks(s, pos, r.Ratio, d.TopK)
+	picks, sv = bp.PickBlocks(s, pos, r.Ratio, d.TopK)
 	if d.CandFrom == r.layer {
 		// The blocks' best scores, the newest row's block first of all,
 		// and the CandBlocks highest as a mask of their rows.
@@ -323,13 +339,7 @@ func (r *Rows) pickOn(b engine.Backend, bp engine.BlockPicker, s engine.Tensor, 
 		rows := b.Add(engine.Zeros(b, L, nblk, bs), b.Reshape(bm, L, nblk, 1))
 		p.candMask = b.Slice(b.Reshape(rows, L, nblk*bs), 1, 0, nb)
 	}
-	slot := make([]float32, T)
-	for t := range slot {
-		if t%r.Ratio != r.Ratio-1 {
-			slot[t] = inf
-		}
-	}
-	return b.Add(bp.PickedMask(picks, sv, pos, T, r.Ratio), b.FromFloats(slot, 1, T))
+	return picks, sv
 }
 
 // pickHost is pick on the host from the rows' scores read back [L, nb].
@@ -437,12 +447,223 @@ func (a *Attention) forwardRows(b engine.Backend, x engine.Tensor, cache, rowsC,
 	return a.Rank.out(b, a, out, positions(offset, L))
 }
 
-// RowsAlone is whether a batched step of d runs its conversations one after
-// another, each a forward of its own on its own caches and masks, and so is
-// not recorded: a model with compressed rows, until its rows are pooled.
-// The rule the step runs by (Model.RecordsAt) and a plan made before the
-// model loads reads (llm.Explain).
-func RowsAlone(d blocks.Model) bool { return d.Rows != nil }
+// A batched step (AGENTS.md rules 3 and 3a): B conversations' next tokens
+// in one forward whose nodes do not grow with B, and no host-made value but
+// a step's inputs filled from the rows' positions, so it is recorded and
+// replayed. The window's keys, the rows and their index keys lie in pools,
+// a slot a token; a row reads the window's keys and its picks by gathering
+// those slots (engine.SlotGatherer), Window + TopK keys whatever the
+// conversation's length, and attends over them in f32 with the sink.
+
+// rowBatch is what the layers of one batched step share: each source
+// layer's pools of rows and of index keys, each index layer's picks [B, k]
+// and their mask [B, k], 0 for a pick to read and -Inf.
+type rowBatch struct {
+	rows, keys  map[int]engine.Pool
+	picks, mask map[int]engine.Tensor
+}
+
+// RowsBatched reports whether a step of several conversations with
+// compressed rows runs as one forward on b, recorded: a backend with pools,
+// rotations at given positions, the pick of blocks and the gather of slots,
+// and the picks not held to the host's.
+func RowsBatched(b engine.Backend) bool {
+	_, pools := b.(engine.KVPooler)
+	_, rows := b.(engine.RowAttention)
+	_, freqs := b.(engine.RowRoPEFreqs)
+	_, picks := b.(engine.BlockPicker)
+	_, maxes := b.(engine.MaxPooler)
+	_, steps := b.(engine.RelRows)
+	_, scores := b.(engine.StridedScorer)
+	_, slots := b.(engine.SlotGatherer)
+	return pools && rows && freqs && picks && maxes && steps && scores && slots && !HostRowPicks
+}
+
+// rotatedAt is x [1, B, D], row j at position pos[j] (ints [B]), as keys
+// are laid out and rotated: [1, 1, B, D].
+func (r *Rows) rotatedAt(b engine.Backend, a *Attention, x, pos engine.Tensor) engine.Tensor {
+	n, D := x.Shape()[1], x.Shape()[2]
+	x = b.Transpose(a.Rank.front(b, b.Reshape(x, 1, n, 1, D)), 0, 2, 1, 3)
+	return b.(engine.SlotGatherer).RoPEAtFreqs(x, a.RopeDims, a.RopeTraditional, 1.0, pos, a.RopeFreqs)
+}
+
+// makeBatch is make for B conversations' next tokens x [1, B, hidden], row
+// j at offsets[j]: each row's slot written in the pools. With two tokens a
+// row every row computes the pair it would end with the slot before its
+// own, and a step's input says which rows keep it: the rows at an odd
+// position; the others write their values and scores to wait.
+func (r *Rows) makeBatch(b engine.Backend, a *Attention, x engine.Tensor, rowsC, keysC []*qwen.KVCache, offsets []int) (rows, keys engine.Pool) {
+	B, hd, id := len(offsets), a.HeadDim, r.Dims.IndexDim
+	kp, st, sg := b.(engine.KVPooler), b.(engine.RelRows), b.(engine.SlotGatherer)
+	rows, keys = poolOf(kp, rowsC, offsets, 0, 1, hd, 0), poolOf(kp, keysC, offsets, 0, 1, r.keysWidth, 0)
+	ratio := r.Ratio
+	first := st.StepRowInts(offsets, func(ps []int) []int32 {
+		out := make([]int32, len(ps))
+		for j, p := range ps {
+			out[j] = int32(p) // a token that waits is not rotated: any position
+			if p%ratio == ratio-1 {
+				out[j] = int32(p - (ratio - 1)) // the row's first token
+			}
+		}
+		return out
+	}, B)
+	finish := func(comp engine.Tensor) (engine.Tensor, engine.Tensor) {
+		comp = r.Norm.Forward(b, comp)
+		return r.rotatedAt(b, a, comp, first), r.rotatedAt(b, a, r.KNorm.Forward(b, r.WK.Forward(b, comp)), first)
+	}
+	kv := b.Cast(r.WKV.Forward(b, x), engine.F32) // [1, B, hd]
+	var slots, aux engine.Tensor
+	if ratio == 1 {
+		slots, aux = finish(kv)
+	} else {
+		sc := b.Cast(r.WGate.Forward(b, x), engine.F32)
+		if _, ok := b.(engine.RawReader); ok {
+			kv, sc = b.Cast(b.Cast(kv, engine.F16), engine.F32), b.Cast(b.Cast(sc, engine.F16), engine.F32)
+		}
+		before := st.StepRowInts(offsets, func(ps []int) []int32 {
+			out := make([]int32, len(ps))
+			for j, p := range ps {
+				out[j] = int32(max(p-1, 0))
+			}
+			return out
+		}, B, 1)
+		pk := b.Concat(sg.GatherSlots(rows.Tensors()[0], 1, 0, before), b.Reshape(kv, B, 1, hd), 1) // [B, 2, hd]
+		ps := b.Concat(b.Slice(sg.GatherSlots(keys.Tensors()[0], 1, 0, before), 2, 0, hd), b.Reshape(sc, B, 1, hd), 1)
+		w := b.Softmax(b.Transpose(ps, 0, 2, 1), 2)
+		comp := b.ScalarMul(b.Mean(b.Mul(b.Transpose(pk, 0, 2, 1), w), 2), 2)
+		made, key := finish(b.Reshape(comp, 1, B, hd))
+		if w := r.keysWidth; w > id {
+			key = b.Concat(key, engine.Zeros(b, 1, 1, B, w-id), 3)
+		}
+		ends := st.StepRowFloats(offsets, func(ps []int) []float32 {
+			out := make([]float32, 2*len(ps))
+			for j, p := range ps {
+				out[j] = float32(p % 2)
+				out[len(ps)+j] = float32(1 - p%2)
+			}
+			return out
+		}, 2, 1, B, 1)
+		yes, no := b.Slice(ends, 0, 0, 1), b.Slice(ends, 0, 1, 2)
+		pick := func(made, waits engine.Tensor) engine.Tensor {
+			return b.Add(b.Mul(b.Cast(made, engine.F32), yes), b.Mul(b.Reshape(waits, 1, 1, B, hd), no))
+		}
+		slots, aux = pick(made, kv), pick(key, sc)
+	}
+	rows.Append(b.Reshape(slots, B, 1, 1, hd), nil, offsets)
+	keys.Append(b.Reshape(aux, B, 1, 1, r.keysWidth), nil, offsets)
+	for j := range offsets {
+		rowsC[j].Grow(offsets[j] + 1)
+		keysC[j].Grow(offsets[j] + 1)
+	}
+	return rows, keys
+}
+
+// pickBatch is pick for B conversations' next tokens: each row's picks
+// [B, k] of the rows in the pool keys, and their mask [B, k].
+func (r *Rows) pickBatch(b engine.Backend, a *Attention, x, qr engine.Tensor, keys engine.Pool, offsets []int) (picks, mask engine.Tensor) {
+	d := r.Dims
+	B, IH, ID := len(offsets), d.IndexHeads, d.IndexDim
+	nb := keys.Room() / r.Ratio
+	iq := b.Reshape(r.WQ.Forward(b, qr), 1, B, IH, ID)
+	iq = a.ropePositions(b.(engine.RowAttention), b.Transpose(a.Rank.front(b, iq), 0, 2, 1, 3), offsets) // [1, IH, B, ID]
+	iq = b.Reshape(b.Transpose(b.Cast(iq, engine.F32), 2, 1, 0, 3), B, IH, ID)
+	iw := b.ScalarMul(b.Cast(r.WProj.Forward(b, x), engine.F32), float32(1/math.Sqrt(float64(IH*ID))))
+	s := b.(engine.StridedScorer).StridedScores(iq, keys.Tensors()[0], r.Ratio, r.Ratio-1, nb) // [B, IH, nb]
+	s = b.Mul(relu(b, b.(engine.LoopOps), s), b.Reshape(iw, B, IH, 1))
+	s = b.Reshape(b.ScalarMul(b.Mean(b.Transpose(s, 1, 0, 2), 0), float32(IH)), B, nb)
+	bp := b.(engine.BlockPicker)
+	picks, sv := r.picksOf(b, bp, s, offsets, nb)
+	// The picks' own cells of a mask of the rows: 0 for a row made, -Inf.
+	mask = b.(engine.LoopOps).TakeAlong(bp.PickedMask(picks, sv, offsets, nb, 1), picks, 1)
+	return picks, mask
+}
+
+// forwardRowsBatch is forwardRows for B conversations' next tokens x
+// [1, B, hidden], row j at offsets[j], in one forward (the comment above):
+// caches are the layer's own, rowsC and keysC a source layer's.
+func (a *Attention) forwardRowsBatch(b engine.Backend, x engine.Tensor, caches, rowsC, keysC []*qwen.KVCache, offsets []int, p *rowBatch) engine.Tensor {
+	r := a.rows
+	B, H, hd, W := len(offsets), a.NHeads, a.HeadDim, a.Window
+	ra, st, sg := b.(engine.RowAttention), b.(engine.RelRows), b.(engine.SlotGatherer)
+	q, k, qr := a.Rank.projectRank(b, x, B, H, hd)
+	q = a.ropePositions(ra, b.Transpose(q, 0, 2, 1, 3), offsets) // [1, H, B, hd]
+	k = a.ropePositions(ra, b.Transpose(k, 0, 2, 1, 3), offsets) // [1, 1, B, hd]
+	pool := a.pooled(b.(engine.KVPooler), caches, offsets)
+	kk := b.Transpose(k, 2, 1, 0, 3) // [B, 1, 1, hd]
+	pool.Append(kk, kk, offsets)
+	for j, c := range caches {
+		c.Grow(offsets[j] + 1)
+	}
+	if r.WKV != nil {
+		p.rows[r.layer], p.keys[r.layer] = r.makeBatch(b, a, x, rowsC, keysC, offsets)
+	}
+	if r.WQ != nil {
+		p.picks[r.layer], p.mask[r.layer] = r.pickBatch(b, a, x, qr, p.keys[r.from], offsets)
+	}
+	// The window's slots, the query's own last; those before the
+	// conversation's first token are masked.
+	slots := st.StepRowInts(offsets, func(ps []int) []int32 {
+		out := make([]int32, 0, len(ps)*W)
+		for _, p := range ps {
+			for w := 0; w < W; w++ {
+				out = append(out, int32(max(p-W+1+w, 0)))
+			}
+		}
+		return out
+	}, B, W)
+	live := st.StepRowFloats(offsets, func(ps []int) []float32 {
+		out := make([]float32, 0, len(ps)*W)
+		for _, p := range ps {
+			for w := 0; w < W; w++ {
+				if p-W+1+w < 0 {
+					out = append(out, float32(math.Inf(-1)))
+				} else {
+					out = append(out, 0)
+				}
+			}
+		}
+		return out
+	}, B, W)
+	keys := sg.GatherSlots(pool.Tensors()[0], 1, 0, slots) // [B, W, hd]
+	mask := live
+	if picks := p.picks[r.pickFrom]; picks != nil {
+		keys = b.Concat(keys, sg.GatherSlots(p.rows[r.from].Tensors()[0], r.Ratio, r.Ratio-1, picks), 1)
+		mask = b.Concat(mask, p.mask[r.pickFrom], 1)
+	}
+	N := keys.Shape()[1]
+	dt := engine.F32
+	rr, hasDT := b.(engine.RawReader)
+	if hasDT {
+		dt = rr.DTypeOf(q)
+	}
+	qq := b.Reshape(b.Transpose(b.Cast(q, engine.F32), 2, 1, 0, 3), B, H, hd)
+	scores := b.ScalarMul(b.MatMul(qq, b.Transpose(keys, 0, 2, 1)), a.Scale) // [B, H, N]
+	scores = b.Add(scores, b.Reshape(mask, B, 1, N))
+	sink := b.Add(engine.Zeros(b, B, H, 1), b.Reshape(a.Sinks, 1, H, 1))
+	w := b.Slice(b.Softmax(b.Concat(sink, scores, 2), 2), 2, 1, N+1)
+	out := b.MatMul(w, keys) // [B, H, hd]
+	if hasDT {
+		out = b.Cast(out, dt)
+	}
+	return a.Rank.out(b, a, b.Reshape(out, 1, B, H*hd), offsets)
+}
+
+// RowKeys is the keys a row of a step of d attends over at the most, the
+// widest window's and the picks': what a step reads of a conversation's
+// keys whatever its length (forwardRowsBatch). 0 for a model without
+// compressed rows.
+func RowKeys(d blocks.Model) int {
+	if d.Rows == nil {
+		return 0
+	}
+	w := 0
+	for _, l := range d.Layers {
+		if l.Ratio > 0 {
+			w = max(w, l.Window)
+		}
+	}
+	return w + d.Rows.TopK
+}
 
 // The working memory a forward takes for each score a layer holds
 // (RowsPromptBytes): three f32 copies of an attention score, two of an

@@ -215,6 +215,31 @@ func (b *Backend) StridedScores(q, x engine.Tensor, r, off, n int) engine.Tensor
 
 var _ engine.StridedScorer = (*Backend)(nil)
 
+// GatherSlots is slots idx [B, m] of the slots off, off+r, ... of the first
+// B rows of the pool keys x [rows, 1, room, D] (engine.SlotGatherer): one
+// batched get_rows over a strided view of the pool, [B, m, D] in f32.
+func (b *Backend) GatherSlots(x engine.Tensor, r, off int, idx engine.Tensor) engine.Tensor {
+	tx, ti := as(x), as(idx)
+	B, m, D := ti.shape[0], ti.shape[1], tx.shape[3]
+	if tx.grp == nil || tx.grp.base == nil || tx.grp.vt || tx.kv8() {
+		panic("ggml: slots gathered from a tensor that is not a pool's f16 keys")
+	}
+	n := (tx.shape[2] - off + r - 1) / r
+	return b.op(engine.F32, []int{B, m, D}, []*tensor{tx, ti}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		base := tx.grp.base // ne (D, room, 1, rows)
+		rows := C.ggml_view_3d(ctx, base, C.int64_t(D), C.int64_t(n), C.int64_t(B), C.size_t(r)*base.nb[1], base.nb[3], C.size_t(off)*base.nb[1])
+		C.ggml_backend_view_init(rows)
+		return C.ggml_get_rows(ctx, rows, C.ggml_reshape_2d(ctx, contig(ctx, ti.t), C.int64_t(m), C.int64_t(B))) // ne (D, m, B)
+	})
+}
+
+// RoPEAtFreqs is RoPEAt with explicit frequencies (engine.SlotGatherer).
+func (b *Backend) RoPEAtFreqs(x engine.Tensor, dims int, traditional bool, scale float32, pos, freqs engine.Tensor) engine.Tensor {
+	return b.ropeAt(as(x), dims, traditional, 1, scale, as(pos), as(freqs))
+}
+
+var _ engine.SlotGatherer = (*Backend)(nil)
+
 // promptPicks is MEMDOORLLM_GGML_PROMPT_PICKS=1: a prompt's chunk past the
 // indexer's budget takes its mask from PickBlocks and PickedMask, as a
 // decode step's attention does with sparseDecode, not from IndexMask.

@@ -212,7 +212,7 @@ What it needs for this model, in order. Each step ends with a test on the tiny m
 | 4 | The window-only layers run in the stack, on the description: the streams' mix, the attention, the router's √softplus and this clamp, the shared expert, the build's weight types | **done on ggml's CPU backend**: `window/` and `quant/` give llama.cpp's top token for all 36 tokens, a token at a time, as a prompt, and three conversations on the batch decoder; `window/` on the block store too |
 | 5 | The lookup: this hash, one table with a range a head, the token map | **done on ggml's CPU backend and Metal** (2026-12-31): `lookup/`, below. The host pass first, then the stack, the table's rows read where they lie in the file |
 | 6 | Compressed rows and their state, this indexer, candidate blocks | **done on ggml's CPU backend and Metal** (2026-12-31): all 36 tokens of `tiny/` and `rows/`, below. A conversation at a time; the picks on the device |
-| 7 | Several conversations in one step (rule 3) | each gets the logits it gets alone |
+| 7 | Several conversations in one step (rule 3) | **done on ggml's CPU backend and Metal** (2026-12-31): one forward of every row, recorded and replayed, below. Not run on CUDA, not timed |
 | 8 | The real build on two cards | #560's own list |
 
 Step 6 is the largest. Steps 3 and 4 change `blocks` and the stack every other model
@@ -432,11 +432,11 @@ hold its values and its scores until the second comes, so a conversation is cut 
 token and a pair is the same bits whether its tokens came in one forward or two (both
 are rounded to the cache's half floats first).
 
-**How it is read.** The rows are picked on the device, below. A batched step still runs
-its conversations one after another, each a forward on its own caches and masks, and is
-not recorded (rules 3 and 3a): step 7. The attention is the scores in f32 over the window's keys and every slot
-under a mask, the sink a column of the softmax: its working memory grows with the
-chunk times the context, and the plan counts it (below).
+**How it is read.** The rows are picked on the device, below. A prompt's attention is
+the scores in f32 over the window's keys and every slot under a mask, the sink a column
+of the softmax: its working memory grows with the chunk times the context, and the plan
+counts it (below). A decode step reads the window's keys and the picks alone (the
+batched step, below).
 
 **Two things the tiny model has and the real one does not.** Equal index scores: with 2
 index heads a row no head matches scores exactly 0, and which of two such rows is
@@ -484,7 +484,7 @@ model.gguf` now reads a GGUF.
 
 | | The rule, read by the plan and the stack | What the plan says |
 |---|---|---|
-| The decode step | `qwen35.RowsAlone`: a model with compressed rows runs a step's conversations one after another (`Model.RecordsAt`) | "N conversations one after another, not recorded"; `--recorded` is refused |
+| The decode step | `qwen35.RowsBatched` (what the backend must have: `Model.RecordsAt`) and `qwen35.RowKeys` (the window and the picks) | "N rows in one step, recorded once and replayed; a row attends over K keys at any length" |
 | A prompt's chunk | `qwen35.RowsPromptBytes(chunk, context)`: a layer's attention scores (heads × chunk × (window keys + every slot), 12 bytes each) and its index scores (index heads × chunk × rows, 8 bytes); `Model.PromptBytes` adds it to what the engine asks the device for (rule 19) | the largest chunk, a power of two up to the engine's 2,048, whose scores fit the room the streams leave; a note when it is smaller, or none fits |
 | The lookup's table | `qwen35.HostBytes` | counted on the host, not the device |
 
@@ -497,16 +497,45 @@ keys taken as the window), each is caught.
 
 By the formula the real model's attention scores (64 heads, window 128) are 9.9 GB
 for a chunk of 2,048 tokens at 4,096 of context, 1.9 GB for 512; at 32,768 of context
-a chunk of 128 is 3.2 GB. The dense scores are what step 7 replaces.
+a chunk of 128 is 3.2 GB. A decode step holds no such scores (below); a prompt's
+still does, until the masked flash attention takes a sink (`SDPAMasked` refuses one).
 
 **Not there:** `analyze` measures nothing of a GGUF (it loads through a server, which
 opens none yet), so the streams' share and the fast paths in this plan are Qwen4's,
 and the plan says so. No server reads the chunk the plan gives: it is printed. The
 bytes a score were measured on the CPU backend alone.
 
-**Not done:** CUDA was not run. The step is not recorded yet: that needs the batched
-step on pools (step 7), which the pick no longer stands in the way of. Nothing was
-timed.
+### The batched step (2026-12-31)
+
+B conversations' next tokens are one forward whose nodes do not grow with B, with no
+host-made value but inputs filled from the rows' positions, so it is recorded and
+replayed (rules 3 and 3a). No C was written: two calls of ggml ops were added to the
+backend (`engine.SlotGatherer`: a batched `get_rows` over a view of a pool, and a
+rotation at given positions with given frequencies).
+
+| Part | In a step of B rows |
+|---|---|
+| The window's keys, the rows, their index keys | pools, a slot a token, written at each row's position |
+| A row of two tokens | every row computes the pair it would end with the slot before its own; an input says which rows keep it (odd positions), the others write their values and scores to wait |
+| The pick | the index queries against a strided view of the pool's keys (`StridedScores`), the pick of blocks and the candidate blocks as in a prompt, each row's picks [B, TopK] and their mask |
+| The attention | the window's W slots and the TopK picked slots gathered, W + TopK keys a row whatever the conversation's length (the real model: 128 + its `index_topk`), scores in f32, the sink a column of the softmax |
+
+| Check (kilobyte fixtures, an M4) | Result |
+|---|---|
+| `rows/`, three conversations at odd and even positions, one shorter than the window, 20 steps, the CPU backend recording | 2 steps recorded, 18 replayed; within 1.0e-3 of the host pass and 7.5e-3 of llama.cpp (limits 5e-3, 2e-2), every top token the same |
+| Three conversations stepped 150 tokens together (to 162), pools of 16 spare slots | 12 recorded as the pools are made again, 138 replayed; within 2.3e-3 of each conversation read as one prompt, every top token the same |
+| A step's nodes, 2 and 4 conversations | 5,112 and 5,104 (a conversation at a time: 10,019 and 20,039) |
+| The step broken 9 ways (the window's slots, its mask before the first token, which rows end a pair, the slot before, the picked slots, the picks' mask, a row's rotation, the sink, the index keys' slots) | each caught |
+| On an M4's Metal | passes; Metal records a step and does not replay it, as for the lookup |
+
+A step's logits are not the bits of the conversation read alone on the CPU backend:
+the keys are gathered and summed in another order (1.0e-3 against 2.5e-4 from the host
+pass). Rule 15's claim is per backend and to rounding here.
+
+**Not done:** CUDA was not run, and nothing was timed. The layer's window keeps its
+keys twice (keys and values, as every rank attention's cache; the step reads the keys
+alone): 2 × head bytes a token a layer to take back. A prompt's attention still holds
+dense scores.
 
 ## The pass on the host
 
