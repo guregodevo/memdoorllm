@@ -339,9 +339,9 @@ func (p *cellPool) Row(id, n int) (k, v engine.Tensor) { return p.CellStore.Toke
 // Extend, Keys and Cut are a conversation's prompt read in the store
 // (qwen.PlacelessPool). The other layers' caches of the conversation, cut
 // or not yet, are as long or longer: the first one cut frees the blocks.
-func (p *cellPool) Extend(id, n int, k, v engine.Tensor) (ks, vs engine.Tensor) {
+func (p *cellPool) Extend(id, n int, k, v engine.Tensor, from int) (ks, vs engine.Tensor) {
 	p.Write(id, n, k, v)
-	return p.CellStore.Tokens(id, 0, n+k.Shape()[2])
+	return p.CellStore.Tokens(id, from, n+k.Shape()[2])
 }
 
 func (p *cellPool) Keys(id, from, to int) engine.Tensor {

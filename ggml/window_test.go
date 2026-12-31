@@ -134,3 +134,72 @@ func TestAWindowedMaskKeepsTheWindow(t *testing.T) {
 		}
 	}
 }
+
+// A PROMPT PAST ITS WINDOW IS GIVEN THE WINDOW'S KEYS ALONE, and reads what it
+// read with every key under a mask: a cache of 700 tokens, its values kept
+// transposed or side by side, 40 queries of a window of 100 (139 keys wanted,
+// 188 given). The keys not given are NaN: one read would show.
+func TestAPromptIsGivenItsWindowsKeysAlone(t *testing.T) {
+	const H, Hk, D, T, L, w = 4, 2, 64, 700, 40, 100
+	scale := float32(1.0 / math.Sqrt(D))
+	g := New()
+	defer g.Close()
+	from := engine.WindowFrom(T, L+w-1)
+	if from != 512 {
+		t.Fatalf("the keys are cut at %d, want 512", from)
+	}
+	k, v, q := rnd(Hk*T*D, 1), rnd(Hk*T*D, 2), rnd(H*L*D, 3)
+	nan := float32(math.NaN())
+	kn, vn := append([]float32(nil), k...), append([]float32(nil), v...)
+	for h := 0; h < Hk; h++ {
+		for i := h * T * D; i < (h*T+from)*D; i++ {
+			kn[i], vn[i] = nan, nan
+		}
+	}
+	tol := 1e-4
+	if !g.cpu {
+		tol = 2e-3 // cuBLAS in TF32, as above
+	}
+	gq := g.FromFloats(q, 1, H, L, D)
+	want := g.Floats(g.SDPAWindow(gq, g.FromFloats(headsRange(k, Hk, T, from, T, D), 1, Hk, T-from, D),
+		g.FromFloats(headsRange(v, Hk, T, from, T, D), 1, Hk, T-from, D), scale, true, w))
+	diffOK(t, "keys side by side", tol, g.Floats(g.SDPAWindow(gq, g.FromFloats(kn, 1, Hk, T, D), g.FromFloats(vn, 1, Hk, T, D), scale, true, w)), want)
+	ck, cv := kvCaches(g, kn, vn, Hk, D, []int{T - L, L})
+	diffOK(t, "a cache", 2e-2, g.Floats(g.SDPAWindow(gq, ck, cv, scale, true, w)), want) // f16
+	n := len(g.masks)
+	for _, m := range g.masks {
+		if m.shape[1] > T-from+kvPad {
+			t.Errorf("a mask of %v for %d keys", m.shape, T-from)
+		}
+	}
+	// The next chunk's mask is this one's.
+	kl, vl := rnd(Hk*(T+256)*D, 4), rnd(Hk*(T+256)*D, 5)
+	g.Floats(g.SDPAWindow(gq, g.FromFloats(kl, 1, Hk, T+256, D), g.FromFloats(vl, 1, Hk, T+256, D), scale, true, w))
+	if len(g.masks) != n {
+		t.Errorf("%d masks after a longer prompt's chunk, %d before", len(g.masks), n)
+	}
+}
+
+// THE STORE GIVES A PROMPT ITS WINDOW'S TOKENS: those from the middle of a
+// conversation are the last of the whole one's, from a block's start or not.
+func TestTheStoreGathersAConversationsLastTokens(t *testing.T) {
+	const G, D, n = 2, 16, 700
+	g := New()
+	defer g.Close()
+	tb := engine.NewCellTable(16 * engine.CellBlock)
+	st := g.CellStore(tb, G, D, D)
+	a, _ := tb.Add(1)
+	o, _ := tb.Add(1)
+	for i := engine.CellBlock; i < n+engine.CellBlock; i += engine.CellBlock {
+		if !tb.Extend(a, min(i, n)) || !tb.Extend(o, min(i, n)) { // the blocks of two conversations in turn
+			t.Fatal("no block")
+		}
+	}
+	k, v := rnd(G*n*D, 71), rnd(G*n*D, 72)
+	st.Write(a, 0, g.Cast(g.FromFloats(k, 1, G, n, D), engine.F16), g.Cast(g.FromFloats(v, 1, G, n, D), engine.F16))
+	for _, from := range []int{0, 130, 256, 512} {
+		gk, gv := st.Tokens(a, from, n)
+		diffOK(t, fmt.Sprintf("keys from %d", from), 1e-2, g.Floats(g.Cast(gk, engine.F32)), headsRange(k, G, n, from, n, D))
+		diffOK(t, fmt.Sprintf("values from %d", from), 1e-2, g.Floats(g.Cast(gv, engine.F32)), headsRange(v, G, n, from, n, D))
+	}
+}
