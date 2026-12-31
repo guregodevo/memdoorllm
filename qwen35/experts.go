@@ -212,13 +212,14 @@ func (e *Experts) loadStacked(b engine.Backend, st *safetensors.File, cfg qwen.C
 	if _, ok := b.(engine.LoopOps); e.Mode != "" && !ok {
 		return fmt.Errorf("experts in %s on a backend with no such matmul", e.Mode)
 	}
-	// fp8 weights with block scales, as the description says (blocks.Model.
-	// FP8Block) and the checkpoint's dtype holds: decoded to bf16 once at
-	// load and multiplied densely, on any model.
-	e.Dense = st.FP8BlockSize() > 0 && qwen.HasFP8(st, first)
+	// The experts' weights are kept dense when the checkpoint holds them
+	// unquantized (bf16, f16, or fp8 with block scales the description names,
+	// blocks.Model.FP8Block, decoded at load): multiplied through
+	// engine.DenseGatherer. The tensor's own form decides, not the model.
+	e.Dense = !has(first+".scales")
 	if e.Dense {
 		if _, ok := b.(engine.DenseGatherer); !ok {
-			return fmt.Errorf("experts in F8_E4M3 on a backend with no dense gather matmul")
+			return fmt.Errorf("experts kept dense on a backend with no dense gather matmul")
 		}
 		for _, p := range []struct {
 			name string
@@ -228,7 +229,7 @@ func (e *Experts) loadStacked(b engine.Backend, st *safetensors.File, cfg qwen.C
 			if e.Ungated && p.name == "gate_proj" {
 				continue
 			}
-			w, err := qwen.LoadFP8(b, st, stack+"."+p.name+".weight", st.FP8BlockSize())
+			w, err := qwen.LoadTensor(b, st, stack+"."+p.name+".weight")
 			if err != nil {
 				return fmt.Errorf("the experts: %w", err)
 			}
