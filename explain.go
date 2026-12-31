@@ -355,11 +355,14 @@ func analyzeSaid(modelDir, why string) (PlanStats, error) {
 // Explain is the plan for the model in modelDir on t, with nothing set in
 // the environment.
 func Explain(modelDir string, t Target) (Plan, error) {
+	modelDir, err := ggufOf(modelDir)
+	if err != nil {
+		return Plan{}, err
+	}
 	if strings.HasSuffix(modelDir, ".gguf") {
 		return explainGGUF(modelDir, t)
 	}
 	var cfg qwen.Config
-	var err error
 	if inkling2.Handles(inkling2.ModelType(modelDir)) {
 		ink, err := inkling2.LoadConfig(modelDir)
 		if err != nil {
@@ -443,8 +446,8 @@ func mixersOf(d blocks.Model) string {
 }
 
 // explainGGUF is Explain for the model a GGUF holds, from its description
-// (qwen35.DescribeGGUF). Nothing measured: a server does not open a GGUF
-// yet, so ANALYZE has no loads of one, and the plan says so.
+// (qwen35.DescribeGGUF) and the statistics kept of it (Analyze, which opens
+// it as a server does). It measures none itself.
 func explainGGUF(path string, t Target) (Plan, error) {
 	desc, cfg, st, err := qwen35.DescribeGGUF(path)
 	if err != nil {
@@ -452,18 +455,34 @@ func explainGGUF(path string, t Target) (Plan, error) {
 	}
 	defer st.Close()
 	in := planIn{Target: t, described: true, desc: &desc, state: desc.StateBytes()}
-	for _, name := range st.Names() {
-		in.checkpoint += st.Size(name)
-	}
+	in.checkpoint = tensorBytes(st)
 	w := weightsByLayer(desc, st, cfg)
 	in.weights = &w
 	in.hostBytes, w.other, _ = notOnDevice(st, desc)
 	if desc.Indexer != nil {
 		in.recordBudget = desc.Indexer.Budget
 	}
-	in.unmeasured = "a GGUF is not measured (memdoorllm analyze loads a model through a server, which opens no GGUF yet): the defaults"
-	in.stats = &PlanStats{}
-	return planWithin(archFor(cfg, desc, true), cfg, in), nil
+	// The statistics kept of this file on this card, when there are any;
+	// none is measured here (memdoorllm analyze run does, on the card).
+	a := archFor(cfg, desc, true)
+	stats := LoadPlanStats(path, int64(max(t.Devices, 1))*t.DeviceBytes, t.Devices)
+	if _, why, fitted := stats.MemModel(a.tokenBytes, max(in.state, a.stateBytes)); !fitted {
+		in.unmeasured = fmt.Sprintf("not measured on %d device(s) of %.1f GB (%s): the defaults; memdoorllm analyze run measures it on that card", max(t.Devices, 1), float64(t.DeviceBytes)/1e9, why)
+	}
+	in.stats = &stats
+	if in.Bandwidth == 0 {
+		in.Bandwidth = stats.Bandwidth
+	}
+	return planWithin(a, cfg, in), nil
+}
+
+// tensorBytes is the bytes of every tensor of st as it stores them.
+func tensorBytes(st *safetensors.File) int64 {
+	var n int64
+	for _, name := range st.Names() {
+		n += st.Size(name)
+	}
+	return n
 }
 
 // planIn is what planFor reads beside the architecture and the config: the

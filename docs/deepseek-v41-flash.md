@@ -500,10 +500,34 @@ for a chunk of 2,048 tokens at 4,096 of context, 1.9 GB for 512; at 32,768 of co
 a chunk of 128 is 3.2 GB. A decode step holds no such scores (below); a prompt's
 still does, until the masked flash attention takes a sink (`SDPAMasked` refuses one).
 
-**Not there:** `analyze` measures nothing of a GGUF (it loads through a server, which
-opens none yet), so the streams' share and the fast paths in this plan are Qwen4's,
-and the plan says so. No server reads the chunk the plan gives: it is printed. The
-bytes a score were measured on the CPU backend alone.
+**Not there:** nothing of this model was measured by `analyze` (a server opens a GGUF
+now, below; its loads need the card), so the streams' share and the fast paths in this
+plan are Qwen4's, and the plan says so. No server reads the chunk the plan gives: it is
+printed. The bytes a score were measured on the CPU backend alone.
+
+### A server opens the GGUF (2026-12-31)
+
+`llm.Open` takes a GGUF's file, or the directory an installed model is when it holds
+one build (the first file of a split one; a `mmproj-*` file is not a build; two builds
+are an error that names them). The config, the description and the weights are the
+file's (`qwen35.DescribeGGUF`). The tokenizer and the chat template are the
+publisher's `tokenizer.json` and `tokenizer_config.json` beside it: the file's own
+tokenizer is not read, and an opening without them says so. No self-check runs: a
+GGUF's conventions are its converter's, which the description reads.
+
+| Check (`rows/` with a tokenizer of one word a token, an M4) | Result |
+|---|---|
+| A greedy reply of 24 tokens through `Engine.Chat` against the host pass's tokens, picked one by one | the same 24; the closest top token leads by 0.063, the stack is within 1e-3 |
+| Three requests of 5, 2 and 8 tokens begun at once on 3 streams, 24 tokens each | each reply the host pass's; 23 steps held all three |
+| The same with the batched step's sink removed | the three replies fail, the one alone passes: the server steps them in one forward |
+| ggml's CPU backend and Metal | both pass |
+
+This is #560's step 3 and the start of its step 4 on the tiny model. On the real
+build they need the cards.
+
+**Not done:** `memdoorllm serve` was not run on a GGUF (it serves installed models;
+none in GGUF is installed here), `pull` fetches no build in GGUF, and `analyze` was not
+run on one.
 
 ### The batched step (2026-12-31)
 
