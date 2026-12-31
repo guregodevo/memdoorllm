@@ -427,6 +427,14 @@ type Model struct {
 	// the gate at most the limit, the up projection within ±limit, and
 	// (up + 1) · gate · σ(1.702 · gate). 0 for plain SwiGLU.
 	SwiGLULimit float64
+	// FP8Block is the side of a block of the checkpoint's fp8 weights one
+	// f32 block scale covers (quantization_config: quant_method "fp8", fmt
+	// "e4m3", weight_block_size [n, n]); 0 for a checkpoint whose weights
+	// are not fp8. A weight stored F8_E4M3 beside its .weight_scale_inv is
+	// read at them times their blocks' scales: the dtype of each tensor
+	// decides, so a checkpoint that keeps some weights wide reads those as
+	// they are.
+	FP8Block int
 	// Act is the MLPs' activation: "silu", or "gelu_tanh" (GELU's tanh
 	// approximation). From the config.
 	Act string
@@ -649,7 +657,7 @@ func (m Model) Check(names []string, skip ...string) (missing, unclaimed []strin
 			claimed[n] = true
 			if strings.HasSuffix(n, ".weight") {
 				base := strings.TrimSuffix(n, ".weight")
-				for _, q := range []string{".scales", ".biases"} { // a quantized projection's
+				for _, q := range []string{".scales", ".biases", ".weight_scale_inv"} { // a quantized projection's, an fp8 one's block scales
 					if have[base+q] {
 						claimed[base+q] = true
 					}

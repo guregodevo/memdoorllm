@@ -225,6 +225,56 @@ func (b *Backend) GatherQuantMatmul(x, w, scales, biases, rhsIndices engine.Tens
 	return out
 }
 
+// GatherDenseMatmul is engine.DenseGatherer on the CPU: the rows x
+// [..lead.., A, 1, in] multiplied by the expert each slot routes to out of
+// the dense stack w [E, out, in], as GatherQuantMatmul does over affine
+// weights (one matmul an expert, its rows gathered first).
+func (b *Backend) GatherDenseMatmul(x, w, rhsIndices engine.Tensor) engine.Tensor {
+	xs, ws, rs := x.Shape(), w.Shape(), rhsIndices.Shape()
+	in, outDim, E, K := xs[len(xs)-1], ws[1], ws[0], rs[len(rs)-1]
+	idx := b.Ints(rhsIndices)
+	nLead := 1
+	for _, d := range rs[:len(rs)-1] {
+		nLead *= d
+	}
+	A := xs[len(xs)-3]
+	xt, wt := as(x), as(w)
+	out := newTensor(engine.F32, append(append([]int{}, rs...), 1, outDim)...)
+	type slot struct{ src, dst int }
+	byExpert := make([][]slot, E)
+	for l := 0; l < nLead; l++ {
+		for k := 0; k < K; k++ {
+			a := 0
+			if A != 1 {
+				a = k
+			}
+			e := int(idx[l*K+k])
+			byExpert[e] = append(byExpert[e], slot{src: (l*A + a) * in, dst: (l*K + k) * outDim})
+		}
+	}
+	for e, slots := range byExpert {
+		if len(slots) == 0 {
+			continue
+		}
+		// Expert e's weight [out, in] is wt.data[e*out*in:...].
+		we := wt.data[e*outDim*in : (e+1)*outDim*in]
+		for _, s := range slots {
+			xr := xt.data[s.src : s.src+in]
+			for o := 0; o < outDim; o++ {
+				row := we[o*in : (o+1)*in]
+				var sum float32
+				for i := 0; i < in; i++ {
+					sum += xr[i] * row[i]
+				}
+				out.data[s.dst+o] = sum
+			}
+		}
+	}
+	return out
+}
+
+var _ engine.DenseGatherer = (*Backend)(nil)
+
 // QuantMatmul computes x @ w with w affine-quantized. transpose=true (the
 // QuantizedLinear convention) treats w as [out, in] and returns x @ Wᵀ ->
 // [..., out]. Fused: parallel over output channels, each goroutine dequantizes

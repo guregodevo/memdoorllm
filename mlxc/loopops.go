@@ -83,4 +83,21 @@ func (b *Backend) GatherModeMatmul(x, w, scales, rhsIndices engine.Tensor, group
 	return b.newT(out, append(cloneShape(tr.shape), 1, tw.shape[1]))
 }
 
+// GatherDenseMatmul is engine.DenseGatherer: mlx_gather_mm with the weight
+// [E, out, in] seen transposed ([E, in, out]), one expert a slot. x is
+// [1, L, 1, 1, in] (gate/up: one vector for every slot) or [1, L, K, 1, in]
+// (down: one a slot), idx [1, L, K]; the result keeps the M=1 axis.
+func (b *Backend) GatherDenseMatmul(x, w, rhsIndices engine.Tensor) engine.Tensor {
+	tx, tw, tr := x.(*tensor), w.(*tensor), rhsIndices.(*tensor)
+	wt := C.mlx_array_new()
+	C.mlx_swapaxes(&wt, tw.arr, -1, -2, b.stream)
+	var none C.mlx_array
+	out := C.mlx_array_new()
+	C.mlx_gather_mm(&out, tx.arr, wt, none, tr.arr, C.bool(false), b.stream)
+	C.mlx_array_free(wt)
+	return b.newT(out, append(cloneShape(tr.shape), 1, tw.shape[1]))
+}
+
+var _ engine.DenseGatherer = (*Backend)(nil)
+
 var _ engine.LoopOps = (*Backend)(nil)

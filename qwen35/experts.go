@@ -37,6 +37,11 @@ type Experts struct {
 	// Mode is the experts' quantization mode when it has no zero points
 	// ("mxfp4": engine.LoopOps.GatherModeMatmul), "" for affine.
 	Mode string
+	// Dense: the experts' projections are kept dense (f16 or bf16, or a
+	// checkpoint's fp8 weights decoded at load with their block scales) on
+	// a backend that is not engine.NativeWeights, and multiplied by
+	// engine.DenseGatherer.GatherDenseMatmul.
+	Dense bool
 	// GateBias, UpBias, DownBias are each expert's projections' biases,
 	// f32 [experts, out], nil for none (gpt-oss).
 	GateBias, UpBias, DownBias engine.Tensor
@@ -198,11 +203,23 @@ func (e *Experts) loadStacked(b engine.Backend, st *safetensors.File, cfg qwen.C
 	e.GroupSize, e.Bits = cfg.QuantFor(first)
 	e.Mode = cfg.QuantModeFor(first)
 	if !has(first + ".scales") {
-		// No scales beside the weight: a stack as its file stores it.
-		if _, ok := b.(engine.NativeWeights); !ok {
-			return fmt.Errorf("the experts: stacks with no scales on a backend that holds none as it is stored (quantized ones only there)")
+		// No scales beside the weight: a stack as its file stores it (a
+		// GGUF's type), or dense (bf16, f16, or fp8 with block scales the
+		// description names, blocks.Model.FP8Block, decoded at load). The
+		// tensor's own form decides, not the model. A backend that holds
+		// weights as they are stored multiplies a dense stack there too
+		// (engine.NativeWeights); another takes engine.DenseGatherer.
+		_, native := b.(engine.NativeWeights)
+		_, dense := b.(engine.DenseGatherer)
+		switch {
+		case native:
+			e.Native = true
+		case dense:
+			e.Dense = true
+		default:
+			return fmt.Errorf("the experts: stacks with no scales on a backend with no matmul over a dense stack (quantized ones only there)")
 		}
-		e.Native, e.Mode = true, ""
+		e.Mode = ""
 	}
 	if _, ok := b.(engine.LoopOps); e.Mode != "" && !ok {
 		return fmt.Errorf("experts in %s on a backend with no such matmul", e.Mode)
@@ -223,8 +240,8 @@ func (e *Experts) loadStacked(b engine.Backend, st *safetensors.File, cfg qwen.C
 		if e.Mode != "" {
 			parts = parts[:2] // no zero points
 		}
-		if e.Native {
-			parts = parts[:1]
+		if e.Native || e.Dense {
+			parts = parts[:1] // the weight alone
 		}
 		for _, t := range parts {
 			if *t.dst, err = qwen.LoadTensor(b, st, base+t.suffix); err != nil {
@@ -246,11 +263,14 @@ func (e *Experts) loadStacked(b engine.Backend, st *safetensors.File, cfg qwen.C
 // routed by idx [1, L, K] -> [1, L, K, 1, out], each expert's bias added.
 func (e *Experts) project(b engine.Backend, x, idx engine.Tensor, p qwen.StackedProj, bias engine.Tensor) engine.Tensor {
 	var y engine.Tensor
-	if e.Native {
+	switch {
+	case e.Native:
 		y = b.(engine.NativeWeights).GatherWeightMatmul(x, p.W, idx)
-	} else if e.Mode != "" {
+	case e.Dense:
+		y = b.(engine.DenseGatherer).GatherDenseMatmul(x, p.W, idx)
+	case e.Mode != "":
 		y = b.(engine.LoopOps).GatherModeMatmul(x, p.W, p.S, idx, e.GroupSize, e.Bits, e.Mode)
-	} else {
+	default:
 		y = b.GatherQuantMatmul(x, p.W, p.S, p.B, idx, true, e.GroupSize, e.Bits)
 	}
 	if bias != nil {
@@ -324,7 +344,7 @@ func (e *Experts) ForwardFrom(b engine.Backend, x, stream engine.Tensor) engine.
 	}
 	xe := b.Reshape(x, 1, L, 1, 1, hidden)
 	gs, bits := e.GroupSize, e.Bits
-	plain := !e.Native && e.Clamp == 0 && e.Mode == "" && e.GateBias == nil && e.UpBias == nil && e.Limit == 0 && !e.Ungated && e.Act != "gelu_tanh"
+	plain := !e.Native && !e.Dense && e.Clamp == 0 && e.Mode == "" && e.GateBias == nil && e.UpBias == nil && e.Limit == 0 && !e.Ungated && e.Act != "gelu_tanh"
 	var h engine.Tensor
 	if gg, ok := b.(engine.GatedGatherer); ok && plain {
 		h = gg.GatherQuantGated(xe, e.Gate.W, e.Gate.S, e.Gate.B, e.Up.W, e.Up.S, e.Up.B, idx, gs, bits)

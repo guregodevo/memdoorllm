@@ -109,3 +109,26 @@ func TestQwen35NestedTextConfig(t *testing.T) {
 		t.Errorf("EosTokens = %v, want [248044] from text_config", c.EosTokens)
 	}
 }
+
+// Some conversions publish bits as a string ("bits": "2"): a 2-bit
+// checkpoint whose config would not parse.
+func TestQuantizationBitsAsAString(t *testing.T) {
+	dir := t.TempDir()
+	cfg := `{
+		"model_type": "qwen2",
+		"hidden_size": 64, "num_hidden_layers": 1, "num_attention_heads": 4,
+		"num_key_value_heads": 2, "vocab_size": 100, "intermediate_size": 128,
+		"rope_theta": 10000, "rms_norm_eps": 1e-6,
+		"quantization": {"group_size": 64, "bits": "2"}
+	}`
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c, err := LoadConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if c.GroupSize != 64 || c.Bits != 2 {
+		t.Errorf("globals = %d/%d, want 64/2", c.GroupSize, c.Bits)
+	}
+}

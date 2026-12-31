@@ -65,25 +65,28 @@ func TestGatherQuantMatmulMatchesCPU(t *testing.T) {
 	g := New()
 	defer g.Close()
 	c := cpu.New()
-	const E, out, in, gs, bits, K, seq = 4, 8, 128, 64, 4, 2, 3
-	P, G := in*bits/32, in/gs
-	raw := rndPackedU32(E*out*P, 31)
-	sc, bi := rnd(E*out*G, 32), rnd(E*out*G, 33)
+	const E, out, in, gs, K, seq = 4, 8, 128, 64, 2, 3
 	ids := []int32{0, 3, 1, 2, 3, 0} // [1, seq, K]
-	gW, cW := g.FromRaw(engine.U32, raw, E, out, P), c.FromRaw(engine.U32, raw, E, out, P)
-	gS, gB := g.FromFloats(sc, E, out, G), g.FromFloats(bi, E, out, G)
-	cS, cB := c.FromFloats(sc, E, out, G), c.FromFloats(bi, E, out, G)
 	gI, cI := g.FromInt32(ids, 1, seq, K), c.FromInt32(ids, 1, seq, K)
 	x := rnd(seq*in, 34)
-	relOK(t, "gather, one vector per token (gate/up)", 1.5e-2,
-		g.Floats(g.GatherQuantMatmul(g.FromFloats(x, 1, seq, 1, 1, in), gW, gS, gB, gI, true, gs, bits)),
-		c.Floats(c.GatherQuantMatmul(c.FromFloats(x, 1, seq, 1, 1, in), cW, cS, cB, cI, true, gs, bits)))
 	xk := rnd(seq*K*in, 35)
-	relOK(t, "gather, one vector per slot (down)", 1.5e-2,
-		g.Floats(g.GatherQuantMatmul(g.FromFloats(xk, 1, seq, K, 1, in), gW, gS, gB, gI, true, gs, bits)),
-		c.Floats(c.GatherQuantMatmul(c.FromFloats(xk, 1, seq, K, 1, in), cW, cS, cB, cI, true, gs, bits)))
-	if got := g.GatherQuantMatmul(g.FromFloats(x, 1, seq, 1, 1, in), gW, gS, gB, gI, true, gs, bits).Shape(); fmt.Sprint(got) != fmt.Sprint([]int{1, seq, K, 1, out}) {
-		t.Fatalf("shape [lead…, K, 1, out]: %v", got)
+	for _, bits := range []int{4, 2} {
+		P, G := in*bits/32, in/gs
+		raw := rndPackedU32(E*out*P, 31)
+		sc, bi := rnd(E*out*G, 32), rnd(E*out*G, 33)
+		gW, cW := g.FromRaw(engine.U32, raw, E, out, P), c.FromRaw(engine.U32, raw, E, out, P)
+		gS, gB := g.FromFloats(sc, E, out, G), g.FromFloats(bi, E, out, G)
+		cS, cB := c.FromFloats(sc, E, out, G), c.FromFloats(bi, E, out, G)
+		at := fmt.Sprintf(" (%d bits)", bits)
+		relOK(t, "gather, one vector per token (gate/up)"+at, 1.5e-2,
+			g.Floats(g.GatherQuantMatmul(g.FromFloats(x, 1, seq, 1, 1, in), gW, gS, gB, gI, true, gs, bits)),
+			c.Floats(c.GatherQuantMatmul(c.FromFloats(x, 1, seq, 1, 1, in), cW, cS, cB, cI, true, gs, bits)))
+		relOK(t, "gather, one vector per slot (down)"+at, 1.5e-2,
+			g.Floats(g.GatherQuantMatmul(g.FromFloats(xk, 1, seq, K, 1, in), gW, gS, gB, gI, true, gs, bits)),
+			c.Floats(c.GatherQuantMatmul(c.FromFloats(xk, 1, seq, K, 1, in), cW, cS, cB, cI, true, gs, bits)))
+		if got := g.GatherQuantMatmul(g.FromFloats(x, 1, seq, 1, 1, in), gW, gS, gB, gI, true, gs, bits).Shape(); fmt.Sprint(got) != fmt.Sprint([]int{1, seq, K, 1, out}) {
+			t.Fatalf("%d bits: shape [lead…, K, 1, out]: %v", bits, got)
+		}
 	}
 }
 

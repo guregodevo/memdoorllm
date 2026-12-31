@@ -274,7 +274,7 @@ func (s *Server) ensure(name string) error {
 		return err
 	}
 	if len(installed) == 0 {
-		return fmt.Errorf("no model installed: memdoorllm serves the mlx-community models in %s", hostfit.CacheDir())
+		return fmt.Errorf("no model installed: memdoorllm serves the models in %s", hostfit.CacheDir())
 	}
 	pick := installed[0]
 	if name != "" {

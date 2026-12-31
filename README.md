@@ -112,7 +112,7 @@ Numbers and commands: [Benchmarks](docs/benchmarks.md).
 
 | | |
 | --- | --- |
-| **Weights** | MLX safetensors from `huggingface.co/mlx-community` |
+| **Weights** | MLX safetensors from any HuggingFace organization (`mlx-community`'s by their bare name, another's by `org/name`) |
 | **Runs on** | a 16 GB Mac, an NVIDIA GPU, a CPU |
 | **Good for** | a laptop. Ahead of llama.cpp and Ollama on an M4 Mac |
 | **Package** | `qwen`; Gemma 2 from `blocks` |
@@ -128,7 +128,7 @@ From Go, in your process: packages `whisper`, `bge`, `reranker`. [As a library](
 
 </details>
 
-`memdoorllm pull` with no name takes the model that fits this machine's RAM and disk. A model the disk cannot hold is refused before the download. `memdoorllm list` shows the installed models and whether each fits. Weights are kept in `~/.cache/huggingface/hub` (`$HF_HOME/hub`, or `HF_HUB_CACHE` when set).
+`memdoorllm pull` with no name takes the model that fits this machine's RAM and disk. A model the disk cannot hold is refused before the download. `memdoorllm list` shows the installed models and whether each fits. Weights are MLX safetensors from any HuggingFace organization — `mlx-community`'s go by their bare name, another's by `org/name` — kept in `~/.cache/huggingface/hub` (`$HF_HOME/hub`, or `HF_HUB_CACHE` when set).
 
 <a id="quick-start"></a>
 
@@ -138,7 +138,7 @@ From Go, in your process: packages `whisper`, `bge`, `reranker`. [As a library](
 
 ```bash
 curl -fsSL https://github.com/guregodevo/memdoorllm/releases/latest/download/install.sh | sh
-memdoorllm pull      # the mlx-community model that fits this machine's RAM and disk
+memdoorllm pull      # the model that fits this machine's RAM and disk
 memdoorllm serve     # http://127.0.0.1:8090/v1
 ```
 

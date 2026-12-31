@@ -402,6 +402,9 @@ func open(modelDir string, planned bool) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	if desc.FP8Block > 0 { // fp8 weights with block scales, from the description
+		st.SetFP8Block(desc.FP8Block)
+	}
 	var hostBytes int64 // the weights the device never holds
 	var host []string
 	if onDescription {

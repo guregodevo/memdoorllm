@@ -497,6 +497,9 @@ func readAs(st *safetensors.File, cfg qwen.Config, d blocks.Model) (qwen.Config,
 	}
 	st.Rename(d.Renames) // the names the description reads
 	st.Stack(d.Stacks)   // numbered experts read stacked
+	if d.FP8Block > 0 {  // fp8 weights with block scales (blocks.Infer)
+		st.SetFP8Block(d.FP8Block)
+	}
 	return cfg.RenameQuant(nil, firstParts(d.Joins)).RenameQuant(d.Renames, d.Stacks), nil
 }
 

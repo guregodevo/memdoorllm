@@ -160,6 +160,9 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 	// A latent attention's head: its unrotated and rotated key parts.
 	nope, rope := cfg.Int("qk_nope_head_dim"), cfg.Int("qk_rope_head_dim")
 	if nope > 0 && rope > 0 {
+		// qk_head_dim is the two parts summed where the config gives it:
+		// the parts are what the tensors have. A class default's head_dim
+		// beside them is not read: the parts say the head's width.
 		if h := cfg.Int("qk_head_dim"); h != 0 && h != nope+rope {
 			return Model{}, fmt.Errorf("qk_head_dim %d, qk_nope_head_dim + qk_rope_head_dim %d", h, nope+rope)
 		}
@@ -183,6 +186,9 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 		},
 	}
 	if m.Act, err = activation(cfg); err != nil {
+		return Model{}, err
+	}
+	if m.FP8Block, err = fp8Block(cfg); err != nil {
 		return Model{}, err
 	}
 	if s, ok := cfg["query_pre_attn_scalar"].(float64); ok && s > 0 {
@@ -688,6 +694,46 @@ func activation(cfg Config) (string, error) {
 	if a == "" {
 		a = cfg.String("hidden_act")
 	}
+	return activationOf(a)
+}
+
+// fp8Block is the side of a block of the checkpoint's fp8 weights one f32
+// scale covers, from quantization_config: quant_method "fp8", fmt "e4m3",
+// weight_block_size [n, n]. 0 for a checkpoint that is not fp8. Another
+// format is refused, not read as e4m3, and so is a block size the config
+// does not give: the side is the checkpoint's to state.
+func fp8Block(cfg Config) (int, error) {
+	q, _ := cfg["quantization_config"].(map[string]any)
+	if q == nil {
+		if cfg.String("quant_method") == "" {
+			return 0, nil
+		}
+		q = cfg // flattened into the root
+	}
+	quant, _ := q["quant_method"].(string)
+	if quant != "fp8" {
+		return 0, nil
+	}
+	if f, ok := q["fmt"].(string); ok && f != "" && f != "e4m3" {
+		return 0, fmt.Errorf("quantization_config fmt %q: only e4m3 fp8 weights are read", f)
+	}
+	ws, ok := q["weight_block_size"].([]any)
+	if !ok {
+		return 0, fmt.Errorf("quantization_config: quant_method fp8 with no weight_block_size: the side of a block scale is the config's to give")
+	}
+	if len(ws) != 2 {
+		return 0, fmt.Errorf("weight_block_size %v: only square blocks are read", ws)
+	}
+	h, _ := ws[0].(float64)
+	w, _ := ws[1].(float64)
+	if h <= 0 || h != w {
+		return 0, fmt.Errorf("weight_block_size %v: only square blocks are read", ws)
+	}
+	return int(h), nil
+}
+
+// activationOf is the activation a name gives.
+func activationOf(a string) (string, error) {
 	switch a {
 	case "", "silu", "swish":
 		return "silu", nil

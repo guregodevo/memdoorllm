@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/guregodevo/memdoorllm/hfconfig"
@@ -81,6 +82,51 @@ type QuantSpec struct {
 	Mode      string `json:"mode"` // "" for affine
 	GroupSize int    `json:"group_size"`
 	Bits      int    `json:"bits"`
+}
+
+// UnmarshalJSON reads the quantization object: bits and group_size are
+// numbers in MLX's conversions and strings in some others ("bits": "2"),
+// so either is read as its number.
+func (q *QuantSpec) UnmarshalJSON(b []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	num := func(k string) (int, error) {
+		v, ok := raw[k]
+		if !ok {
+			return 0, nil
+		}
+		var n int
+		if err := json.Unmarshal(v, &n); err == nil {
+			return n, nil
+		}
+		var str string
+		if err := json.Unmarshal(v, &str); err != nil {
+			return 0, fmt.Errorf("quantization %s: %s", k, v)
+		}
+		if str == "" {
+			return 0, nil
+		}
+		n, err := strconv.Atoi(str)
+		if err != nil {
+			return 0, fmt.Errorf("quantization %s: %s", k, v)
+		}
+		return n, nil
+	}
+	var err error
+	if v, ok := raw["mode"]; ok {
+		if err = json.Unmarshal(v, &q.Mode); err != nil {
+			return fmt.Errorf("quantization mode: %w", err)
+		}
+	}
+	if q.GroupSize, err = num("group_size"); err != nil {
+		return err
+	}
+	if q.Bits, err = num("bits"); err != nil {
+		return err
+	}
+	return nil
 }
 
 // QuantFor resolves the quantization for a named tensor: its override if the

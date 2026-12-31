@@ -12,7 +12,7 @@
 // Usage:
 //
 //	enginebench [flags]
-//	  -model    mlx-community model name substring memdoor loads (default Qwen3-Coder-30B-A3B-4bit)
+//	  -model    model name substring memdoor loads (default Qwen3-Coder-30B-A3B-4bit)
 //	  -turns    agentic turns; context grows each turn (default 6)
 //	  -ctxchunk synthetic "tool result" tokens appended per turn (default 2000)
 //	  -gen      tokens generated per turn (default 256)
@@ -53,7 +53,7 @@ type turnStat struct {
 }
 
 func main() {
-	model := flag.String("model", "Qwen3-Coder-30B-A3B-4bit", "mlx-community model name substring for memdoor")
+	model := flag.String("model", "Qwen3-Coder-30B-A3B-4bit", "model name substring for memdoor")
 	turns := flag.Int("turns", 6, "agentic turns (context grows each turn)")
 	ctxChunk := flag.Int("ctxchunk", 2000, "synthetic tool-result tokens appended per turn")
 	gen := flag.Int("gen", 256, "tokens generated per turn")
@@ -149,7 +149,7 @@ func buildTurns(system, seed, chunk string, turn int) []llm.Message {
 }
 
 func runMemdoor(modelSub, system, seed, chunk string, turns, gen int, outDir string) ([]turnStat, error) {
-	dirs, _ := filepath.Glob(filepath.Join(hostfit.CacheDir(), "models--mlx-community--"+modelSub+"*/snapshots/*"))
+	dirs, _ := filepath.Glob(filepath.Join(hostfit.CacheDir(), "models--*--*"+modelSub+"*/snapshots/*"))
 	if len(dirs) == 0 {
 		return nil, fmt.Errorf("model %q not cached (memdoorllm pull %s)", modelSub, modelSub)
 	}

@@ -9,6 +9,7 @@ package cpu
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math"
 	"math/rand"
 	"testing"
@@ -122,43 +123,46 @@ func TestCPUMatchesMLX(t *testing.T) {
 		c.Floats(c.SDPA(c.FromFloats(q, 1, 4, 5, 8), c.FromFloats(k, 1, 2, 5, 8), c.FromFloats(v, 1, 2, 5, 8), scale, true)),
 		m.Floats(m.SDPA(m.FromFloats(q, 1, 4, 5, 8), m.FromFloats(k, 1, 2, 5, 8), m.FromFloats(v, 1, 2, 5, 8), scale, true)))
 
-	// 4-bit affine quantization — the convention that lets a Qwen3-8B-4bit MLX
+	// Affine quantization at 4 and 2 bits — the convention that lets an MLX
 	// checkpoint run on the CPU backend. weight [out=8, P=16] packed = [8,128]
-	// dequantized; groupSize 64, 4 bits → 2 groups/row. Identical packed bytes +
-	// f32 scales/biases go to both backends.
-	const out, in, gs, bits = 8, 128, 64, 4
-	P, G := in*bits/32, in/gs
-	raw := rndPackedU32(out*P, 7)
-	sc, bi := rndSeed(out*G, 2), rndSeed(out*G, 3)
-	cW, mW := c.FromRaw(engine.U32, raw, out, P), m.FromRaw(engine.U32, raw, out, P)
-	cS, cB := c.FromFloats(sc, out, G), c.FromFloats(bi, out, G)
-	mS, mB := m.FromFloats(sc, out, G), m.FromFloats(bi, out, G)
+	// dequantized; groupSize 64, 4 bits → 2 groups/row, 2 bits → 4. Identical
+	// packed bytes + f32 scales/biases go to both backends.
+	const out, in, gs = 8, 128, 64
+	for _, bits := range []int{4, 2} {
+		P, G := in*bits/32, in/gs
+		raw := rndPackedU32(out*P, 7)
+		sc, bi := rndSeed(out*G, 2), rndSeed(out*G, 3)
+		cW, mW := c.FromRaw(engine.U32, raw, out, P), m.FromRaw(engine.U32, raw, out, P)
+		cS, cB := c.FromFloats(sc, out, G), c.FromFloats(bi, out, G)
+		mS, mB := m.FromFloats(sc, out, G), m.FromFloats(bi, out, G)
+		at := fmt.Sprintf(" (%d bits)", bits)
 
-	diffOK(t, "Dequantize", tol,
-		c.Floats(c.Dequantize(cW, cS, cB, gs, bits)),
-		m.Floats(m.Dequantize(mW, mS, mB, gs, bits)))
+		diffOK(t, "Dequantize"+at, tol,
+			c.Floats(c.Dequantize(cW, cS, cB, gs, bits)),
+			m.Floats(m.Dequantize(mW, mS, mB, gs, bits)))
 
-	// QuantMatmul transpose=true (QuantizedLinear): x[3,128] @ Wᵀ -> [3,8].
-	// rows=3 exercises the general/prefill path.
-	xq := rnd(3 * in)
-	diffOK(t, "QuantMatmul(M=3,prefill)", tol,
-		c.Floats(c.QuantMatmul(c.FromFloats(xq, 3, in), cW, cS, cB, true, gs, bits)),
-		m.Floats(m.QuantMatmul(m.FromFloats(xq, 3, in), mW, mS, mB, true, gs, bits)))
+		// QuantMatmul transpose=true (QuantizedLinear): x[3,128] @ Wᵀ -> [3,8].
+		// rows=3 exercises the general/prefill path.
+		xq := rnd(3 * in)
+		diffOK(t, "QuantMatmul(M=3,prefill)"+at, tol,
+			c.Floats(c.QuantMatmul(c.FromFloats(xq, 3, in), cW, cS, cB, true, gs, bits)),
+			m.Floats(m.QuantMatmul(m.FromFloats(xq, 3, in), mW, mS, mB, true, gs, bits)))
 
-	// rows=1 exercises the DECODE fast path (the fused, word-at-a-time loop) —
-	// the hot path at generation time. Must match MLX too.
-	xq1 := rnd(in)
-	diffOK(t, "QuantMatmul(M=1,decode)", tol,
-		c.Floats(c.QuantMatmul(c.FromFloats(xq1, 1, in), cW, cS, cB, true, gs, bits)),
-		m.Floats(m.QuantMatmul(m.FromFloats(xq1, 1, in), mW, mS, mB, true, gs, bits)))
+		// rows=1 exercises the DECODE fast path (the fused, word-at-a-time loop) —
+		// the hot path at generation time. Must match MLX too.
+		xq1 := rnd(in)
+		diffOK(t, "QuantMatmul(M=1,decode)"+at, tol,
+			c.Floats(c.QuantMatmul(c.FromFloats(xq1, 1, in), cW, cS, cB, true, gs, bits)),
+			m.Floats(m.QuantMatmul(m.FromFloats(xq1, 1, in), mW, mS, mB, true, gs, bits)))
 
-	// Quantized embedding lookup: gather packed rows (TakeAxis over U32) +
-	// per-row scales/biases, then dequantize — the QuantEmbedding.Forward path.
-	ids := []int32{0, 3, 5, 2}
-	cIdx, mIdx := c.FromInt32(ids, len(ids)), m.FromInt32(ids, len(ids))
-	diffOK(t, "QuantEmbed(gather+dequant)", tol,
-		c.Floats(c.Dequantize(c.TakeAxis(cW, cIdx, 0), c.TakeAxis(cS, cIdx, 0), c.TakeAxis(cB, cIdx, 0), gs, bits)),
-		m.Floats(m.Dequantize(m.TakeAxis(mW, mIdx, 0), m.TakeAxis(mS, mIdx, 0), m.TakeAxis(mB, mIdx, 0), gs, bits)))
+		// Quantized embedding lookup: gather packed rows (TakeAxis over U32) +
+		// per-row scales/biases, then dequantize — the QuantEmbedding.Forward path.
+		ids := []int32{0, 3, 5, 2}
+		cIdx, mIdx := c.FromInt32(ids, len(ids)), m.FromInt32(ids, len(ids))
+		diffOK(t, "QuantEmbed(gather+dequant)"+at, tol,
+			c.Floats(c.Dequantize(c.TakeAxis(cW, cIdx, 0), c.TakeAxis(cS, cIdx, 0), c.TakeAxis(cB, cIdx, 0), gs, bits)),
+			m.Floats(m.Dequantize(m.TakeAxis(mW, mIdx, 0), m.TakeAxis(mS, mIdx, 0), m.TakeAxis(mB, mIdx, 0), gs, bits)))
+	}
 
 	// RoPEFreqs — the llama3-scaling path (explicit denominators base^(2i/d),
 	// nonzero offset). This is what the plain-RoPE unit test missed.
@@ -238,4 +242,29 @@ func TestCPUMatchesMLXGatedDeltaScan(t *testing.T) {
 	my, ms := run(m)
 	diffOK(t, "GatedDeltaScan.y", tol, cy, my)
 	diffOK(t, "GatedDeltaScan.state", tol, cs, ms)
+}
+
+// The MoE gather over dense weights (an fp8 checkpoint's experts decoded to
+// bf16 at load) is the same on MLX as the CPU backend's.
+func TestCPUMatchesMLXDenseGather(t *testing.T) {
+	c := New()
+	m := mlxc.New()
+	defer m.Close()
+	const E, out, in, K, seq = 4, 8, 32, 2, 3
+	w := rndSeed(E*out*in, 61)
+	ids := []int32{0, 3, 1, 2, 3, 0} // [1, seq, K]
+	x := rndSeed(seq*in, 62)
+	xk := rndSeed(seq*K*in, 63)
+	for _, tc := range []struct {
+		name string
+		x    []float32
+		xs   []int
+	}{
+		{"one vector per token", x, []int{1, seq, 1, 1, in}},
+		{"one vector per slot", xk, []int{1, seq, K, 1, in}},
+	} {
+		diffOK(t, "GatherDenseMatmul "+tc.name, 1e-5,
+			c.Floats(c.GatherDenseMatmul(c.FromFloats(tc.x, tc.xs...), c.FromFloats(w, E, out, in), c.FromInt32(ids, 1, seq, K))),
+			m.Floats(m.GatherDenseMatmul(m.FromFloats(tc.x, tc.xs...), m.FromFloats(w, E, out, in), m.FromInt32(ids, 1, seq, K))))
+	}
 }

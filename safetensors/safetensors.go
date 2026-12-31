@@ -56,7 +56,20 @@ type File struct {
 	// by name; parts are the tensors they hold, no longer listed.
 	stacks map[string][]string
 	parts  map[string]bool
+
+	// fp8Block is the side of a block of fp8 weights one f32
+	// weight_scale_inv covers (SetFP8Block); 0 when the checkpoint holds
+	// none.
+	fp8Block int
 }
+
+// FP8BlockSize is the side of an fp8 weight block one .weight_scale_inv
+// covers, 0 when the checkpoint is not fp8 with block scales.
+func (s *File) FP8BlockSize() int { return s.fp8Block }
+
+// SetFP8Block sets the side of an fp8 weight block one weight_scale_inv
+// covers: quantization_config.weight_block_size.
+func (s *File) SetFP8Block(n int) { s.fp8Block = n }
 
 // Stack lists a tensor name made of parts, tensors of one dtype and shape
 // stacked one a row: [len(parts), ...]. Its parts are no longer listed by
@@ -299,7 +312,7 @@ func dtypeSize(dt string) int {
 		return 4
 	case "F16", "BF16", "I16", "U16":
 		return 2
-	case "I8", "U8":
+	case "I8", "U8", "F8_E4M3", "F8_E5M2":
 		return 1
 	case "F64", "I64", "U64":
 		return 8

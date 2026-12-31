@@ -30,7 +30,7 @@ func main() {
 		prompt = os.Args[2]
 	}
 
-	dirs, _ := filepath.Glob(filepath.Join(hostfit.CacheDir(), "models--mlx-community--"+model+"/snapshots/*"))
+	dirs, _ := filepath.Glob(filepath.Join(hostfit.CacheDir(), hostfit.RepoDir(model), "snapshots/*"))
 	if len(dirs) == 0 {
 		fmt.Printf("model %q not cached\n", model)
 		os.Exit(1)
