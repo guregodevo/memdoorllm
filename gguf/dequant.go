@@ -14,7 +14,8 @@ import (
 // second f16 minimum or sum. The quantized payload follows as bit-packed
 // unsigned or two's-complement integers.
 //
-// The exact layouts, which this implements from the GGML block definitions:
+// The types of 256 values a block are in kquant.go and iquant.go. The exact
+// layouts of the others, which this implements from the GGML block definitions:
 //
 //	Q4_0: d(f16), 16 bytes = 32 nibbles. value[i] = d * (nibble_i - 8)
 //	Q4_1: d(f16), m(f16), 16 bytes.        value[i] = d * nibble_i + m
@@ -42,6 +43,22 @@ func Dequantize(t TensorType, raw []byte) ([]float32, error) {
 	for b := 0; b < nBlocks; b++ {
 		p := raw[b*blk.bytes : (b+1)*blk.bytes]
 		switch t {
+		case TensorQ2_K:
+			out = dequantQ2K(p, out)
+		case TensorQ5_K:
+			out = dequantQ5K(p, out)
+		case TensorQ6_K:
+			out = dequantQ6K(p, out)
+		case TensorIQ2_XXS:
+			out = dequantIQ2XXS(p, out)
+		case TensorIQ2_XS:
+			out = dequantIQ2XS(p, out)
+		case TensorIQ2_S:
+			out = dequantIQ2S(p, out)
+		case TensorIQ3_XXS:
+			out = dequantIQ3XXS(p, out)
+		case TensorIQ1_S:
+			out = dequantIQ1S(p, out)
 		case TensorF32:
 			out = append(out, math.Float32frombits(binary.LittleEndian.Uint32(p)))
 		case TensorF16:

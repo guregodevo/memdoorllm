@@ -900,6 +900,18 @@ type Sinks interface {
 	SetSinks(s Tensor)
 }
 
+// NativeWeights holds a weight on the device in a type a GGUF file stores
+// it in, bytes as the file has them, and multiplies by it there: nothing is
+// decoded or packed again. GGUFWeight's typ is the file's number for the
+// type, shape row-major ([out, in] or [experts, out, in]); a weight of two
+// dimensions is read by LinearW. GatherWeightMatmul is the experts' matmul
+// over a stack it loaded, or a dense one ([experts, out, in] f32), as
+// LoopOps.GatherModeMatmul is over a stack it packed.
+type NativeWeights interface {
+	GGUFWeight(typ int, raw []byte, shape ...int) (Tensor, error)
+	GatherWeightMatmul(x, w, ids Tensor) Tensor
+}
+
 // DenseLinear is x @ wᵀ for a dense weight w [out, in] as a checkpoint
 // keeps it (f32, f16 or bf16): read in place, no transposed copy.
 type DenseLinear interface {

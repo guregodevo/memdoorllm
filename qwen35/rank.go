@@ -1,0 +1,318 @@
+package qwen35
+
+import (
+	"fmt"
+	"math"
+
+	"github.com/guregodevo/memdoorllm/blocks"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/safetensors"
+)
+
+// DeepSeek V4.1's blocks as variants of the stack's own
+// (docs/deepseek-v41-flash.md): the attention is an Attention whose
+// projections a Rank gives, on the caches, pools and windows every
+// attention uses; the streams run in the hyper-connections' stack
+// (hyperstack.go) with a Sinkhorn mix in a GatedResidual's place.
+
+// Rank is a rank attention's projections (blocks.RankAttention): the
+// queries through a rank, one key a token that is its value too, and the
+// heads' output in groups, each through its own rank. A head is laid out
+// as the stack rotates it, its rotated part first; the checkpoint has it
+// last.
+type Rank struct {
+	QA, QB *qwen.QuantLinear
+	QANorm *qwen.RMSNorm
+	KV     *qwen.QuantLinear
+	KVNorm *qwen.RMSNorm
+	// OutA is each group's rank, OutB the projection of them all.
+	OutA []*qwen.QuantLinear
+	OutB *qwen.QuantLinear
+	Dims blocks.RankDims
+	// flip negates the second of each rotated pair, [hd]: RoPE between two
+	// flips turns a head back.
+	flip engine.Tensor
+}
+
+// loadRank loads a rank attention under prefix into an Attention of one
+// key head: its window, its sinks and its caches are the stack's.
+func loadRank(b engine.Backend, st *safetensors.File, prefix string, cfg qwen.Config, d blocks.RankDims, l blocks.Layer) (*Attention, error) {
+	H, hd := cfg.NHeads, cfg.HeadDim
+	if l.Ratio != 0 {
+		return nil, fmt.Errorf("%s: a layer that reads compressed rows (ratio %d): not written yet", prefix, l.Ratio)
+	}
+	if _, ok := b.(engine.Sinks); !ok {
+		return nil, fmt.Errorf("%s: attention sinks on a backend with none", prefix)
+	}
+	a := &Attention{
+		NHeads: H, NKVHeads: 1, HeadDim: hd,
+		RopeDims: d.Rope, RopeBase: cfg.RopeBase,
+		Scale:           float32(1 / math.Sqrt(float64(hd))),
+		RopeTraditional: true, // adjacent pairs
+		Window:          l.Window,
+	}
+	lin := func(name string) (*qwen.QuantLinear, error) {
+		gs, bits := cfg.QuantFor(prefix + "." + name)
+		return qwen.LoadQuantLinear(b, st, prefix+"."+name, gs, bits, false)
+	}
+	r := &Rank{Dims: d}
+	var err error
+	if r.QA, err = lin("wq_a"); err != nil {
+		return nil, err
+	}
+	if r.QANorm, err = qwen.LoadRMSNorm(b, st, prefix+".q_norm", cfg.RMSEps); err != nil {
+		return nil, err
+	}
+	if r.QB, err = lin("wq_b"); err != nil {
+		return nil, err
+	}
+	if r.KV, err = lin("wkv"); err != nil {
+		return nil, err
+	}
+	if r.KVNorm, err = qwen.LoadRMSNorm(b, st, prefix+".kv_norm", cfg.RMSEps); err != nil {
+		return nil, err
+	}
+	// wo_a's rows are the groups' ranks one after another.
+	for g := 0; g < d.OutGroups; g++ {
+		rows := make([]int, d.OutRank)
+		for i := range rows {
+			rows[i] = g*d.OutRank + i
+		}
+		p, err := linearRows(b, st, prefix+".wo_a", cfg, rows)
+		if err != nil {
+			return nil, err
+		}
+		r.OutA = append(r.OutA, p)
+	}
+	if r.OutB, err = lin("wo_b"); err != nil {
+		return nil, err
+	}
+	sinks, err := qwen.LoadTensor(b, st, prefix+".attn_sink")
+	if err != nil {
+		return nil, err
+	}
+	a.Sinks = constF32(b, sinks)
+	flip := make([]float32, hd)
+	for i := range flip {
+		flip[i] = 1
+		if i < d.Rope && i%2 == 1 {
+			flip[i] = -1
+		}
+	}
+	r.flip = b.FromFloats(flip, hd)
+	a.Rank = r
+	return a, nil
+}
+
+// front is x [1, L, heads, hd] with each head's last Rope values first.
+func (r *Rank) front(b engine.Backend, x engine.Tensor) engine.Tensor {
+	hd := x.Shape()[3]
+	return b.Concat(b.Slice(x, 3, hd-r.Dims.Rope, hd), b.Slice(x, 3, 0, hd-r.Dims.Rope), 3)
+}
+
+// project is q [1, L, H, hd] and the one key [1, L, 1, hd] for L rows. The
+// value is the key once rotated (Attention.keyAsValue).
+func (r *Rank) project(b engine.Backend, x engine.Tensor, L, H, hd int) (q, k engine.Tensor) {
+	q = r.QB.Forward(b, r.QANorm.Forward(b, r.QA.Forward(b, x)))
+	k = r.KVNorm.Forward(b, r.KV.Forward(b, x))
+	return r.front(b, b.Reshape(q, 1, L, H, hd)), r.front(b, b.Reshape(k, 1, L, 1, hd))
+}
+
+// out is the attention's rows [1, L, H·hd], row i's query at pos[i], as the
+// layer's output [1, L, hidden]: each head turned back by its query's
+// position (the values were rotated keys), laid out as the checkpoint has
+// it, then the groups' ranks and the projection.
+func (r *Rank) out(b engine.Backend, a *Attention, o engine.Tensor, pos []int) engine.Tensor {
+	L, H, hd := len(pos), a.NHeads, a.HeadDim
+	x := b.Mul(b.Transpose(b.Reshape(o, 1, L, H, hd), 0, 2, 1, 3), r.flip) // [1, H, L, hd]
+	if ra, ok := b.(engine.RowAttention); ok {
+		x = a.ropePositions(ra, x, pos)
+	} else {
+		var rows engine.Tensor
+		for i, p := range pos {
+			row := a.rope(b, b.Slice(x, 2, i, i+1), p)
+			if rows == nil {
+				rows = row
+			} else {
+				rows = b.Concat(rows, row, 2)
+			}
+		}
+		x = rows
+	}
+	x = b.Transpose(b.Mul(x, r.flip), 0, 2, 1, 3) // [1, L, H, hd]
+	n := r.Dims.Rope
+	x = b.Reshape(b.Concat(b.Slice(x, 3, n, hd), b.Slice(x, 3, 0, n), 3), 1, L, H*hd)
+	in := H * hd / r.Dims.OutGroups
+	var low engine.Tensor
+	for g, p := range r.OutA {
+		y := p.Forward(b, b.Slice(x, 2, g*in, (g+1)*in))
+		if low == nil {
+			low = y
+		} else {
+			low = b.Concat(low, y, 2)
+		}
+	}
+	return r.OutB.Forward(b, low)
+}
+
+// positions are L consecutive positions from offset.
+func positions(offset, L int) []int {
+	pos := make([]int, L)
+	for i := range pos {
+		pos[i] = offset + i
+	}
+	return pos
+}
+
+// SinkhornHC is a block's read of the streams and its write back
+// (blocks.SinkhornHyperConnection): from the streams laid end to end and
+// normed, Fn's (2+HC)·HC numbers scaled and shifted.
+type SinkhornHC struct {
+	Fn           *qwen.QuantLinear
+	scale, base  engine.Tensor // [(2+HC)·HC] f32: a scale a part, repeated
+	ones         engine.Tensor // [HC·d]
+	HC, D        int
+	Iters        int
+	Eps, NormEps float32
+}
+
+// sinkWeights are a block's weights over S rows: pre [1, S, HC] reads the
+// streams as one, post [1, S, HC] and comb [S, HC, HC] (destination, then
+// source) write the block's output back.
+type sinkWeights struct{ pre, post, comb engine.Tensor }
+
+func loadSinkhornHC(b engine.Backend, st *safetensors.File, prefix string, d blocks.Model, cfg qwen.Config) (*SinkhornHC, error) {
+	n := d.HC
+	s := &SinkhornHC{HC: n, D: cfg.Hidden, Iters: d.HCSinkhorn, Eps: float32(d.HCEps), NormEps: cfg.RMSEps}
+	w, err := qwen.LoadTensor(b, st, prefix+".fn")
+	if err != nil {
+		return nil, err
+	}
+	s.Fn = &qwen.QuantLinear{Weight: w}
+	floats := func(name string, want int) ([]float32, error) {
+		t, err := qwen.LoadTensor(b, st, prefix+"."+name)
+		if err != nil {
+			return nil, err
+		}
+		v := b.Floats(b.Cast(t, engine.F32))
+		if len(v) != want {
+			return nil, fmt.Errorf("%s.%s: %d numbers, want %d", prefix, name, len(v), want)
+		}
+		return v, nil
+	}
+	sc, err := floats("scale", 3)
+	if err != nil {
+		return nil, err
+	}
+	base, err := floats("base", (2+n)*n)
+	if err != nil {
+		return nil, err
+	}
+	scale := make([]float32, (2+n)*n)
+	for i := range scale {
+		scale[i] = sc[min(i/n, 2)]
+	}
+	ones := make([]float32, n*s.D)
+	for i := range ones {
+		ones[i] = 1
+	}
+	s.scale, s.base, s.ones = b.FromFloats(scale, len(scale)), b.FromFloats(base, len(base)), b.FromFloats(ones, len(ones))
+	return s, nil
+}
+
+// weights computes the block's weights from the streams h [1, S, HC·d].
+func (s *SinkhornHC) weights(b engine.Backend, h engine.Tensor) sinkWeights {
+	lo := b.(engine.LoopOps)
+	S, n := h.Shape()[1], s.HC
+	ones := s.ones
+	if rr, ok := b.(engine.RawReader); ok {
+		ones = b.Cast(ones, rr.DTypeOf(h))
+	}
+	raw := b.Cast(s.Fn.Forward(b, b.RMSNorm(h, ones, s.NormEps)), engine.F32)
+	v := b.Add(b.Mul(raw, s.scale), s.base) // [1, S, (2+HC)·HC]
+	w := sinkWeights{
+		pre:  b.ScalarAdd(b.Sigmoid(b.Slice(v, 2, 0, n)), s.Eps),
+		post: b.ScalarMul(b.Sigmoid(b.Slice(v, 2, n, 2*n)), 2),
+	}
+	// comb [S, source, destination]: a softmax over each source's
+	// destinations, then each destination's sum and each source's brought
+	// to 1 in turn.
+	c := b.ScalarAdd(b.Softmax(b.Reshape(b.Slice(v, 2, 2*n, (2+n)*n), S, n, n), 2), s.Eps)
+	over := func(c engine.Tensor, axis int) engine.Tensor {
+		sum := b.ScalarAdd(b.ScalarMul(b.Mean(c, axis), float32(n)), s.Eps)
+		if axis == 1 {
+			return lo.Div(c, b.Reshape(sum, S, 1, n))
+		}
+		return lo.Div(c, b.Reshape(sum, S, n, 1))
+	}
+	c = over(c, 1)
+	for i := 1; i < s.Iters; i++ {
+		c = over(over(c, 2), 1)
+	}
+	w.comb = b.Transpose(c, 0, 2, 1)
+	return w
+}
+
+// read is the streams h [1, S, HC·d] as one [1, S, d]: each times its
+// weight pre [1, S, HC], added.
+func (s *SinkhornHC) read(b engine.Backend, h, pre engine.Tensor) engine.Tensor {
+	S := h.Shape()[1]
+	x := b.Mul(b.Reshape(b.Cast(h, engine.F32), 1, S, s.HC, s.D), b.Reshape(pre, 1, S, s.HC, 1))
+	return s.as(b, b.ScalarMul(b.Mean(x, 2), float32(s.HC)), h)
+}
+
+// write gives each stream its share of the block's output x [1, S, d] and
+// of the streams as they were.
+func (s *SinkhornHC) write(b engine.Backend, h, x engine.Tensor, w sinkWeights) engine.Tensor {
+	S := h.Shape()[1]
+	kept := b.MatMul(w.comb, b.Reshape(b.Cast(h, engine.F32), S, s.HC, s.D)) // [S, HC, d]
+	added := b.Mul(b.Reshape(b.Cast(x, engine.F32), S, 1, s.D), b.Reshape(w.post, S, s.HC, 1))
+	return s.as(b, b.Reshape(b.Add(kept, added), 1, S, s.HC*s.D), h)
+}
+
+// as is x in like's type.
+func (s *SinkhornHC) as(b engine.Backend, x, like engine.Tensor) engine.Tensor {
+	if rr, ok := b.(engine.RawReader); ok {
+		return b.Cast(x, rr.DTypeOf(like))
+	}
+	return x
+}
+
+// sinkStreams runs x [1, S, d], the embedded rows, through the layers on
+// Sinkhorn hyper-connections, mixer(i, in) layer i's mixer on its input:
+// the streams [1, S, HC·d] and the weights the head reads them by. A block
+// reads the streams by the weights the block before computed: the first
+// reads the first stream, the head by the last block's.
+func (m *Model) sinkStreams(b engine.Backend, x engine.Tensor, mixer func(i int, in engine.Tensor) engine.Tensor, each func(layer int, h engine.Tensor)) (h, pre engine.Tensor) {
+	S := x.Shape()[1]
+	h = tile(b, x, m.hc.n)
+	for i, l := range m.Blocks {
+		placeOn(b, m.place, i)
+		a := l.mixSK.weights(b, h)
+		in := b.Slice(h, 2, 0, m.Cfg.Hidden)
+		if pre != nil {
+			in = l.mixSK.read(b, h, pre)
+		}
+		h = l.mixSK.write(b, h, mixer(i, l.InputNorm.Forward(b, b.Reshape(in, 1, S, m.Cfg.Hidden))), a)
+		f := l.ffnSK.weights(b, h)
+		h = l.ffnSK.write(b, h, l.hyperFFN(b, l.PostNorm.Forward(b, l.ffnSK.read(b, h, a.pre))), f)
+		pre = f.pre
+		if each != nil {
+			each(i, h)
+		}
+	}
+	return h, pre
+}
+
+// sinkHead is the logits of the streams read by pre: the last row's
+// [1, 1, vocab], or every row's with all.
+func (m *Model) sinkHead(b engine.Backend, h, pre engine.Tensor, all bool) engine.Tensor {
+	placeOn(b, m.place, len(m.Blocks))
+	S := h.Shape()[1]
+	x := m.Norm.Forward(b, m.Blocks[len(m.Blocks)-1].ffnSK.read(b, h, pre))
+	if !all {
+		x = b.Slice(x, 1, S-1, S)
+	}
+	return m.head(b, x)
+}

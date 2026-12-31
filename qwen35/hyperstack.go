@@ -37,6 +37,10 @@ type hyperStack struct {
 	idxAt, tailAt, histAt map[int]int
 	// budget is the indexers' (blocks.IndexerDims.Budget), 0 for none.
 	budget int
+	// sink: the hyper-connections are Sinkhorn's (blocks.SinkhornHyperConnection,
+	// rank.go): no mixer, the head reads the streams by the last block's
+	// weights, then the final norm.
+	sink bool
 }
 
 // loadHyperStack loads the streams' mixer and the layers' n-gram
@@ -51,6 +55,14 @@ func loadHyperStack(b engine.Backend, st *safetensors.File, prefix string, cfg q
 	}
 	h := &hyperStack{n: d.HC}
 	var err error
+	if d.HCSinkhorn > 0 {
+		if d.Engram != nil || d.Rows != nil {
+			return nil, fmt.Errorf("qwen35: a lookup before a layer, or compressed rows: not written yet")
+		}
+		h.sink = true
+		h.layout(layers)
+		return h, nil
+	}
 	if h.mixer, err = loadGatedResidual(b, st, prefix+d.HCMixer.Path, d, cfg, false); err != nil {
 		return nil, err
 	}
@@ -148,6 +160,10 @@ func (m *Model) hyperStreams(b engine.Backend, idsT engine.Tensor, S, offset int
 	if each != nil {
 		each(-1, x)
 	}
+	if m.hc.sink {
+		h, _ := m.sinkStreams(b, x, func(i int, in engine.Tensor) engine.Tensor { return m.hyperMixer(b, i, in, caches, offset) }, each)
+		return h
+	}
 	h := tile(b, x, m.hc.n)
 	for i, l := range m.Blocks {
 		placeOn(b, m.place, i)
@@ -169,6 +185,12 @@ func (m *Model) hyperStreams(b engine.Backend, idsT engine.Tensor, S, offset int
 // hyperForward is the logits of the last of S tokens [1, 1, vocab], or of
 // every one [1, S, vocab] with all.
 func (m *Model) hyperForward(b engine.Backend, idsT engine.Tensor, S, offset int, caches []qwen.LayerCache, all bool) engine.Tensor {
+	if m.hc.sink {
+		placeOn(b, m.place, 0)
+		x := b.Reshape(m.embed(b, idsT), 1, S, m.Cfg.Hidden)
+		h, pre := m.sinkStreams(b, x, func(i int, in engine.Tensor) engine.Tensor { return m.hyperMixer(b, i, in, caches, offset) }, nil)
+		return m.sinkHead(b, h, pre, all)
+	}
 	streams := m.hyperStreams(b, idsT, S, offset, caches, nil)
 	if c := m.draftCache(caches); c != nil {
 		m.mtp.follow(b, m, idsT, streams, S, offset, c)
@@ -235,6 +257,12 @@ func (m *Model) hyperBatch(b engine.Backend, idsT engine.Tensor, offsets []int, 
 	}
 	placeOn(b, m.place, 0)
 	x := b.Reshape(m.embed(b, idsT), 1, B, m.Cfg.Hidden)
+	if m.hc.sink {
+		h, pre := m.sinkStreams(b, x, func(i int, in engine.Tensor) engine.Tensor {
+			return m.Blocks[i].Attn.ForwardBatch(b, in, kv(i), offsets)
+		}, nil)
+		return m.sinkHead(b, h, pre, true)
+	}
 	h := tile(b, x, m.hc.n)
 	for i, l := range m.Blocks {
 		placeOn(b, m.place, i)
@@ -274,7 +302,7 @@ func (m *Model) hyperBatch(b engine.Backend, idsT engine.Tensor, offsets []int, 
 // read, on one stream, or with a prompt that passes the indexers' budget,
 // whose keys are picked on the host.
 func (m *Model) PrefillRows(b engine.Backend, caches [][]qwen.LayerCache, prompts [][]int32) bool {
-	if m.hc == nil {
+	if m.hc == nil || m.hc.sink { // Sinkhorn's streams read a prompt a conversation
 		return false
 	}
 	B := len(prompts)

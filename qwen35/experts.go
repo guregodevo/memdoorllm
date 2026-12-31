@@ -57,6 +57,16 @@ type Experts struct {
 	// Groups groups of experts, each scored by its two highest selection
 	// scores (blocks.Model.ExpertGroups). 0 for none.
 	Groups, TopGroups int
+	// SqrtSoftplus: the scores are √softplus of the router's logits
+	// (blocks.Model.ExpertSqrtSoftplus), picked and weighed as sigmoids
+	// are. Clamp and SharedClamp are the experts' and the shared expert's
+	// SwiGLU clamped as DeepSeek V4's is (blocks.Model.SwiGLUClamp): the
+	// gate at most the limit, up within ±limit, silu(gate)·up; 0 for none.
+	SqrtSoftplus       bool
+	Clamp, SharedClamp float32
+	// Native: the stacks are on the device as the checkpoint stores them
+	// (a GGUF's types, or dense), multiplied by engine.NativeWeights.
+	Native bool
 }
 
 // groupPick is pick [1, L, experts] with the experts outside each row's
@@ -187,6 +197,13 @@ func (e *Experts) loadStacked(b engine.Backend, st *safetensors.File, cfg qwen.C
 	}
 	e.GroupSize, e.Bits = cfg.QuantFor(first)
 	e.Mode = cfg.QuantModeFor(first)
+	if !has(first + ".scales") {
+		// No scales beside the weight: a stack as its file stores it.
+		if _, ok := b.(engine.NativeWeights); !ok {
+			return fmt.Errorf("the experts: stacks with no scales on a backend that holds none as it is stored (quantized ones only there)")
+		}
+		e.Native, e.Mode = true, ""
+	}
 	if _, ok := b.(engine.LoopOps); e.Mode != "" && !ok {
 		return fmt.Errorf("experts in %s on a backend with no such matmul", e.Mode)
 	}
@@ -205,6 +222,9 @@ func (e *Experts) loadStacked(b engine.Backend, st *safetensors.File, cfg qwen.C
 		}{{".weight", &p.dst.W}, {".scales", &p.dst.S}, {".biases", &p.dst.B}}
 		if e.Mode != "" {
 			parts = parts[:2] // no zero points
+		}
+		if e.Native {
+			parts = parts[:1]
 		}
 		for _, t := range parts {
 			if *t.dst, err = qwen.LoadTensor(b, st, base+t.suffix); err != nil {
@@ -226,7 +246,9 @@ func (e *Experts) loadStacked(b engine.Backend, st *safetensors.File, cfg qwen.C
 // routed by idx [1, L, K] -> [1, L, K, 1, out], each expert's bias added.
 func (e *Experts) project(b engine.Backend, x, idx engine.Tensor, p qwen.StackedProj, bias engine.Tensor) engine.Tensor {
 	var y engine.Tensor
-	if e.Mode != "" {
+	if e.Native {
+		y = b.(engine.NativeWeights).GatherWeightMatmul(x, p.W, idx)
+	} else if e.Mode != "" {
 		y = b.(engine.LoopOps).GatherModeMatmul(x, p.W, p.S, idx, e.GroupSize, e.Bits, e.Mode)
 	} else {
 		y = b.GatherQuantMatmul(x, p.W, p.S, p.B, idx, true, e.GroupSize, e.Bits)
@@ -260,11 +282,13 @@ func (e *Experts) ForwardFrom(b engine.Backend, x, stream engine.Tensor) engine.
 	logits := e.routerLogits(b, in) // [1, L, experts]
 	var idx, weights engine.Tensor
 	switch {
-	case e.Sigmoid || e.SelBias != nil:
+	case e.Sigmoid || e.SqrtSoftplus || e.SelBias != nil:
 		// The bias picks the experts, the scores weigh them: sigmoids
 		// (DeepSeek V3's, GLM's), or a softmax (ERNIE 4.5's).
 		var scores engine.Tensor
-		if e.Sigmoid {
+		if e.SqrtSoftplus {
+			scores = lo.Sqrt(b.Softplus(logits))
+		} else if e.Sigmoid {
 			scores = b.Sigmoid(logits)
 		} else {
 			scores = b.Softmax(logits, -1)
@@ -300,7 +324,7 @@ func (e *Experts) ForwardFrom(b engine.Backend, x, stream engine.Tensor) engine.
 	}
 	xe := b.Reshape(x, 1, L, 1, 1, hidden)
 	gs, bits := e.GroupSize, e.Bits
-	plain := e.Mode == "" && e.GateBias == nil && e.UpBias == nil && e.Limit == 0 && !e.Ungated && e.Act != "gelu_tanh"
+	plain := !e.Native && e.Clamp == 0 && e.Mode == "" && e.GateBias == nil && e.UpBias == nil && e.Limit == 0 && !e.Ungated && e.Act != "gelu_tanh"
 	var h engine.Tensor
 	if gg, ok := b.(engine.GatedGatherer); ok && plain {
 		h = gg.GatherQuantGated(xe, e.Gate.W, e.Gate.S, e.Gate.B, e.Up.W, e.Up.S, e.Up.B, idx, gs, bits)
@@ -318,6 +342,8 @@ func (e *Experts) ForwardFrom(b engine.Backend, x, stream engine.Tensor) engine.
 		u := e.project(b, xe, idx, e.Up, e.UpBias)
 		if e.Act == "gelu_tanh" {
 			h = b.Mul(b.Gelu(g), u)
+		} else if e.Clamp > 0 {
+			h = swigluClamp(b, g, u, e.Clamp)
 		} else {
 			h = swiglu(b, g, u, e.Limit)
 		}
@@ -336,10 +362,22 @@ func (e *Experts) ForwardFrom(b engine.Backend, x, stream engine.Tensor) engine.
 	if e.SharedGate != nil {
 		g := b.Slice(e.SharedGate.Forward(b, x), len(x.Shape())-1, 0, 1)
 		out = b.Add(out, b.Mul(b.Sigmoid(g), e.Shared.Forward(b, x)))
+	} else if e.Shared != nil && e.SharedClamp > 0 {
+		s := e.Shared
+		out = b.Add(out, s.Down.Forward(b, swigluClamp(b, s.Gate.Forward(b, x), s.Up.Forward(b, x), e.SharedClamp)))
 	} else if e.Shared != nil {
 		out = b.Add(out, e.Shared.Forward(b, x))
 	}
 	return out
+}
+
+// swigluClamp is DeepSeek V4's clamped SwiGLU: silu(min(g, limit)) · u, u
+// within ±limit.
+func swigluClamp(b engine.Backend, g, u engine.Tensor, limit float32) engine.Tensor {
+	lo := b.(engine.LoopOps)
+	lim := b.FromFloats([]float32{limit}, 1)
+	u = b.ScalarMul(lo.Minimum(b.ScalarMul(lo.Minimum(u, lim), -1), lim), -1) // max(min(u, l), -l)
+	return b.Mul(b.SiLU(lo.Minimum(g, lim)), u)
 }
 
 // routerLogits is the router's logits over in, in f32. A router the

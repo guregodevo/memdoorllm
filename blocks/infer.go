@@ -76,7 +76,7 @@ func InferDir(dir string) (Model, error) {
 var layerName = regexp.MustCompile(`^(.*\.)?layers\.(\d+)\.(.+)$`)
 
 // mixers and ffns are the kinds a layer's two blocks may be.
-var mixers = []Kind{GatedDeltaNet, GatedAttention, Attention, FusedAttention, MLAttention, ShortConv, Mamba2}
+var mixers = []Kind{GatedDeltaNet, GatedAttention, Attention, FusedAttention, MLAttention, RankAttention, ShortConv, Mamba2}
 var ffns = []Kind{MLP, FusedMLP, PlainMLP, RoutedExperts}
 
 // Infer is a model's description from what its checkpoint says, with no
@@ -401,6 +401,14 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 				l.FFNHC = Block{Kind: HyperConnection, Path: p}
 			case s == "ple" && at(NGramEmbedding, p):
 				l.NGram = Block{Kind: NGramEmbedding, Path: p}
+			// DeepSeek V4.1's: the streams' mixes beside the norms, and the
+			// lookup before the layer.
+			case s == "attn_hyper_connection" && at(SinkhornHyperConnection, p):
+				l.MixerHC = Block{Kind: SinkhornHyperConnection, Path: p}
+			case s == "mlp_hyper_connection" && at(SinkhornHyperConnection, p):
+				l.FFNHC = Block{Kind: SinkhornHyperConnection, Path: p}
+			case s == "engram" && at(Engram, p):
+				l.Engram = Block{Kind: Engram, Path: p}
 			case s == "per_layer_input_gate" && at(PerLayerGate, lp):
 				l.PerLayer = Block{Kind: PerLayerGate, Path: lp}
 			case (s == "per_layer_projection" || s == "post_per_layer_input_norm") && at(PerLayerGate, lp):
@@ -433,6 +441,14 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 				if at(Indexer, p+".indexer") && l.Mixer.Path == p {
 					l.Indexer = Block{Kind: Indexer, Path: p + ".indexer"}
 				}
+				if l.Mixer.Path == p && l.Mixer.Kind == RankAttention {
+					if at(RowIndexer, p+".indexer") {
+						l.Indexer = Block{Kind: RowIndexer, Path: p + ".indexer"}
+					}
+					if at(Compressor, p+".compressor") {
+						l.Compressor = Block{Kind: Compressor, Path: p + ".compressor"}
+					}
+				}
 				if at(GatedSharedExpert, p) && l.FFN.Path == p && l.FFN.Kind == RoutedExperts {
 					l.Shared = Block{Kind: GatedSharedExpert, Path: p}
 				}
@@ -458,8 +474,9 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 		// A post-norm layer: each block's output normed, neither input.
 		post := postOnly && l.MixerOutNorm.Kind != "" && l.FFNOutNorm.Kind != "" && l.Mixer.Kind != "" && l.FFN.Kind != ""
 		// A layer between hyper-connections has them in its norms' place.
-		hyper := l.MixerHC.Kind != "" && l.FFNHC.Kind != "" && l.InputNorm.Kind == "" && l.PostNorm.Kind == ""
-		if (l.MixerHC.Kind != "") != (l.FFNHC.Kind != "") || (l.MixerHC.Kind != "" && !hyper) {
+		// (Qwen4's; DeepSeek V4.1's mixes stand beside the norms.)
+		hyper := l.MixerHC.Kind == HyperConnection && l.FFNHC.Kind == HyperConnection && l.InputNorm.Kind == "" && l.PostNorm.Kind == ""
+		if l.MixerHC.Kind != l.FFNHC.Kind || (l.MixerHC.Kind == HyperConnection && !hyper) {
 			return Model{}, fmt.Errorf("%s (paths %v): a hyper-connection around one block only, or beside a norm", prefix+lp, names)
 		}
 		if hyper && (l.Mixer.Kind == "" || l.FFN.Kind == "") {
@@ -638,6 +655,9 @@ func Infer(cfg Config, shapes map[string][]int) (Model, error) {
 		return Model{}, err
 	}
 	if err := m.hyper(cfg, shapes, base); err != nil {
+		return Model{}, err
+	}
+	if err := m.rank(cfg, shapes, base); err != nil {
 		return Model{}, err
 	}
 	// Every tensor in the stack must belong to a block; the head is beside it.
@@ -1105,6 +1125,8 @@ func (m *Model) experts(cfg Config, shapes map[string][]int) error {
 		m.ExpertSigmoid = biased
 	case "sigmoid", "softmax":
 		m.ExpertSigmoid = f == "sigmoid"
+	case "sqrtsoftplus":
+		m.ExpertSqrtSoftplus = true
 	default:
 		return fmt.Errorf("scoring_func %q: a block the library does not have", f)
 	}

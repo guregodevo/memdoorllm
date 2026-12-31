@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/gguf"
 	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
@@ -44,9 +45,12 @@ func LoadTensorRows(b engine.Backend, st *safetensors.File, name string, rows []
 	if err != nil {
 		return nil, err
 	}
-	edt, err := stDType(dt)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", name, err)
+	_, _, foreign := safetensors.Foreign(dt)
+	var edt engine.DType
+	if !foreign {
+		if edt, err = stDType(dt); err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
 	}
 	if len(shape) == 0 || shape[0] == 0 {
 		return nil, fmt.Errorf("%s: shape %v has no rows", name, shape)
@@ -60,6 +64,9 @@ func LoadTensorRows(b engine.Backend, st *safetensors.File, name string, rows []
 		out = append(out, raw[r*row:(r+1)*row]...)
 	}
 	sh := append([]int{len(rows)}, shape[1:]...)
+	if foreign { // each row whole blocks of its type, by itself
+		return nativeWeight(b, name, dt, out, sh)
+	}
 	return b.FromRaw(edt, out, sh...), nil
 }
 
@@ -93,11 +100,32 @@ func loadTensor(b engine.Backend, st *safetensors.File, name string) (engine.Ten
 	if err != nil {
 		return nil, err
 	}
+	if _, _, foreign := safetensors.Foreign(dt); foreign {
+		return nativeWeight(b, name, dt, raw, shape)
+	}
 	edt, err := stDType(dt)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
 	}
 	return b.FromRaw(edt, raw, shape...), nil
+}
+
+// nativeWeight is a weight a GGUF stores quantized (dtype "GGUF/Q5_K"), on
+// the device as its bytes are (engine.NativeWeights).
+func nativeWeight(b engine.Backend, name, dt string, raw []byte, shape []int) (engine.Tensor, error) {
+	typ, ok := gguf.TypeOf(dt)
+	if !ok {
+		return nil, fmt.Errorf("%s: dtype %s is no GGUF type", name, dt)
+	}
+	nw, ok := b.(engine.NativeWeights)
+	if !ok {
+		return nil, fmt.Errorf("%s: a %s weight on a backend that holds none as it is stored", name, dt)
+	}
+	w, err := nw.GGUFWeight(int(typ), raw, shape...)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	return w, nil
 }
 
 // QuantEmbedding is an affine-quantized embedding table (weight/scales/biases),

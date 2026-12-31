@@ -360,14 +360,20 @@ var _ engine.ScaledExperts = (*Backend)(nil)
 
 // gatherMode is the expert matmul; expertScale, float32 [E], or nil.
 func (b *Backend) gatherMode(x, w, scales engine.Tensor, expertScale *tensor, rhsIndices engine.Tensor, groupSize, bits int, mode string) engine.Tensor {
+	return b.gatherStack(x, b.modeStack(as(w), as(scales), groupSize, bits, mode), as(w), expertScale, rhsIndices)
+}
+
+// gatherStack is MUL_MAT_ID over a stack q [E, out, in] of a ggml type: each
+// token's rows of x times the experts its ids name. held is what q was made
+// of, kept while the node is pending (q itself for a weight loaded as it is).
+func (b *Backend) gatherStack(x engine.Tensor, q, held, expertScale *tensor, rhsIndices engine.Tensor) engine.Tensor {
 	tx, ti := as(x), as(rhsIndices)
-	q := b.modeStack(as(w), as(scales), groupSize, bits, mode)
 	xs, rs := tx.shape, ti.shape
 	in, A := xs[len(xs)-1], xs[len(xs)-3]
 	K := rs[len(rs)-1]
 	nTok := numel(rs) / K
 	shape := append(append([]int(nil), rs...), 1, q.shape[1])
-	srcs := []*tensor{tx, ti, q, as(w)}
+	srcs := []*tensor{tx, ti, q, held}
 	var unit *tensor
 	switch {
 	case expertScale != nil:

@@ -24,7 +24,7 @@ func (m *Model) hyper(cfg Config, shapes map[string][]int, base string) error {
 	hc, low := cfg.Int("hc_count"), cfg.Int("hc_lowrank")
 	layersHC := 0
 	for _, l := range m.Layers {
-		if l.MixerHC.Kind != "" {
+		if l.MixerHC.Kind == HyperConnection {
 			layersHC++
 		}
 	}
@@ -127,7 +127,7 @@ func (m *Model) hyper(cfg Config, shapes map[string][]int, base string) error {
 		if l.Mixer.Kind.Attends() {
 			attn++
 		}
-		if l.Indexer.Kind != "" {
+		if l.Indexer.Kind == Indexer {
 			idx++
 		}
 	}
@@ -144,7 +144,7 @@ func (m *Model) hyper(cfg Config, shapes map[string][]int, base string) error {
 			return fmt.Errorf("indexer_kv_heads %d: an indexer reads one key head", kv)
 		}
 		for _, l := range m.Layers {
-			if l.Indexer.Kind == "" {
+			if l.Indexer.Kind != Indexer {
 				continue
 			}
 			if r := rows(l.Indexer.Path + ".index_qk_proj"); r != (d.Heads+1)*d.Dim {

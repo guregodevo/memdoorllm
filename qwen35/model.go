@@ -55,6 +55,9 @@ type Block struct {
 	// ple the n-gram embedding added before the layer; indexed the
 	// attention with its indexer (Attn its base). Nil for none.
 	mixHC, ffnHC *GatedResidual
+	// mixSK and ffnSK are Sinkhorn hyper-connections in their place
+	// (blocks.SinkhornHyperConnection, rank.go), nil for none.
+	mixSK, ffnSK *SinkhornHC
 	ple          *PLE
 	indexed      *IndexedAttention
 }
@@ -84,6 +87,7 @@ func loadLayer(b engine.Backend, st *safetensors.File, prefix string, d blocks.M
 		experts, err = LoadExperts(b, st, prefix+l.FFN.Path, cfg, d.ExpertsPerToken, d.NormTopk, d.ExpertSigmoid, float32(d.ExpertScale), float32(d.SwiGLULimit))
 		if err == nil {
 			experts.Groups, experts.TopGroups = d.ExpertGroups, d.ExpertTopGroups
+			experts.SqrtSoftplus, experts.Clamp, experts.SharedClamp = d.ExpertSqrtSoftplus, float32(d.SwiGLUClamp), float32(d.SwiGLUClampShared)
 			err = experts.setAct(b, d.Act)
 		}
 	case blocks.MLP:
@@ -172,7 +176,14 @@ func loadLayer(b engine.Backend, st *safetensors.File, prefix string, d blocks.M
 			return nil, err
 		}
 	}
-	if l.MixerHC.Kind != "" {
+	if l.MixerHC.Kind == blocks.SinkhornHyperConnection {
+		if bl.mixSK, err = loadSinkhornHC(b, st, prefix+l.MixerHC.Path, d, cfg); err != nil {
+			return nil, err
+		}
+		if bl.ffnSK, err = loadSinkhornHC(b, st, prefix+l.FFNHC.Path, d, cfg); err != nil {
+			return nil, err
+		}
+	} else if l.MixerHC.Kind != "" {
 		if bl.mixHC, err = loadGatedResidual(b, st, prefix+l.MixerHC.Path, d, cfg, true); err != nil {
 			return nil, err
 		}
@@ -196,6 +207,8 @@ func loadLayer(b engine.Backend, st *safetensors.File, prefix string, d blocks.M
 		bl.Attn, err = loadAttention(b, st, prefix+l.Mixer.Path, cfg, false, true, false)
 	case blocks.MLAttention:
 		bl.Attn, err = loadMLA(b, st, prefix+l.Mixer.Path, cfg, *d.MLA)
+	case blocks.RankAttention:
+		bl.Attn, err = loadRank(b, st, prefix+l.Mixer.Path, cfg, *d.Rank, l)
 	case blocks.ShortConv:
 		bl.Conv, err = LoadShortConv(b, st, prefix+l.Mixer.Path, cfg)
 	case blocks.Mamba2:

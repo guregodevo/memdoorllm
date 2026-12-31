@@ -65,6 +65,9 @@ type Attention struct {
 	Sinks engine.Tensor
 	// MLA: a latent attention's projections give q, k and v (loadMLA).
 	MLA *MLA
+	// Rank: a rank attention's projections give q and the one key, which
+	// once rotated is the value too (loadRank).
+	Rank *Rank
 	// KeysAsValues: no v_proj; the values are k_proj's output before the
 	// key norm (blocks.Layer.KeysAsValues).
 	KeysAsValues bool
@@ -254,6 +257,9 @@ func (a *Attention) Forward(b engine.Backend, x engine.Tensor, cache *qwen.KVCac
 	if AttnSeen != nil {
 		AttnSeen(q, k, v, out)
 	}
+	if a.Rank != nil {
+		return a.Rank.out(b, a, out, positions(offset, L))
+	}
 	return a.output(b, out, gate, L)
 }
 
@@ -319,10 +325,16 @@ func (a *Attention) ForwardBatch(b engine.Backend, x engine.Tensor, caches []*qw
 	B := x.Shape()[1]
 	q, gate, k, v := a.project(b, x, B)
 	if ra, ok := b.(engine.RowAttention); ok {
+		var out engine.Tensor
 		if kp, ok := b.(engine.KVPooler); ok {
-			return a.output(b, a.attendPooled(b, ra, kp, q, k, v, caches, offsets), gate, B)
+			out = a.attendPooled(b, ra, kp, q, k, v, caches, offsets)
+		} else {
+			out = a.attendRows(b, ra, q, k, v, caches, offsets)
 		}
-		return a.output(b, a.attendRows(b, ra, q, k, v, caches, offsets), gate, B)
+		if a.Rank != nil {
+			return a.Rank.out(b, a, out, offsets)
+		}
+		return a.output(b, out, gate, B)
 	}
 	var out engine.Tensor
 	for j := 0; j < B; j++ {
@@ -332,6 +344,9 @@ func (a *Attention) ForwardBatch(b engine.Backend, x engine.Tensor, caches []*qw
 		} else {
 			out = b.Concat(out, o, 1)
 		}
+	}
+	if a.Rank != nil {
+		return a.Rank.out(b, a, out, offsets)
 	}
 	return a.output(b, out, gate, B)
 }
@@ -375,6 +390,10 @@ func (a *Attention) project(b engine.Backend, x engine.Tensor, L int) (q, gate, 
 	if a.MLA != nil {
 		q, k, v = a.MLA.project(b, x, L, a.NHeads)
 		return q, nil, k, v
+	}
+	if a.Rank != nil {
+		q, k = a.Rank.project(b, x, L, a.NHeads, a.HeadDim)
+		return q, nil, k, k // the value is the key rotated (keyAsValue)
 	}
 	if src := a.kvFrom; src != nil { // another layer's keys and values (shareKV)
 		q = b.Reshape(a.QProj.Forward(b, x), 1, L, a.NHeads, a.HeadDim)
@@ -438,6 +457,7 @@ func (a *Attention) attend(b engine.Backend, q, k, v engine.Tensor, cache *qwen.
 	// path of Qwen3.5's mrope: all three position streams are the token index,
 	// which reduces to plain RoPE over the partial dims — mlx-lm does the same.)
 	q, k = a.afterRope(b, a.rope(b, q, offset), a.rope(b, k, offset))
+	v = a.keyAsValue(k, v)
 
 	if cache != nil {
 		keep := 0
@@ -508,7 +528,7 @@ func (a *Attention) attendRows(b engine.Backend, ra engine.RowAttention, q, k, v
 	// [1, B, heads, hd] -> [1, heads, B, hd]: the rows as the tokens RoPE
 	// rotates, each at its own position.
 	q, k = a.afterRope(b, a.ropePositions(ra, b.Transpose(q, 0, 2, 1, 3), offsets), a.ropePositions(ra, b.Transpose(k, 0, 2, 1, 3), offsets))
-	v = b.Transpose(v, 0, 2, 1, 3)
+	v = a.keyAsValue(k, b.Transpose(v, 0, 2, 1, 3))
 	ks := make([]engine.Tensor, B)
 	vs := make([]engine.Tensor, B)
 	rp, _ := b.(engine.BatchStepReplayer)
@@ -588,11 +608,12 @@ func (a *Attention) attendPooledMasked(b engine.Backend, ra engine.RowAttention,
 		// q, k and v [1, B, H, hd] are [B, H, 1, hd] in the same memory:
 		// RoPE where they lie, then reshapes.
 		q, k = a.afterRope(b, a.ropeRows(rr, q, offsets), a.ropeRows(rr, k, offsets))
+		v = a.keyAsValue(k, v)
 		pool.Append(b.Reshape(k, B, a.NKVHeads, 1, a.HeadDim), b.Reshape(v, B, a.NKVHeads, 1, a.HeadDim), offsets)
 		out = a.poolAttend(pool, b.Reshape(q, B, a.NHeads, 1, a.HeadDim), lens, extra) // [B, H, 1, hd]
 	} else {
 		q, k = a.afterRope(b, a.ropePositions(ra, b.Transpose(q, 0, 2, 1, 3), offsets), a.ropePositions(ra, b.Transpose(k, 0, 2, 1, 3), offsets))
-		pool.Append(b.Transpose(k, 2, 1, 0, 3), b.Transpose(b.Transpose(v, 0, 2, 1, 3), 2, 1, 0, 3), offsets)
+		pool.Append(b.Transpose(k, 2, 1, 0, 3), b.Transpose(a.keyAsValue(k, b.Transpose(v, 0, 2, 1, 3)), 2, 1, 0, 3), offsets)
 		out = a.poolAttend(pool, b.Transpose(q, 2, 1, 0, 3), lens, extra) // [B, H, 1, hd]
 	}
 	for j, c := range caches {
@@ -719,6 +740,15 @@ const roomyPoolBytes = 32 << 20
 
 // rope is RoPE over x at positions offset onwards: at RopeBase, or the
 // scaled frequencies.
+// keyAsValue is the value a rank attention reads, the key as rotated (k and
+// v laid out alike); v for any other attention.
+func (a *Attention) keyAsValue(k, v engine.Tensor) engine.Tensor {
+	if a.Rank != nil {
+		return k
+	}
+	return v
+}
+
 // afterRope norms the rotated q and k by head when the norms come after
 // RoPE (QKNormAfterRope); else returns them as they are.
 func (a *Attention) afterRope(b engine.Backend, q, k engine.Tensor) (engine.Tensor, engine.Tensor) {
