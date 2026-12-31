@@ -168,3 +168,74 @@ func TestAPromptPastItsWindowGivesTheReplyOfEveryKeyMasked(t *testing.T) {
 		}
 	}
 }
+
+// A delta net's filters stored as PyTorch stores them, [C, 1, K], give the
+// reply of the same filters as MLX's conversions store them, [C, K, 1]:
+// the publisher's own Marlin-4B (bf16, PyTorch's layout) ended the server
+// in the first prompt's convolution, where its MLX conversion ran.
+func TestADeltaNetsFiltersLoadAsPyTorchStoresThem(t *testing.T) {
+	onCPU(t)
+	t.Setenv("MEMDOORLLM_GGML_JIT_TUNE", "0")
+	withParallel(t, 1)
+	mlxDir := tinyOf(t, []int{0, 1, 2, 3}, map[string]any{"model_type": "qwen3_5_text", "full_attention_interval": 4, "linear_num_key_heads": 2, "linear_num_value_heads": 4,
+		"linear_key_head_dim": 32, "linear_value_head_dim": 32, "linear_conv_kernel_dim": 4,
+		"rope_parameters": map[string]any{"rope_theta": 10000000.0, "partial_rotary_factor": 0.5, "rope_type": "default"}})
+	st, err := safetensors.OpenModel(mlxDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, turned := map[string]safetensors.Entry{}, 0
+	for _, n := range st.Names() {
+		dt, shape, raw, err := st.Get(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasSuffix(n, ".conv1d.weight") {
+			if len(shape) != 3 || shape[2] != 1 || shape[1] < 2 {
+				t.Fatalf("%s is %v: the tiny model no longer stores its filters as MLX does", n, shape)
+			}
+			shape, turned = []int{shape[0], 1, shape[1]}, turned+1
+		}
+		out[n] = safetensors.Entry{Dtype: dt, Shape: shape, Raw: raw}
+	}
+	if turned == 0 {
+		t.Fatal("the tiny model has no delta net filters")
+	}
+	torchDir := t.TempDir()
+	if err := safetensors.Write(filepath.Join(torchDir, "model.safetensors"), out, nil); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	cfg, err := os.ReadFile(filepath.Join(mlxDir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(torchDir, "config.json"), cfg, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ids := make([]int32, 60)
+	for i := range ids {
+		ids[i] = int32((i*i*7 + i*13 + 5) % 120)
+	}
+	reply := func(dir string) []int32 {
+		e := describedEngine(t, dir)
+		mlxComputeMu.Lock()
+		e.slotSessions()
+		r, err := e.beginEncoded(encodedChat{ids: ids, maxTok: 24}, nil)
+		mlxComputeMu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for n := 0; !r.Done(); n++ {
+			if n > 60 {
+				t.Fatal("the reply did not end in 60 steps")
+			}
+			e.StepChats([]Reply{r})
+		}
+		return e.finishSlot(r.(*chatGen))
+	}
+	want, got := reply(mlxDir), reply(torchDir)
+	if len(want) == 0 || !slices.Equal(got, want) {
+		t.Errorf("%v with the filters as [C, 1, K], %v as [C, K, 1]", got, want)
+	}
+}

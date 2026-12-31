@@ -329,8 +329,9 @@ decoder.
 
 Not done, and open:
 
-- Nothing ran on a GPU. ggml's CUDA kernels for these types, and its row lookup for the
-  real build's embedding type, are not checked.
+- On a GPU (2026-12-31, one RTX 3090) each weight type's products are right, and three
+  of the stack's tests fail: the table under "What the 0.33 means for a GPU". The row
+  lookup for the real build's embedding type is not checked there.
 - Every batched step ran as a plain step: the decoder's recorded steps (replay) are not
   taken by this path yet.
 - The Sinkhorn mix is 40 passes of small operations a block. It is correct; its cost is
@@ -398,7 +399,19 @@ random, not trained: how far 2 bits move a real model's replies is step 4's scor
 this.
 
 What the 0.33 means for a GPU: CUDA's kernels for these types are other code than the
-CPU's, so their distance from the arithmetic is still to be measured, on a GPU.
+CPU's. Measured 2026-12-31 on one RTX 3090 (ggml b13070, the tests of #561):
+
+| On the GPU | Result |
+|---|---|
+| A weight of each type times 1, 4, 12 and 32 rows, plain and as an expert stack (`go test ./ggml -run GGUF`, 64 products) | every one within 1% of its decoded numbers' product (limit 2%), the furthest 0.97% |
+| `window/`, the stack (`TestDeepSeek41Window`) | 0.0124 to 0.015 from the host pass (the CPU's limit is 0.005), 0.0104 to 0.0174 from llama.cpp (limit 0.02); the top token the same everywhere: **fails by its CPU limit** |
+| `window/` on the block store | `SetCells` refuses on CUDA: **fails** |
+| `quant/`, the stack (`TestDeepSeek41OnTheBuildsWeightTypes`) | 2.6 to 2.68 from the host pass (limit 0.5), the top token other at 2 or 3 of 36; 0.28 to 0.30 when a prompt is followed by a reply: **fails** |
+
+So each weight's product is right on the card, and the stack on those weights is not
+yet: the 2.7 is to be explained before a reply of the real build is trusted (a 4-bit
+matmul's 8-bit input rounding grows small differences, AGENTS.md; whether that is all
+of it is not known).
 
 What the reference settled, that the source alone left open: the rotation pairs each
 value with the one after it, not with the one half a head away.

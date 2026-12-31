@@ -165,11 +165,18 @@ type InstalledModel struct {
 // de-duplicated by name (first snapshot wins). The single inventory source the
 // CLI (`llm list`) and the TUI (/model) both read, so neither re-globs by hand.
 func ListInstalled() ([]InstalledModel, error) {
-	var matches []string
-	for _, org := range append([]string{DefaultOrg}, OtherOrgs...) {
-		m, _ := filepath.Glob(filepath.Join(CacheDir(), "models--"+org+"--*/snapshots/*"))
-		matches = append(matches, m...)
+	// Every publisher's snapshots in the cache, DefaultOrg's first: with no
+	// model named, the first installed is served.
+	all, _ := filepath.Glob(filepath.Join(CacheDir(), "models--*--*/snapshots/*"))
+	var matches, others []string
+	for _, m := range all {
+		if strings.HasPrefix(filepath.Base(filepath.Dir(filepath.Dir(m))), "models--"+DefaultOrg+"--") {
+			matches = append(matches, m)
+		} else {
+			others = append(others, m)
+		}
 	}
+	matches = append(matches, others...)
 	out := make([]InstalledModel, 0, len(matches))
 	seen := map[string]bool{}
 	for _, dir := range matches {
@@ -234,14 +241,11 @@ func IsEmbeddingModel(name string) bool {
 }
 
 // DefaultOrg is the HuggingFace organization memdoorllm's models come from: a
-// model of it goes by its bare name. OtherOrgs are the ones memdoorllm also
-// reads conversions of, whose models go by org/name.
+// model of it goes by its bare name. A model of any other publisher goes by
+// org/name, and is listed as soon as its weights are whole in the cache:
+// what it is comes from its config, not from who published it (Marlin-4B's
+// conversion was fetched and then "not installed", 2026-12-31).
 const DefaultOrg = "mlx-community"
-
-// OtherOrgs: netprojects publishes Inkling 2 Mini at 2.5 and 3 bits, in
-// the MLX-VLM layout; RadixArk Muse Glimmer's MLX conversion
-// (RadixArk/Muse-Glimmer-q4-MLX).
-var OtherOrgs = []string{"netprojects", "RadixArk"}
 
 // Repo is the HuggingFace repository of a model name: org/name as given,
 // a bare name under DefaultOrg.
@@ -266,9 +270,9 @@ func nameFromPath(p string) string {
 		if strings.HasPrefix(base, "models--"+DefaultOrg+"--") {
 			return strings.TrimPrefix(base, "models--"+DefaultOrg+"--")
 		}
-		for _, org := range OtherOrgs {
-			if strings.HasPrefix(base, "models--"+org+"--") {
-				return org + "/" + strings.TrimPrefix(base, "models--"+org+"--")
+		if rest, ok := strings.CutPrefix(base, "models--"); ok {
+			if org, name, ok := strings.Cut(rest, "--"); ok && org != "" && name != "" {
+				return org + "/" + name
 			}
 		}
 		next := filepath.Dir(p)
