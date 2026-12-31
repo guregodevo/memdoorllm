@@ -131,7 +131,16 @@ func TestGGMLQwen4AsPublished(t *testing.T) {
 // those was not isolated. On an RTX 3090 (82 SMs) the halves too were 5%
 // off (#497): the n-gram gate's mean over 4·T rows took 512 threads a row
 // below 2 rows an SM, 32 above, until scripts/ggml-patches/reduce-rows.py.
+//
+// On the CPU the 4-bit weights are not repacked (MEMDOORLLM_GGML_REPACK=0):
+// what is held here is what the caches carry, and ggml's repacked kernel
+// (q4_K_8x8) is another that rounds a row by the rows read with it on some
+// builds. Repacked, GitHub's runner (AMD EPYC 7763, gcc 15.2) gave chunks
+// of 6, 7 and 5 up to 12% off one pass, and the same bits not repacked;
+// Google Cloud Shell (Intel Xeon, gcc 13.3) the same bits both ways (#558).
+// Which of the compiler and the processor parts them was not isolated.
 func TestGGMLStepsGiveTheLogitsOfOnePass(t *testing.T) {
+	t.Setenv("MEMDOORLLM_GGML_REPACK", "0")
 	b := ggml.New()
 	t.Cleanup(b.Close)
 	m, want := loadTiny(t, b, "f32")
@@ -171,8 +180,10 @@ const stepsTol = 2e-3
 // In one forward the self-check's long text did not fit beside
 // Qwen4-35B-A3B oQ4e on an RTX 5090, and the server never started
 // (2026-12-26). NLL reads it in pieces: the score must be that of one pass
-// whatever the piece and wherever the scored tokens begin.
+// whatever the piece and wherever the scored tokens begin. On the CPU the
+// weights are not repacked, as in TestGGMLStepsGiveTheLogitsOfOnePass.
 func TestGGMLTheScoreOfATextIsTheSameInPieces(t *testing.T) {
+	t.Setenv("MEMDOORLLM_GGML_REPACK", "0")
 	b := ggml.New()
 	t.Cleanup(b.Close)
 	m, want := loadTiny(t, b, "f32")
