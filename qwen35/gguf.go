@@ -15,9 +15,25 @@ import (
 // checkpoint, its weights on the device as the file stores them. Close the
 // checkpoint when the model is no longer read from it.
 func LoadGGUF(b engine.Backend, path string) (*Model, *safetensors.File, error) {
-	d, c, st, err := blocks.OpenGGUF(path)
+	d, cfg, st, err := DescribeGGUF(path)
 	if err != nil {
 		return nil, nil, err
+	}
+	m, err := LoadDescribed(b, st, cfg, d)
+	if err != nil {
+		st.Close()
+		return nil, nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return m, st, nil
+}
+
+// DescribeGGUF is the description, the config and the open file of the
+// model a GGUF holds, nothing loaded: what LoadGGUF loads and what a plan
+// made before it reads (llm.Explain).
+func DescribeGGUF(path string) (blocks.Model, qwen.Config, *safetensors.File, error) {
+	d, c, st, err := blocks.OpenGGUF(path)
+	if err != nil {
+		return blocks.Model{}, qwen.Config{}, nil, err
 	}
 	raw, err := json.Marshal(c)
 	if err == nil {
@@ -28,12 +44,9 @@ func LoadGGUF(b engine.Backend, path string) (*Model, *safetensors.File, error) 
 			if d.Dims.HeadDim > 0 {
 				cfg.HeadDim, cfg.NKVHeads = d.Dims.HeadDim, d.Dims.KVHeads
 			}
-			var m *Model
-			if m, err = LoadDescribed(b, st, cfg, d); err == nil {
-				return m, st, nil
-			}
+			return d, cfg, st, nil
 		}
 	}
 	st.Close()
-	return nil, nil, fmt.Errorf("%s: %w", path, err)
+	return blocks.Model{}, qwen.Config{}, nil, fmt.Errorf("%s: %w", path, err)
 }

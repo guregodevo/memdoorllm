@@ -823,7 +823,7 @@ func heldSize(st *safetensors.File, cfg qwen.Config, name string) int64 {
 // the model's own files is one: the one loaded has a file of its own
 // (qwen35.DraftFile), not in st.
 func notOnDevice(st *safetensors.File, d blocks.Model) (bytes, other int64, names []string) {
-	if d.NGram != nil {
+	if d.NGram != nil || d.EngramTable.Kind != "" {
 		bytes, names = qwen35.HostBytes(st, d), qwen35.HostTables(d)
 	}
 	for _, name := range st.Names() {

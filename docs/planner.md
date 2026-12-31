@@ -40,6 +40,8 @@ A plan is refused, with why, when no measured cell holds the SLA, and when none 
 
 | Missing | Why it matters |
 |---|---|
+| A GGUF measured by `llm.Analyze` | `explain model.gguf` plans from the description alone (DeepSeek V4.1: its step and its prompt's chunk, `docs/deepseek-v41-flash.md`); the share and the fast paths are another model's |
+| A server reading the prompt's chunk a plan gives for compressed rows | it is printed; the engine asks the device for the scores' room (`Model.PromptBytes`) and waits |
 | The parameters measured by `llm.Analyze` | they are still measured by a script against a server |
 | A server applying the parameters it chose | today they are exported by hand from `explain --env` |
 | Whether each parameter's values give the same bits | `docs/flags.md` says it in prose for about half of them |

@@ -167,6 +167,8 @@ import (
 // Backend is one ggml backend (CPU, or the device MEMDOORLLM_GGML_DEVICE names)
 // behind the engine's interface. One generation at a time, as the others.
 type Backend struct {
+	// graphPeak is GraphPeak's: the largest layout since it was read.
+	graphPeak int64
 	// recGen counts the recording contexts: a tensor's view is of one.
 	recGen uint64
 	// spreads are affine8's spread matrices, by the number of groups.
@@ -765,6 +767,15 @@ var graphs atomic.Int64
 // Graphs is the graphs computed since the process began: a forward that
 // reads nothing back to the host is one.
 func Graphs() int64 { return graphs.Load() }
+
+// GraphPeak is the most working memory a graph was laid out in since the
+// last call, 0 when none was: what a forward takes of the device beside
+// what it keeps.
+func (b *Backend) GraphPeak() int64 {
+	n := b.graphPeak
+	b.graphPeak = 0
+	return n
+}
 
 // takeOwned is a buffer of size from the pool, else a new one; nil when
 // the device has no room. Called with memMu held.
@@ -1547,6 +1558,7 @@ func (b *Backend) flushLocked() {
 		checkFreedData(g)
 	}
 	b.lastBatch.bytes, b.lastBatch.results, b.lastBatch.held = C.ggml_gallocr_get_buffer_size(galloc, 0), len(pending), len(live)
+	b.graphPeak = max(b.graphPeak, int64(b.lastBatch.bytes))
 	b.notePeak(g, galloc, pending)
 	if b.chunk.asked > 0 || b.metering {
 		need := b.askNeed
