@@ -1197,12 +1197,13 @@ type KernelTuner interface {
 	JITTuneAll(limit time.Duration) []KernelPlan
 }
 
-// DenseGatherer is the MoE expert matmul for weights kept dense (a
-// checkpoint's block-scaled fp8 weights decoded to bf16 at load): w is
-// [E, out, in] in f16 or bf16, x is the rows
+// DenseGatherer is the MoE expert matmul for weights kept dense (bf16 or
+// f16 as stored, or a checkpoint's block-scaled fp8 weights decoded to bf16
+// at load) on a backend that is not NativeWeights, whose GatherWeightMatmul
+// takes a dense stack too: w is [E, out, in], x is the rows
 // [..lead.., A, 1, in] (A one vector shared by the K slots, or one per
 // slot), rhsIndices [..lead.., K] the expert each slot takes -> [..lead..,
-// K, 1, out]. Nil where the backend has no such matmul.
+// K, 1, out].
 type DenseGatherer interface {
 	GatherDenseMatmul(x, w, rhsIndices Tensor) Tensor
 }

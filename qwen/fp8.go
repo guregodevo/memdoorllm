@@ -77,31 +77,25 @@ func fp8BF16(st *safetensors.File, weight string, block int) ([]int, []byte, err
 		return nil, nil, fmt.Errorf("%s: %d bytes of F8_E4M3 for shape %v", weight, len(raw), shape)
 	}
 	enc := make([]byte, 2*len(raw))
-	work := func(l int) {
-		sbase, wbase := l*bsOut*bsIn, l*out*in
-		for o := 0; o < out; o++ {
-			srow := sbase + (o/block)*bsIn
-			for i := 0; i < in; i++ {
-				h := f32ToBF16bits(safetensors.E4M3(raw[wbase+o*in+i]) * scales[srow+i/block])
-				d := 2 * (wbase + o*in + i)
-				enc[d], enc[d+1] = byte(h), byte(h>>8)
-			}
+	// One row of one lead item at a time, over every core: a weight of two
+	// dimensions (lead 1) is decoded on all of them too.
+	rows := lead * out
+	work := func(r int) {
+		l, o := r/out, r%out
+		srow, wrow := l*bsOut*bsIn+(o/block)*bsIn, r*in
+		for i := 0; i < in; i++ {
+			h := f32ToBF16bits(safetensors.E4M3(raw[wrow+i]) * scales[srow+i/block])
+			enc[2*(wrow+i)], enc[2*(wrow+i)+1] = byte(h), byte(h>>8)
 		}
 	}
-	workers := runtime.NumCPU()
-	if workers > lead {
-		workers = lead
-	}
-	if workers < 1 {
-		workers = 1
-	}
+	workers := min(runtime.NumCPU(), rows)
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func(w int) {
 			defer wg.Done()
-			for l := w; l < lead; l += workers {
-				work(l)
+			for r := w * rows / workers; r < (w+1)*rows/workers; r++ {
+				work(r)
 			}
 		}(w)
 	}
@@ -122,7 +116,7 @@ func LoadFP8(b engine.Backend, st *safetensors.File, weight string, block int) (
 // f32ToBF16bits is v as bf16, rounded to nearest even.
 func f32ToBF16bits(v float32) uint16 {
 	x := math.Float32bits(v)
-	if x != x { // NaN
+	if v != v { // NaN: kept one, whatever its payload
 		return uint16(x>>16) | 0x40
 	}
 	x += 0x7fff + (x>>16)&1

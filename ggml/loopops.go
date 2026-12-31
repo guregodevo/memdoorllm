@@ -404,28 +404,6 @@ func (b *Backend) gatherStack(x engine.Tensor, q, held, expertScale *tensor, rhs
 	})
 }
 
-// GatherDenseMatmul is engine.DenseGatherer: the expert matmul over weights
-// kept dense ([E, out, in] f16 or bf16: an fp8 checkpoint's experts decoded at
-// load), on ggml_mul_mat_id as GatherQuantMatmul runs them quantized.
-func (b *Backend) GatherDenseMatmul(x, w, rhsIndices engine.Tensor) engine.Tensor {
-	tx, tw, ti := as(x), as(w), as(rhsIndices)
-	xs, rs := tx.shape, ti.shape
-	in, A := xs[len(xs)-1], xs[len(xs)-3]
-	K := rs[len(rs)-1]
-	nTok := numel(rs) / K
-	out := tw.shape[1]
-	shape := append(append([]int(nil), rs...), 1, out)
-	return b.op(engine.F32, shape, []*tensor{tx, tw, ti}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
-		xb := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tx)), C.int64_t(in), C.int64_t(A), C.int64_t(nTok))
-		ids := C.ggml_reshape_2d(ctx, contig(ctx, ti.t), C.int64_t(K), C.int64_t(nTok))
-		m := ne(shape)
-		r := C.ggml_mul_mat_id(ctx, tw.t, xb, ids)
-		return C.ggml_reshape_4d(ctx, r, m[0], m[1], m[2], m[3])
-	})
-}
-
-var _ engine.DenseGatherer = (*Backend)(nil)
-
 var _ engine.LoopOps = (*Backend)(nil)
 
 // ggmlHalf is ggml's own conversion, which f16bits is tested against.

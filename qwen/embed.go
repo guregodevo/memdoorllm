@@ -105,6 +105,9 @@ func loadTensor(b engine.Backend, st *safetensors.File, name string) (engine.Ten
 	}
 	edt, err := stDType(dt)
 	if err != nil {
+		if dt == "F8_E4M3" && st.FP8BlockSize() > 0 {
+			return nil, fmt.Errorf("%s: an fp8 tensor with no %s beside it", name, blockScaleName(name))
+		}
 		if dt == "F8_E4M3" { // an fp8 weight the description did not read a block size for
 			return nil, fmt.Errorf("%s: fp8 weights need the checkpoint's weight_block_size (quantization_config), which its config does not give", name)
 		}
