@@ -216,7 +216,7 @@ func (e *Experts) loadStacked(b engine.Backend, st *safetensors.File, cfg qwen.C
 	// unquantized (bf16, f16, or fp8 with block scales the description names,
 	// blocks.Model.FP8Block, decoded at load): multiplied through
 	// engine.DenseGatherer. The tensor's own form decides, not the model.
-	e.Dense = !has(first+".scales")
+	e.Dense = !has(first + ".scales")
 	if e.Dense {
 		if _, ok := b.(engine.DenseGatherer); !ok {
 			return fmt.Errorf("experts kept dense on a backend with no dense gather matmul")

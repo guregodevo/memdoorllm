@@ -2,8 +2,8 @@ package qwen
 
 import (
 	"math"
-	"strings"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/guregodevo/memdoorllm/cpu"
@@ -38,8 +38,8 @@ func TestFP8BlockScalesDecodeToTheirValues(t *testing.T) {
 	dir := t.TempDir()
 	name := "layers.0.mlp.experts.gate_proj"
 	if err := safetensors.Write(filepath.Join(dir, "model.safetensors"), map[string]safetensors.Entry{
-		name + ".weight":            {Dtype: "F8_E4M3", Shape: []int{E, out, in}, Raw: q},
-		name + ".weight_scale_inv":  {Dtype: "F32", Shape: []int{E, out / block, in / block}, Raw: f32(scales)},
+		name + ".weight":           {Dtype: "F8_E4M3", Shape: []int{E, out, in}, Raw: q},
+		name + ".weight_scale_inv": {Dtype: "F32", Shape: []int{E, out / block, in / block}, Raw: f32(scales)},
 	}, nil); err != nil {
 		t.Fatal(err)
 	}
