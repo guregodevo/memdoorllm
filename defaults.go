@@ -956,18 +956,28 @@ func resolveStreams(b engine.Backend, a arch, weights int64) {
 // the constants above are one model's figures on one card, and a card they
 // were not measured on got streams it could not hold (#488, #502). It
 // reports whether it did. Without statistics nothing changes.
-func resolveMeasured(b engine.Backend, a arch, modelDir string, stateBytes int64) (applied, fitted bool) {
+// unfitKept opens resolveMeasured's reason when statistics were kept and
+// give no memory model, as against none kept.
+const unfitKept = "kept, and no model of them: "
+
+func resolveMeasured(b engine.Backend, a arch, modelDir string, stateBytes int64) (applied, fitted bool, why string) {
 	if !statsModelled(b, a) {
-		return false, false
+		return false, false, ""
 	}
 	devices := 1
 	if n, ok := b.(interface{ Devices() int }); ok {
 		devices = n.Devices()
 	}
 	device := b.(interface{ DeviceTotal() int64 }).DeviceTotal()
-	m, _, ok := LoadPlanStats(modelDir, device, devices).MemModel(a.tokenBytes, stateBytes)
+	stats := LoadPlanStats(modelDir, device, devices)
+	m, why, ok := stats.MemModel(a.tokenBytes, stateBytes)
 	if !ok {
-		return false, false
+		if len(stats.Points) >= minFitPoints(stateBytes) {
+			// ANALYZE ran, and its loads give no model: running it again
+			// measures the same loads. The defaults serve (unfitKept).
+			why = unfitKept + why
+		}
+		return false, false, why
 	}
 	_, streamsSet := envvar.Lookup("MEMDOORLLM_PARALLEL")
 	_, budgetSet := envvar.Lookup("MEMDOORLLM_TOKEN_BUDGET")
@@ -990,7 +1000,7 @@ func resolveMeasured(b engine.Backend, a arch, modelDir string, stateBytes int64
 	}
 	fmt.Fprintf(os.Stderr, "memdoorllm: %d streams and %d tokens decoding together less %d a reply for its states (%d at %d streams), from this checkpoint's %d loads measured on this card (%.2f GB working, %.1f states and %.1f caches a token a stream; memdoorllm analyze show; MEMDOORLLM_PLAN_STATS=0 for the constants)\n",
 		parallel, tokenBudget, stateTokens, tokenBudget-parallel*stateTokens, parallel, m.Points, float64(m.Working)/1e9, m.StateCopies, m.TokenCopies)
-	return !streamsSet || !budgetSet, true
+	return !streamsSet || !budgetSet, true, ""
 }
 
 // setParam sets a planner's parameter k to v in this process, either way

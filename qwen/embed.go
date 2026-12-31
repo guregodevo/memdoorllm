@@ -224,6 +224,14 @@ func (e *QuantEmbedding) Forward(b engine.Backend, ids engine.Tensor) engine.Ten
 // x @ Wᵀ -> logits over the vocabulary.
 func (e *QuantEmbedding) AsLinear(b engine.Backend, x engine.Tensor) engine.Tensor {
 	if e.Scales == nil {
+		// An unquantized table [vocab, hidden] is the head's weight as it
+		// lies: multiplied in place where the backend can (engine.DenseLinear).
+		// Cast to f32 and transposed, each step copied the table three times
+		// before reading it: Marlin-4B's bf16 checkpoint, a table of 1.27 GB,
+		// spent 21 ms of a 40 ms step on it (RTX 3090, finding 478).
+		if d, ok := b.(engine.DenseLinear); ok {
+			return d.LinearW(x, e.Weight)
+		}
 		w := b.Cast(e.Weight, engine.F32)
 		return b.MatMul(x, b.Transpose(w, 1, 0))
 	}
