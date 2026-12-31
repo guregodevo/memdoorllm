@@ -21,7 +21,7 @@
 
 memdoorllm runs the model behind your coding agents, on the GPUs (graphics processors) you own or rent: one GPU, or several in one machine. An agent does not chat: it sends many requests for one task, each with a long prompt that starts like the last one, and it works beside other agents on the same GPUs. memdoorllm is built for that load. The more requests a GPU finishes, the less each agent costs.
 
-**Scale out, not up.** MapReduce let many ordinary servers do the work of one large machine. memdoorllm applies the same idea to inference: it splits one model over the commodity GPUs of a machine, so a second consumer GPU adds capacity where the usual answer is a larger datacenter GPU.
+**Scale out, not up.** The usual way to serve a larger model or more agents is a larger, costlier GPU. memdoorllm adds GPUs instead: it splits one model over the ordinary consumer GPUs of a machine and runs them at the same time. Capacity grows with each GPU you add, at the price of commodity hardware.
 
 Speed below is in tokens a second: how fast the reply is written.
 
