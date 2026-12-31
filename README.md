@@ -169,7 +169,7 @@ fits.
 | Family | Package |
 |---|---|
 | Qwen2.5, Qwen3, Llama; Qwen3 MoE | `qwen` |
-| Qwen3.5 hybrid (0.8B, 9B, Qwen3.8-27B) | `qwen35` |
+| Qwen3.5 hybrid (0.8B, 9B, Qwen3.8-27B); its finetunes, any publisher (Marlin-4B) | `qwen35` |
 | Qwen4-35B-A3B, on a 32 GB card | `qwen4` |
 | Gemma 2 | `blocks`, run by `qwen35` |
 | Muse Glimmer 30B, from its config | `blocks`, run by `qwen35` |

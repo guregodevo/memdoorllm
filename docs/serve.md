@@ -10,6 +10,13 @@ another installed model swaps it. `/v1/models` carries each model's
 Memdoor connects it with `memdoor connect local --base http://localhost:8090/v1`,
 no key, on this machine or on a box reached over ssh.
 
+An installed model is a snapshot in the Hugging Face cache whose weights are
+whole, whoever published it: `mlx-community`'s by its bare name
+(`Qwen3.5-4B-4bit`), any other as `org/name`
+(`archaicgaggles/Marlin-4B-MLX-4bit`). What a model is comes from its
+`config.json`, so a finetune of a family that runs needs nothing more than
+its files in the cache.
+
 A model that can think does, unless told otherwise:
 
 | Setting | Effect |
