@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
@@ -112,5 +114,57 @@ func TestAConversationFromASharedPrefixIsReadInTheStoreOfEachArchitecture(t *tes
 			dir := tinyOf(t, c.from, c.cfg())
 			checkSharedPrefixInTheStore(t, func(t *testing.T) *Engine { return describedEngine(t, dir) })
 		})
+	}
+}
+
+// A prompt of 1,500 tokens on a model of which a layer sees the last 200:
+// that layer is given its window's keys alone (engine.WindowFrom), and the
+// reply is the one of every key read under a mask, the conversation in the
+// store of cells or in caches of its own.
+func TestAPromptPastItsWindowGivesTheReplyOfEveryKeyMasked(t *testing.T) {
+	onCPU(t)
+	t.Setenv("MEMDOORLLM_GGML_JIT_TUNE", "0")
+	withParallel(t, 2)
+	oldMove, oldFixed, oldBudget, oldState, oldHeld := engine.MoveRows, fixedRows, tokenBudget, stateTokens, cellsHeld
+	t.Cleanup(func() {
+		engine.MoveRows, fixedRows, tokenBudget, stateTokens, cellsHeld = oldMove, oldFixed, oldBudget, oldState, oldHeld
+	})
+	engine.MoveRows, fixedRows = true, false
+	dir := tinyOf(t, []int{3, 7}, map[string]any{"model_type": "qwen3", "rope_theta": 10000.0, "sliding_window": 200, "use_sliding_window": true,
+		"layer_types": []string{"sliding_attention", "full_attention"}})
+	ids := make([]int32, 1500)
+	for i := range ids {
+		ids[i] = int32((i*i*7 + i*13 + 5) % 120)
+	}
+	for _, store := range []bool{false, true} {
+		run := func(cut bool) []int32 {
+			defer engine.SetCutWindow(engine.SetCutWindow(cut))
+			e := describedEngine(t, dir)
+			tokenBudget, stateTokens, cellsHeld, e.inCells = 0, 0, store, store
+			if store {
+				if !e.q35.SetCells(e.bk, 20*engine.CellBlock) {
+					t.Skip("this backend keeps no store of cells")
+				}
+				pinAll(e.bk)
+			}
+			mlxComputeMu.Lock()
+			e.slotSessions()
+			r, err := e.beginEncoded(encodedChat{ids: ids, maxTok: 40}, nil)
+			mlxComputeMu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for n := 0; !r.Done(); n++ {
+				if n > 100 {
+					t.Fatal("the reply did not end in 100 steps")
+				}
+				e.StepChats([]Reply{r})
+			}
+			return e.finishSlot(r.(*chatGen))
+		}
+		want, got := run(false), run(true)
+		if len(want) == 0 || !slices.Equal(got, want) {
+			t.Errorf("store %v: %v with the window's keys, %v with every key", store, got, want)
+		}
 	}
 }

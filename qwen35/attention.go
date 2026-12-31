@@ -440,7 +440,11 @@ func (a *Attention) attend(b engine.Backend, q, k, v engine.Tensor, cache *qwen.
 	q, k = a.afterRope(b, a.rope(b, q, offset), a.rope(b, k, offset))
 
 	if cache != nil {
-		k, v = cache.Update(b, k, v)
+		keep := 0
+		if a.Window > 0 && L > 1 {
+			keep = L + a.Window - 1 // the first new row's window and the rows after it
+		}
+		k, v = cache.UpdateLast(b, k, v, keep)
 	}
 
 	var out engine.Tensor

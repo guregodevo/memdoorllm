@@ -8,7 +8,11 @@
 // interface indirection free of per-op cost — the heavy work batches at eval.
 package engine
 
-import "time"
+import (
+	"time"
+
+	"github.com/guregodevo/memdoorllm/envvar"
+)
 
 // DType is the element type of a Tensor.
 type DType int
@@ -189,6 +193,31 @@ type RowAttention interface {
 type WindowAttention interface {
 	SDPAWindow(q, k, v Tensor, scale float32, causal bool, w int) Tensor
 	SDPARowsWindow(q Tensor, ks, vs []Tensor, scale float32, w int) Tensor
+}
+
+// windowCut is the token multiple a prompt's window is cut at: a whole number
+// of the store's blocks, and of the 256 keys ggml-cuda's flash attention reads
+// at a time, so that a query's keys stay in the tiles they were in.
+const windowCut = 256
+
+var cutWindow = envvar.Getenv("MEMDOORLLM_CUT_WINDOW") != "0"
+
+// SetCutWindow sets MEMDOORLLM_CUT_WINDOW from now on and returns the value it
+// replaces: for tests and measurements.
+func SetCutWindow(on bool) bool {
+	old := cutWindow
+	cutWindow = on
+	return old
+}
+
+// WindowFrom is the first of T tokens an attention over the last keep of them
+// is given: at most windowCut-1 more than it reads. 0, all of them, for keep 0.
+// (MEMDOORLLM_CUT_WINDOW=0: always all of them, the attention masks the rest).
+func WindowFrom(T, keep int) int {
+	if keep <= 0 || T <= keep || !cutWindow {
+		return 0
+	}
+	return (T - keep) / windowCut * windowCut
 }
 
 // WindowPool is a Pool whose attention reads a sliding window: row j only

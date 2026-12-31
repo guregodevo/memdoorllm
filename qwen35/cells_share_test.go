@@ -56,7 +56,7 @@ func TestAConversationCutInsideASharedBlockLeavesTheOtherItsTokens(t *testing.T)
 			if l.dv > 0 {
 				v = fill(-1)
 			}
-			cs.pools[i].Extend(id, at, fill(1), v)
+			cs.pools[i].Extend(id, at, fill(1), v, 0)
 		}
 	}
 	check := func(when string) {
