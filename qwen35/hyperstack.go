@@ -261,10 +261,7 @@ func (m *Model) hyperForward(b engine.Backend, idsT engine.Tensor, S, offset int
 // the picks made on b's device (RowsPastBudget). Else past it a row's keys
 // are picked on the host.
 func (m *Model) RecordsAt(b engine.Backend, offsets []int) bool {
-	if m.hc != nil && m.hc.rows != nil {
-		// Compressed rows: each conversation's step is a forward of its
-		// own, on its own caches and masks (rows.go), whichever way its
-		// rows are picked. Not a step to record.
+	if RowsAlone(m.Desc) {
 		return false
 	}
 	if m.hc == nil || m.cells != nil || RowsPastBudget(b) {
@@ -457,7 +454,9 @@ var _ qwen.RowsPrefiller = (*Model)(nil)
 // together takes: their caches and the forward's own results
 // (promptWorkBytes). A caller asks the device for it first.
 func (m *Model) PromptBytes(n int) int64 {
-	return int64(n) * (m.Desc.TokenBytes() + m.promptWorkBytes())
+	// Compressed rows' scores at the least: the conversation is no shorter
+	// than the tokens read (RowScores).
+	return int64(n)*(m.Desc.TokenBytes()+m.promptWorkBytes()) + RowsPromptBytes(m.Desc, m.Cfg.NHeads, n, n)
 }
 
 // promptWorkBytes is the device memory a token of a forward of prompts

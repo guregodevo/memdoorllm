@@ -334,3 +334,64 @@ func hasNote(p Plan, part string) bool {
 	}
 	return false
 }
+
+// A MODEL WITH COMPRESSED ROWS IS PLANNED FROM ITS DESCRIPTION, PROMPT AND
+// STEP: the plan of DeepSeek V4.1's tiny model (a GGUF) says its step runs
+// its conversations one after another, unrecorded, by the rule the step
+// itself runs by (qwen35.RowsAlone), and refuses --recorded; its prompt is
+// read in the chunk whose scores fit the room the streams leave: the
+// engine's 2,048 tokens where they do, fewer on a smaller device, none
+// where the streams leave no room.
+// The same model without rows (window/) is planned as any other, and the
+// lookup's table (lookup/) is counted on the host.
+func TestAPlanOfCompressedRowsSaysItsPromptAndItsStep(t *testing.T) {
+	const dir = "deepseek41/testdata/"
+	at := func(name string, device int64) Plan {
+		t.Helper()
+		p, err := Explain(dir+name+"/model.gguf", Target{DeviceBytes: device, Streams: 2, Context: 4096, Limits: Limits{Recorded: true}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	big := at("rows", 8<<30)
+	if !big.RowsAlone || big.Recorded() || len(big.Refused) == 0 {
+		t.Errorf("rows/: alone %v, recorded %v, refused %v: want alone, not recorded, --recorded refused", big.RowsAlone, big.Recorded(), big.Refused)
+	}
+	if big.PromptChunk != promptRowsTokens || big.PromptBytes != big.PromptMost || big.PromptBytes <= 0 {
+		t.Errorf("rows/ on 8 GiB: a prompt read %d tokens a forward in %d bytes (the most %d)", big.PromptChunk, big.PromptBytes, big.PromptMost)
+	}
+	if !strings.Contains(big.Refused[0], "compressed rows") || strings.Contains(big.Arch, "delta net") {
+		t.Errorf("refused %q, architecture %q: this model's own", big.Refused[0], big.Arch)
+	}
+	if !strings.Contains(big.String(), "one after another, not recorded") {
+		t.Errorf("the plan does not say how the step runs:\n%s", big)
+	}
+	// A device with room for a quarter of the engine's chunk's scores.
+	small := at("rows", big.Weights()+big.Reserve+2*big.Cache+big.PromptMost/4)
+	if small.PromptChunk != promptRowsTokens/4 && small.PromptChunk != promptRowsTokens/8 {
+		t.Errorf("rows/ with room for a quarter of the scores: a prompt read %d tokens a forward, want %d or %d", small.PromptChunk, promptRowsTokens/4, promptRowsTokens/8)
+	}
+	if small.PromptBytes > big.PromptMost/4 || small.PromptBytes <= 0 {
+		t.Errorf("its scores take %d bytes, room for %d", small.PromptBytes, big.PromptMost/4)
+	}
+	said := false
+	for _, n := range small.Notes {
+		said = said || strings.Contains(n, "a prompt is read")
+	}
+	if !said {
+		t.Errorf("the plan does not say the prompt's chunk is smaller: %v", small.Notes)
+	}
+	if none := at("rows", big.Weights()+big.Reserve+2*big.Cache); none.PromptChunk != 0 {
+		t.Errorf("no room past the streams, and a prompt read %d tokens a forward", none.PromptChunk)
+	}
+	w := at("window", 8<<30)
+	if w.RowsAlone || !w.Recorded() || len(w.Refused) != 0 || w.PromptChunk != 0 {
+		t.Errorf("window/: alone %v, recorded %v, refused %v, chunk %d: a model without rows", w.RowsAlone, w.Recorded(), w.Refused, w.PromptChunk)
+	}
+	l := at("lookup", 8<<30)
+	if l.HostBytes <= 0 || l.HostBytes >= l.Checkpoint {
+		t.Errorf("lookup/: %d of %d bytes on the host, want its table's", l.HostBytes, l.Checkpoint)
+	}
+	t.Logf("rows/ on 8 GiB:\n%s", big)
+}

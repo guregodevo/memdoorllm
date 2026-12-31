@@ -435,10 +435,8 @@ are rounded to the cache's half floats first).
 **How it is read.** The rows are picked on the device, below. A batched step still runs
 its conversations one after another, each a forward on its own caches and masks, and is
 not recorded (rules 3 and 3a): step 7. The attention is the scores in f32 over the window's keys and every slot
-under a mask, the sink a column of the softmax: for a prompt of L tokens at a context
-of T, 64 heads × L × 2T scores, 4.3 GB for 2,048 tokens at 4,096. No path asks the
-device for that room yet (rule 19). Both are to do before the real build reads a long
-prompt.
+under a mask, the sink a column of the softmax: its working memory grows with the
+chunk times the context, and the plan counts it (below).
 
 **Two things the tiny model has and the real one does not.** Equal index scores: with 2
 index heads a row no head matches scores exactly 0, and which of two such rows is
@@ -477,6 +475,34 @@ other row (the host pass moves 4.1 and 2.2); with 24, 0.01.
 | The stack on `rows/`, ggml's CPU backend, picks on the device: a token at a time, a prompt, a prompt and a reply, three conversations in a step | within 9.4e-4 of the host pass, 9.7e-3 of llama.cpp (limits 5e-3 and 2e-2), every top token the same; it passes with the picks on the host too |
 | The device pick broken 5 ways (candidate blocks ignored, the newest block not raised, one row fewer, one block fewer, the waiting token's slot read) | each caught |
 | On an M4's Metal | passes: the device's picks are the host's of its own scores; read as a prompt, 2 of 554 queries take another row than the CPU, a near tie its rounding moves (the logits 0.79 away), so the test sets a device's rows as the CPU's and holds the scores they are picked by to the CPU's: within 0.022 (limit 0.03) |
+
+### The plan: `explain` (2026-12-31)
+
+How this model's prompt and step run is the planner's to say (`docs/planner.md`), from
+the description, by the functions the stack itself runs by. `memdoorllm explain
+model.gguf` now reads a GGUF.
+
+| | The rule, read by the plan and the stack | What the plan says |
+|---|---|---|
+| The decode step | `qwen35.RowsAlone`: a model with compressed rows runs a step's conversations one after another (`Model.RecordsAt`) | "N conversations one after another, not recorded"; `--recorded` is refused |
+| A prompt's chunk | `qwen35.RowsPromptBytes(chunk, context)`: a layer's attention scores (heads × chunk × (window keys + every slot), 12 bytes each) and its index scores (index heads × chunk × rows, 8 bytes); `Model.PromptBytes` adds it to what the engine asks the device for (rule 19) | the largest chunk, a power of two up to the engine's 2,048, whose scores fit the room the streams leave; a note when it is smaller, or none fits |
+| The lookup's table | `qwen35.HostBytes` | counted on the host, not the device |
+
+The bytes a score are measured, not counted from the graph: a forward's layout on
+ggml's CPU backend, `tiny/` (2 index heads) and `rows/` (24) telling the two kinds
+apart: 10.8 and 5.3 bytes. A test holds the formula to the layout at 512 and 1,024
+tokens (0.86 and 0.74 of it), and to 4 times the memory for twice the tokens. Broken
+6 ways (rows not alone, either score's bytes, the index scores dropped, the window's
+keys taken as the window), each is caught.
+
+By the formula the real model's attention scores (64 heads, window 128) are 9.9 GB
+for a chunk of 2,048 tokens at 4,096 of context, 1.9 GB for 512; at 32,768 of context
+a chunk of 128 is 3.2 GB. The dense scores are what step 7 replaces.
+
+**Not there:** `analyze` measures nothing of a GGUF (it loads through a server, which
+opens none yet), so the streams' share and the fast paths in this plan are Qwen4's,
+and the plan says so. No server reads the chunk the plan gives: it is printed. The
+bytes a score were measured on the CPU backend alone.
 
 **Not done:** CUDA was not run. The step is not recorded yet: that needs the batched
 step on pools (step 7), which the pick no longer stands in the way of. Nothing was

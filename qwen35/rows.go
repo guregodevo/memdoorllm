@@ -436,3 +436,63 @@ func (a *Attention) forwardRows(b engine.Backend, x engine.Tensor, cache, rowsC,
 	}
 	return a.Rank.out(b, a, out, positions(offset, L))
 }
+
+// RowsAlone is whether a batched step of d runs its conversations one after
+// another, each a forward of its own on its own caches and masks, and so is
+// not recorded: a model with compressed rows, until its rows are pooled.
+// The rule the step runs by (Model.RecordsAt) and a plan made before the
+// model loads reads (llm.Explain).
+func RowsAlone(d blocks.Model) bool { return d.Rows != nil }
+
+// The working memory a forward takes for each score a layer holds
+// (RowsPromptBytes): three f32 copies of an attention score, two of an
+// index score. Measured, not counted from the graph: tiny/ (2 index heads)
+// and rows/ (24) tell the two apart, 10.8 and 5.3 bytes on ggml's CPU
+// backend at 512 and 1,024 tokens (TestDeepSeek41sPromptMemoryIsThePlans).
+const (
+	rowAttnBytes  = 12
+	rowIndexBytes = 8
+)
+
+// RowsPromptBytes is the working memory the scores of d's widest layer take
+// in a forward of chunk tokens that ends a conversation of context tokens,
+// for heads attention heads: 0 for a model without compressed rows. A layer
+// that reads rows scores each query against its window's keys (the chunk's
+// and the window before it) and every slot of the conversation, a head
+// each; one that picks them scores each query against every row, an index
+// head each. Both grow with chunk × context, not with the tokens read:
+// what bounds a prompt's chunk on a card, and what a plan counts by itself.
+func RowsPromptBytes(d blocks.Model, heads, chunk, context int) int64 {
+	if d.Rows == nil {
+		return 0
+	}
+	context = max(context, chunk)
+	var most int64
+	for i, l := range d.Layers {
+		if l.Ratio == 0 {
+			continue
+		}
+		keys := min(chunk+l.Window-1, context) + context
+		n := int64(heads) * int64(chunk) * int64(keys) * rowAttnBytes
+		if l.PickFrom == i {
+			n += int64(d.Rows.IndexHeads) * int64(chunk) * int64(context/d.Layers[l.RowsFrom].Ratio) * rowIndexBytes
+		}
+		most = max(most, n)
+	}
+	return most
+}
+
+// RowsChunk is the most tokens of a prompt, a power of two up to most, a
+// forward reads at context within room bytes of working memory; 0 when one
+// token's does not fit. most for a model without compressed rows.
+func RowsChunk(d blocks.Model, heads, most, context int, room int64) int {
+	if d.Rows == nil {
+		return most
+	}
+	for n := most; n >= 1; n /= 2 {
+		if RowsPromptBytes(d, heads, n, context) <= room {
+			return n
+		}
+	}
+	return 0
+}

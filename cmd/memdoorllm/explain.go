@@ -92,8 +92,8 @@ func explainCmd(args []string, out io.Writer) error {
 // modelDirOf is the snapshot directory of model: a directory as given, or
 // an installed model by its name (memdoorllm list).
 func modelDirOf(model string) (string, error) {
-	if fi, err := os.Stat(model); err == nil && fi.IsDir() {
-		return model, nil
+	if fi, err := os.Stat(model); err == nil && (fi.IsDir() || strings.HasSuffix(model, ".gguf")) {
+		return model, nil // a directory, or a GGUF's file (llm.Explain)
 	}
 	installed, err := hostfit.ListInstalled()
 	if err != nil {

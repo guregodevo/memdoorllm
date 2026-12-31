@@ -784,3 +784,54 @@ func TestDeepSeek41sDevicePickReadsNothingBack(t *testing.T) {
 		t.Errorf("%d graphs with the picks on the device and %d on the host: 1, and 1 and one for each of the 3 index layers", device, host)
 	}
 }
+
+// The plan's working memory of a prompt over compressed rows is what a
+// forward is laid out in (AGENTS.md rules 11 and 19): tiny/ (2 index heads,
+// the attention's scores most of it) and rows/ (24, the indexer's most of
+// it), each read as one chunk of 512 and of 1,024 tokens on ggml's CPU
+// backend, take between 0.7 of RowsPromptBytes and all of it; and 4 times
+// more for twice the tokens, which is why a plan counts it by itself and
+// not by the token. A model without rows (window/) is counted none.
+func TestDeepSeek41sPromptMemoryIsThePlans(t *testing.T) {
+	if ds41OnDevice {
+		t.Skip("the layout measured is the CPU backend's")
+	}
+	measure := func(dir string, L int) (int64, *Model) {
+		b := ggml.New()
+		defer b.Close()
+		b.SetScoresF32(true)
+		m := ds41Model(t, b, dir)
+		ids := make([]int32, L)
+		for i := range ids {
+			ids[i] = int32((i*7 + 3) % m.Cfg.Vocab)
+		}
+		b.GraphPeak()
+		b.Floats(b.Cast(m.forwardAllT(b, b.FromInt32(ids, L), L, 0, m.NewCaches()), engine.F32))
+		return b.GraphPeak(), m
+	}
+	for _, dir := range []string{"tiny", "rows"} {
+		var got [2]int64
+		for i, L := range []int{512, 1024} {
+			var m *Model
+			got[i], m = measure(dir, L)
+			want := RowsPromptBytes(m.Desc, m.Cfg.NHeads, L, L)
+			t.Logf("%s/, a prompt of %d tokens: laid out in %d bytes, the plan's %d (%.2f of it)", dir, L, got[i], want, float64(got[i])/float64(want))
+			if got[i] > want || 10*got[i] < 7*want {
+				t.Errorf("%s/: a prompt of %d tokens is laid out in %d bytes, the plan counts %d: want 0.7 of it to all of it", dir, L, got[i], want)
+			}
+			if m.PromptBytes(L) < got[i] {
+				t.Errorf("%s/: PromptBytes(%d) is %d, under the %d the forward took", dir, L, m.PromptBytes(L), got[i])
+			}
+		}
+		if r := float64(got[1]) / float64(got[0]); r < 3.8 || r > 4.2 {
+			t.Errorf("%s/: twice the tokens took %.2f times the memory, want 4", dir, r)
+		}
+	}
+	_, m := measure("window", 512)
+	if n := RowsPromptBytes(m.Desc, m.Cfg.NHeads, 512, 512); n != 0 || RowsAlone(m.Desc) {
+		t.Errorf("a model without rows is counted %d bytes of scores, alone %v", n, RowsAlone(m.Desc))
+	}
+	if RowsChunk(m.Desc, m.Cfg.NHeads, 2048, 4096, 1) != 2048 {
+		t.Error("a model without rows is read in a smaller chunk")
+	}
+}
