@@ -301,6 +301,13 @@ func (e *Experts) ForwardFrom(b engine.Backend, x, stream engine.Tensor) engine.
 	}
 	logits := e.routerLogits(b, in) // [1, L, experts]
 	var idx, weights engine.Tensor
+	topK := func(pick engine.Tensor) engine.Tensor {
+		idx := lo.TopK(pick, K) // [1, L, K]
+		if RoutePicked != nil {
+			idx = RoutePicked(pick, idx)
+		}
+		return idx
+	}
 	switch {
 	case e.Sigmoid || e.SqrtSoftplus || e.SelBias != nil:
 		// The bias picks the experts, the scores weigh them: sigmoids
@@ -320,17 +327,17 @@ func (e *Experts) ForwardFrom(b engine.Backend, x, stream engine.Tensor) engine.
 		if e.Groups > 1 {
 			pick = e.groupPick(b, lo, pick, L)
 		}
-		idx = lo.TopK(pick, K) // [1, L, K]
+		idx = topK(pick)
 		weights = lo.TakeAlong(scores, idx, 2)
 		if e.NormTopk {
 			sum := b.ScalarMul(b.Mean(weights, 2), float32(K)) // [1, L]
 			weights = lo.Div(weights, b.Reshape(b.ScalarAdd(sum, 1e-20), 1, L, 1))
 		}
 	case e.NormTopk:
-		idx = lo.TopK(logits, K)
+		idx = topK(logits)
 		weights = b.Softmax(lo.TakeAlong(logits, idx, 2), -1)
 	default:
-		idx = lo.TopK(logits, K)
+		idx = topK(logits)
 		weights = lo.TakeAlong(b.Softmax(logits, -1), idx, 2)
 	}
 	if RouteSeen != nil {
@@ -442,6 +449,13 @@ func (e *Experts) loadSharedGated(b engine.Backend, st *safetensors.File, prefix
 	e.SharedGate, _, err = qwen.LoadQuantLinearRows(b, st, []string{gate, gate}, gs, bits)
 	return err
 }
+
+// RoutePicked, when set (by a test), gets each routed block's selection
+// scores [1, L, experts] and the experts picked of them [1, L, K], in the
+// order the blocks run, and gives the picks the block takes: a pick between
+// two scores a rounding apart is not the same on every device (AGENTS.md
+// rules 15 and 16), and a test that compares devices sets those alike.
+var RoutePicked func(pick, idx engine.Tensor) engine.Tensor
 
 // RouteSeen, when set (by a test), gets each routed block's experts and
 // their weights, [1, L, K] each, and its input, in the order the blocks run.

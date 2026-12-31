@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"math"
 	"os"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -127,6 +129,16 @@ func worst(got, want [][]float32) (diff float64, tops int) {
 func held(t *testing.T, what string, got, host, llama [][]float32, hostLimit, llamaLimit float64) {
 	exact := hostLimit < 0.1 // f32 weights: the host pass is the same arithmetic
 	t.Helper()
+	if ds41OnDevice {
+		// A device multiplies several rows with other kernels than one row
+		// (ggml-cuda: cuBLAS in TF32, about 1e-3 a product; Metal: its
+		// matrix kernels past 8 rows), so a prompt's logits are the host
+		// pass's to rounding, not to f32's noise (AGENTS.md rule 15): 0.0124
+		// to 0.015 on an RTX 3090 (memdoorllm#560, 2026-12-31), 0.0191 on an
+		// M4's Metal, where a token at a time is within 3.4e-5.
+		exact = false
+		hostLimit, llamaLimit = math.Max(hostLimit, ds41DeviceLimit), math.Max(llamaLimit, ds41DeviceLimit)
+	}
 	close := 0
 	for i := range got {
 		if d, _ := worst(got[i:i+1], host[i:i+1]); d <= 5e-5 {
@@ -143,6 +155,133 @@ func held(t *testing.T, what string, got, host, llama [][]float32, hostLimit, ll
 	}
 }
 
+// ds41OnDevice is whether the test's backend is a device, not the CPU;
+// ds41DeviceLimit what a prompt's logits may be from the references there.
+var ds41OnDevice bool
+
+const ds41DeviceLimit = 0.03
+
+// ds41NearTie is the margin under which a routed block's last pick and the
+// expert after it count as tied: a device's rounding of a prompt's rows
+// moved a selection score by 0.006 on an M4's Metal.
+const ds41NearTie = 0.02
+
+// ds41Routes sets a device's near-tied picks as the CPU's.
+//
+// The tiny models' routers are random, and some tokens' last pick is a
+// rounding from the next expert's score: on the low-bit model, block 0's
+// token 32 picks expert 5 at 1.0695 over expert 0 at 1.0652. A device's
+// kernels for several rows move the scores by more (1.064 for expert 5 on
+// Metal), another expert is taken, and the logits part by 3.35 with three
+// top tokens other (2.6 to 2.68 on an RTX 3090, memdoorllm#560), which is
+// the fixture's tie and not a wrong kernel: with the tied picks set as the
+// CPU's the same prompt is 0.0185 from the host pass (AGENTS.md rule 16).
+// Every pick with a margin is still the device's own to make.
+type ds41Routes struct {
+	t      *testing.T
+	b      *ggml.Backend
+	picks  [][]int32 // by routed block, K a token: the CPU's
+	near   [][]bool  // by routed block, by token: its margin under ds41NearTie
+	calls  int
+	next   []int // by routed block, the next token of the conversation being read
+	pos    []int // the rows' tokens for a step of several conversations
+	forced int
+	other  int
+}
+
+// ds41Route reads the tokens on ggml's CPU backend and keeps each routed
+// block's picks and which are near ties. Nil on the CPU, whose methods do
+// nothing.
+func ds41Route(t *testing.T, b *ggml.Backend, dir string, ids []int32) *ds41Routes {
+	t.Helper()
+	if !ds41OnDevice {
+		return nil
+	}
+	r := &ds41Routes{t: t, b: b}
+	t.Setenv("MEMDOORLLM_GGML_DEVICE", "cpu")
+	cb := ggml.New()
+	defer cb.Close()
+	cb.SetScoresF32(true)
+	m := ds41Model(t, cb, dir)
+	RoutePicked = func(pick, idx engine.Tensor) engine.Tensor {
+		v, got := cb.Floats(cb.Cast(pick, engine.F32)), cb.Ints(idx)
+		N, K := len(v)/len(ids), len(got)/len(ids)
+		near := make([]bool, len(ids))
+		for p := range near {
+			row := append([]float32(nil), v[p*N:(p+1)*N]...)
+			sort.Slice(row, func(i, j int) bool { return row[i] > row[j] })
+			near[p] = row[K-1]-row[K] < ds41NearTie
+		}
+		r.picks, r.near = append(r.picks, got), append(r.near, near)
+		return idx
+	}
+	m.forwardAllT(cb, cb.FromInt32(ids, len(ids)), len(ids), 0, m.NewCaches())
+	r.next = make([]int, len(r.picks))
+	RoutePicked = r.picked
+	t.Cleanup(func() { RoutePicked = nil })
+	return r
+}
+
+// fresh is before a conversation read from its first token: its rows are
+// the tokens in order. at is before a step whose rows are other tokens.
+func (r *ds41Routes) fresh() {
+	if r != nil {
+		r.calls, r.pos = 0, nil
+		clear(r.next)
+	}
+}
+
+func (r *ds41Routes) at(pos []int) {
+	if r != nil {
+		r.calls, r.pos = 0, pos
+	}
+}
+
+func (r *ds41Routes) report() {
+	if r != nil {
+		r.t.Logf("picks within %g of the next expert on the CPU: %d set as the CPU's, %d of them other on this device", ds41NearTie, r.forced, r.other)
+	}
+}
+
+func (r *ds41Routes) picked(pick, idx engine.Tensor) engine.Tensor {
+	blk := r.calls % len(r.picks)
+	r.calls++
+	got := r.b.Ints(idx)
+	L := idx.Shape()[1]
+	K := len(got) / L
+	changed := false
+	for row := 0; row < L; row++ {
+		p := r.next[blk] + row
+		if r.pos != nil {
+			p = r.pos[row]
+		}
+		if p >= len(r.near[blk]) {
+			r.t.Fatalf("routed block %d: a row for token %d of %d", blk, p, len(r.near[blk]))
+		}
+		if !r.near[blk][p] {
+			continue
+		}
+		r.forced++
+		want := r.picks[blk][p*K : (p+1)*K]
+		mine := append([]int32(nil), got[row*K:(row+1)*K]...)
+		slices.Sort(mine)
+		ref := append([]int32(nil), want...)
+		slices.Sort(ref)
+		if !slices.Equal(mine, ref) {
+			r.other++
+			copy(got[row*K:], want)
+			changed = true
+		}
+	}
+	if r.pos == nil {
+		r.next[blk] += L
+	}
+	if !changed {
+		return idx
+	}
+	return r.b.FromInt32(got, idx.Shape()...)
+}
+
 // ds41Run is the three ways the stack reads the tokens of a tiny model, each
 // held to the references: a token at a time on a conversation's caches, one
 // prompt, and a prompt then a reply.
@@ -152,6 +291,9 @@ func ds41Run(t *testing.T, dir, llamaFile string, hostLimit, llamaLimit float64,
 	b.SetScoresF32(true) // as the engine opens a described model
 	ids := ds41Tokens(t)
 	llama, host := ds41Logits(t, llamaFile, len(ids)), ds41Host(t, dir, ids)
+	ds41OnDevice = b.DeviceTotal() >= 0 // not the CPU
+	t.Cleanup(func() { ds41OnDevice = false })
+	route := ds41Route(t, b, dir, ids)
 	m := ds41Model(t, b, dir)
 	if cells > 0 {
 		// The conversations' keys in the block store, as a server keeps them.
@@ -159,6 +301,17 @@ func ds41Run(t *testing.T, dir, llamaFile string, hostLimit, llamaLimit float64,
 		engine.MoveRows = true
 		t.Cleanup(func() { engine.MoveRows = was })
 		if !m.SetCells(b, cells) {
+			for _, l := range m.Blocks {
+				if a := l.Attn; a != nil && ds41OnDevice && !b.ReadsCells(a.NHeads, a.NKVHeads, a.HeadDim) {
+					// The tiny model's head is 16 wide; ggml-cuda compiles
+					// its attention for heads of 40, 64, 72, 80, 96, 112,
+					// 128, 192, 256, 320, 512 and 576 (fattn.cu, b13070),
+					// and Metal has none for 16 either. The real model's
+					// head of 512 is TestDeepSeek41sHeadReadsAStore; the
+					// store itself is held on the CPU, the code a card runs.
+					t.Skipf("this device has no attention kernel for the tiny model's %d query heads on %d key heads of %d: the store is not tried on it", a.NHeads, a.NKVHeads, a.HeadDim)
+				}
+			}
 			t.Fatal("the model takes no store of cells")
 		}
 	}
@@ -173,14 +326,17 @@ func ds41Run(t *testing.T, dir, llamaFile string, hostLimit, llamaLimit float64,
 	}
 	caches := m.NewCaches()
 	var got [][]float32
+	route.fresh()
 	for i := range ids {
 		got = append(got, rows(m.forwardCachedT(b, b.FromInt32(ids[i:i+1], 1), 1, i, caches))...)
 	}
 	held(t, "a token at a time", got, host, llama, hostLimit, llamaLimit)
 
+	route.fresh()
 	held(t, "one prompt", rows(m.forwardAllT(b, b.FromInt32(ids, len(ids)), len(ids), 0, m.NewCaches())), host, llama, hostLimit, llamaLimit)
 
 	caches = m.NewCaches()
+	route.fresh()
 	const cut = 11
 	got = rows(m.forwardAllT(b, b.FromInt32(ids[:cut], cut), cut, 0, caches))
 	for i := cut; i < len(ids); i++ {
@@ -203,6 +359,7 @@ func ds41Run(t *testing.T, dir, llamaFile string, hostLimit, llamaLimit float64,
 	batch := make([][]qwen.LayerCache, len(starts))
 	for j, s := range starts {
 		ses := m.NewSession()
+		route.fresh()
 		ses.Prefill(b, ids[:s], nil)
 		batch[j] = ses.Caches
 		pin(batch[j])
@@ -216,6 +373,7 @@ func ds41Run(t *testing.T, dir, llamaFile string, hostLimit, llamaLimit float64,
 		for _, s := range starts {
 			next, offsets = append(next, ids[s+step]), append(offsets, s+step)
 		}
+		route.at(offsets)
 		got := d.Step(b, next, offsets, batch)
 		ran[d.Ran()]++
 		V := len(got) / len(starts)
@@ -225,6 +383,7 @@ func ds41Run(t *testing.T, dir, llamaFile string, hostLimit, llamaLimit float64,
 		}
 	}
 	t.Logf("steps by how they ran: %v", ran)
+	route.report()
 	for j, s := range starts {
 		held(t, "conversation "+strconv.Itoa(j)+" of 3 in one step", per[j], host[s:s+20], llama[s:s+20], hostLimit, llamaLimit)
 	}
@@ -252,4 +411,16 @@ func TestDeepSeek41WindowOnTheStore(t *testing.T) {
 // further to the host pass, which decodes them.
 func TestDeepSeek41OnTheBuildsWeightTypes(t *testing.T) {
 	ds41Run(t, "quant", "quant/logits.f32", 0.5, 0.5, 0)
+}
+
+// The real model's attention, 64 query heads on one key head of 512
+// (memdoorllm#560, its config), has a kernel on this device that reads a
+// store of cells: what the tiny models' head of 16 does not say, a card
+// having none for that width.
+func TestDeepSeek41sHeadReadsAStore(t *testing.T) {
+	b := ggml.New()
+	t.Cleanup(b.Close)
+	if !b.ReadsCells(64, 1, 512) {
+		t.Fatal("no attention kernel on this device for 64 query heads on one key head of 512: the real model's conversations cannot be kept in the store of cells")
+	}
 }
