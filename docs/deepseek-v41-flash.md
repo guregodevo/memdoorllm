@@ -212,7 +212,7 @@ What it needs for this model, in order. Each step ends with a test on the tiny m
 | 4 | The window-only layers run in the stack, on the description: the streams' mix, the attention, the router's √softplus and this clamp, the shared expert, the build's weight types | **done on ggml's CPU backend**: `window/` and `quant/` give llama.cpp's top token for all 36 tokens, a token at a time, as a prompt, and three conversations on the batch decoder; `window/` on the block store too |
 | 5 | The lookup: this hash, one table with a range a head, the token map | **done on ggml's CPU backend and Metal** (2026-12-31): `lookup/`, below. The host pass first, then the stack, the table's rows read where they lie in the file |
 | 6 | Compressed rows and their state, this indexer, candidate blocks | **done on ggml's CPU backend and Metal** (2026-12-31): all 36 tokens of `tiny/` and `rows/`, below. A conversation at a time; the picks on the device |
-| 7 | Several conversations in one step (rule 3) | **done on ggml's CPU backend and Metal** (2026-12-31): one forward of every row, recorded and replayed, below. Not run on CUDA, not timed |
+| 7 | Several conversations in one step (rule 3) | **done on ggml's CPU backend and Metal** (2026-12-31): one forward of every row, recorded and replayed, below. On a card too (an RTX 3090 Ti, below). Not timed |
 | 8 | The real build on two cards | #560's own list |
 
 Step 6 is the largest. Steps 3 and 4 change `blocks` and the stack every other model
@@ -409,7 +409,7 @@ rows a token (2 layers of 24) is 10.7 µs on one core of an M4 (`go test ./qwen3
 LookupRows`), rows already in memory. For 40 conversations in a step that is 0.4 ms on
 one core, and the rows are read on a goroutine a head. **Not measured:** a row not yet
 in memory, which is a read of the disk (the real table is 135 GB), and anything on
-CUDA: this model's step with the lookup has not run on a card.
+CUDA: run on 2026-12-31, "The card, after the rows" below.
 
 ### Compressed rows (`tiny/`, 2026-12-31)
 
@@ -448,7 +448,7 @@ read it and stay, so a prompt's later tokens are 1e-4 to 2.5e-3 from the host pa
 where a window forgets in 4 tokens. Until that token the prompt is within 4e-6, and its
 earlier tokens do not move when a later one changes.
 
-**Not run:** CUDA.
+CUDA: run on 2026-12-31, "The card, after the rows" below.
 
 ### The pick on the device (`rows/`, 2026-12-31)
 
@@ -556,7 +556,7 @@ A step's logits are not the bits of the conversation read alone on the CPU backe
 the keys are gathered and summed in another order (1.0e-3 against 2.5e-4 from the host
 pass). Rule 15's claim is per backend and to rounding here.
 
-**Not done:** CUDA was not run, and nothing was timed. The layer's window keeps its
+**Not done:** nothing was timed (CUDA ran: "The card, after the rows" below). The layer's window keeps its
 keys twice (keys and values, as every rank attention's cache; the step reads the keys
 alone): 2 × head bytes a token a layer to take back. A prompt's attention still holds
 dense scores.
@@ -616,6 +616,28 @@ Left: the store itself has not run on a card, only been asked for: a tiny model 
 head of 64 would run it (its reference is `reference.sh`'s to make again). Picks and
 tops with a margin in `gen_fixture.py`, so no test sets or excuses any. The products'
 rows stop at 32: 33, 40 and 64 were run on Metal only.
+
+### The card, after the rows (2026-12-31)
+
+One RTX 3090 Ti (24 GB, $0.251/h, driver 525.78), main at 09ee42c, b13070 built with
+`fetch-ggml.sh --cuda`, `MEMDOORLLM_GGML_DEVICE=gpu`. `go test -tags ggml ./qwen35 -run
+TestDeepSeek41` (21 tests), `. -run TestAServer` and the masks' and strided views'
+tests in `./ggml`: **all pass**, none changed for the card.
+
+| On the card | Result |
+|---|---|
+| The lookup (`engram/`), alone, as a prompt, 3 conversations in a step | within 1.1e-3 of the host pass, 9.8e-3 of llama.cpp; the recorded step: 2 recorded, 18 replayed, 172 reads of the table |
+| Compressed rows (`tiny/`), picked on the host | within 3.2e-4 of the host pass, 5.5e-3 of llama.cpp |
+| Rows picked on the device (`rows/`) | within 1.6e-3 and 9.9e-3; 110 picks of 215 queries the host's; a prompt in 1 graph against 4 |
+| 3 conversations in one recorded step (`rows/`) | 2 recorded, 18 replayed, within 1.1e-5 of the host pass |
+| 150 steps of 3 conversations to 162 tokens | 12 recorded, 138 replayed; within 4.3e-3 of each read as one prompt (the CPU: 2.3e-3), no top token other |
+| A step's nodes for 2 and 4 conversations | 5,104 and 5,104 (alone: 10,004 and 20,011) |
+| A prompt's layout against the plan's bytes | 0.87, 0.86 (`tiny/`), 0.74, 0.74 (`rows/`): the CPU's shares |
+| A server on the GGUF: a greedy reply of 24 tokens; three replies together | the host pass's tokens; 23 steps held all three |
+
+No top token differs from llama.cpp's in any row. **Not run:** the real build,
+`analyze`, anything timed. Whether the store tests ran the store on this card or fell
+back was not read.
 
 What the reference settled, that the source alone left open: the rotation pairs each
 value with the one after it, not with the one half a head away.
