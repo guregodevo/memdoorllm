@@ -506,7 +506,17 @@ func (r *renderer) args(es []expr, kws []kwArg, f *frame) ([]Value, map[string]V
 		if err != nil {
 			return nil, nil, err
 		}
-		kw[k.n] = v
+		if k.n != "" {
+			kw[k.n] = v
+			continue
+		}
+		d, ok := v.(*Dict)
+		if !ok {
+			return nil, nil, fmt.Errorf("** of a %s, not a mapping", typeName(v))
+		}
+		for _, n := range d.keys {
+			kw[n] = d.m[n]
+		}
 	}
 	return args, kw, nil
 }
@@ -966,8 +976,19 @@ func globals() map[string]Value {
 			}
 			return &Namespace{d}, nil
 		}),
-		"dict": Func(func(_ []Value, kw map[string]Value) (Value, error) {
+		// dict(mapping, k=v): the mapping's keys in their order, then the
+		// keywords (sorted: a call's keywords reach a function unordered).
+		"dict": Func(func(args []Value, kw map[string]Value) (Value, error) {
 			d := NewDict()
+			for _, a := range args {
+				src, ok := a.(*Dict)
+				if !ok {
+					return nil, fmt.Errorf("dict of a %s", typeName(a))
+				}
+				for _, k := range src.keys {
+					d.SetKey(src.Key(k), src.m[k])
+				}
+			}
 			for _, k := range sortedKeys(kw) {
 				d.Set(k, kw[k])
 			}

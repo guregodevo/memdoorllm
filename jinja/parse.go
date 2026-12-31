@@ -950,6 +950,14 @@ func (p *exprParser) args() ([]expr, []kwArg, error) {
 				return nil, nil, err
 			}
 			kw = append(kw, kwArg{t.s, e})
+		} else if p.isOp("**") {
+			// **mapping: its keys as keyword arguments (kwArg.n empty).
+			p.pos++
+			e, err := p.ternary()
+			if err != nil {
+				return nil, nil, err
+			}
+			kw = append(kw, kwArg{"", e})
 		} else {
 			e, err := p.ternary()
 			if err != nil {
