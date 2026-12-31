@@ -103,8 +103,16 @@ func (t *CellTable) Resize(cells int, move func(from []int32)) bool {
 		}
 	}
 	t.cells, t.free = now*CellBlock, t.free[:0]
+	// By the conversations and not by from: a new buffer that found no room
+	// may have given up one of them (RoomMaker) after from was made.
+	held := make([]bool, now)
+	for _, r := range t.rows {
+		for _, c := range r.blocks {
+			held[int(c)/CellBlock] = true
+		}
+	}
 	for i := now - 1; i >= 0; i-- {
-		if from[i] < 0 {
+		if !held[i] {
 			t.free = append(t.free, int32(i*CellBlock))
 		}
 	}
