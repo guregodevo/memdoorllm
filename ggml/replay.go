@@ -1186,14 +1186,14 @@ func (b *Backend) recordAppend(grp *batch, tb *tensor, shape []int, axis int) (*
 		dst = C.ggml_view_2d(b.rec, base, 1, C.int64_t(numel(shapeOf(base))), base.nb[0], 0)
 		C.ggml_backend_view_init(dst)
 		src = C.ggml_reshape_2d(b.rec, contig(b.rec, src), 1, C.int64_t(m))
-		idx = b.here(b.replayCols(grp.cap, m, grp.off)).t
+		idx = b.hereLocked(b.replayCols(grp.cap, m, grp.off)).t
 	} else {
 		dst = base
-		idx = b.here(b.replayRow(grp.off)).t
+		idx = b.hereLocked(b.replayRow(grp.off)).t
 		if rs.offs != nil {
 			// The row's token goes to its position's row: one value of posB,
 			// not an input of its own written each run.
-			idx = C.ggml_view_1d(b.rec, b.here(rs.posB).t, 1, C.size_t(4*rs.cur))
+			idx = C.ggml_view_1d(b.rec, b.hereLocked(rs.posB).t, 1, C.size_t(4*rs.cur))
 			C.ggml_backend_view_init(idx)
 		}
 	}

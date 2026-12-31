@@ -749,6 +749,21 @@ func (m *Model) NewSession() *qwen.Session {
 		budget := m.hc.budget
 		s.ReplaysAt = func(offset int) bool { return offset < budget }
 	}
+	if m.Desc.Rows != nil {
+		// A conversation alone on compressed rows builds another graph a
+		// step: a token that ends a row writes it, a query reads the rows
+		// there are. A step recorded at one token and replayed at the next
+		// gave other tokens from the third on (rows/, 2027-01-01, on CUDA
+		// and with MEMDOORLLM_GGML_REPLAY=cpu). The step that is recorded is
+		// the batched one (forwardRowsBatch), whose rows are step inputs.
+		s.ReplaysAt = func(int) bool { return false }
+		// And its caches are not cut back to a prefix: after a reply of two
+		// tokens or more, the same request read from the shared prefix gave
+		// other tokens (rows/ on the CPU backend, and the real build: a
+		// repeated request answered "Paris,帕..."), read from its start the
+		// same ones. What the cut leaves behind is not found yet (#560).
+		s.NoCut = true
+	}
 	if n > 0 {
 		s.ForwardAll, s.LookupN, s.LookupK = m.forwardAllT, n, k
 	}

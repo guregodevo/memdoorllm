@@ -772,6 +772,15 @@ func (b *Backend) here(t *tensor) *tensor {
 	return b.sendLocked(rs, t, b.cur)
 }
 
+// hereLocked is here for a node built from the input as it is (a cache
+// write's row, set_rows' third input): sent while a step is recorded over
+// several devices, copied to this one when the step is not recorded (its
+// first, or one spoiled), where here gives the input back as it was and
+// the write on one card read the other's memory (two RTX PRO 6000,
+// 2027-01-01: "an illegal memory access" in set_rows). Called with b.mu
+// held.
+func (b *Backend) hereLocked(t *tensor) *tensor { return b.sourceOn(b.here(t), b.cur) }
+
 // postGraph copies each pair's result into its carry, both on device d: a
 // graph run there after the step's last one, cast and laid out as a copy
 // node does.
