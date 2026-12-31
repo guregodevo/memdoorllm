@@ -59,7 +59,9 @@ type Block struct {
 	// (blocks.SinkhornHyperConnection, rank.go), nil for none.
 	mixSK, ffnSK *SinkhornHC
 	ple          *PLE
-	indexed      *IndexedAttention
+	// engram the lookup added before the layer (blocks.Engram).
+	engram  *Engram
+	indexed *IndexedAttention
 }
 
 // loadLayer loads a described layer of d: its norms, its mixer (a gated

@@ -6,13 +6,14 @@
 #   bash deepseek41/testdata/reference.sh
 #
 # Builds the pinned llama.cpp's library for the CPU (some minutes the first
-# time) and writes, with gen_fixture.py (python3 with numpy), three models
+# time) and writes, with gen_fixture.py (python3 with numpy), four models
 # and, for each, logits.f32: the logits after each token of tokens.txt,
 # [tokens, vocabulary] little-endian f32, the tokens decoded in one batch on
 # one thread.
 #
 #   tiny/    the whole model
 #   window/  the same sizes with the window's attention alone
+#   lookup/  the window's layers and the two lookups, the table in Q5_K
 #   quant/   window-only layers in the real build's weight types, and
 #            logits-decoded.f32: the logits of the same weights decoded
 #
@@ -60,6 +61,12 @@ for variant in tiny window; do
     python3 "$here/gen_fixture.py" "$src/gguf-py" "$out/model.gguf" "${arg[@]}"
     logits "$out/model.gguf" "$out/logits.f32" "$variant" 1e-3
 done
+
+# The window's model with the lookup's layers, its table in Q5_K as the real
+# build's: llama.cpp decodes the rows it reads, so this is the arithmetic.
+out="$here/lookup"; mkdir -p "$out"
+python3 "$here/gen_fixture.py" "$src/gguf-py" "$out/model.gguf" lookup "$ggml"
+logits "$out/model.gguf" "$out/logits.f32" "lookup" 1e-3
 
 # The model in the real build's weight types. Two references: llama.cpp on
 # the same weights decoded to f32 (the arithmetic), and on the file as it is

@@ -164,3 +164,49 @@ func TestHostPassOnTheBuildsWeightTypesIsLlamaCpps(t *testing.T) {
 		t.Errorf("largest difference %.3g from ggml's quantized kernels, over 0.5", worst)
 	}
 }
+
+// The lookup is llama.cpp's: the window's model with the two lookup
+// layers, its table in Q5_K as the real build's, read by row from the file.
+// Token 30 has no id in the token map, so the n-grams that reach it stop.
+func TestHostPassWithTheLookupIsLlamaCpps(t *testing.T) {
+	set, err := gguf.OpenSet("testdata/lookup/model.gguf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer set.Close()
+	if typ, _, _, err := set.Info(table); err != nil || typ != "Q5_K" {
+		t.Fatalf("the table is %s (%v), want Q5_K", typ, err)
+	}
+	m, err := OpenHost(set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, held := m.w[table]; held || len(m.LookupLayers) != 2 {
+		t.Fatalf("the table decoded whole: %v; lookups at %v", held, m.LookupLayers)
+	}
+	tokens, want := reference(t, "lookup/logits.f32", m.Vocab)
+	worst, other := against(t, m, tokens, want)
+	t.Logf("against llama.cpp: largest difference %.2g, the highest logit another at %d of %d tokens", worst, other, len(tokens))
+	if worst > 1e-4 || other > 0 {
+		t.Errorf("largest difference %.3g (limit 1e-4), %d tokens with another highest logit", worst, other)
+	}
+
+	// Each part of the lookup reaches the logits: without it they are not
+	// llama.cpp's.
+	for name, breakIt := range map[string]func(*Host){
+		"no token before the first is the pad": func(h *Host) { h.Pad = (h.Pad + 1) % int32(len(h.TokenMap)) },
+		"a token with no id stops the n-gram":  func(h *Host) { h.TokenMap = append([]int32(nil), h.TokenMap...); h.TokenMap[30] = 7 },
+		"the multipliers":                      func(h *Host) { h.Multiplier = append([]uint64(nil), h.Multiplier...); h.Multiplier[1]++ },
+		"the heads' offsets":                   func(h *Host) { h.Offsets = append([]uint64(nil), h.Offsets...); h.Offsets[3]++ },
+		"the gate":                             func(h *Host) { g := h.w["blk.1.engram_gate.weight"]; g[0], g[len(g)-1] = g[len(g)-1], g[0] },
+	} {
+		broken, err := OpenHost(set)
+		if err != nil {
+			t.Fatal(err)
+		}
+		breakIt(broken)
+		if d, _ := against(t, broken, tokens, want); d < 1e-3 {
+			t.Errorf("%s: broken, and still within %.2g of llama.cpp", name, d)
+		}
+	}
+}

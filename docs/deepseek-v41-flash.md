@@ -202,7 +202,7 @@ What it needs for this model, in order. Each step ends with a test on the tiny m
 | 3a | A GGUF read as a description: the metadata as the config's keys, llama.cpp's tensor names mapped to the ones the description reads (`Model.Renames`), this model's blocks as kinds in `blocks` | **done**: `blocks` describes `window/`, `quant/` and `tiny/` with no key unread and no tensor but the one the text model does not read |
 | 3b | A GGUF's tensors as the checkpoint the loaders read (`safetensors.File`), under the description's names, none read at open | **done**: the checkpoint of `window/`, `quant/` and `tiny/` holds every tensor the description names, with the GGUF's bytes |
 | 4 | The window-only layers run in the stack, on the description: the streams' mix, the attention, the router's √softplus and this clamp, the shared expert, the build's weight types | **done on ggml's CPU backend**: `window/` and `quant/` give llama.cpp's top token for all 36 tokens, a token at a time, as a prompt, and three conversations on the batch decoder; `window/` on the block store too |
-| 5 | The lookup: this hash, one table with a range a head, the token map | the same with the lookup's layers, host pass extended to match first |
+| 5 | The lookup: this hash, one table with a range a head, the token map | **done on ggml's CPU backend and Metal** (2026-12-31): `lookup/`, below. The host pass first, then the stack, the table's rows read where they lie in the file |
 | 6 | Compressed rows and their state, this indexer, candidate blocks | all 36 tokens of `tiny/` |
 | 7 | Several conversations in one step (rule 3) | each gets the logits it gets alone |
 | 8 | The real build on two cards | #560's own list |
@@ -338,7 +338,7 @@ Not done, and open:
   not measured, and Qwen4's mix has a kernel of its own where this has none.
 - A window-only layer keeps every key of a conversation, as the stack's windows do; the
   real model needs only the last 128.
-- The loader refuses the lookup and the compressed rows, by name (steps 5 and 6).
+- The loader refuses the compressed rows, by name (step 6).
 - The engine does not open a GGUF yet (`memdoorllm serve` on one): step 8's start.
 
 ## The tiny models and their reference
@@ -374,6 +374,35 @@ What was checked:
 Not checked: that numpy of another version writes the same weights (the fixtures are
 committed, so the tests do not depend on it), and anything on a GPU.
 
+### The lookup (`lookup/`, 2026-12-31)
+
+`lookup/` is `window/` with the two lookup layers (before layers 1 and 4) and nothing
+else new: 2.7 MB. Its table is as the real build's: 364 rows of 256 values in Q5_K,
+176 bytes a row. Token 30 has no id in its token map, so the n-grams that reach it
+stop there. `reference.sh` on Cloud Shell wrote it and its logits, and wrote `tiny/`,
+`window/` and `quant/` again byte for byte.
+
+| Check | Result |
+|---|---|
+| The host pass against llama.cpp, 36 tokens | largest difference 1.3e-5 (limit 1e-4), the highest logit the same at every token |
+| The host pass broken 5 ways (the pad before the first token, a token with no id, a multiplier, a head's offset, the gate) | each caught |
+| The stack on ggml's CPU backend: a token at a time, a prompt, a prompt and a reply, three conversations in one step | within 5.1e-4 of the host pass, 9.8e-3 of llama.cpp (limits 5e-3 and 2e-2), every top token the same; the same on the block store |
+| The same with the batched step recorded and run again (`MEMDOORLLM_GGML_REPLAY=cpu`, rule 3a) | 18 of 20 steps from the recording, the same logits: the rows are an input each run fills for its tokens |
+| On an M4's Metal | passes by the device's limits (0.0193 from the host pass); the store skipped, a head of 16 |
+| A row read in place against `gguf.Rows` of the file, all 364 | the same bits |
+
+The table is never on a device and never decoded whole: its rows are mapped where they
+lie in the file (`safetensors.File.MapRows`) and decoded a row at a time
+(`qwen35/engram.go`). `HostTables` and `HostBytes` count it as staying on the host, by
+its bytes in the file, so no budget gives it room on a card.
+
+**The table's cost a step**, the host's part: hashing and decoding the real model's 48
+rows a token (2 layers of 24) is 10.7 µs on one core of an M4 (`go test ./qwen35 -bench
+LookupRows`), rows already in memory. For 40 conversations in a step that is 0.4 ms on
+one core, and the rows are read on a goroutine a head. **Not measured:** a row not yet
+in memory, which is a read of the disk (the real table is 135 GB), and anything on
+CUDA: this model's step with the lookup has not run on a card.
+
 ## The pass on the host
 
 `deepseek41.Host` is the model with its weights decoded to f32 and its pass in plain
@@ -382,8 +411,8 @@ description. It is the pass written to be read and held to llama.cpp, and what t
 described forward will be held to. It is no way to serve: the
 real build does not fit decoded.
 
-It runs the window-only layers. `OpenHost` refuses a model with a layer of ratio 1 or
-2, or a lookup, saying that part is not written.
+It runs the window-only layers and the lookup. `OpenHost` refuses a model with a layer
+of ratio 1 or 2, saying that part is not written.
 
 | Check | Result |
 |---|---|
