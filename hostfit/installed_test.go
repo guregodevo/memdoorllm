@@ -20,6 +20,12 @@ func TestASnapshotWithAShardMissingIsNotInstalled(t *testing.T) {
 		{[]string{"model-00001-of-00003.safetensors", "model-00002-of-00003.safetensors.part"}, false},
 		{[]string{"model-00001-of-00003.safetensors", "model-00002-of-00003.safetensors", "model-00003-of-00003.safetensors"}, true},
 		{[]string{"model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors", "extra.safetensors.part"}, false},
+		// A build in GGUF is weights too, its set held to the same count.
+		{[]string{"m-UD-IQ2_XXS.gguf", "tokenizer.json"}, true},
+		{[]string{"mmproj-F16.gguf"}, false},
+		{[]string{"m-00001-of-00003.gguf", "m-00003-of-00003.gguf"}, false},
+		{[]string{"m-00001-of-00002.gguf", "m-00002-of-00002.gguf", "mmproj-F16.gguf"}, true},
+		{[]string{"m-00001-of-00002.gguf", "m-00002-of-00002.gguf.part"}, false},
 	} {
 		dir := t.TempDir()
 		for _, f := range tc.files {

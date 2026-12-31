@@ -199,6 +199,16 @@ func ListInstalled() ([]InstalledModel, error) {
 func hasWeights(dir string) bool {
 	w, _ := filepath.Glob(filepath.Join(dir, "*.safetensors"))
 	if len(w) == 0 {
+		// No safetensors: a build in GGUF (llm.Open reads its one build),
+		// its files a set as well. A vision tower's file alone is no model.
+		g, _ := filepath.Glob(filepath.Join(dir, "*.gguf"))
+		for _, f := range g {
+			if !strings.HasPrefix(filepath.Base(f), "mmproj") {
+				w = append(w, f)
+			}
+		}
+	}
+	if len(w) == 0 {
 		return false
 	}
 	if p, _ := filepath.Glob(filepath.Join(dir, "*.part")); len(p) > 0 {
@@ -215,7 +225,7 @@ func hasWeights(dir string) bool {
 		}
 		n, _ := strconv.Atoi(m[3])
 		for k := 1; k <= n; k++ {
-			if !have[fmt.Sprintf("%s%0*d-of-%s.safetensors", m[1], len(m[2]), k, m[3])] {
+			if !have[fmt.Sprintf("%s%0*d-of-%s.%s", m[1], len(m[2]), k, m[3], m[4])] {
 				return false
 			}
 		}
@@ -224,7 +234,7 @@ func hasWeights(dir string) bool {
 }
 
 // shardName matches a shard of a set: prefix, its number, the count.
-var shardName = regexp.MustCompile(`^(.*?)(\d+)-of-(\d+)\.safetensors$`)
+var shardName = regexp.MustCompile(`^(.*?)(\d+)-of-(\d+)\.(safetensors|gguf)$`)
 
 // IsEmbeddingModel reports whether a cached model is an embedder rather than a
 // chat model. They share the cache directory, so a naive listing offers them as
