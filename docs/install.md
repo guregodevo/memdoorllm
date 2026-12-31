@@ -5,7 +5,7 @@ checked. On a Mac the MLX libraries go to `~/.local/lib/memdoorllm`.
 
 ```bash
 curl -fsSL https://github.com/guregodevo/memdoorllm/releases/latest/download/install.sh | sh
-memdoorllm pull      # the mlx-community model that fits this machine's RAM and disk
+memdoorllm pull      # the model that fits this machine's RAM and disk
 memdoorllm serve     # http://127.0.0.1:8090/v1
 ```
 

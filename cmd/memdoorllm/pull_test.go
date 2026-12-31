@@ -285,3 +285,36 @@ func TestPullStopsBeforeTheWeightsOfAModelItCannotRead(t *testing.T) {
 		t.Fatalf("pull: %v, weights fetched %v", err, fetched)
 	}
 }
+
+// A model of another organization is pulled by org/name, its files landing
+// in models--<org>--<name>, and hostfit lists it as org/name.
+func TestPullAModelOfAnotherOrganization(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("HF_TOKEN", "")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/models/yiliu4/Tiny-FP8":
+			_, _ = w.Write([]byte(`{"sha":"abc123","siblings":[{"rfilename":"model.safetensors","size":5}]}`))
+		case strings.HasPrefix(r.URL.Path, "/yiliu4/Tiny-FP8/resolve/abc123/model.safetensors"):
+			_, _ = w.Write([]byte("12345"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	saved := hubBase
+	hubBase = srv.URL
+	defer func() { hubBase = saved }()
+	if err := pull([]string{"yiliu4/Tiny-FP8"}); err != nil {
+		t.Fatal(err)
+	}
+	home, _ := os.UserHomeDir()
+	dir := filepath.Join(home, ".cache/huggingface/hub/models--yiliu4--Tiny-FP8/snapshots/abc123")
+	if b, err := os.ReadFile(filepath.Join(dir, "model.safetensors")); err != nil || string(b) != "12345" {
+		t.Fatalf("weights in the snapshot: %q %v", b, err)
+	}
+	list, _ := hostfit.ListInstalled()
+	if !hasModel(list, "yiliu4/Tiny-FP8") {
+		t.Fatalf("hostfit lists it as org/name: %+v", list)
+	}
+}

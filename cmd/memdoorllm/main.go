@@ -112,7 +112,7 @@ func list() {
 		os.Exit(1)
 	}
 	if len(models) == 0 {
-		fmt.Println("no model installed: memdoorllm serves the mlx-community models in " + hostfit.CacheDir())
+		fmt.Println("no model installed: memdoorllm serves the models in " + hostfit.CacheDir())
 		return
 	}
 	host, _ := hostfit.Detect()
