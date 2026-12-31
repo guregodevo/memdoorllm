@@ -791,7 +791,21 @@ memdoorllm does not load ([Models](../README.md#models)), several models loaded 
 the fastest decode of a small model on NVIDIA (Qwen3-8B on an L4:
 llama.cpp's 47.0 tok/s against 43.2), 8-bit weights there (the 27B on
 an A100: 39.6 against 33.3), or the fastest prompt reading of Inkling 2 Mini
-(Ollama's 1,219 tok/s against 1,041). Use vLLM for the most tokens a second
-from a burst of requests on NVIDIA: on the 27B at 20 streams on an RTX
-5090 it did 776.4 tok/s, memdoorllm v0.1.30 707.0 (the mean of four runs each, finding 127). On Inkling 2 Mini it leads every cell: a burst of 40 1,151.7
-tok/s against 855.7 and 852.9, one stream 171.3 against 123.0 (finding 214).
+(Ollama's 1,219 tok/s against 1,041).
+
+Use vLLM on NVIDIA for these loads, each on an RTX 5090:
+
+| Load | vLLM | memdoorllm | Measured |
+|---|---:|---:|---|
+| Inkling 2 Mini, 64 prompts of 100 tokens at once | 2,453.3 tok/s | 1,083.9 tok/s | main b59e18d |
+| Inkling 2 Mini, a burst of 64, 1,100 in | 1,218.8 tok/s | 347.2 tok/s | since finding 200 |
+| Inkling 2 Mini, 40 short prompts | 2,148.8 tok/s | 1,909.2 tok/s | 2026-12-15, main 64b5fb3 |
+| Inkling 2 Mini, 20 requests, one a second | 445.5 tok/s | 418.9 tok/s | 2026-12-15, main 64b5fb3 |
+| Inkling 2 Mini, a burst of 40: first token, median | 1.49 s | 3.92 s | 2026-12-15, main 64b5fb3 |
+| Qwen3.8-27B, a burst of 40: first token, median | 6.70 s | 21.14 s | 2026-12-18, finding 387 |
+
+On one stream and in a burst of 40 memdoorllm now leads on both models in
+tokens a second (Inkling 2 Mini 199.0 against 171.2 and 1,328.1 against
+1,150.6; the 27B 84.0 against 74.6 and 677.9 against 638.9). Older runs had
+vLLM ahead there: the 27B at 20 streams, 776.4 against v0.1.30's 707.0
+(finding 127), and every Inkling 2 Mini cell (finding 214).
