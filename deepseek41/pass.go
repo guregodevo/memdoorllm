@@ -2,6 +2,7 @@ package deepseek41
 
 import (
 	"fmt"
+	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/safetensors"
 	"math"
 	"sort"
@@ -346,11 +347,7 @@ func (m *Host) attention(cv *Conversation, l int, x []float32) []float32 {
 	}
 	kv := m.rms(matvec(m.w[b+"attn_kv.weight"], x, H), m.w[b+"attn_kv_a_norm.weight"])
 	m.rotate(kv, cv.pos, l, 1)
-	if m.HalfKeys {
-		if raw, err := safetensors.EncodeFloats("F16", kv); err == nil {
-			kv, _ = safetensors.DecodeFloats("F16", raw)
-		}
-	}
+	kv = m.half(kv)
 	win := append(cv.window[l], kv)
 	if len(win) > m.Window {
 		win = win[len(win)-m.Window:]
@@ -401,6 +398,16 @@ func (m *Host) attention(cv *Conversation, l int, x []float32) []float32 {
 	return matvec(m.w[b+"attn_output_b.weight"], low, m.Hidden)
 }
 
+// half is x as a cache of half floats keeps it, with HalfKeys.
+func (m *Host) half(x []float32) []float32 {
+	if m.HalfKeys {
+		if raw, err := safetensors.EncodeFloats("F16", x); err == nil {
+			x, _ = safetensors.DecodeFloats("F16", raw)
+		}
+	}
+	return x
+}
+
 // compressed makes layer l's compressed row when its token completes one,
 // and returns the rows of its source this token reads: x is the layer's
 // normed input, qr the query's rank values.
@@ -430,8 +437,8 @@ func (m *Host) compressed(cv *Conversation, l int, x, qr []float32) []int {
 	src := m.KVSourceOf(l)
 	if src == l {
 		w := waiting{kv: matvec(m.w[b+"attn_compressor_kv.weight"], x, H), score: make([]float32, H)}
-		if ratio > 1 {
-			w.score = matvec(m.w[b+"attn_compressor_gate.weight"], x, H)
+		if ratio > 1 { // a token of a pair is kept until the pair is whole
+			w.kv, w.score = m.half(w.kv), m.half(matvec(m.w[b+"attn_compressor_gate.weight"], x, H))
 		}
 		cv.waiting[l] = append(cv.waiting[l], w)
 		if (pos+1)%ratio == 0 {
@@ -452,7 +459,7 @@ func (m *Host) compressed(cv *Conversation, l int, x, qr []float32) []int {
 			first := pos + 1 - ratio
 			m.rotate(index, first, l, 1)
 			m.rotate(comp, first, l, 1)
-			cv.rows[l] = append(cv.rows[l], row{key: comp, index: index})
+			cv.rows[l] = append(cv.rows[l], row{key: m.half(comp), index: m.half(index)})
 		}
 	}
 	n := (pos + 1) / ratio
@@ -491,7 +498,7 @@ func (m *Host) compressed(cv *Conversation, l int, x, qr []float32) []int {
 		}
 		best[(n-1)/bs] += 1e30 // the newest row's block is always kept
 		cv.cand = map[int]bool{}
-		for _, blk := range topK(best, min(m.CandBlocks, len(best))) {
+		for _, blk := range engine.HostTopK(best, min(m.CandBlocks, len(best))) {
 			cv.cand[blk] = true
 		}
 	case m.CandSource >= 0 && m.CandSource < l && cv.cand != nil:
@@ -501,67 +508,8 @@ func (m *Host) compressed(cv *Conversation, l int, x, qr []float32) []int {
 			}
 		}
 	}
-	cv.picked[l] = topK(score, min(m.TopK, n))
+	cv.picked[l] = engine.HostTopK(score, min(m.TopK, n))
 	return cv.picked[l]
-}
-
-// topK is the k highest of v, in no order. Between equal scores it takes
-// what the reference takes: ggml's top-k is the C++ library's partial sort
-// (GNU's: a heap of the first k, each later value taking the place of the
-// heap's lowest when it is higher), and a tiny model has equal scores, a row
-// no index head matches scoring exactly 0. The real model's 32 heads leave
-// none to speak of; a device's top-k need not agree on them.
-func topK(v []float32, k int) []int {
-	n := len(v)
-	at := make([]int, n)
-	for i := range at {
-		at[i] = i
-	}
-	if k >= n {
-		return at
-	}
-	less := func(a, b int) bool { return v[a] > v[b] } // the heap's order: its top is the lowest
-	heap := at[:k]
-	push := func(hole, top, val int) {
-		for parent := (hole - 1) / 2; hole > top && less(heap[parent], val); parent = (hole - 1) / 2 {
-			heap[hole] = heap[parent]
-			hole = parent
-		}
-		heap[hole] = val
-	}
-	adjust := func(hole, val int) {
-		top, child := hole, hole
-		for child < (k-1)/2 {
-			child = 2 * (child + 1)
-			if less(heap[child], heap[child-1]) {
-				child--
-			}
-			heap[hole] = heap[child]
-			hole = child
-		}
-		if k&1 == 0 && child == (k-2)/2 {
-			child = 2 * (child + 1)
-			heap[hole] = heap[child-1]
-			hole = child - 1
-		}
-		push(hole, top, val)
-	}
-	if k >= 2 {
-		for parent := (k - 2) / 2; ; parent-- {
-			adjust(parent, heap[parent])
-			if parent == 0 {
-				break
-			}
-		}
-	}
-	for i := k; i < n; i++ {
-		if less(at[i], heap[0]) {
-			val := at[i]
-			at[i] = heap[0]
-			adjust(0, val)
-		}
-	}
-	return append([]int(nil), heap...)
 }
 
 // rotate turns the last Rope values of x by position pos, each value with

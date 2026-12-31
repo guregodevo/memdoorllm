@@ -39,9 +39,6 @@ type Rank struct {
 // key head: its window, its sinks and its caches are the stack's.
 func loadRank(b engine.Backend, st *safetensors.File, prefix string, cfg qwen.Config, d blocks.RankDims, l blocks.Layer) (*Attention, error) {
 	H, hd := cfg.NHeads, cfg.HeadDim
-	if l.Ratio != 0 {
-		return nil, fmt.Errorf("%s: a layer that reads compressed rows (ratio %d): not written yet", prefix, l.Ratio)
-	}
 	if _, ok := b.(engine.Sinks); !ok {
 		return nil, fmt.Errorf("%s: attention sinks on a backend with none", prefix)
 	}
@@ -114,9 +111,17 @@ func (r *Rank) front(b engine.Backend, x engine.Tensor) engine.Tensor {
 // project is q [1, L, H, hd] and the one key [1, L, 1, hd] for L rows. The
 // value is the key once rotated (Attention.keyAsValue).
 func (r *Rank) project(b engine.Backend, x engine.Tensor, L, H, hd int) (q, k engine.Tensor) {
-	q = r.QB.Forward(b, r.QANorm.Forward(b, r.QA.Forward(b, x)))
+	q, k, _ = r.projectRank(b, x, L, H, hd)
+	return q, k
+}
+
+// projectRank is project with the queries' rank values qr [1, L, rank],
+// which an index layer's queries are made of too (Rows.pick).
+func (r *Rank) projectRank(b engine.Backend, x engine.Tensor, L, H, hd int) (q, k, qr engine.Tensor) {
+	qr = r.QANorm.Forward(b, r.QA.Forward(b, x))
+	q = r.QB.Forward(b, qr)
 	k = r.KVNorm.Forward(b, r.KV.Forward(b, x))
-	return r.front(b, b.Reshape(q, 1, L, H, hd)), r.front(b, b.Reshape(k, 1, L, 1, hd))
+	return r.front(b, b.Reshape(q, 1, L, H, hd)), r.front(b, b.Reshape(k, 1, L, 1, hd)), qr
 }
 
 // out is the attention's rows [1, L, H·hd], row i's query at pos[i], as the

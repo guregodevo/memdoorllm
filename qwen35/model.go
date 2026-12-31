@@ -224,7 +224,7 @@ func loadLayer(b engine.Backend, st *safetensors.File, prefix string, d blocks.M
 	if bl.Linear != nil && d.DeltaGate == "sigmoid" {
 		bl.Linear.SigmoidGate = true
 	}
-	if l.Indexer.Kind != "" {
+	if l.Indexer.Kind != "" && d.Rows == nil { // the rows' indexer is theirs (rows.go)
 		if bl.Attn == nil {
 			return nil, fmt.Errorf("%s: an indexer beside no attention", prefix+l.Indexer.Path)
 		}

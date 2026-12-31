@@ -19,10 +19,12 @@ import (
 type cacheKind int
 
 const (
-	kindLayer cacheKind = iota
-	kindIdx             // the indexer's raw keys of an attention layer
-	kindTail            // the n-gram convolution's last rows
-	kindHist            // the conversation's tokens
+	kindLayer   cacheKind = iota
+	kindIdx               // the indexer's raw keys of an attention layer
+	kindTail              // the n-gram convolution's last rows
+	kindHist              // the conversation's tokens
+	kindRows              // a source layer's compressed rows, a slot a token
+	kindRowKeys           // their index keys
 )
 
 // histCache is the tokens a conversation has read, kept on the host: the

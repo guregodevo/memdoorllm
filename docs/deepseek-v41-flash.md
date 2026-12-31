@@ -148,6 +148,14 @@ At 2 bytes a value: 5.2 MB a conversation and 3.2 KB a token; 100,000 tokens, 32
 The publisher's card says 890 bytes a token: not reconciled with this count (a cache of
 fewer bits would do it).
 
+memdoorllm keeps more than this count (2026-12-31): a source layer's rows and index keys
+are a slot a token, so that they are cut and lent as every cache of keys, and with two
+tokens a row the first's slot holds its 512 values and 512 scores until the second comes.
+Layers 2, 8 and 14: 1,024 values a token each; layer 20: 640. 3,712 values a token where
+the count above is 1,600: 7.4 KB a token at 2 bytes, 742 MB at 100,000 tokens.
+`blocks.Model.SlotWidths` is the one place the caches and the estimate read it from.
+Half of it is the waiting token's slots, which a small state would replace.
+
 ## What memdoorllm has of it
 
 | Part | Has | Missing |
@@ -158,8 +166,8 @@ fewer bits would do it).
 | Shared expert | Qwen's, gated | this one, not gated |
 | Latent attention | DeepSeek V3's (`MLAttention`): a rank for the query, a latent for keys and values | one key a token that is its value too, the rotation undone on the output, the output in groups, sinks in this attention (Inkling 2's has them) |
 | Window of 128 | sliding windows a layer (Gemma's, `layerWindows`) | not checked against this attention's one key a token |
-| Compressed rows and their state | no | the largest part: a second store a layer, rows made of 1 or 2 tokens, read by other layers |
-| Indexer | Qwen4's (`Indexer`): scores blocks of keys' mean | this one: relu scores weighed a head, a top-512 of rows, candidate blocks. ggml has `ggml_lightning_indexer` and `ggml_top_k` on CUDA |
+| Compressed rows and their state | yes (`qwen35/rows.go`, 2026-12-31): two caches of keys a source layer, a slot a token | the attention over the window and the rows is scores in f32 under a mask, which grow with a prompt's context; a conversation at a time |
+| Indexer | this one (`Rows.pick`): relu scores weighed a head, the top rows, candidate blocks, picked on the host from the scores read back | the pick on the device (ggml has `ggml_lightning_indexer` and `ggml_top_k` on CUDA), without which a step is not recorded |
 | Streams | Qwen4's (`HyperConnection`): a low-rank mix, a mixer at the end | this form: 24 numbers a block, Sinkhorn, the lagging pre. ggml has `ggml_dsv4_hc_pre`, `_comb`, `_post` on CUDA |
 | Lookup | Qwen4's (`NGramEmbedding`): hashed n-grams, tables read on the host, a gated add | this hash, one table with 48 ranges, the token map, no convolution |
 | Tokenizer and chat template | from `tokenizer.json` | from the GGUF's arrays, or the publisher's files fetched beside the build |
@@ -198,12 +206,12 @@ What it needs for this model, in order. Each step ends with a test on the tiny m
 | # | Step | Done when |
 |---|---|---|
 | 1 | A tiny model and llama.cpp's logits as the reference | **done** |
-| 2 | The arithmetic written once on the host and held to the reference, f32 and the build's weight types | **done for the window-only layers** |
+| 2 | The arithmetic written once on the host and held to the reference, f32 and the build's weight types | **done** for every kind of layer (2026-12-31) |
 | 3a | A GGUF read as a description: the metadata as the config's keys, llama.cpp's tensor names mapped to the ones the description reads (`Model.Renames`), this model's blocks as kinds in `blocks` | **done**: `blocks` describes `window/`, `quant/` and `tiny/` with no key unread and no tensor but the one the text model does not read |
 | 3b | A GGUF's tensors as the checkpoint the loaders read (`safetensors.File`), under the description's names, none read at open | **done**: the checkpoint of `window/`, `quant/` and `tiny/` holds every tensor the description names, with the GGUF's bytes |
 | 4 | The window-only layers run in the stack, on the description: the streams' mix, the attention, the router's √softplus and this clamp, the shared expert, the build's weight types | **done on ggml's CPU backend**: `window/` and `quant/` give llama.cpp's top token for all 36 tokens, a token at a time, as a prompt, and three conversations on the batch decoder; `window/` on the block store too |
 | 5 | The lookup: this hash, one table with a range a head, the token map | **done on ggml's CPU backend and Metal** (2026-12-31): `lookup/`, below. The host pass first, then the stack, the table's rows read where they lie in the file |
-| 6 | Compressed rows and their state, this indexer, candidate blocks | all 36 tokens of `tiny/` |
+| 6 | Compressed rows and their state, this indexer, candidate blocks | **done on ggml's CPU backend and Metal** (2026-12-31): all 36 tokens of `tiny/`, below. A conversation at a time, the picks on the host |
 | 7 | Several conversations in one step (rule 3) | each gets the logits it gets alone |
 | 8 | The real build on two cards | #560's own list |
 
@@ -338,7 +346,7 @@ Not done, and open:
   not measured, and Qwen4's mix has a kernel of its own where this has none.
 - A window-only layer keeps every key of a conversation, as the stack's windows do; the
   real model needs only the last 128.
-- The loader refuses the compressed rows, by name (step 6).
+- Compressed rows are read since 2026-12-31 (step 6, below).
 - The engine does not open a GGUF yet (`memdoorllm serve` on one): step 8's start.
 
 ## The tiny models and their reference
@@ -403,6 +411,48 @@ one core, and the rows are read on a goroutine a head. **Not measured:** a row n
 in memory, which is a read of the disk (the real table is 135 GB), and anything on
 CUDA: this model's step with the lookup has not run on a card.
 
+### Compressed rows (`tiny/`, 2026-12-31)
+
+`tiny/` is the whole model in 6 layers: ratios 0, 2, 2, 1, 1, 1, rows made in layers 1
+and 3, picked in 1, 3 and 5, candidate blocks from 3, the lookups before 1 and 4.
+
+| Check | Result |
+|---|---|
+| The host pass against llama.cpp, 36 tokens | largest difference 8.6e-6 (limit 1e-4), the highest logit the same at every token |
+| The host pass broken 12 ways (YaRN's factor and ramp, the rows' own base, the rows a query reads, the candidate blocks' size and count, a pair's weights, a row's values, norm and index key, the index queries, the heads' weights) | each caught |
+| The stack on ggml's CPU backend: a token at a time, a prompt, a prompt and a reply, three conversations in a step | within 2.5e-3 of the host pass, 5.6e-3 of llama.cpp (limits 5e-3 and 2e-2), every top token the same; the same on the block store |
+| The stack broken 5 ways (candidate blocks ignored, the newest block not kept, no YaRN stretch, a row rotated at another position, one row fewer picked) | each caught |
+| A conversation cut back to 13 tokens (the first of a pair) and to 20, then read on | the same bits as the tokens read once |
+| The caches' widths against `blocks.Model.SlotWidths` and the bytes a token | the same |
+| On an M4's Metal | passes by the device's limits: 0.0228 from the host pass for a prompt, 2e-4 a token at a time; the store skipped, a head of 16 |
+
+**How it is kept.** A source layer has two caches of keys past the layers', a slot a
+token: its rows, and their index keys. With two tokens a row the first token's slots
+hold its values and its scores until the second comes, so a conversation is cut at any
+token and a pair is the same bits whether its tokens came in one forward or two (both
+are rounded to the cache's half floats first).
+
+**How it is read.** The index layer's scores are read back and the rows picked on the
+host, as Qwen4's indexer without a backend's pick. So a step that reads rows is not
+recorded (rule 3a), and a batched step runs its conversations one after another (rule
+3): step 7. The attention is the scores in f32 over the window's keys and every slot
+under a mask, the sink a column of the softmax: for a prompt of L tokens at a context
+of T, 64 heads × L × 2T scores, 4.3 GB for 2,048 tokens at 4,096. No path asks the
+device for that room yet (rule 19). Both are to do before the real build reads a long
+prompt.
+
+**Two things the tiny model has and the real one does not.** Equal index scores: with 2
+index heads a row no head matches scores exactly 0, and which of two such rows is
+picked is the C++ library's partial sort in llama.cpp. `engine.HostTopK` takes the
+same; a device's top-k need not, and the real model's 32 heads leave no such ties. And
+a key on a half float's rounding boundary (layer 2, token 2: 1.0332031 a token at a
+time, 1.0341797 in a prompt of 4, 8 or 36 tokens): compressed rows are made of what
+read it and stay, so a prompt's later tokens are 1e-4 to 2.5e-3 from the host pass
+where a window forgets in 4 tokens. Until that token the prompt is within 4e-6, and its
+earlier tokens do not move when a later one changes.
+
+**Not run:** CUDA; a near-tied pick of rows on a device (none parted on Metal).
+
 ## The pass on the host
 
 `deepseek41.Host` is the model with its weights decoded to f32 and its pass in plain
@@ -411,8 +461,8 @@ description. It is the pass written to be read and held to llama.cpp, and what t
 described forward will be held to. It is no way to serve: the
 real build does not fit decoded.
 
-It runs the window-only layers and the lookup. `OpenHost` refuses a model with a layer
-of ratio 1 or 2, saying that part is not written.
+It runs every kind of layer: the window, the lookup, and compressed rows with their
+picks and candidate blocks (`tiny/`: 8.6e-6 from llama.cpp, above).
 
 | Check | Result |
 |---|---|

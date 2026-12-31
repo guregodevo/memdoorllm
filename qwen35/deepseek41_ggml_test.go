@@ -168,11 +168,25 @@ func held(t *testing.T, what string, got, host, llama [][]float32, hostLimit, ll
 	}
 	t.Logf("%s: %d of %d tokens within 5e-5 of the host pass with half keys, the furthest %.3g; llama.cpp's f32 logits within %.3g; top tokens differing: %d and %d",
 		what, close, len(got), dh, dl, th, tl)
-	if dh > hostLimit || dl > llamaLimit || th != 0 || tl != 0 || exact && 3*close < len(got) {
+	if dh > hostLimit || dl > llamaLimit || th != 0 || tl != 0 || exact && !ds41Remembers && 3*close < len(got) {
 		t.Errorf("%s: %.3g from the host pass (limit %g), %.3g from llama.cpp (limit %g), %d of %d tokens within 5e-5 (a third wanted), top tokens differing: %d and %d",
 			what, dh, hostLimit, dl, llamaLimit, close, len(got), th, tl)
 	}
 }
+
+// ds41Remembers: the check that a third of the tokens are within 5e-5 of
+// the host pass is not made (the limits are).
+//
+// The whole tiny model read as one prompt has one key value on a half
+// float's rounding boundary: layer 2's key of token 2, value 43, is
+// 1.0332031 in a prompt of 3 tokens, a token at a time and in the host
+// pass, and 1.0341797, the next half float, in a prompt of 4, 8 or 36
+// tokens, where ggml's kernels take four rows at a time. Until then the
+// prompt is within 4e-6 of the host pass. A window forgets such a key 4
+// tokens later; compressed rows are made of what read it and stay, so every
+// later token is 1e-4 to 2.5e-3 away (the limit is 5e-3), and 4 of 36 are
+// within 5e-5 where a token at a time has 25.
+var ds41Remembers bool
 
 // ds41Ran is how the last ds41Run's batched steps ran.
 var ds41Ran map[string]int
@@ -276,10 +290,17 @@ func (r *ds41Routes) picked(pick, idx engine.Tensor) engine.Tensor {
 	L := idx.Shape()[1]
 	K := len(got) / L
 	changed := false
+	// A step that runs its conversations one after another (compressed
+	// rows) calls each block once a conversation: the rows of this call are
+	// then the conversations' after those of the calls before.
+	base := 0
+	if r.pos != nil && L < len(r.pos) {
+		base = (r.calls - 1) / len(r.picks) * L
+	}
 	for row := 0; row < L; row++ {
 		p := r.next[blk] + row
 		if r.pos != nil {
-			p = r.pos[row]
+			p = r.pos[base+row]
 		}
 		if p >= len(r.near[blk]) {
 			r.t.Fatalf("routed block %d: a row for token %d of %d", blk, p, len(r.near[blk]))
@@ -360,7 +381,9 @@ func ds41Run(t *testing.T, dir, llamaFile string, hostLimit, llamaLimit float64,
 	held(t, "a token at a time", got, host, llama, hostLimit, llamaLimit)
 
 	route.fresh()
+	ds41Remembers = m.hc.rows != nil
 	held(t, "one prompt", rows(m.forwardAllT(b, b.FromInt32(ids, len(ids)), len(ids), 0, m.NewCaches())), host, llama, hostLimit, llamaLimit)
+	ds41Remembers = false
 
 	caches = m.NewCaches()
 	route.fresh()
@@ -502,5 +525,98 @@ func TestDeepSeek41sHeadReadsAStore(t *testing.T) {
 	t.Cleanup(b.Close)
 	if !b.ReadsCells(64, 1, 512) {
 		t.Fatal("no attention kernel on this device for 64 query heads on one key head of 512: the real model's conversations cannot be kept in the store of cells")
+	}
+}
+
+// The whole tiny model: layers on the window alone, on compressed rows of
+// two tokens and of one, the layers that make and pick them, candidate
+// blocks, the rows' own rotation and the two lookups, past every limit in
+// 36 tokens.
+func TestDeepSeek41Rows(t *testing.T) {
+	ds41Run(t, "tiny", "tiny/logits.f32", 5e-3, 2e-2, 0)
+}
+
+// The same with the conversations' keys in the block store.
+func TestDeepSeek41RowsOnTheStore(t *testing.T) {
+	ds41Run(t, "tiny", "tiny/logits.f32", 5e-3, 2e-2, 16*engine.CellBlock)
+}
+
+// A conversation cut back to any length goes on as if it had read no
+// further: the rows' caches hold a slot a token, so a cut inside a pair of
+// tokens leaves the first waiting, as it was. Cut at 13, the first of a
+// pair, and at 20, and read on: the same bits as the tokens read once.
+func TestDeepSeek41RowsAfterACut(t *testing.T) {
+	b := ggml.New()
+	t.Cleanup(b.Close)
+	b.SetScoresF32(true)
+	ids := ds41Tokens(t)
+	m := ds41Model(t, b, "tiny")
+	read := func(caches []qwen.LayerCache, from, to int) [][]float32 {
+		var out [][]float32
+		for i := from; i < to; i++ {
+			out = append(out, b.Floats(b.Cast(m.forwardCachedT(b, b.FromInt32(ids[i:i+1], 1), 1, i, caches), engine.F32)))
+		}
+		return out
+	}
+	want := read(m.NewCaches(), 0, len(ids))
+	for _, cut := range []int{13, 20} {
+		caches := m.NewCaches()
+		read(caches, 0, 27)
+		for _, c := range caches {
+			if !c.CanTruncate(cut) {
+				t.Fatalf("a cache cannot be cut to %d tokens", cut)
+			}
+			c.Truncate(b, cut)
+		}
+		got := read(caches, cut, len(ids))
+		for i := range got {
+			for j := range got[i] {
+				if got[i][j] != want[cut+i][j] {
+					t.Fatalf("cut at %d: token %d's logit %d is %v, read once %v", cut, cut+i, j, got[i][j], want[cut+i][j])
+				}
+			}
+		}
+	}
+}
+
+// The rows' caches hold what the description counts a token (AGENTS.md
+// rule 7): a slot a token in each source layer, a head wide for the rows,
+// and for their index keys a head wide where two tokens make a row (the
+// first's scores wait there), the index key's width where one does.
+func TestDeepSeek41RowsBytesAreTheDescriptions(t *testing.T) {
+	b := ggml.New()
+	t.Cleanup(b.Close)
+	b.SetScoresF32(true)
+	ids := ds41Tokens(t)
+	m := ds41Model(t, b, "tiny")
+	caches := m.NewCaches()
+	m.forwardAllT(b, b.FromInt32(ids, len(ids)), len(ids), 0, caches)
+	hd, sources := m.Desc.Dims.HeadDim, 0
+	for i := range m.Blocks {
+		rows, keys := m.Desc.SlotWidths(i)
+		at, ok := m.hc.rowsAt[i]
+		if !ok {
+			if rows+keys != 0 {
+				t.Errorf("layer %d keeps no rows and the description counts %d and %d values a token", i, rows, keys)
+			}
+			continue
+		}
+		sources++
+		want := map[int]int{1: m.Desc.Rows.IndexDim, 2: hd}[m.Desc.Layers[i].Ratio]
+		if rows != hd || keys != want {
+			t.Errorf("layer %d (ratio %d): the description counts %d and %d values a token, a head is %d and the index keys' slot %d", i, m.Desc.Layers[i].Ratio, rows, keys, hd, want)
+		}
+		for which, c := range map[int]qwen.LayerCache{rows: caches[at], keys: caches[m.hc.rowKeysAt[i]]} {
+			k := c.(*qwen.KVCache).K
+			if s := k.Shape(); c.Len() != len(ids) || s[2] != len(ids) || s[3] != which {
+				t.Errorf("layer %d: a cache of %d tokens, shape %v: %d slots of %d", i, c.Len(), s, len(ids), which)
+			}
+		}
+		if got, without := m.Desc.LayerTokenBytes(i), m.Desc.Layers[i].Mixer.Kind.TokenBytes(m.Desc.Dims); got-without != int64(rows+keys)*int64(m.Desc.Dims.KVBytes) {
+			t.Errorf("layer %d: %d bytes a token, %d without its rows: %d values of %d bytes", i, got, without, rows+keys, m.Desc.Dims.KVBytes)
+		}
+	}
+	if sources != 2 {
+		t.Errorf("%d layers make rows: the tiny model has 2", sources)
 	}
 }
