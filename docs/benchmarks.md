@@ -2,6 +2,28 @@
 
 memdoorllm next to Ollama, llama.cpp and vLLM. Findings and run numbers (r61, r106) are in [performance.md](performance.md).
 
+## Headline results
+
+4-bit weights, one host, one server at a time. Versions, commands and every
+other row are in the sections below.
+
+| | memdoorllm | Next to |
+|---|---|---|
+| Muse Glimmer 30B, RTX 5090: one stream | 78.0 tok/s | vLLM 0.34.0: 63.4 |
+| Muse Glimmer 30B, RTX 5090: a burst of 40 | 903.7 tok/s | vLLM 0.34.0: 706.8 |
+| Muse Glimmer 30B, RTX 5090: 8 agents | 424.1 tok/s | vLLM 0.34.0: 413.1 |
+| Qwen3.8-27B, RTX 5090: 8 coding agents, calls in 300 s | 144–149 | vLLM 0.34.0: 80–83 |
+| Inkling 2 Mini, RTX 5090: one stream | 199.0 tok/s | vLLM 0.34.1rc0: 171.2 |
+| Inkling 2 Mini, RTX 5090: 64 short prompts at once | 1,083.9 tok/s | vLLM 0.34.1rc0: 2,453.3 |
+| Qwen4-35B-A3B, RTX 3090: 7 agents on one 9,000-word prompt ([how](serve.md#agents-that-share-a-prompt)) | 206 tok/s | memdoorllm with a copy each: 147 |
+| Qwen3.8-27B, A100: one stream | 55.2 tok/s | llama.cpp: 51.2 |
+| Qwen3-8B, M4 Mac 16 GB: decode | 22.8 tok/s | llama.cpp: 19.9, Ollama: 20.3 |
+
+Where it is behind: many short requests at once and steady arrivals. With 64
+prompts in flight vLLM produced 2.3× more tokens a second (Inkling 2 Mini,
+RTX 5090); on 40 short prompts and arrivals one a second memdoorllm was at
+89–94% of vLLM. More: [When to use something else](#when-to-use-something-else).
+
 ## One request at a time
 
 Each row is one machine, one server at a time, 4-bit weights, versions and
@@ -769,7 +791,21 @@ memdoorllm does not load ([Models](../README.md#models)), several models loaded 
 the fastest decode of a small model on NVIDIA (Qwen3-8B on an L4:
 llama.cpp's 47.0 tok/s against 43.2), 8-bit weights there (the 27B on
 an A100: 39.6 against 33.3), or the fastest prompt reading of Inkling 2 Mini
-(Ollama's 1,219 tok/s against 1,041). Use vLLM for the most tokens a second
-from a burst of requests on NVIDIA: on the 27B at 20 streams on an RTX
-5090 it did 776.4 tok/s, memdoorllm v0.1.30 707.0 (the mean of four runs each, finding 127). On Inkling 2 Mini it leads every cell: a burst of 40 1,151.7
-tok/s against 855.7 and 852.9, one stream 171.3 against 123.0 (finding 214).
+(Ollama's 1,219 tok/s against 1,041).
+
+Use vLLM on NVIDIA for these loads, each on an RTX 5090:
+
+| Load | vLLM | memdoorllm | Measured |
+|---|---:|---:|---|
+| Inkling 2 Mini, 64 prompts of 100 tokens at once | 2,453.3 tok/s | 1,083.9 tok/s | main b59e18d |
+| Inkling 2 Mini, a burst of 64, 1,100 in | 1,218.8 tok/s | 347.2 tok/s | since finding 200 |
+| Inkling 2 Mini, 40 short prompts | 2,148.8 tok/s | 1,909.2 tok/s | 2026-12-15, main 64b5fb3 |
+| Inkling 2 Mini, 20 requests, one a second | 445.5 tok/s | 418.9 tok/s | 2026-12-15, main 64b5fb3 |
+| Inkling 2 Mini, a burst of 40: first token, median | 1.49 s | 3.92 s | 2026-12-15, main 64b5fb3 |
+| Qwen3.8-27B, a burst of 40: first token, median | 6.70 s | 21.14 s | 2026-12-18, finding 387 |
+
+On one stream and in a burst of 40 memdoorllm now leads on both models in
+tokens a second (Inkling 2 Mini 199.0 against 171.2 and 1,328.1 against
+1,150.6; the 27B 84.0 against 74.6 and 677.9 against 638.9). Older runs had
+vLLM ahead there: the 27B at 20 streams, 776.4 against v0.1.30's 707.0
+(finding 127), and every Inkling 2 Mini cell (finding 214).
