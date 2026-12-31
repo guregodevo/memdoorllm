@@ -115,3 +115,33 @@ func TestSetUnpacksABareTuple(t *testing.T) {
 		t.Errorf("%q, %v", out, err)
 	}
 }
+
+// DICT() OVER A MAPPING AND A SPREAD: DeepSeek V4.1's template rebuilds a
+// tool's schema a key at a time, dict(d, **{k: v}), then names it,
+// dict(d, name=...). The mapping's keys keep their order, the keywords
+// follow, and a key given again keeps its place with the new value: the
+// text jinja2 3.1.6 gives. A spread of what is no mapping is an error.
+func TestDictTakesAMappingAndASpread(t *testing.T) {
+	src := `{%- set s = namespace(d={}) -%}` +
+		`{%- for k, v in fn.items() if k != "namespace" -%}{%- set s.d = dict(s.d, **{k: v}) -%}{%- endfor -%}` +
+		`{%- set s.d = dict(s.d, name="ns::" ~ fn.name) -%}{{ s.d | tojson }}`
+	tpl, err := Parse(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fn := NewDict()
+	fn.Set("name", "get")
+	fn.Set("namespace", "ns")
+	fn.Set("description", "d")
+	fn.Set("zeta", 1)
+	got, err := tpl.Render(map[string]Value{"fn": fn})
+	if want := `{"name": "ns::get", "description": "d", "zeta": 1}`; err != nil || got != want {
+		t.Errorf("got %q, %v; want %q", got, err, want)
+	}
+	if tpl, err = Parse(`{{ dict(**3) }}`); err == nil {
+		_, err = tpl.Render(nil)
+	}
+	if err == nil {
+		t.Error("a spread of a number rendered")
+	}
+}
