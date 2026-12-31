@@ -74,9 +74,15 @@ func (b *Backend) RelPoolWrite(kp, vp, k, v, slot, cols engine.Tensor) {
 	B, G, D := tk.shape[1], tk.shape[2], tk.shape[3]
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	// On the pool's device, the slot and the columns (a step's inputs, made
+	// once for every device) brought there: sent in a step recorded over
+	// several, copied otherwise. Read as they were, set_rows on one card
+	// read the other's memory (two RTX PRO 6000, 2027-01-01).
+	b.toDeviceOf(tkp)
 	if b.rec == nil {
 		b.newRec()
 	}
+	ts, tc = b.hereLocked(ts), b.hereLocked(tc)
 	ctx := b.rec
 	cD, cG, cB := C.int64_t(D), C.int64_t(G), C.int64_t(B)
 	var src *C.struct_ggml_tensor

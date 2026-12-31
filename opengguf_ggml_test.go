@@ -185,3 +185,39 @@ func TestAServerOfAGGUFDecodesRepliesTogether(t *testing.T) {
 		t.Errorf("%d steps held all three replies, of %d tokens each", together, n)
 	}
 }
+
+// THE SAME REQUEST ASKED AGAIN GETS THE SAME REPLY, with the step recorded
+// (as on a card) and not: a conversation that has decoded is not cut back
+// to the prefix a new prompt shares with it (Session.NoCut), and a lone
+// conversation's step on compressed rows is not replayed. Before, the
+// second reply parted from the first at its second token, and with
+// MEMDOORLLM_GGML_REPLAY=cpu the first parted from the host pass at its
+// third: both seen first on the real build (two RTX PRO 6000, 2027-01-01).
+func TestAServerOfAGGUFAnswersARepeatedRequestTheSame(t *testing.T) {
+	for _, replay := range []string{"", "cpu"} {
+		t.Setenv("MEMDOORLLM_BACKEND", "ggml")
+		t.Setenv("MEMDOORLLM_JIT_CACHE", t.TempDir())
+		t.Setenv("MEMDOORLLM_GGML_REPLAY", replay)
+		const vocab, n = 40, 24
+		dir := ggufDir(t, "rows", vocab)
+		e, err := Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ask := func(prompt []int) string {
+			return strings.Join(strings.Fields(e.Chat([]Message{{Role: "user", Content: wordsOf(prompt)}}, Options{MaxTokens: n, RepeatPenalty: 1, IgnoreStops: true})), " ")
+		}
+		prompt, other := []int{3, 17, 8, 29, 11}, []int{3, 17, 8, 2, 30, 7}
+		want, _ := hostReply(t, filepath.Join(dir, "model.gguf"), prompt, n)
+		wantOther, _ := hostReply(t, filepath.Join(dir, "model.gguf"), other, n)
+		for i, c := range []struct {
+			prompt []int
+			want   string
+		}{{prompt, want}, {prompt, want}, {other, wantOther}, {prompt, want}} {
+			if got := ask(c.prompt); got != c.want {
+				t.Errorf("replay %q, request %d: %s, want the host pass's %s", replay, i+1, got, c.want)
+			}
+		}
+		e.Close()
+	}
+}

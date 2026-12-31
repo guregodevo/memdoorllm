@@ -165,6 +165,15 @@ func (p *kvPool) Append(k, v engine.Tensor, at []int) {
 	if b.rec == nil {
 		b.newRec()
 	}
+	// A step's slots are its inputs, made once for every device. here
+	// sends them while a step is recorded over several; in a step that is
+	// not recorded they are copied to this one (sourceOn). Read as they
+	// were, set_rows on one card read the other's memory (two RTX PRO
+	// 6000, 2027-01-01: "an illegal memory access").
+	kIdx = b.hereLocked(kIdx)
+	if vIdx != nil {
+		vIdx = b.hereLocked(vIdx)
+	}
 	ctx := b.rec
 	src := C.ggml_cont(ctx, f32(ctx, tk)) // ne (D, 1, Hk, B)
 	if p.k.kv8() {
@@ -207,9 +216,16 @@ func (p *kvPool) WriteAt(k, idx engine.Tensor) {
 	B := tk.shape[0]
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	// The write runs on the pool's device, as Append's. The slots are a
+	// step's input, made once for every layer: on another device they are
+	// sent there (a step recorded over several) or copied. Read as they
+	// were, set_rows on one card read the other's memory (two RTX PRO
+	// 6000, 2027-01-01: "an illegal memory access").
+	b.toDeviceOf(p.k)
 	if b.rec == nil {
 		b.newRec()
 	}
+	ti = b.hereLocked(ti)
 	ctx := b.rec
 	src := C.ggml_cont(ctx, f32(ctx, tk))
 	if p.k.kv8() {

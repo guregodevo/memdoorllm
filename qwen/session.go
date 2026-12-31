@@ -135,6 +135,10 @@ type Session struct {
 	// caches instead of reading them again.
 	Reused  int
 	NLayers int
+	// NoCut says the caches cannot be cut back to a prefix once they hold
+	// more: a prompt that parts from what they hold is read from its
+	// start. A prompt that only goes on from it is read on as usual.
+	NoCut bool
 	// ReplaysAt, when set, says whether the decode step at an offset is
 	// the step before it, to be recorded and run again; nil: always.
 	ReplaysAt func(offset int) bool
@@ -466,6 +470,9 @@ func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, 
 	// what the caches hold. Reading on from the ids skipped that token.
 	if s.Caches != nil && P > prevLen {
 		P = prevLen
+	}
+	if s.NoCut && s.Caches != nil && P < prevLen {
+		P = 0
 	}
 	// want is where to mark during this prefill, 0 for nowhere: the point
 	// the prompts parted when no cache could return to it, so the next
