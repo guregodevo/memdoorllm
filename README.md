@@ -21,6 +21,8 @@
 
 memdoorllm runs the model behind your coding agents, on the GPUs (graphics processors) you own or rent: one GPU, or several in one machine. An agent does not chat: it sends many requests for one task, each with a long prompt that starts like the last one, and it works beside other agents on the same GPUs. memdoorllm is built for that load. The more requests a GPU finishes, the less each agent costs.
 
+**Scale out, not up.** MapReduce let many ordinary servers do the work of one large machine. memdoorllm applies the same idea to inference: it splits one model over the commodity GPUs of a machine, so a second consumer GPU adds capacity where the usual answer is a larger datacenter GPU.
+
 vLLM is a widely used open-source engine for serving models. The comparisons with it below were run on the same GPU, an NVIDIA RTX 5090, one engine at a time. Speed is in tokens a second: how fast the reply is written.
 
 <a id="what-is-memdoorllm"></a>
@@ -33,7 +35,7 @@ vLLM is a widely used open-source engine for serving models. The comparisons wit
 | --- | --- | --- |
 | **More agent work from the same GPU** | A team of 8 coding agents gets 1.8× as much done as on vLLM, and each request comes back in half the time | Qwen3.8-27B: 144–149 requests finished in 5 minutes against 80–83; a median request of 13.8–15.2 s against 29.6–29.9 s |
 | **A team shares one prompt** | Agents that work from the same instructions keep one copy in GPU memory, not one each: 40% more output from the same GPU | 7 agents on a 9,000-word prompt, RTX 3090: 147 to 206 tokens a second |
-| **Two GPUs, nearly twice the work** | A model is split over the GPUs of one machine and both work at once. Long prompts that one GPU refuses are served | Qwen4-35B-A3B on two RTX 3090s against one, on the same machine: 40 short requests at 1,023–1,029 tokens a second against 536–549 (1.9×); prompts of 15,000 and 30,000 tokens served ([finding 432](docs/performance.md), `MEMDOORLLM_GGML_DEVICES=2`) |
+| **Scales out on commodity GPUs** | One model is split over the consumer GPUs of a machine and they work at once: a second GPU gives nearly twice the work, and serves long prompts that one GPU refuses | Qwen4-35B-A3B on two RTX 3090s against one, on the same machine: 40 short requests at 1,023–1,029 tokens a second against 536–549 (1.9×); prompts of 15,000 and 30,000 tokens served ([finding 432](docs/performance.md), `MEMDOORLLM_GGML_DEVICES=2`) |
 | **Faster turns** | Each agent gets its reply 13% to 23% faster than on vLLM, on all three models measured | Qwen3.8-27B 84.0 tokens a second against 74.6, Muse Glimmer 30B 78.0 against 63.4, Inkling 2 Mini 199.0 against 171.2 |
 | **Tool calls that parse** | A grammar keeps every tool call well-formed, so an agent's turn is not lost to a broken call | Returned as OpenAI `tool_calls` ([Serve](docs/serve.md)) |
 | **Decisions from one read** | An agent's yes/no, choice and score questions are answered without writing a reply | `POST /v1/systemone` ([Decisions](docs/decisions.md)) |
