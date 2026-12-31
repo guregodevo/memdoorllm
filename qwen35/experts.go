@@ -37,6 +37,11 @@ type Experts struct {
 	// Mode is the experts' quantization mode when it has no zero points
 	// ("mxfp4": engine.LoopOps.GatherModeMatmul), "" for affine.
 	Mode string
+	// Dense: the experts' projections are kept dense (f16 or bf16), decoded
+	// at load from the checkpoint's fp8 weights with their block scales
+	// (DeepSeek V3/V3.2 as published), and multiplied by
+	// engine.DenseGatherer.GatherDenseMatmul.
+	Dense bool
 	// GateBias, UpBias, DownBias are each expert's projections' biases,
 	// f32 [experts, out], nil for none (gpt-oss).
 	GateBias, UpBias, DownBias engine.Tensor
@@ -207,6 +212,30 @@ func (e *Experts) loadStacked(b engine.Backend, st *safetensors.File, cfg qwen.C
 	if _, ok := b.(engine.LoopOps); e.Mode != "" && !ok {
 		return fmt.Errorf("experts in %s on a backend with no such matmul", e.Mode)
 	}
+	// fp8 weights with block scales, as the description says (blocks.Model.
+	// FP8Block) and the checkpoint's dtype holds: decoded to bf16 once at
+	// load and multiplied densely, on any model.
+	e.Dense = st.FP8BlockSize() > 0 && qwen.HasFP8(st, first)
+	if e.Dense {
+		if _, ok := b.(engine.DenseGatherer); !ok {
+			return fmt.Errorf("experts in F8_E4M3 on a backend with no dense gather matmul")
+		}
+		for _, p := range []struct {
+			name string
+			dst  *qwen.StackedProj
+			bias *engine.Tensor
+		}{{"gate_proj", &e.Gate, &e.GateBias}, {"up_proj", &e.Up, &e.UpBias}, {"down_proj", &e.Down, &e.DownBias}} {
+			if e.Ungated && p.name == "gate_proj" {
+				continue
+			}
+			w, err := qwen.LoadFP8(b, st, stack+"."+p.name+".weight", st.FP8BlockSize())
+			if err != nil {
+				return fmt.Errorf("the experts: %w", err)
+			}
+			p.dst.W = w
+		}
+		return nil
+	}
 	for _, p := range []struct {
 		name string
 		dst  *qwen.StackedProj
@@ -246,11 +275,14 @@ func (e *Experts) loadStacked(b engine.Backend, st *safetensors.File, cfg qwen.C
 // routed by idx [1, L, K] -> [1, L, K, 1, out], each expert's bias added.
 func (e *Experts) project(b engine.Backend, x, idx engine.Tensor, p qwen.StackedProj, bias engine.Tensor) engine.Tensor {
 	var y engine.Tensor
-	if e.Native {
+	switch {
+	case e.Native:
 		y = b.(engine.NativeWeights).GatherWeightMatmul(x, p.W, idx)
-	} else if e.Mode != "" {
+	case e.Dense:
+		y = b.(engine.DenseGatherer).GatherDenseMatmul(x, p.W, idx)
+	case e.Mode != "":
 		y = b.(engine.LoopOps).GatherModeMatmul(x, p.W, p.S, idx, e.GroupSize, e.Bits, e.Mode)
-	} else {
+	default:
 		y = b.GatherQuantMatmul(x, p.W, p.S, p.B, idx, true, e.GroupSize, e.Bits)
 	}
 	if bias != nil {
@@ -324,7 +356,7 @@ func (e *Experts) ForwardFrom(b engine.Backend, x, stream engine.Tensor) engine.
 	}
 	xe := b.Reshape(x, 1, L, 1, 1, hidden)
 	gs, bits := e.GroupSize, e.Bits
-	plain := !e.Native && e.Clamp == 0 && e.Mode == "" && e.GateBias == nil && e.UpBias == nil && e.Limit == 0 && !e.Ungated && e.Act != "gelu_tanh"
+	plain := !e.Native && !e.Dense && e.Clamp == 0 && e.Mode == "" && e.GateBias == nil && e.UpBias == nil && e.Limit == 0 && !e.Ungated && e.Act != "gelu_tanh"
 	var h engine.Tensor
 	if gg, ok := b.(engine.GatedGatherer); ok && plain {
 		h = gg.GatherQuantGated(xe, e.Gate.W, e.Gate.S, e.Gate.B, e.Up.W, e.Up.S, e.Up.B, idx, gs, bits)

@@ -241,6 +241,10 @@ func (s *File) HeldBytes(name string) int64 {
 	n := s.Size(name)
 	if e := s.index[name]; e.bits != 0 {
 		n = n * 8 / int64(e.bits)
+	} else if e := s.index[name]; e.Dtype == "F8_E4M3" && s.fp8Block > 0 {
+		// An fp8 weight with block scales is decoded to bf16 at load: twice
+		// its bytes in the checkpoint. Its scales stay as they are filed.
+		n = n * 2
 	}
 	return n
 }

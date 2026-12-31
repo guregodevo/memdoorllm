@@ -239,3 +239,28 @@ func TestCPUMatchesMLXGatedDeltaScan(t *testing.T) {
 	diffOK(t, "GatedDeltaScan.y", tol, cy, my)
 	diffOK(t, "GatedDeltaScan.state", tol, cs, ms)
 }
+
+// The MoE gather over dense weights (an fp8 checkpoint's experts decoded to
+// bf16 at load) is the same on MLX as the CPU backend's.
+func TestCPUMatchesMLXDenseGather(t *testing.T) {
+	c := New()
+	m := mlxc.New()
+	defer m.Close()
+	const E, out, in, K, seq = 4, 8, 32, 2, 3
+	w := rndSeed(E*out*in, 61)
+	ids := []int32{0, 3, 1, 2, 3, 0} // [1, seq, K]
+	x := rndSeed(seq*in, 62)
+	xk := rndSeed(seq*K*in, 63)
+	for _, tc := range []struct {
+		name string
+		x    []float32
+		xs   []int
+	}{
+		{"one vector per token", x, []int{1, seq, 1, 1, in}},
+		{"one vector per slot", xk, []int{1, seq, K, 1, in}},
+	} {
+		diffOK(t, "GatherDenseMatmul "+tc.name, 1e-5,
+			c.Floats(c.GatherDenseMatmul(c.FromFloats(tc.x, tc.xs...), c.FromFloats(w, E, out, in), c.FromInt32(ids, 1, seq, K))),
+			m.Floats(m.GatherDenseMatmul(m.FromFloats(tc.x, tc.xs...), m.FromFloats(w, E, out, in), m.FromInt32(ids, 1, seq, K))))
+	}
+}

@@ -49,6 +49,12 @@ func DecodeFloats(dtype string, raw []byte) ([]float32, error) {
 			out[i] = dec(binary.LittleEndian.Uint16(raw[2*i:]))
 		}
 		return out, nil
+	case "F8_E4M3":
+		out := make([]float32, len(raw))
+		for i, b := range raw {
+			out[i] = E4M3(b)
+		}
+		return out, nil
 	}
 	return nil, fmt.Errorf("safetensors: cannot decode floats from %q", dtype)
 }

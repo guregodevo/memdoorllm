@@ -41,7 +41,7 @@ func LoadTensor(b engine.Backend, st *safetensors.File, name string) (engine.Ten
 // order given, as one tensor [len(rows), …]: a projection's rows taken
 // apart (a latent attention's kv_b_proj, keys' rows and values').
 func LoadTensorRows(b engine.Backend, st *safetensors.File, name string, rows []int) (engine.Tensor, error) {
-	dt, shape, raw, err := st.Get(name)
+	dt, shape, raw, err := readWeight(st, name)
 	if err != nil {
 		return nil, err
 	}
@@ -73,7 +73,7 @@ func LoadTensorRows(b engine.Backend, st *safetensors.File, name string, rows []
 // LoadTensorAs is a named tensor read in another shape of as many
 // elements: a stack of heads' projections as one projection.
 func LoadTensorAs(b engine.Backend, st *safetensors.File, name string, shape ...int) (engine.Tensor, error) {
-	dt, sh, raw, err := st.Get(name)
+	dt, sh, raw, err := readWeight(st, name)
 	if err != nil {
 		return nil, err
 	}
@@ -96,7 +96,7 @@ func LoadTensorAs(b engine.Backend, st *safetensors.File, name string, shape ...
 
 // loadTensor reads a named tensor from the safetensors file into the backend.
 func loadTensor(b engine.Backend, st *safetensors.File, name string) (engine.Tensor, error) {
-	dt, shape, raw, err := st.Get(name)
+	dt, shape, raw, err := readWeight(st, name)
 	if err != nil {
 		return nil, err
 	}
@@ -105,6 +105,9 @@ func loadTensor(b engine.Backend, st *safetensors.File, name string) (engine.Ten
 	}
 	edt, err := stDType(dt)
 	if err != nil {
+		if dt == "F8_E4M3" { // an fp8 weight the description did not read a block size for
+			return nil, fmt.Errorf("%s: fp8 weights need the checkpoint's weight_block_size (quantization_config), which its config does not give", name)
+		}
 		return nil, fmt.Errorf("%s: %w", name, err)
 	}
 	return b.FromRaw(edt, raw, shape...), nil
@@ -126,6 +129,18 @@ func nativeWeight(b engine.Backend, name, dt string, raw []byte, shape []int) (e
 		return nil, fmt.Errorf("%s: %w", name, err)
 	}
 	return w, nil
+}
+
+// readWeight is a tensor's bytes as the backend will hold them: an fp8
+// weight with block scales the description names (SetFP8Block) is decoded
+// to BF16 here, so every reader (a whole weight, some rows, one reshaping)
+// sees one layout.
+func readWeight(st *safetensors.File, name string) (string, []int, []byte, error) {
+	if bs := st.FP8BlockSize(); bs > 0 && isFP8Weight(st, name) {
+		shape, enc, err := fp8BF16(st, name, bs)
+		return "BF16", shape, enc, err
+	}
+	return st.Get(name)
 }
 
 // QuantEmbedding is an affine-quantized embedding table (weight/scales/biases),

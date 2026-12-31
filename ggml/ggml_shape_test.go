@@ -87,6 +87,31 @@ func TestGatherQuantMatmulMatchesCPU(t *testing.T) {
 	}
 }
 
+// The MoE gather over dense weights (an fp8 checkpoint's experts decoded to
+// bf16 at load, DeepSeek V3 as published): one vector a token for gate/up,
+// one a slot for down, against the CPU backend's gather.
+func TestGatherDenseMatmulMatchesCPU(t *testing.T) {
+	g := New()
+	defer g.Close()
+	c := cpu.New()
+	const E, out, in, K, seq = 4, 8, 32, 2, 3
+	w := rnd(E*out*in, 51)
+	ids := []int32{0, 3, 1, 2, 3, 0} // [1, seq, K]
+	gW, cW := g.FromFloats(w, E, out, in), c.FromFloats(w, E, out, in)
+	gI, cI := g.FromInt32(ids, 1, seq, K), c.FromInt32(ids, 1, seq, K)
+	x := rnd(seq*in, 52)
+	relOK(t, "dense gather, one vector per token (gate/up)", 1e-5,
+		g.Floats(g.GatherDenseMatmul(g.FromFloats(x, 1, seq, 1, 1, in), gW, gI)),
+		c.Floats(c.GatherDenseMatmul(c.FromFloats(x, 1, seq, 1, 1, in), cW, cI)))
+	xk := rnd(seq*K*in, 53)
+	relOK(t, "dense gather, one vector per slot (down)", 1e-5,
+		g.Floats(g.GatherDenseMatmul(g.FromFloats(xk, 1, seq, K, 1, in), gW, gI)),
+		c.Floats(c.GatherDenseMatmul(c.FromFloats(xk, 1, seq, K, 1, in), cW, cI)))
+	if got := g.GatherDenseMatmul(g.FromFloats(x, 1, seq, 1, 1, in), gW, gI).Shape(); fmt.Sprint(got) != fmt.Sprint([]int{1, seq, K, 1, out}) {
+		t.Fatalf("shape [lead…, K, 1, out]: %v", got)
+	}
+}
+
 // An 8-bit affine weight (the MoE routers) has no ggml block type: it goes
 // to the device as f16 and must still match the oracle.
 func TestEightBitWeightsMatchCPU(t *testing.T) {
