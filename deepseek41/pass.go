@@ -40,6 +40,10 @@ type Host struct {
 	// stack's caches do (and llama.cpp's by default): the key the token's
 	// own query reads too. False: f32, the reference's.
 	HalfKeys bool
+	// pickInOrder takes equal index scores in index order, not the
+	// reference's (engine.HostTopK): a test's, to show a fixture has no
+	// tie at the edge of a pick.
+	pickInOrder bool
 }
 
 // OpenHost decodes a model's weights.
@@ -398,6 +402,20 @@ func (m *Host) attention(cv *Conversation, l int, x []float32) []float32 {
 	return matvec(m.w[b+"attn_output_b.weight"], low, m.Hidden)
 }
 
+// topK is the k highest of v: between equal scores what llama.cpp on a CPU
+// takes, or the lower index with pickInOrder.
+func (m *Host) topK(v []float32, k int) []int {
+	if !m.pickInOrder {
+		return engine.HostTopK(v, k)
+	}
+	at := make([]int, len(v))
+	for i := range at {
+		at[i] = i
+	}
+	sort.SliceStable(at, func(a, b int) bool { return v[at[a]] > v[at[b]] })
+	return at[:k]
+}
+
 // half is x as a cache of half floats keeps it, with HalfKeys.
 func (m *Host) half(x []float32) []float32 {
 	if m.HalfKeys {
@@ -498,7 +516,7 @@ func (m *Host) compressed(cv *Conversation, l int, x, qr []float32) []int {
 		}
 		best[(n-1)/bs] += 1e30 // the newest row's block is always kept
 		cv.cand = map[int]bool{}
-		for _, blk := range engine.HostTopK(best, min(m.CandBlocks, len(best))) {
+		for _, blk := range m.topK(best, min(m.CandBlocks, len(best))) {
 			cv.cand[blk] = true
 		}
 	case m.CandSource >= 0 && m.CandSource < l && cv.cand != nil:
@@ -508,7 +526,7 @@ func (m *Host) compressed(cv *Conversation, l int, x, qr []float32) []int {
 			}
 		}
 	}
-	cv.picked[l] = engine.HostTopK(score, min(m.TopK, n))
+	cv.picked[l] = m.topK(score, min(m.TopK, n))
 	return cv.picked[l]
 }
 

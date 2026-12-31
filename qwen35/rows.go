@@ -24,13 +24,14 @@ import (
 //   - their index keys, and in the first's slot the scores its values are
 //     weighed by.
 //
-// The picks are made on the host from the scores read back (as Qwen4's
-// indexer past its budget, without a backend's own pick): a step that
-// reads rows is computed as it comes, not recorded. The attention is the
-// scores in f32 over the window's keys and every row under a mask, the
-// layer's sink a column of the softmax: right on every backend, and a
-// prompt's scores grow with its context (the step to take before the real
-// build reads long prompts).
+// The picks are made on the device where the backend picks blocks
+// (engine.BlockPicker: ggml's top-k and its mask of the picks), no score
+// read back; else on the host from the scores read back, as Qwen4's
+// indexer without a backend's pick, and such a step is computed as it
+// comes, not recorded. The attention is the scores in f32 over the
+// window's keys and every row under a mask, the layer's sink a column of
+// the softmax: right on every backend, and a prompt's scores grow with its
+// context (the step to take before the real build reads long prompts).
 
 // Rows is a rank attention's compressed rows: what it makes, picks and
 // reads.
@@ -57,13 +58,23 @@ type Rows struct {
 
 // rowPass is what the layers of one forward share: each source layer's
 // slots and index keys after it ran ([1, 1, T, hd] and [1, 1, T, ≥IndexDim]),
-// each index layer's picks (a query row's slots) and the candidate blocks
-// of each query row, nil for none.
+// each index layer's picks as a mask of the slots [L, T], 0 where a query
+// reads and -Inf, and the candidate blocks of each query: on the host a set
+// a query row, nil for none; on the device candMask [L, rows], 0 for a row
+// in them and -1e30.
 type rowPass struct {
 	rows, keys map[int]engine.Tensor
-	picks      map[int][][]int
+	picks      map[int]engine.Tensor
 	cand       []map[int]bool
+	candMask   engine.Tensor
 }
+
+// HostRowPicks makes every pick of rows on the host from the scores read
+// back, on a backend that picks on the device too. Between equal scores the
+// host takes what llama.cpp on a CPU takes (engine.HostTopK) and a device's
+// top-k takes any: the tiny fixture with 2 index heads has such scores (a
+// row no head matches scores exactly 0) and is held with this set.
+var HostRowPicks bool
 
 // yarnFreqs are RoPE's divisors over dims values at base, stretched as
 // YaRN does: a pair's angle is the position's over factor, but for the
@@ -204,43 +215,141 @@ func (r *Rows) make(b engine.Backend, a *Attention, x engine.Tensor, rowsC, keys
 	return rowsC.UpdateKeys(b, slots), keysC.UpdateKeys(b, aux)
 }
 
-// pick is, for each of the L queries at offset, the slots of the rows it
-// reads: of the rows whose tokens it has all read, the TopK by score, a
-// row's the sum over the index heads of relu(index query · index key) times
-// the head's weight. qr is the attention's rank values [1, L, rank], keys
-// the source's index keys. The candidate source keeps besides the
-// CandBlocks blocks of CandBlock rows with the highest score in them, the
-// newest row's always; an index layer after it picks among those blocks'
-// rows alone.
-func (r *Rows) pick(b engine.Backend, a *Attention, x, qr, keys engine.Tensor, offset, L int) [][]int {
+// pick is the mask [L, T] of the slots each of the L queries at offset
+// reads, 0 and -Inf: of the rows whose tokens it has all read, the TopK by
+// score, a row's the sum over the index heads of relu(index query · index
+// key) times the head's weight. qr is the attention's rank values
+// [1, L, rank], keys the source's index keys, a slot a token. The candidate
+// source keeps besides the CandBlocks blocks of CandBlock rows with the
+// highest score in them, the newest row's always; an index layer after it
+// picks among those blocks' rows first.
+func (r *Rows) pick(b engine.Backend, a *Attention, x, qr, keys engine.Tensor, offset, L int) engine.Tensor {
 	d := r.Dims
 	IH, ID := d.IndexHeads, d.IndexDim
 	T := keys.Shape()[2]
+	nb := T / r.Ratio // the rows made: row j is in slot j·Ratio+Ratio-1
+	inf := float32(math.Inf(-1))
+	if nb == 0 {
+		m := make([]float32, L*T)
+		for i := range m {
+			m[i] = inf
+		}
+		return b.FromFloats(m, L, T)
+	}
 	iq := b.Reshape(r.WQ.Forward(b, qr), 1, L, IH, ID)
 	iq = a.rope(b, b.Transpose(a.Rank.front(b, iq), 0, 2, 1, 3), offset) // [1, IH, L, ID]
 	iw := b.ScalarMul(b.Cast(r.WProj.Forward(b, x), engine.F32), float32(1/math.Sqrt(float64(IH*ID))))
-	kt := b.Transpose(b.Reshape(b.Cast(b.Slice(keys, 3, 0, ID), engine.F32), 1, T, ID), 0, 2, 1)
-	s := b.MatMul(b.Reshape(b.Cast(iq, engine.F32), 1, IH*L, ID), kt) // [1, IH·L, T]
+	rk := b.Reshape(b.Slice(b.Slice(keys, 3, 0, ID), 2, 0, nb*r.Ratio), nb, r.Ratio, ID)
+	kt := b.Transpose(b.Reshape(b.Cast(b.Slice(rk, 1, r.Ratio-1, r.Ratio), engine.F32), 1, nb, ID), 0, 2, 1)
+	s := b.MatMul(b.Reshape(b.Cast(iq, engine.F32), 1, IH*L, ID), kt) // [1, IH·L, nb]
 	s = relu(b, b.(engine.LoopOps), s)
-	s = b.Mul(b.Reshape(s, IH, L, T), b.Reshape(b.Transpose(iw, 2, 1, 0), IH, L, 1))
-	scores := b.Floats(b.ScalarMul(b.Mean(s, 0), float32(IH))) // [L, T]
+	s = b.Mul(b.Reshape(s, IH, L, nb), b.Reshape(b.Transpose(iw, 2, 1, 0), IH, L, 1))
+	s = b.Reshape(b.ScalarMul(b.Mean(s, 0), float32(IH)), L, nb)
+	var m engine.Tensor
+	bp, picks := b.(engine.BlockPicker)
+	_, pools := b.(engine.MaxPooler)
+	if _, steps := b.(rowStepper); picks && pools && steps && !HostRowPicks {
+		m = r.pickOn(b, bp, s, offset, L, T, nb)
+		if RowPicksSeen != nil {
+			RowPicksSeen(r.layer, offset, m, r.pickHost(b, b.Floats(s), offset, L, T, nb))
+		}
+	} else {
+		m = r.pickHost(b, b.Floats(s), offset, L, T, nb)
+	}
+	if RowPicked != nil {
+		m = RowPicked(r.layer, offset, s, m)
+	}
+	return m
+}
 
-	p := r.pass
+// RowPicked, when set (by a test), gets each pick, its layer, the first
+// query's position, the rows' scores [L, rows] and the mask [L, T], and
+// returns the mask the queries read by.
+var RowPicked func(layer, offset int, scores, mask engine.Tensor) engine.Tensor
+
+// RowPicksSeen, when set (by a test), gets each pick made on the device
+// and the host's of the same scores: layer, the first query's position and
+// the two masks [L, T].
+var RowPicksSeen func(layer, offset int, device, host engine.Tensor)
+
+// rowStepper is a backend whose host-made inputs of a batched step are
+// filled from each run's offsets (engine.RelRows's StepRowFloats).
+type rowStepper interface {
+	StepRowFloats(offsets []int, f func(offsets []int) []float32, shape ...int) engine.Tensor
+}
+
+// pickOn is pick on the device from the rows' scores s [L, nb]: the
+// backend's pick of blocks of Ratio tokens wholly in a query's past, which
+// the rows are, and its mask of the picks' tokens, of which a row's slot is
+// the last (the others, a waiting token's, are masked for every query). A
+// row outside the candidate blocks scores 1e30 lower, under every row in
+// them and still above one not made yet, which is never read.
+func (r *Rows) pickOn(b engine.Backend, bp engine.BlockPicker, s engine.Tensor, offset, L, T, nb int) engine.Tensor {
+	d, p := r.Dims, r.pass
+	inf := float32(math.Inf(-1))
+	pos := positions(offset, L)
+	if d.CandFrom >= 0 && d.CandFrom < r.layer && p.candMask != nil {
+		s = b.Add(s, p.candMask)
+	}
+	picks, sv := bp.PickBlocks(s, pos, r.Ratio, d.TopK)
+	if d.CandFrom == r.layer {
+		// The blocks' best scores, the newest row's block first of all,
+		// and the CandBlocks highest as a mask of their rows.
+		bs := d.CandBlock
+		nblk := (nb + bs - 1) / bs
+		x := sv
+		if pad := nblk*bs - nb; pad > 0 {
+			low := make([]float32, L*pad)
+			for i := range low {
+				low[i] = inf
+			}
+			x = b.Concat(x, b.FromFloats(low, L, pad), 1)
+		}
+		best := b.(engine.MaxPooler).MaxPool(x, bs)
+		ratio := r.Ratio
+		pin := b.(rowStepper).StepRowFloats(pos, func(ps []int) []float32 {
+			out := make([]float32, len(ps)*nblk)
+			for l, q := range ps {
+				if n := (q + 1) / ratio; n > 0 && (n-1)/bs < nblk {
+					out[l*nblk+(n-1)/bs] = 1e30
+				}
+			}
+			return out
+		}, L, nblk)
+		best = b.Add(best, pin)
+		bpicks, bv := bp.PickBlocks(best, pos, 1, d.CandBlocks)
+		bm := bp.PickedMask(bpicks, bv, pos, nblk, 1)      // [L, nblk] of 0 and -Inf
+		bm = b.ScalarMul(b.ScalarAdd(b.Exp(bm), -1), 1e30) // 0, and -1e30 for -Inf
+		rows := b.Add(engine.Zeros(b, L, nblk, bs), b.Reshape(bm, L, nblk, 1))
+		p.candMask = b.Slice(b.Reshape(rows, L, nblk*bs), 1, 0, nb)
+	}
+	slot := make([]float32, T)
+	for t := range slot {
+		if t%r.Ratio != r.Ratio-1 {
+			slot[t] = inf
+		}
+	}
+	return b.Add(bp.PickedMask(picks, sv, pos, T, r.Ratio), b.FromFloats(slot, 1, T))
+}
+
+// pickHost is pick on the host from the rows' scores read back [L, nb].
+func (r *Rows) pickHost(b engine.Backend, scores []float32, offset, L, T, nb int) engine.Tensor {
+	d, p := r.Dims, r.pass
 	if d.CandFrom == r.layer {
 		p.cand = make([]map[int]bool, L)
 	}
 	inf := float32(math.Inf(-1))
 	bs := d.CandBlock
-	out := make([][]int, L)
-	for i := range out {
+	mask := make([]float32, L*T)
+	for i := range mask {
+		mask[i] = inf
+	}
+	for i := 0; i < L; i++ {
 		n := (offset + i + 1) / r.Ratio
 		if n == 0 {
 			continue
 		}
-		sc := make([]float32, n)
-		for j := range sc {
-			sc[j] = scores[i*T+j*r.Ratio+r.Ratio-1]
-		}
+		sc := append([]float32(nil), scores[i*nb:i*nb+n]...)
 		switch {
 		case d.CandFrom == r.layer:
 			best := make([]float32, (n+bs-1)/bs)
@@ -263,10 +372,10 @@ func (r *Rows) pick(b engine.Backend, a *Attention, x, qr, keys engine.Tensor, o
 			}
 		}
 		for _, j := range engine.HostTopK(sc, min(d.TopK, n)) {
-			out[i] = append(out[i], j*r.Ratio+r.Ratio-1)
+			mask[i*T+j*r.Ratio+r.Ratio-1] = 0
 		}
 	}
-	return out
+	return b.FromFloats(mask, L, T)
 }
 
 // forwardRows is Forward for a layer that reads compressed rows: x
@@ -297,19 +406,16 @@ func (a *Attention) forwardRows(b engine.Backend, x engine.Tensor, cache, rowsC,
 	Tk, Tr := k.Shape()[2], rows.Shape()[2]
 	T := Tk + Tr
 	inf := float32(math.Inf(-1))
-	mask := make([]float32, L*T)
-	for i := range mask {
-		mask[i] = inf
-	}
+	window := make([]float32, L*Tk)
 	for i := 0; i < L; i++ {
 		at := Tk - L + i // the query's own key
-		for t := max(0, at-a.Window+1); t <= at; t++ {
-			mask[i*T+t] = 0
-		}
-		for _, s := range picks[i] {
-			mask[i*T+Tk+s] = 0
+		for t := 0; t < Tk; t++ {
+			if t > at || t <= at-a.Window {
+				window[i*Tk+t] = inf
+			}
 		}
 	}
+	mask := b.Concat(b.FromFloats(window, L, Tk), picks, 1)
 	dt := engine.F32
 	rr, hasDT := b.(engine.RawReader)
 	if hasDT {
@@ -317,7 +423,7 @@ func (a *Attention) forwardRows(b engine.Backend, x engine.Tensor, cache, rowsC,
 	}
 	keys := b.Reshape(b.Concat(b.Cast(k, engine.F32), b.Cast(rows, engine.F32), 2), 1, T, hd)
 	scores := b.ScalarMul(b.MatMul(b.Reshape(b.Cast(q, engine.F32), 1, H*L, hd), b.Transpose(keys, 0, 2, 1)), a.Scale)
-	scores = b.Add(b.Reshape(scores, H, L, T), b.FromFloats(mask, L, T))
+	scores = b.Add(b.Reshape(scores, H, L, T), mask)
 	sink := b.Add(engine.Zeros(b, H, L, 1), b.Reshape(a.Sinks, H, 1, 1))
 	w := b.Slice(b.Softmax(b.Concat(sink, scores, 2), 2), 2, 1, T+1)
 	out := b.Reshape(b.MatMul(b.Reshape(w, 1, H*L, T), keys), 1, H, L, hd)

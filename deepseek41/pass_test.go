@@ -249,3 +249,41 @@ func TestHostPassWithTheLookupIsLlamaCpps(t *testing.T) {
 		}
 	}
 }
+
+// rows/ is the whole model with 16 index heads, llama.cpp's too, and no
+// query has two rows or two candidate blocks of one score at the edge of
+// its pick: taking equal scores in index order gives the same logits as
+// taking them in the reference's order. A device's pick is held to it.
+func TestHostPassOfTheRowsModelHasNoTiedPicks(t *testing.T) {
+	set, err := gguf.OpenSet("testdata/rows/model.gguf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { set.Close() })
+	m, err := OpenHost(set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens, want := reference(t, "rows/logits.f32", m.Vocab)
+	worst, other := against(t, m, tokens, want)
+	t.Logf("against llama.cpp: largest difference %.2g, the highest logit another at %d of %d tokens", worst, other, len(tokens))
+	if worst > 1e-4 || other > 0 {
+		t.Errorf("largest difference %.3g (limit 1e-4), %d tokens with another highest logit", worst, other)
+	}
+	m.pickInOrder = true
+	// The same rows, added in another order: f32's noise and no more.
+	if d, _ := against(t, m, tokens, want); d > 1e-4 {
+		t.Errorf("equal scores taken in index order: %.3g from llama.cpp, %.3g in the reference's order: a tie at the edge of a pick", d, worst)
+	}
+	// tiny/, with 2 index heads, has such ties: the check sees them.
+	tiny, _ := tiny(t)
+	h, err := OpenHost(tiny)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.pickInOrder = true
+	tokens, want = reference(t, "tiny/logits.f32", h.Vocab)
+	if d, _ := against(t, h, tokens, want); d < 1e-3 {
+		t.Errorf("tiny/ with equal scores taken in index order is %.3g from llama.cpp: its ties were expected to show", d)
+	}
+}

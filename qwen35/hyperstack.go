@@ -62,7 +62,7 @@ func loadHyperStack(b engine.Backend, st *safetensors.File, prefix string, cfg q
 	var err error
 	if d.HCSinkhorn > 0 {
 		if d.Rows != nil {
-			h.rows = &rowPass{rows: map[int]engine.Tensor{}, keys: map[int]engine.Tensor{}, picks: map[int][][]int{}}
+			h.rows = &rowPass{rows: map[int]engine.Tensor{}, keys: map[int]engine.Tensor{}, picks: map[int]engine.Tensor{}}
 			for i, l := range d.Layers {
 				if l.Ratio == 0 {
 					continue
@@ -261,6 +261,12 @@ func (m *Model) hyperForward(b engine.Backend, idsT engine.Tensor, S, offset int
 // the picks made on b's device (RowsPastBudget). Else past it a row's keys
 // are picked on the host.
 func (m *Model) RecordsAt(b engine.Backend, offsets []int) bool {
+	if m.hc != nil && m.hc.rows != nil {
+		// Compressed rows: each conversation's step is a forward of its
+		// own, on its own caches and masks (rows.go), whichever way its
+		// rows are picked. Not a step to record.
+		return false
+	}
 	if m.hc == nil || m.cells != nil || RowsPastBudget(b) {
 		return true
 	}
@@ -292,7 +298,7 @@ func RecordsUnder(budget int, offsets []int) bool {
 func (m *Model) hyperBatch(b engine.Backend, idsT engine.Tensor, offsets []int, caches [][]qwen.LayerCache, held *RowsOn) engine.Tensor {
 	B := len(offsets)
 	ids := b.Ints(idsT)
-	if !m.RecordsAt(b, offsets) || m.hc.rows != nil { // compressed rows: a conversation at a time (rows.go)
+	if !m.RecordsAt(b, offsets) {
 		return m.hyperRowsAlone(b, ids, offsets, caches, held)
 	}
 	linear := func(at int) []*LinearCache {

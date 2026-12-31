@@ -55,6 +55,14 @@ PLE_LAYERS, NGRAM, PER, PD = [1, 4], 4, 2, 4
 PRIMES = [11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53]
 if sys.argv[3:] == ["window"]:
     RATIOS, KV_SRC, IDX_SRC, CAND_SRC, PLE_LAYERS = [0] * 6, [], [], -1, []
+if sys.argv[3:] == ["rows"]:
+    # The whole model with 24 index heads: with 2 a row no head matches
+    # scores exactly 0, and which of two such rows is picked is a sort's
+    # order, not the model's. A device's pick is held to this one. 24 and
+    # not 12 or 16: those have a pick so close that keys kept as half
+    # floats take the other row (the logits 4.1 and 2.2 away); with 8, 24
+    # or 32 heads half floats move the logits 0.01.
+    IH = 24
 LOOKUP = sys.argv[3:4] == ["lookup"]
 if LOOKUP:
     RATIOS, KV_SRC, IDX_SRC, CAND_SRC, PD = [0] * 6, [], [], -1, 256

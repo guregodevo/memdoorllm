@@ -167,7 +167,7 @@ Half of it is the waiting token's slots, which a small state would replace.
 | Latent attention | DeepSeek V3's (`MLAttention`): a rank for the query, a latent for keys and values | one key a token that is its value too, the rotation undone on the output, the output in groups, sinks in this attention (Inkling 2's has them) |
 | Window of 128 | sliding windows a layer (Gemma's, `layerWindows`) | not checked against this attention's one key a token |
 | Compressed rows and their state | yes (`qwen35/rows.go`, 2026-12-31): two caches of keys a source layer, a slot a token | the attention over the window and the rows is scores in f32 under a mask, which grow with a prompt's context; a conversation at a time |
-| Indexer | this one (`Rows.pick`): relu scores weighed a head, the top rows, candidate blocks, picked on the host from the scores read back | the pick on the device (ggml has `ggml_lightning_indexer` and `ggml_top_k` on CUDA), without which a step is not recorded |
+| Indexer | this one (`Rows.pick`): relu scores weighed a head, the top rows, candidate blocks, picked on the device with ggml's top-k and its mask of the picks (2026-12-31), on the host on a backend without them | the scores in one kernel (ggml has `ggml_lightning_indexer` on CUDA) |
 | Streams | Qwen4's (`HyperConnection`): a low-rank mix, a mixer at the end | this form: 24 numbers a block, Sinkhorn, the lagging pre. ggml has `ggml_dsv4_hc_pre`, `_comb`, `_post` on CUDA |
 | Lookup | Qwen4's (`NGramEmbedding`): hashed n-grams, tables read on the host, a gated add | this hash, one table with 48 ranges, the token map, no convolution |
 | Tokenizer and chat template | from `tokenizer.json` | from the GGUF's arrays, or the publisher's files fetched beside the build |
@@ -211,7 +211,7 @@ What it needs for this model, in order. Each step ends with a test on the tiny m
 | 3b | A GGUF's tensors as the checkpoint the loaders read (`safetensors.File`), under the description's names, none read at open | **done**: the checkpoint of `window/`, `quant/` and `tiny/` holds every tensor the description names, with the GGUF's bytes |
 | 4 | The window-only layers run in the stack, on the description: the streams' mix, the attention, the router's √softplus and this clamp, the shared expert, the build's weight types | **done on ggml's CPU backend**: `window/` and `quant/` give llama.cpp's top token for all 36 tokens, a token at a time, as a prompt, and three conversations on the batch decoder; `window/` on the block store too |
 | 5 | The lookup: this hash, one table with a range a head, the token map | **done on ggml's CPU backend and Metal** (2026-12-31): `lookup/`, below. The host pass first, then the stack, the table's rows read where they lie in the file |
-| 6 | Compressed rows and their state, this indexer, candidate blocks | **done on ggml's CPU backend and Metal** (2026-12-31): all 36 tokens of `tiny/`, below. A conversation at a time, the picks on the host |
+| 6 | Compressed rows and their state, this indexer, candidate blocks | **done on ggml's CPU backend and Metal** (2026-12-31): all 36 tokens of `tiny/` and `rows/`, below. A conversation at a time; the picks on the device |
 | 7 | Several conversations in one step (rule 3) | each gets the logits it gets alone |
 | 8 | The real build on two cards | #560's own list |
 
@@ -432,10 +432,9 @@ hold its values and its scores until the second comes, so a conversation is cut 
 token and a pair is the same bits whether its tokens came in one forward or two (both
 are rounded to the cache's half floats first).
 
-**How it is read.** The index layer's scores are read back and the rows picked on the
-host, as Qwen4's indexer without a backend's pick. So a step that reads rows is not
-recorded (rule 3a), and a batched step runs its conversations one after another (rule
-3): step 7. The attention is the scores in f32 over the window's keys and every slot
+**How it is read.** The rows are picked on the device, below. A batched step still runs
+its conversations one after another, each a forward on its own caches and masks, and is
+not recorded (rules 3 and 3a): step 7. The attention is the scores in f32 over the window's keys and every slot
 under a mask, the sink a column of the softmax: for a prompt of L tokens at a context
 of T, 64 heads × L × 2T scores, 4.3 GB for 2,048 tokens at 4,096. No path asks the
 device for that room yet (rule 19). Both are to do before the real build reads a long
@@ -451,7 +450,37 @@ read it and stay, so a prompt's later tokens are 1e-4 to 2.5e-3 from the host pa
 where a window forgets in 4 tokens. Until that token the prompt is within 4e-6, and its
 earlier tokens do not move when a later one changes.
 
-**Not run:** CUDA; a near-tied pick of rows on a device (none parted on Metal).
+**Not run:** CUDA.
+
+### The pick on the device (`rows/`, 2026-12-31)
+
+An index layer's pick reads no score back: the rows' scores go to the backend's pick of
+blocks wholly in a query's past (`engine.BlockPicker`, ggml's top-k), which a row of 1
+or 2 tokens is, and to its mask of the picks' tokens, of which a row's slot is the
+last. Candidate blocks are a max pool of the scores (`engine.MaxPooler`, new), the
+newest block raised by an input of the queries' positions, and the same pick over
+blocks; a row outside them scores 1e30 lower. No C was written: these are the ops
+Qwen4's indexer runs on a card. A backend without them picks on the host as before.
+
+`rows/` is `tiny/` with 24 index heads. `tiny/`'s 2 heads leave rows that score exactly
+0, and which of two is picked is a sort's order: the host takes llama.cpp's
+(`engine.HostTopK`), a device's top-k any, so `tiny/` is held with the picks on the
+host (`qwen35.HostRowPicks`) and the device's pick on `rows/`. 24 and not 12 or 16
+heads: at seed 41 those have a pick so close that keys kept as half floats take the
+other row (the host pass moves 4.1 and 2.2); with 24, 0.01.
+
+| Check | Result |
+|---|---|
+| The host pass on `rows/` against llama.cpp | 8.1e-6; with equal scores taken in index order, the same to 1e-4 (on `tiny/` that order is caught) |
+| Every pick on the device against the host's of the same scores: 110 picks, 215 queries, a token at a time and a prompt | the same mask, slot for slot |
+| A prompt's forward, graphs computed | 1 with the picks on the device, 4 on the host (one more an index layer) |
+| The stack on `rows/`, ggml's CPU backend, picks on the device: a token at a time, a prompt, a prompt and a reply, three conversations in a step | within 9.4e-4 of the host pass, 9.7e-3 of llama.cpp (limits 5e-3 and 2e-2), every top token the same; it passes with the picks on the host too |
+| The device pick broken 5 ways (candidate blocks ignored, the newest block not raised, one row fewer, one block fewer, the waiting token's slot read) | each caught |
+| On an M4's Metal | passes: the device's picks are the host's of its own scores; read as a prompt, 2 of 554 queries take another row than the CPU, a near tie its rounding moves (the logits 0.79 away), so the test sets a device's rows as the CPU's and holds the scores they are picked by to the CPU's: within 0.022 (limit 0.03) |
+
+**Not done:** CUDA was not run. The step is not recorded yet: that needs the batched
+step on pools (step 7), which the pick no longer stands in the way of. Nothing was
+timed.
 
 ## The pass on the host
 
