@@ -3,6 +3,7 @@ package hostfit
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -29,5 +30,42 @@ func TestASnapshotWithAShardMissingIsNotInstalled(t *testing.T) {
 		if got := hasWeights(dir); got != tc.want {
 			t.Errorf("%v: hasWeights = %v, want %v", tc.files, got, tc.want)
 		}
+	}
+}
+
+// TestAModelOfAnyPublisherIsListed: a model is listed by its weights in the
+// cache, whoever published it: DefaultOrg's by its bare name and first,
+// another's by org/name. Marlin-4B's conversion was fetched whole and the
+// server answered "not installed": its publisher was not in a list.
+func TestAModelOfAnyPublisherIsListed(t *testing.T) {
+	cache := t.TempDir()
+	t.Setenv("HF_HUB_CACHE", cache)
+	for _, d := range []string{"models--archaicgaggles--Marlin-4B-MLX-4bit", "models--" + DefaultOrg + "--Qwen3.5-4B-4bit", "models--some-org--a--b"} {
+		dir := filepath.Join(cache, d, "snapshots", "abc")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "model.safetensors"), []byte("w"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A repository with no weights (a GGUF build, a dataset's directory) is not a model here.
+	if err := os.MkdirAll(filepath.Join(cache, "models--bartowski--Some-GGUF", "snapshots", "abc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ListInstalled()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, m := range got {
+		names = append(names, m.Name)
+		if RepoDir(m.Name) != filepath.Base(filepath.Dir(filepath.Dir(m.Path))) {
+			t.Errorf("%s: its name leads to %s, its files are in %s", m.Name, RepoDir(m.Name), m.Path)
+		}
+	}
+	want := []string{"Qwen3.5-4B-4bit", "archaicgaggles/Marlin-4B-MLX-4bit", "some-org/a--b"}
+	if !slices.Equal(names, want) {
+		t.Fatalf("listed %q, want %q", names, want)
 	}
 }
