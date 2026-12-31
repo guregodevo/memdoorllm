@@ -1,7 +1,7 @@
 <h1 align="center">memdoorllm</h1>
 
 <h3 align="center">Faster than vLLM for coding agents, on one GPU.</h3>
-<p align="center">A team of 8 coding agents gets 1.8× as much done on one GPU as on vLLM.<br>One Go binary. No Python.</p>
+<p align="center"><b>The inference engine for agentic development.</b><br>A team of 8 coding agents gets 1.8× as much done on one GPU as on vLLM.</p>
 
 <p align="center">
   <a href="#why-memdoorllm">Why</a> · <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
@@ -17,11 +17,11 @@
   <img alt="Platforms" src="https://img.shields.io/badge/macOS%20(Apple%20silicon)%20%C2%B7%20Linux%20amd64%20%C2%B7%20arm64-lightgrey">
 </p>
 
-**Open source, Apache 2.0, and yours to run.** An OpenAI-compatible server for your coding agents, and a Go library that runs a model inside your program.
+**Open source, Apache 2.0, and yours to run.** Point your coding agents at it as an OpenAI-compatible server. One Go binary, no Python.
 
-memdoorllm is the software that runs an AI model on a graphics card (GPU) you own or rent. A coding agent sends it a request and it writes the reply. The faster it runs, the more work one GPU does and the less each agent costs.
+memdoorllm runs the model behind your coding agents, on a graphics card (GPU) you own or rent. An agent does not chat: it sends many requests for one task, each with a long prompt that starts like the last one, and it works beside other agents on the same card. memdoorllm is built for that load. The more requests one GPU finishes, the less each agent costs.
 
-vLLM is a widely used open-source engine for the same job. The comparisons with it below were run on the same card, an NVIDIA RTX 5090, one engine at a time. Speed is in tokens a second: how fast the reply is written.
+vLLM is a widely used open-source engine for serving models. The comparisons with it below were run on the same card, an NVIDIA RTX 5090, one engine at a time. Speed is in tokens a second: how fast the reply is written.
 
 <a id="what-is-memdoorllm"></a>
 <a id="where-it-is-good"></a>
@@ -29,22 +29,23 @@ vLLM is a widely used open-source engine for the same job. The comparisons with 
 
 ## Why memdoorllm
 
-| Strength | What it means | Measured |
+| For coding agents | What it means | Measured |
 | --- | --- | --- |
 | **More agent work from one GPU** | A team of 8 coding agents gets 1.8× as much done as on vLLM, and each request comes back in half the time | Qwen3.8-27B: 144–149 requests finished in 5 minutes against 80–83; a median request of 13.8–15.2 s against 29.6–29.9 s |
-| **Faster replies** | One user gets the reply 13% to 23% faster than on vLLM, on all three models measured | Qwen3.8-27B 84.0 tokens a second against 74.6, Muse Glimmer 30B 78.0 against 63.4, Inkling 2 Mini 199.0 against 171.2 |
-| **The same quality** | The speed does not come from a weaker model: both engines predict four test texts equally well | Muse Glimmer 30B, perplexity (lower is better): 7.14, 2.01, 4.63, 1.14 against vLLM's 7.25, 2.02, 4.53, 1.13 |
 | **A team shares one prompt** | Agents that work from the same instructions keep one copy in GPU memory, not one each: 40% more output from the same card | 7 agents on a 9,000-word prompt, RTX 3090: 147 to 206 tokens a second |
-| **Large models on small cards** | A model larger than the card's memory still runs | Qwen4-35B-A3B on a 32 GB card; Inkling 2 Mini on a host with less memory than the model |
-| **New models without new code** | The engine reads how a model is built from the model's own files, so a new release can run with no engineering work | Muse Glimmer 30B runs with no code of its own, and is ahead of vLLM on every load measured |
-| **Ahead on a laptop too** | Faster than llama.cpp and Ollama, the two common engines on a Mac | Qwen3-8B on a 16 GB M4: 22.8 tokens a second against 19.9 and 20.3 |
-| **One file to install** | One binary, no Python, no root | Apple silicon, NVIDIA cards, any CPU |
+| **Faster turns** | Each agent gets its reply 13% to 23% faster than on vLLM, on all three models measured | Qwen3.8-27B 84.0 tokens a second against 74.6, Muse Glimmer 30B 78.0 against 63.4, Inkling 2 Mini 199.0 against 171.2 |
+| **Tool calls that parse** | A grammar keeps every tool call well-formed, so an agent's turn is not lost to a broken call | Returned as OpenAI `tool_calls` ([Serve](docs/serve.md)) |
+| **Decisions from one read** | An agent's yes/no, choice and score questions are answered without writing a reply | `POST /v1/systemone` ([Decisions](docs/decisions.md)) |
+| **The same quality** | The speed does not come from a weaker model: both engines predict four test texts equally well | Muse Glimmer 30B, perplexity (lower is better): 7.14, 2.01, 4.63, 1.14 against vLLM's 7.25, 2.02, 4.53, 1.13 |
+| **Large coding models on small cards** | A model larger than the card's memory still runs | Qwen4-35B-A3B on a 32 GB card; Inkling 2 Mini on a host with less memory than the model |
+| **The newest model, without new code** | The engine reads how a model is built from the model's own files, so a new release can run with no engineering work | Muse Glimmer 30B runs with no code of its own, and is ahead of vLLM on every load measured |
+| **From a laptop to a GPU box** | One binary, no Python, no root; ahead of llama.cpp and Ollama on a Mac | Qwen3-8B on a 16 GB M4: 22.8 tokens a second against 19.9 and 20.3 |
 
 Every number and the commands behind it: [Benchmarks](docs/benchmarks.md).
 
 <a id="where-it-is-going"></a>
 
-**Where it is going.** Open models are getting much larger while using a small part of themselves for each token ("flash" models), and a new one ships every few weeks. memdoorllm's aim is to run them for a whole team on one machine, on the day they ship: [Roadmap](docs/roadmap.md).
+**Where it is going.** Open models are getting much larger while using a small part of themselves for each token ("flash" models), and a new one ships every few weeks. memdoorllm's aim is to run them for a whole team of agents on one machine, on the day they ship: [Roadmap](docs/roadmap.md).
 
 ## Models
 
@@ -169,7 +170,7 @@ memdoorllm takes the GPU when it finds one and works out the rest when the model
 
 ## Tools
 
-**[Memdoor](https://memdoor.ai)**, the terminal coding agent, and any client of the OpenAI API: `GET /v1/models` and `POST /v1/chat/completions`, streamed or not, with tools.
+**[Memdoor](https://memdoor.ai)**, the terminal coding agent, and any coding agent that speaks the OpenAI API: `GET /v1/models` and `POST /v1/chat/completions`, streamed or not, with tools.
 
 ```bash
 memdoor connect local --base http://localhost:8090/v1
