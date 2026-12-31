@@ -417,6 +417,13 @@ func LoadGatedDeltaNet(b engine.Backend, st *safetensors.File, prefix string, cf
 	if d.ConvW, err = qwen.LoadTensor(b, st, prefix+".conv1d.weight"); err != nil {
 		return nil, err
 	}
+	// A checkpoint as PyTorch stores it keeps the filters [C, 1, K], MLX's
+	// conversions [C, K, 1]: the same values in the same order. Read as
+	// [C, K, 1], the first took K for 1 and ended the server in ggml's reshape
+	// (SimeronAI/Marlin-4B, 2026-12-31).
+	if sh := d.ConvW.Shape(); len(sh) == 3 && sh[1] == 1 && sh[2] > 1 {
+		d.ConvW = b.Reshape(d.ConvW, sh[0], sh[2], 1)
+	}
 	if d.DtBias, err = qwen.LoadTensor(b, st, prefix+".dt_bias"); err != nil {
 		return nil, err
 	}
