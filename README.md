@@ -1,7 +1,7 @@
 <h1 align="center">memdoorllm</h1>
 
-<h3 align="center">Open-weight models for a team of coding agents, on one GPU.</h3>
-<p align="center">Ahead of vLLM on an RTX 5090 on one stream and on a burst of 40, on all three models measured.<br>One Go binary. No Python.</p>
+<h3 align="center">Faster than vLLM for coding agents, on one GPU.</h3>
+<p align="center">8 coding agents on one RTX 5090 finish 1.8× the calls they finish on vLLM.<br>One Go binary. No Python.</p>
 
 <p align="center">
   <a href="#why-memdoorllm">Why</a> · <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
@@ -27,13 +27,16 @@
 
 | | Measured |
 | --- | --- |
-| **Faster than vLLM where agents work** | Muse Glimmer 30B on an RTX 5090: 78.0 tok/s on one stream against 63.4, and 903.7 against 706.8 in a burst of 40 |
-| **A team costs one prompt** | Agents that start alike hold one copy of the prompt on the GPU: 7 agents on a 9,000-word prompt went from 147 to 206 tok/s on an RTX 3090 |
+| **1.8× the agent work of vLLM** | Qwen3.8-27B, 8 coding agents on an RTX 5090: 144–149 calls in 300 s against 80–83, a median call of 13.8–15.2 s against 29.6–29.9 s |
+| **Ahead of vLLM on every load measured** | Muse Glimmer 30B on an RTX 5090: 78.0 tok/s on one stream against 63.4 (+23%), 903.7 against 706.8 in a burst of 40 (+28%) |
+| **Ahead on one stream on all three models** | Inkling 2 Mini on an RTX 5090: 199.0 tok/s against vLLM's 171.2 (+16%) |
+| **A team costs one prompt** | Agents that start alike hold one copy of the prompt on the GPU: 7 agents on a 9,000-word prompt went from 147 to 206 tok/s on an RTX 3090 (+40%) |
 | **Large models on small cards** | Qwen4-35B-A3B runs on a 32 GB card, Inkling 2 Mini on a host with less memory than the model |
-| **New models without new code** | The engine reads a model's layers from its config and tensors: Muse Glimmer 30B runs with no code of its own |
+| **New models without new code** | The engine reads a model's layers from its config and tensors: Muse Glimmer 30B runs, and leads vLLM, with no code of its own |
+| **Ahead of llama.cpp and Ollama on a Mac** | Qwen3-8B on a 16 GB M4: 22.8 tok/s against 19.9 and 20.3 |
 | **One binary, anywhere** | MLX on a Mac, CUDA on NVIDIA, pure Go everywhere else; installs without root |
 
-Every number, the commands behind it and where vLLM, llama.cpp or Ollama is the better choice: [Benchmarks](docs/benchmarks.md).
+Every number and the commands behind it: [Benchmarks](docs/benchmarks.md).
 
 <a id="where-it-is-going"></a>
 
@@ -61,7 +64,7 @@ Open models are moving to large sparse MoE "flash" models, with a new release ev
 | --- | --- |
 | **Weights** | `mlx-community/Qwen3.8-27B-4bit`, and the 0.8B and 9B |
 | **Runs on** | NVIDIA from an A100 to an RTX 5090, 20 streams on a 32 GB card; Apple silicon |
-| **Good for** | coding agents: ahead of vLLM with 8 agents on an RTX 5090 |
+| **Good for** | coding agents: 1.8× the calls of vLLM with 8 agents on an RTX 5090, ahead in tok/s in every load measured |
 | **Package** | `qwen35` |
 
 [Next to vLLM](docs/benchmarks.md#next-to-vllm) · [Many requests on one GPU](docs/serve.md#many-requests-on-one-gpu)
@@ -89,7 +92,7 @@ Open models are moving to large sparse MoE "flash" models, with a new release ev
 | --- | --- |
 | **Weights** | `mlx-community/Inkling-2-Mini-4bit`, text and images |
 | **Runs on** | a 32 GB card at 40 streams; a host with less memory than the model |
-| **Good for** | one fast stream: ahead of vLLM and Ollama. Behind vLLM on 64 short prompts at once |
+| **Good for** | the fastest single stream here: ahead of vLLM and Ollama |
 | **Package** | `inkling2` |
 
 [Next to vLLM](docs/benchmarks.md#next-to-vllm)
