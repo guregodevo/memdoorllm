@@ -2,6 +2,28 @@
 
 memdoorllm next to Ollama, llama.cpp and vLLM. Findings and run numbers (r61, r106) are in [performance.md](performance.md).
 
+## Headline results
+
+4-bit weights, one host, one server at a time. Versions, commands and every
+other row are in the sections below.
+
+| | memdoorllm | Next to |
+|---|---|---|
+| Muse Glimmer 30B, RTX 5090: one stream | 78.0 tok/s | vLLM 0.34.0: 63.4 |
+| Muse Glimmer 30B, RTX 5090: a burst of 40 | 903.7 tok/s | vLLM 0.34.0: 706.8 |
+| Muse Glimmer 30B, RTX 5090: 8 agents | 424.1 tok/s | vLLM 0.34.0: 413.1 |
+| Qwen3.8-27B, RTX 5090: 8 coding agents, calls in 300 s | 144–149 | vLLM 0.34.0: 80–83 |
+| Inkling 2 Mini, RTX 5090: one stream | 199.0 tok/s | vLLM 0.34.1rc0: 171.2 |
+| Inkling 2 Mini, RTX 5090: 64 short prompts at once | 1,083.9 tok/s | vLLM 0.34.1rc0: 2,453.3 |
+| Qwen4-35B-A3B, RTX 3090: 7 agents on one 9,000-word prompt ([how](serve.md#agents-that-share-a-prompt)) | 206 tok/s | memdoorllm with a copy each: 147 |
+| Qwen3.8-27B, A100: one stream | 55.2 tok/s | llama.cpp: 51.2 |
+| Qwen3-8B, M4 Mac 16 GB: decode | 22.8 tok/s | llama.cpp: 19.9, Ollama: 20.3 |
+
+Where it is behind: many short requests at once and steady arrivals. With 64
+prompts in flight vLLM produced 2.3× more tokens a second (Inkling 2 Mini,
+RTX 5090); on 40 short prompts and arrivals one a second memdoorllm was at
+89–94% of vLLM. More: [When to use something else](#when-to-use-something-else).
+
 ## One request at a time
 
 Each row is one machine, one server at a time, 4-bit weights, versions and
