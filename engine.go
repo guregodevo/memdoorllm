@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -360,13 +362,63 @@ func openText(modelDir, modelType string, described bool) (*tokenizer.Tokenizer,
 	return tok, nil, nil
 }
 
+// ggufOf is the GGUF a model's path names, else the path as given: a .gguf
+// file is itself; a directory with no safetensors checkpoint and one build
+// in GGUF is that build's file, the first of a split one. A vision tower's
+// file (mmproj-*) is not a build. Several builds in a directory are an
+// error that names them: the file is then given.
+func ggufOf(path string) (string, error) {
+	if strings.HasSuffix(path, ".gguf") {
+		return path, nil
+	}
+	for _, f := range []string{"model.safetensors", "model.safetensors.index.json"} {
+		if _, err := os.Stat(filepath.Join(path, f)); err == nil {
+			return path, nil
+		}
+	}
+	all, _ := filepath.Glob(filepath.Join(path, "*.gguf"))
+	var builds []string
+	for _, f := range all {
+		name := filepath.Base(f)
+		if strings.HasPrefix(name, "mmproj") {
+			continue
+		}
+		if i := strings.LastIndex(name, "-of-"); i >= 6 && !strings.HasSuffix(name[:i], "-00001") {
+			continue // a later file of a split build
+		}
+		builds = append(builds, f)
+	}
+	switch len(builds) {
+	case 0:
+		return path, nil
+	case 1:
+		return builds[0], nil
+	}
+	return "", fmt.Errorf("%s holds %d builds in GGUF (%s): give the file of one", path, len(builds), strings.Join(builds, ", "))
+}
+
 func open(modelDir string, planned bool) (*Engine, error) {
 	// Inkling 2's config nests under text_config in a layout of its own; the
 	// shared loader refuses it, so it is read first.
 	var cfg qwen.Config
 	var ink inkling2.Config
 	var err error
-	if inkling2.Handles(inkling2.ModelType(modelDir)) {
+	// A GGUF's file: the config, the description and the weights are the
+	// file's (qwen35.DescribeGGUF); the tokenizer and the chat template are
+	// the publisher's files beside it.
+	textDir := modelDir
+	if modelDir, err = ggufOf(modelDir); err != nil {
+		return nil, err
+	}
+	isGGUF := strings.HasSuffix(modelDir, ".gguf")
+	var desc blocks.Model
+	var st *safetensors.File
+	if isGGUF {
+		textDir = filepath.Dir(modelDir)
+		if desc, cfg, st, err = qwen35.DescribeGGUF(modelDir); err != nil {
+			return nil, err
+		}
+	} else if inkling2.Handles(inkling2.ModelType(modelDir)) {
 		if ink, err = inkling2.LoadConfig(modelDir); err != nil {
 			return nil, err
 		}
@@ -375,8 +427,12 @@ func open(modelDir string, planned bool) (*Engine, error) {
 		return nil, err
 	}
 	described := !hasFamily(cfg.ModelType)
-	tok, mt, err := openText(modelDir, cfg.ModelType, described)
+	tok, mt, err := openText(textDir, cfg.ModelType, described)
 	if err != nil {
+		if isGGUF {
+			st.Close()
+			return nil, fmt.Errorf("%w (beside a GGUF go its publisher's tokenizer.json and tokenizer_config.json: the file's own tokenizer is not read)", err)
+		}
 		return nil, err
 	}
 	defer func() {
@@ -387,20 +443,20 @@ func open(modelDir string, planned bool) (*Engine, error) {
 	bk := newBackend()
 	setVecdotF32(described)
 	onDescription := onDescription(cfg.ModelType)
-	var desc blocks.Model
-	if onDescription {
+	if onDescription && !isGGUF {
 		c := &cfg
 		if desc, err = describe(modelDir, c); err != nil {
 			return nil, err
 		}
 	}
-	e := &Engine{bk: bk, mtype: cfg.ModelType, stops: map[int32]bool{}, vocab: cfg.Vocab, modelDir: modelDir, window: ContextLength(modelDir)}
+	e := &Engine{bk: bk, mtype: cfg.ModelType, stops: map[int32]bool{}, vocab: cfg.Vocab, modelDir: modelDir, window: ContextLength(textDir)}
 	b := e.bk
 	a := archFor(cfg, desc, onDescription)
 	e.arch = a
-	st, err := safetensors.OpenModel(modelDir)
-	if err != nil {
-		return nil, err
+	if !isGGUF {
+		if st, err = safetensors.OpenModel(modelDir); err != nil {
+			return nil, err
+		}
 	}
 	if desc.FP8Block > 0 { // fp8 weights with block scales, from the description
 		st.SetFP8Block(desc.FP8Block)
@@ -410,12 +466,15 @@ func open(modelDir string, planned bool) (*Engine, error) {
 	if onDescription {
 		hostBytes, _, host = notOnDevice(st, desc)
 	}
-	if w, ok := b.(interface{ WholeWords() bool }); ok && w.WholeWords() {
+	if w, ok := b.(interface{ WholeWords() bool }); ok && w.WholeWords() && !isGGUF { // a GGUF's weights are ggml's types already
 		if cfg, err = qwen.WidenBits(st, cfg, host); err != nil {
 			return nil, err
 		}
 	}
 	weights := deviceWeightBytes(modelDir, st, cfg, host, hostBytes)
+	if isGGUF {
+		weights = tensorBytes(st) - hostBytes // held as the file stores them
+	}
 	resolveStreams(b, a, weights)
 	resolveTokenBudget(b, a, cfg, weights)
 	measured, fitted, unfit := resolveMeasured(b, a, modelDir, max(desc.StateBytes(), a.stateBytes))
@@ -566,7 +625,9 @@ func open(modelDir string, planned bool) (*Engine, error) {
 		}
 	}
 	var peak int64 // the largest graph of the self-check
-	if describedModel != nil {
+	// A GGUF's conventions are its converter's, which the description
+	// reads: nothing for the self-check to search.
+	if describedModel != nil && !isGGUF {
 		bc, err := blocks.ReadConfig(modelDir)
 		if err != nil {
 			return nil, err
