@@ -170,6 +170,25 @@ func (b *Backend) PrefillChunk(tokens int) int {
 	return c
 }
 
+// alignChunks: MEMDOORLLM_ALIGN_CHUNKS=0 leaves a prompt's chunks where
+// their size puts them.
+var alignChunks = envvar.Getenv("MEMDOORLLM_ALIGN_CHUNKS") != "0"
+
+// KeyAlign is engine.KeyAligner: 256 on CUDA. ggml-cuda's flash attention
+// takes the kernels that share a key head's queries (ncols2 > 1) only when
+// the keys number a multiple of FATTN_KQ_STRIDE (fattn.cu,
+// ggml_cuda_flash_attn_ext_mma_f16_get_ncols2); on another count each
+// query head reads the keys by itself. A sliding window's cut is a
+// multiple of it too (engine.WindowFrom).
+func (b *Backend) KeyAlign() int {
+	if !alignChunks || !strings.HasPrefix(b.name, "CUDA") {
+		return 0
+	}
+	return 256
+}
+
+var _ engine.KeyAligner = (*Backend)(nil)
+
 // PrefillChunkRead is engine.PrefillReplanner: the chunk of n tokens that
 // brought the prompt to ctx of its tokens is read. Two chunks of one size
 // give what a context token adds (the slope); the next chunk is planned as

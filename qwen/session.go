@@ -148,6 +148,9 @@ type Session struct {
 	// prompt's experts at once — ~3x faster prefill on Qwen3-30B-A3B.
 	PrefillChunk int
 
+	// KeyAlign ends a prompt's chunks where the keys read number a multiple
+	// of it (0: what the backend asks, engine.KeyAligner).
+	KeyAlign int
 	// ChunkFor is the prefill window for a prompt of tokens, for a model
 	// whose forward costs memory by a count of its own (0: the backend's or
 	// the global one). MLX_PREFILL_CHUNK and PrefillChunk come before it.
@@ -582,12 +585,17 @@ func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, 
 	}
 	// within: the end mark is kept inside the forward that runs past it.
 	within := last > 0 && passMark && passMarkers(s.Caches)
+	align := s.KeyAlign
+	if ka, ok := b.(engine.KeyAligner); ok && align == 0 {
+		align = ka.KeyAlign()
+	}
 	var logits engine.Tensor
 	for i := 0; i < len(suffix); {
 		end := i + chunkSize
 		if end > len(suffix) {
 			end = len(suffix)
 		}
+		end = alignedEnd(P, i, end, len(suffix), align)
 		// A chunk ends at a mark, so the state kept is the one at exactly
 		// that length.
 		for _, at := range []int{want, last} {
@@ -908,4 +916,22 @@ func (s *Session) readBlock(b engine.Backend, sw engine.Sweeper, block []int32, 
 		sw.Unpin(logits)
 	}
 	return floats
+}
+
+// alignedEnd is where the chunk suffix[i:end] of a prompt read from token P
+// ends so that the keys its attention reads, P+end, number a multiple of
+// align: shortened to the multiple below, never lengthened (a chunk's size
+// is what the device has room for). The prompt's last chunk ends with the
+// prompt. ggml-cuda's flash attention shares a key head's queries only on
+// such a count (KeyAligner): a prompt read from token 0 in chunks of 2,048
+// had it by chance, one read from a shared prefix of 37 tokens had it in no
+// chunk, and its attention took 2.6 times as long.
+func alignedEnd(P, i, end, n, align int) int {
+	if align <= 1 || end >= n {
+		return end
+	}
+	if r := (P + end) % align; r != 0 && end-r > i {
+		return end - r
+	}
+	return end
 }

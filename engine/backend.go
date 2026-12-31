@@ -541,6 +541,13 @@ type PrefillChunker interface {
 	PrefillChunk(tokens int) int
 }
 
+// KeyAligner is a backend whose attention over a prompt's keys is faster
+// when they number a multiple of KeyAlign() (0: no preference): a prompt's
+// chunks then end on such a count, whatever token the prompt is read from.
+type KeyAligner interface {
+	KeyAlign() int
+}
+
 // PrefillReplanner is a PrefillChunker told each chunk of a prompt as it
 // is read, n tokens, the prompt then at ctx of its tokens: the size of the
 // next chunk, from what the prompt's chunks took (0: no change).
