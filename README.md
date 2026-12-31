@@ -1,7 +1,7 @@
 <h1 align="center">memdoorllm</h1>
 
-<h3 align="center">Faster than vLLM for coding agents.</h3>
-<p align="center"><b>The inference engine for agentic development.</b><br>A team of 8 coding agents gets 1.8× as much done as on vLLM, on the same GPU.</p>
+<h3 align="center">The inference engine for agentic development.</h3>
+<p align="center">Built for teams of coding agents. Scales out on commodity GPUs.</p>
 
 <p align="center">
   <a href="#why-memdoorllm">Why</a> · <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
@@ -23,7 +23,7 @@ memdoorllm runs the model behind your coding agents, on the GPUs (graphics proce
 
 **Scale out, not up.** MapReduce let many ordinary servers do the work of one large machine. memdoorllm applies the same idea to inference: it splits one model over the commodity GPUs of a machine, so a second consumer GPU adds capacity where the usual answer is a larger datacenter GPU.
 
-vLLM is a widely used open-source engine for serving models. The comparisons with it below were run on the same GPU, an NVIDIA RTX 5090, one engine at a time. Speed is in tokens a second: how fast the reply is written.
+Speed below is in tokens a second: how fast the reply is written.
 
 <a id="what-is-memdoorllm"></a>
 <a id="where-it-is-good"></a>
@@ -33,16 +33,16 @@ vLLM is a widely used open-source engine for serving models. The comparisons wit
 
 | For coding agents | What it means | Measured |
 | --- | --- | --- |
-| **More agent work from the same GPU** | A team of 8 coding agents gets 1.8× as much done as on vLLM, and each request comes back in half the time | Qwen3.8-27B: 144–149 requests finished in 5 minutes against 80–83; a median request of 13.8–15.2 s against 29.6–29.9 s |
+| **Built for a team of agents** | Many agents work at once on one GPU, and each request comes back in seconds | Qwen3.8-27B, 8 coding agents on one RTX 5090: 144–149 requests finished in 5 minutes, a median request of 13.8–15.2 s |
 | **A team shares one prompt** | Agents that work from the same instructions keep one copy in GPU memory, not one each: 40% more output from the same GPU | 7 agents on a 9,000-word prompt, RTX 3090: 147 to 206 tokens a second |
 | **Scales out on commodity GPUs** | One model is split over the consumer GPUs of a machine and they work at once: a second GPU gives nearly twice the work, and serves long prompts that one GPU refuses | Qwen4-35B-A3B on two RTX 3090s against one, on the same machine: 40 short requests at 1,023–1,029 tokens a second against 536–549 (1.9×); prompts of 15,000 and 30,000 tokens served ([finding 432](docs/performance.md), `MEMDOORLLM_GGML_DEVICES=2`) |
-| **Faster turns** | Each agent gets its reply 13% to 23% faster than on vLLM, on all three models measured | Qwen3.8-27B 84.0 tokens a second against 74.6, Muse Glimmer 30B 78.0 against 63.4, Inkling 2 Mini 199.0 against 171.2 |
+| **Fast turns** | An agent waits little for each reply | One stream on an RTX 5090: Inkling 2 Mini 199.0 tokens a second, Qwen3.8-27B 84.0, Muse Glimmer 30B 78.0 |
 | **Tool calls that parse** | A grammar keeps every tool call well-formed, so an agent's turn is not lost to a broken call | Returned as OpenAI `tool_calls` ([Serve](docs/serve.md)) |
 | **Decisions from one read** | An agent's yes/no, choice and score questions are answered without writing a reply | `POST /v1/systemone` ([Decisions](docs/decisions.md)) |
-| **The same quality** | The speed does not come from a weaker model: both engines predict four test texts equally well | Muse Glimmer 30B, perplexity (lower is better): 7.14, 2.01, 4.63, 1.14 against vLLM's 7.25, 2.02, 4.53, 1.13 |
 | **Large coding models on small GPUs** | A model larger than the GPU's memory still runs | Qwen4-35B-A3B on a 32 GB GPU; Inkling 2 Mini on a host with less memory than the model |
-| **The newest model, without new code** | The engine reads how a model is built from the model's own files, so a new release can run with no engineering work | Muse Glimmer 30B runs with no code of its own, and is ahead of vLLM on every load measured |
-| **From a laptop to a multi-GPU box** | One binary, no Python, no root, for a Mac and for NVIDIA GPUs from an RTX 3090 to an H100; ahead of llama.cpp and Ollama on a Mac | Qwen3-8B on a 16 GB M4: 22.8 tokens a second against 19.9 and 20.3 |
+| **The newest model, without new code** | The engine reads how a model is built from the model's own files, so a new release can run with no engineering work | Muse Glimmer 30B runs with no code written for it |
+| **From a laptop to a multi-GPU box** | One binary, no Python, no root, for a Mac and for NVIDIA GPUs from an RTX 3090 to an H100 | [Hardware](#hardware) |
+| **Ahead of other engines** | Measured on the same hardware, one engine at a time | 1.8× the agent requests of vLLM and replies 13% to 23% faster; ahead of llama.cpp and Ollama on a Mac ([Benchmarks](docs/benchmarks.md)) |
 
 Every number and the commands behind it: [Benchmarks](docs/benchmarks.md).
 
@@ -72,10 +72,10 @@ Every number and the commands behind it: [Benchmarks](docs/benchmarks.md).
 | --- | --- |
 | **Weights** | `mlx-community/Qwen3.8-27B-4bit`, and the 0.8B and 9B |
 | **Runs on** | NVIDIA from an A100 to an RTX 5090, 20 streams on a 32 GB GPU; Apple silicon |
-| **Good for** | a team of coding agents: 1.8× the work of vLLM with 8 agents on an RTX 5090 |
+| **Good for** | a team of coding agents: 8 agents finish 144–149 requests in 5 minutes on one RTX 5090 |
 | **Package** | `qwen35` |
 
-[Next to vLLM](docs/benchmarks.md#next-to-vllm) · [Many requests on one GPU](docs/serve.md#many-requests-on-one-gpu)
+[Benchmarks](docs/benchmarks.md#next-to-vllm) · [Many requests on one GPU](docs/serve.md#many-requests-on-one-gpu)
 
 </details>
 
@@ -86,10 +86,10 @@ Every number and the commands behind it: [Benchmarks](docs/benchmarks.md).
 | --- | --- |
 | **Weights** | `RadixArk/Muse-Glimmer-q4-MLX` |
 | **Runs on** | an RTX 5090 |
-| **Good for** | proof of the design: it runs from its own files with no code written for it, and is ahead of vLLM on every load measured |
+| **Good for** | proof of the design: it runs from its own files with no code written for it |
 | **Package** | `blocks`, run by `qwen35` |
 
-[Next to vLLM](docs/benchmarks.md#next-to-vllm) · [How it works](docs/how-it-works.md)
+[Benchmarks](docs/benchmarks.md#next-to-vllm) · [How it works](docs/how-it-works.md)
 
 </details>
 
@@ -100,10 +100,10 @@ Every number and the commands behind it: [Benchmarks](docs/benchmarks.md).
 | --- | --- |
 | **Weights** | `mlx-community/Inkling-2-Mini-4bit`, text and images |
 | **Runs on** | a 32 GB GPU at 40 streams; a host with less memory than the model |
-| **Good for** | the fastest replies of the models here: ahead of vLLM and Ollama |
+| **Good for** | the fastest replies of the models here: 199.0 tokens a second on an RTX 5090 |
 | **Package** | `inkling2` |
 
-[Next to vLLM](docs/benchmarks.md#next-to-vllm)
+[Benchmarks](docs/benchmarks.md#next-to-vllm)
 
 </details>
 
