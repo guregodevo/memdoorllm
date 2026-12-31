@@ -190,8 +190,9 @@ type PlacelessPool interface {
 	Hold(row int)
 	Leave(row int)
 	// Extend writes k, v [1, hk, L, d] (v nil for keys alone) at the row's
-	// tokens from n on and returns its n+L tokens, side by side.
-	Extend(row, n int, k, v engine.Tensor) (ks, vs engine.Tensor)
+	// tokens from n on and returns its tokens from the from-th to the last,
+	// side by side.
+	Extend(row, n int, k, v engine.Tensor, from int) (ks, vs engine.Tensor)
 	// Keys is the row's keys from token from up to to.
 	Keys(row, from, to int) engine.Tensor
 	// Cut keeps the row's first n tokens.
@@ -326,7 +327,7 @@ func (c *KVCache) UpdateKeys(b engine.Backend, kNew engine.Tensor) engine.Tensor
 		kNew = b.Cast(kNew, engine.F16)
 	}
 	if pp := c.placeless(); pp != nil {
-		k, _ := pp.Extend(c.row, c.n, kNew, nil)
+		k, _ := pp.Extend(c.row, c.n, kNew, nil, 0)
 		c.n += kNew.Shape()[2]
 		return k
 	}
@@ -347,12 +348,20 @@ func (c *KVCache) UpdateKeys(b engine.Backend, kNew engine.Tensor) engine.Tensor
 // 1.2 GB of f32 cache, more than an L4 has left). MLX hands over the
 // model's own dtype already and is left alone.
 func (c *KVCache) Update(b engine.Backend, kNew, vNew engine.Tensor) (engine.Tensor, engine.Tensor) {
+	return c.UpdateLast(b, kNew, vNew, 0)
+}
+
+// UpdateLast is Update for an attention that reads the last keep tokens alone
+// (a sliding window), 0 for all of them. A pool that gathers a conversation's
+// tokens for each chunk of its prompt gathers those from engine.WindowFrom on; a
+// cache whose tokens lie side by side is returned whole.
+func (c *KVCache) UpdateLast(b engine.Backend, kNew, vNew engine.Tensor, keep int) (engine.Tensor, engine.Tensor) {
 	c.Own()
 	if rr, ok := b.(engine.RawReader); ok && rr.DTypeOf(kNew) == engine.F32 {
 		kNew, vNew = b.Cast(kNew, engine.F16), b.Cast(vNew, engine.F16)
 	}
 	if pp := c.placeless(); pp != nil {
-		k, v := pp.Extend(c.row, c.n, kNew, vNew)
+		k, v := pp.Extend(c.row, c.n, kNew, vNew, engine.WindowFrom(c.n+kNew.Shape()[2], keep))
 		c.n += kNew.Shape()[2]
 		return k, v
 	}

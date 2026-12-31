@@ -348,6 +348,7 @@ type Backend struct {
 	// and the causal mask of a shape. Uploaded once, pinned.
 	positions map[[2]int]*tensor
 	masks     map[[4]int]*tensor
+	masksMade int64 // the bytes of the masks made since the last Sweep
 	// seqIDs are 0..n-1 by n, the states ssm_scan reads (SSMScan).
 	seqIDs map[int]*tensor
 	// lagOrder holds, per (heads, kernel), the index that puts a dynamic
@@ -1553,6 +1554,8 @@ func (b *Backend) flushLocked() {
 		// in chunks of 1,024 asked 1,019 MiB beside a slice's 810 MiB and
 		// found no room (RTX 3090, 2026-12-23).
 		need += b.liveBatches(galloc)
+		// And the chunk's masks, which are leaves and not in the graph.
+		need += b.masksMade
 		b.laidOut = max(b.laidOut, need)
 		if b.chunk.asked > 0 {
 			b.chunk.peak = max(b.chunk.peak, need)
@@ -2444,6 +2447,7 @@ func (b *Backend) Sweep() {
 	func() {
 		defer func() { b.sweeping = false; b.mu.Unlock() }()
 		b.flushLocked()
+		b.dropMasks()
 	}()
 	if prof {
 		profPrint()
@@ -4123,8 +4127,28 @@ func (b *Backend) SDPA(q, k, v engine.Tensor, scale float32, causal bool) engine
 
 // SDPAWindow is SDPA, each query reading only the w most recent keys up
 // to its own (a sliding window; engine.WindowAttention).
+//
+// A prompt chunk of L queries is given the last L+w-1 keys, cut at a
+// multiple of 256 (engine.WindowFrom), not every key under a mask: 2,559 of
+// 30,000 for 512 queries of Muse Glimmer's 2,048 (#556). The mask is as long
+// as the keys, so one mask serves every chunk past the window.
 func (b *Backend) SDPAWindow(q, k, v engine.Tensor, scale float32, causal bool, w int) engine.Tensor {
 	return b.sdpa(q, k, v, scale, causal, w)
+}
+
+// tokensFrom is keys or values ne (D, T, H, B) without their first from
+// tokens, a view; a value cache kept transposed (AppendValues) stays so.
+func tokensFrom(ctx *C.struct_ggml_context, t *C.struct_ggml_tensor, from int) *C.struct_ggml_tensor {
+	if from == 0 {
+		return t
+	}
+	n := C.int64_t(from)
+	if C.ggml_is_transposed(t) {
+		u := C.ggml_permute(ctx, t, 1, 0, 2, 3) // tokens innermost, as stored
+		v := C.ggml_view_4d(ctx, u, u.ne[0]-n, u.ne[1], u.ne[2], u.ne[3], u.nb[1], u.nb[2], u.nb[3], C.size_t(from)*u.nb[0])
+		return C.ggml_permute(ctx, v, 1, 0, 2, 3)
+	}
+	return C.ggml_view_4d(ctx, t, t.ne[0], t.ne[1]-n, t.ne[2], t.ne[3], t.nb[1], t.nb[2], t.nb[3], C.size_t(from)*t.nb[1])
 }
 
 // flashHeads: ggml-cuda (b13070) has a flash attention kernel for keys d
@@ -4156,6 +4180,12 @@ func (b *Backend) sdpa(q, k, v engine.Tensor, scale float32, causal bool, w int)
 			Lkp = p
 		}
 	}
+	// The keys before a prompt chunk's windows are not read (SDPAWindow). One
+	// query keeps them, masked, as a recorded step reads them.
+	cut := 0
+	if causal && w > 0 {
+		cut = engine.WindowFrom(Lk, Lq+w-1)
+	}
 	var tmask *tensor
 	if Lq == 1 && !causal && !tk.replay && b.padDecode() {
 		// Read as a recorded step reads: padded to its bucket, masked.
@@ -4168,17 +4198,17 @@ func (b *Backend) sdpa(q, k, v engine.Tensor, scale float32, causal bool, w int)
 	case tk.replay && tv.replay && Lq == 1:
 		tmask = b.replayMask(Lk, w)
 	case causal:
-		tmask = b.maskFor(Lq, Lk, Lkp, w)
+		tmask = b.maskFor(Lq, Lk-cut, Lkp-cut, w)
 	case w > 0 && Lk > w && tmask == nil:
 		tmask = b.maskFor(Lq, Lk, Lkp, w)
 	}
 	shape := []int{B, H, Lq, Dv}
 	sk := b.sinks
 	if freshFlash && !b.flash && !b.cpu && causal && Lq >= 32 && !tk.kv8() && !tv.kv8() && flashHeads(tk.shape[3], Dv, H, tk.shape[1], Lk) {
-		fmask := b.maskFor(Lq, Lk, Lk, w)
+		fmask := b.maskFor(Lq, Lk-cut, Lk-cut, w)
 		return b.op(engine.F32, shape, withSinks([]*tensor{tq, tk, tv, fmask}, sk), func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
-			kk := C.ggml_cast(ctx, contig(ctx, tk.t), C.GGML_TYPE_F16)
-			vv := C.ggml_cast(ctx, contig(ctx, tv.t), C.GGML_TYPE_F16) // a value cache kept transposed, copied back
+			kk := C.ggml_cast(ctx, contig(ctx, tokensFrom(ctx, tk.t, cut)), C.GGML_TYPE_F16)
+			vv := C.ggml_cast(ctx, contig(ctx, tokensFrom(ctx, tv.t, cut)), C.GGML_TYPE_F16) // a value cache kept transposed, copied back
 			mask := C.ggml_cast(ctx, fmask.t, C.GGML_TYPE_F16)
 			r := C.ggml_flash_attn_ext(ctx, f32(ctx, tq), kk, vv, mask, C.float(scale), 0, C.float(b.softcap)) // ne (Dv, H, Lq, B)
 			C.ggml_prec_set_acc(r, C.GGML_PREC_F32)
@@ -4197,6 +4227,7 @@ func (b *Backend) sdpa(q, k, v engine.Tensor, scale float32, causal bool, w int)
 			if tv.dt != engine.F32 && tv.dt != engine.F16 {
 				vv = f32(ctx, tv)
 			}
+			kk, vv = tokensFrom(ctx, kk, cut), tokensFrom(ctx, vv, cut)
 			var mask *C.struct_ggml_tensor
 			if tmask != nil {
 				mask = C.ggml_cast(ctx, tmask.t, C.GGML_TYPE_F16)
@@ -4226,6 +4257,7 @@ func (b *Backend) sdpa(q, k, v engine.Tensor, scale float32, causal bool, w int)
 		if tv.dt != engine.F32 && tv.dt != engine.F16 {
 			vv = f32(ctx, tv)
 		}
+		kk, vv = tokensFrom(ctx, kk, cut), tokensFrom(ctx, vv, cut)
 		var mask *C.struct_ggml_tensor
 		if tmask != nil {
 			mask = tmask.t
@@ -4564,6 +4596,7 @@ func (b *Backend) maskFor(Lq, Lk, Lkp, w int) *tensor {
 	}
 	t = b.kept(as(b.FromFloats(m, Lq, Lkp))) // the backend's, not a recorded step's (finding 399)
 	b.mu.Lock()
+	b.masksMade += int64(4 * Lq * Lkp)
 	if len(b.masks) > 64 {
 		b.flushHeld()
 		for _, old := range b.masks {
@@ -4574,6 +4607,42 @@ func (b *Backend) maskFor(Lq, Lk, Lkp, w int) *tensor {
 	b.masks[key] = t
 	b.mu.Unlock()
 	return t
+}
+
+// masksKept is the bytes of prompts' masks kept from one Sweep to the next,
+// for a prompt of the same length.
+const masksKept = 64 << 20
+
+// dropMasks frees the prompts' masks past masksKept, once nothing pending
+// reads them. A long prompt makes one or two a chunk, each for its own count
+// of keys, and none is asked for again: a prompt of 30,000 tokens in chunks
+// of 256 kept the last 64, 1.1 to 1.5 GiB on an RTX 3090 beside a store of
+// cells sized to leave 412 MiB (Muse Glimmer 30B, #552). Called with b.mu
+// held, after a flush.
+func (b *Backend) dropMasks() {
+	b.masksMade = 0
+	drop := func(masks map[[4]int]*tensor) {
+		n := 0
+		for k := range masks {
+			if k[0] > 1 {
+				n += 4 * k[0] * k[2]
+			}
+		}
+		if n <= masksKept {
+			return
+		}
+		for k, t := range masks {
+			if k[0] > 1 { // a decode step's stay, a recorded one may read them
+				t.pin = false
+				t.free()
+				delete(masks, k)
+			}
+		}
+	}
+	drop(b.masks)
+	for i := range b.devs {
+		drop(b.devs[i].masks) // the current device's is b.masks
+	}
 }
 
 // ---- affine 4-bit weights ----

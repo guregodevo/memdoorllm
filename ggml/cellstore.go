@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
+	"unsafe"
 
 	"github.com/guregodevo/memdoorllm/engine"
 )
@@ -109,8 +111,17 @@ func (s *cellStore) Tensors() []engine.Tensor {
 // was not wholly made (Resize).
 func (s *cellStore) cap() int { return int(s.k.grp.base.ne[1]) }
 
+// failPools is how many of a shrinking store's new buffers find no room
+// beside the old one: for tests.
+var failPools int
+
 // Resize copies the blocks into new buffers, the keys' old one freed before
-// the values' new one is made: no more than one of them is held twice.
+// the values' new one is made: no more than one of them is held twice. A
+// store made shorter on a device with no room for that copy goes by way of
+// host memory (viaHost), its old buffer freed first: it is made shorter
+// because the device is full. It panicked there, with some layers shorter
+// than the table, and every request after it failed the same way (Muse
+// Glimmer 30B, RTX 3090, #552).
 func (s *cellStore) Resize(cells int, from []int32) {
 	const c = engine.CellBlock
 	b := s.b
@@ -121,10 +132,21 @@ func (s *cellStore) Resize(cells int, from []int32) {
 			still, n = still && int(f) == i, i+1
 		}
 	}
-	again := func(old *tensor, d int) *tensor {
+	copied := func(old *tensor, d int) (out *tensor) {
+		done := false
+		defer func() {
+			if !done && out != nil {
+				out.pin = false
+				out.free()
+			}
+		}()
 		base := old.grp.base // ne (d, cells, hk, 1)
 		was := int(base.ne[1])
-		out := b.poolBuffer([]int{1, s.hk, cells, d}, false, C.GGML_TYPE_F16)
+		if failPools > 0 && cells <= was {
+			failPools--
+			panic("ggml: no room on the device for a key and value pool")
+		}
+		out = b.poolBuffer([]int{1, s.hk, cells, d}, false, C.GGML_TYPE_F16)
 		if n > 0 {
 			// A block as a row of 32-bit words, as in Tokens.
 			words := func(ctx *C.struct_ggml_context, t *C.struct_ggml_tensor, room, h int) *C.struct_ggml_tensor {
@@ -171,20 +193,79 @@ func (s *cellStore) Resize(cells int, from []int32) {
 			if list != nil {
 				b.extraDeps = append(b.extraDeps, list)
 			}
-			b.flushLocked()
+			b.flushHeld()
 			b.mu.Unlock()
 		}
+		done = true
 		old.pin = false
 		old.free()
 		return out
 	}
+	again := func(old *tensor, d int) (out *tensor) {
+		if old.grp != nil && cells > int(old.grp.base.ne[1]) {
+			return copied(old, d) // no room to grow: the caller's to know
+		}
+		if n == 0 || old.grp == nil {
+			// Nothing to keep: the old one makes the room. It has no buffer
+			// where the last resize lost it.
+			old.pin = false
+			old.free()
+			return b.poolBuffer([]int{1, s.hk, cells, d}, false, C.GGML_TYPE_F16)
+		}
+		defer func() {
+			if r := recover(); r != nil {
+				if msg, ok := r.(string); !ok || !strings.HasPrefix(msg, "ggml: no room on the device") {
+					panic(r)
+				}
+				out = s.viaHost(old, d, cells, from[:n])
+			}
+		}()
+		return copied(old, d)
+	}
 	b.mu.Lock()
-	b.flushLocked() // what was written, before it is copied
+	b.flushHeld() // what was written, before it is copied
 	b.mu.Unlock()
 	s.k = again(s.k, s.d)
 	if s.v != nil {
 		s.v = again(s.v, s.dv)
 	}
+}
+
+// viaHost is the blocks from of old in a new buffer of cells tokens, held in
+// host memory while the old one is freed and the new one made.
+func (s *cellStore) viaHost(old *tensor, d, cells int, from []int32) *tensor {
+	const c = engine.CellBlock
+	settle() // no graph still computing reads or writes it
+	block, was := 2*d*c, int(old.grp.base.ne[1])/c
+	// each calls f for every run of blocks that follow one another in both
+	// buffers, in each head: its place in the host's copy, its bytes, and its
+	// offsets in the old buffer and the new.
+	each := func(f func(host unsafe.Pointer, size, src, dst C.size_t), host []byte) {
+		for h := 0; h < s.hk; h++ {
+			for i := 0; i < len(from); {
+				run := 1
+				if from[i] >= 0 {
+					for i+run < len(from) && from[i+run] == from[i]+int32(run) {
+						run++
+					}
+					f(unsafe.Pointer(&host[(h*len(from)+i)*block]), C.size_t(run*block),
+						C.size_t((h*was+int(from[i]))*block), C.size_t((h*(cells/c)+i)*block))
+				}
+				i += run
+			}
+		}
+	}
+	host := make([]byte, s.hk*len(from)*block)
+	each(func(p unsafe.Pointer, size, src, _ C.size_t) {
+		C.ggml_backend_tensor_get(old.grp.base, p, src, size)
+	}, host)
+	old.pin = false
+	old.free()
+	out := s.b.poolBuffer([]int{1, s.hk, cells, d}, false, C.GGML_TYPE_F16)
+	each(func(p unsafe.Pointer, size, _, dst C.size_t) {
+		C.ggml_backend_tensor_set(out.grp.base, p, dst, size)
+	}, host)
+	return out
 }
 
 // Append writes a cell a row in one set_rows for the keys and one for the

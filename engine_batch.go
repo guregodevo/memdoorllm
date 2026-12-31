@@ -2111,6 +2111,13 @@ func (e *Engine) resetSessions() {
 	if sw, ok := e.bk.(engine.Sweeper); ok {
 		sw.Sweep()
 	}
+	if e.elastic != nil && e.q35 != nil {
+		// The store as it began, empty: one that had taken the whole device
+		// failed the next request as it did the last (#552).
+		if n, _ := e.q35.Cells(); n >= e.elastic.start && !e.q35.ResizeCells(e.bk, e.elastic.start) {
+			log.Printf("memdoorllm: the store of cells stays at %d tokens after a failure", n)
+		}
+	}
 }
 
 // FinishChat ends a reply, done or not, frees its slot and returns its text.

@@ -16,6 +16,41 @@ import (
 // the blocks held, the others' moved. Their tokens are the same bits
 // throughout, and a store that cannot hold them stays as it is.
 func TestAResizedStoreHoldsTheSameTokens(t *testing.T) {
+	resizedStore(t, func(func() bool) {})
+}
+
+// A STORE MADE SHORTER ON A FULL DEVICE HOLDS THE SAME TOKENS.
+//
+// The same, each time it is made shorter with no room for a buffer beside
+// the old one, or for the copy between them: the blocks go by way of the
+// host. It panicked (#552).
+func TestAStoreShrinksOnAFullDevice(t *testing.T) {
+	defer func() { failPools, failAllocs = 0, 0 }()
+	t.Run("no room for a buffer", func(t *testing.T) {
+		resizedStore(t, func(shrink func() bool) {
+			failPools = 2 // the keys' and the values'
+			if !shrink() {
+				t.Error("not made shorter")
+			}
+			if failPools != 0 {
+				t.Error("the device was not full")
+			}
+		})
+	})
+	t.Run("no room for the copy", func(t *testing.T) {
+		resizedStore(t, func(shrink func() bool) {
+			failAllocs = 1 + reclaimRounds // the first layout and its tries
+			if !shrink() {
+				t.Error("not made shorter")
+			}
+			if failAllocs != 0 {
+				t.Errorf("%d layouts were left to fail", failAllocs)
+			}
+		})
+	})
+}
+
+func resizedStore(t *testing.T, full func(shrink func() bool)) {
 	const c, D, hk = engine.CellBlock, 8, 2
 	b := New()
 	defer b.Close()
@@ -61,6 +96,7 @@ func TestAResizedStoreHoldsTheSameTokens(t *testing.T) {
 	if resize(7) || tb.Cells() != 20*c {
 		t.Fatal("made shorter than what it holds")
 	}
+	full(func() bool { return resize(8) })
 	if !resize(8) || tb.Free() != 0 {
 		t.Fatalf("shrunk to 8 blocks: %d free", tb.Free())
 	}
