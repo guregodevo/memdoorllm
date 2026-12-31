@@ -1374,9 +1374,12 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 		if x == rs.carry[i] {
 			continue // written in place by the step (gdnInPlace)
 		}
-		if d := b.devOf(rs.carry[i]); len(b.devs) > 1 && d != b.cur {
+		if d := b.devOf(rs.carry[i]); len(b.devs) > 1 && d >= 0 && d != b.cur {
 			// A carry on another device: its layer's result, copied there
-			// after the last graph.
+			// after the last graph. On the CPU no tensor names a device
+			// (devOf: -1) and the last graph copies it: taken for another
+			// device's, the copy was put in no graph, and every replay
+			// read the state the recording began with (#558).
 			if b.devOf(x) != d {
 				panic(fmt.Sprintf("ggml: a carried state of %v computed on device %d for device %d", x.shape, b.devOf(x), d))
 			}

@@ -25,9 +25,12 @@ jobs:
       - run: go vet ./...
       - run: go test ./...
 
-  # The ggml tests of Inkling 2 and of the backend (memdoorllm#253): the
-  # CPU backend on ggml's own libraries, built from the pinned tag by
-  # scripts/fetch-ggml.sh (cmake on the runner, cached on the script).
+  # The ggml tests of Inkling 2 and of the backend (memdoorllm#253), and of
+  # the families built from their description (./qwen35, memdoorllm#558: a
+  # test no job ran failed from the day it was written): the CPU backend on
+  # ggml's own libraries, built from the pinned tag by scripts/fetch-ggml.sh
+  # (cmake on the runner, cached on the script). ./qwen35 links the
+  # tokenizer's library too (scripts/build-tokenizer.sh fetches it).
   ggml:
     name: ggml fixed rows (CPU)
     runs-on: ubuntu-latest
@@ -44,4 +47,5 @@ jobs:
           path: ggml/third_party
           key: ggml-cpu-${{ hashFiles('scripts/fetch-ggml.sh') }}
       - run: bash scripts/fetch-ggml.sh
-      - run: go test -tags ggml -count=1 ./inkling2 ./ggml
+      - run: bash scripts/build-tokenizer.sh
+      - run: go test -tags ggml -count=1 ./inkling2 ./ggml ./qwen35
