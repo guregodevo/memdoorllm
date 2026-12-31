@@ -68,6 +68,8 @@ type Attention struct {
 	// Rank: a rank attention's projections give q and the one key, which
 	// once rotated is the value too (loadRank).
 	Rank *Rank
+	// rows: the layer reads compressed rows past its window (rows.go).
+	rows *Rows
 	// KeysAsValues: no v_proj; the values are k_proj's output before the
 	// key norm (blocks.Layer.KeysAsValues).
 	KeysAsValues bool

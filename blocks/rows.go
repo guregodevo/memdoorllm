@@ -93,6 +93,22 @@ type RowDims struct {
 	YarnBetaFast, YarnBetaSlow      float64
 }
 
+// SlotWidths are the widths of the two caches a layer that makes compressed
+// rows keeps, a slot a token (0, 0 for any other layer): its rows, a head
+// wide, and their index keys. With two tokens a row the first token's slot
+// holds its values and the scores that weigh them until the second comes,
+// so the index keys' slot is a head wide too.
+func (m Model) SlotWidths(i int) (rows, keys int) {
+	l := m.Layers[i]
+	if m.Rows == nil || l.Ratio == 0 || l.RowsFrom != i {
+		return 0, 0
+	}
+	if l.Ratio > 1 {
+		return m.Dims.HeadDim, m.Dims.HeadDim
+	}
+	return m.Dims.HeadDim, m.Rows.IndexDim
+}
+
 // EngramDims are the lookup's sizes: n-grams of 2..N tokens, PerN heads
 // each, a row Width wide. A lookup layer's head reads rows Offsets to
 // Offsets+Sizes of the table; its hash multiplies by Multipliers, N a

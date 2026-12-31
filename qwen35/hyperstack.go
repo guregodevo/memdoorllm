@@ -35,6 +35,11 @@ type hyperStack struct {
 	kinds                 []cacheKind
 	of                    []int
 	idxAt, tailAt, histAt map[int]int
+	// rowsAt and rowKeysAt are, by source layer, its compressed rows and
+	// their index keys; rows what a forward's layers share of them, nil
+	// for a model with none.
+	rowsAt, rowKeysAt map[int]int
+	rows              *rowPass
 	// budget is the indexers' (blocks.IndexerDims.Budget), 0 for none.
 	budget int
 	// sink: the hyper-connections are Sinkhorn's (blocks.SinkhornHyperConnection,
@@ -57,7 +62,16 @@ func loadHyperStack(b engine.Backend, st *safetensors.File, prefix string, cfg q
 	var err error
 	if d.HCSinkhorn > 0 {
 		if d.Rows != nil {
-			return nil, fmt.Errorf("qwen35: compressed rows: not written yet")
+			h.rows = &rowPass{rows: map[int]engine.Tensor{}, keys: map[int]engine.Tensor{}, picks: map[int][][]int{}}
+			for i, l := range d.Layers {
+				if l.Ratio == 0 {
+					continue
+				}
+				placeOn(b, place, i)
+				if err := loadRows(b, st, prefix, cfg, d, i, layers[i].Attn, h.rows); err != nil {
+					return nil, err
+				}
+			}
 		}
 		index := 0
 		for i, l := range d.Layers {
@@ -99,6 +113,7 @@ func loadHyperStack(b engine.Backend, st *safetensors.File, prefix string, cfg q
 // layout lists a conversation's caches.
 func (h *hyperStack) layout(layers []*Block) {
 	h.idxAt, h.tailAt, h.histAt = map[int]int{}, map[int]int{}, map[int]int{}
+	h.rowsAt, h.rowKeysAt = map[int]int{}, map[int]int{}
 	h.kinds, h.of = make([]cacheKind, len(layers)), make([]int, len(layers))
 	add := func(k cacheKind, layer int) int {
 		h.kinds, h.of = append(h.kinds, k), append(h.of, layer)
@@ -117,6 +132,9 @@ func (h *hyperStack) layout(layers []*Block) {
 		if l.engram != nil {
 			h.histAt[i] = add(kindHist, i)
 		}
+		if l.Attn != nil && l.Attn.rows != nil && l.Attn.rows.WKV != nil {
+			h.rowsAt[i], h.rowKeysAt[i] = add(kindRows, i), add(kindRowKeys, i)
+		}
 	}
 }
 
@@ -124,7 +142,7 @@ func (h *hyperStack) layout(layers []*Block) {
 func (m *Model) hyperCache(at int) qwen.LayerCache {
 	h := m.hc
 	switch h.kinds[at] {
-	case kindIdx:
+	case kindIdx, kindRows, kindRowKeys:
 		return &qwen.KVCache{}
 	case kindTail:
 		return &LinearCache{}
@@ -149,6 +167,13 @@ func (m *Model) hyperMixer(b engine.Backend, i int, mix engine.Tensor, caches []
 	}
 	if l.indexed != nil {
 		return l.indexed.Forward(b, mix, caches[i].(*qwen.KVCache), caches[m.hc.idxAt[i]].(*qwen.KVCache), offset)
+	}
+	if l.Attn.rows != nil {
+		var rows, keys *qwen.KVCache
+		if at, ok := m.hc.rowsAt[i]; ok {
+			rows, keys = caches[at].(*qwen.KVCache), caches[m.hc.rowKeysAt[i]].(*qwen.KVCache)
+		}
+		return l.Attn.forwardRows(b, mix, caches[i].(*qwen.KVCache), rows, keys, offset)
 	}
 	return l.Attn.Forward(b, mix, caches[i].(*qwen.KVCache), offset)
 }
@@ -267,7 +292,7 @@ func RecordsUnder(budget int, offsets []int) bool {
 func (m *Model) hyperBatch(b engine.Backend, idsT engine.Tensor, offsets []int, caches [][]qwen.LayerCache, held *RowsOn) engine.Tensor {
 	B := len(offsets)
 	ids := b.Ints(idsT)
-	if !m.RecordsAt(b, offsets) {
+	if !m.RecordsAt(b, offsets) || m.hc.rows != nil { // compressed rows: a conversation at a time (rows.go)
 		return m.hyperRowsAlone(b, ids, offsets, caches, held)
 	}
 	linear := func(at int) []*LinearCache {
@@ -487,6 +512,10 @@ func (m *Model) hyperJoinLayers() []JoinLayer {
 			out[at] = JoinLayer{Linear: l.Linear, Attn: l.Attn}
 		case kindIdx:
 			out[at] = JoinLayer{Attn: &Attention{NKVHeads: 1, HeadDim: l.indexed.Idx.Dim, KeysOnly: true, cells: l.indexed.Idx.cells}}
+		case kindRows:
+			out[at] = JoinLayer{Attn: &Attention{NKVHeads: 1, HeadDim: l.Attn.HeadDim, KeysOnly: true}}
+		case kindRowKeys:
+			out[at] = JoinLayer{Attn: &Attention{NKVHeads: 1, HeadDim: l.Attn.rows.keysWidth, KeysOnly: true}}
 		case kindTail:
 			out[at] = JoinLayer{Linear: TailLayer((l.ple.Kernel-1)*l.ple.Dilation, l.ple.HC*l.ple.D)}
 		}
