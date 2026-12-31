@@ -410,19 +410,25 @@ CPU's. Measured 2026-12-31 on one RTX 3090 (ggml b13070, the tests of #561):
 
 So each weight's product is right on the card. The three failures were explained the
 same day, 2026-12-31, on an M4's Metal device, which fails the same three ways (ggml's
-CPU backend passes all): **none is a wrong kernel, each is the tiny models' own.** No
-card was rented for it, so each row's last column is still to run on CUDA.
+CPU backend passes all), and then run on an RTX 3090 (United Kingdom, $0.22/h, ggml
+b13070 built with `fetch-ggml.sh --cuda`, `MEMDOORLLM_GGML_DEVICE=gpu go test -tags ggml
+./qwen35 -run DeepSeek41`, twice, the same figures). **None is a wrong kernel, each is
+the tiny models' own.**
 
-| Failure | Cause | Shown by | On CUDA |
+| Failure | Cause | Shown by | On the RTX 3090, with the tests as they now are |
 |---|---|---|---|
-| `quant/`, 2.6 to 2.68 (3.35 on Metal) | one pick of the random router is a near tie: block 0's token 32 takes expert 5 at 1.0695 over expert 0 at 1.0652. A device's kernels for several rows move that score by 0.006, expert 0 is taken, and every later token reads it through the window | prompts of 1 to 32 tokens are within 0.0185 of the host pass and the 33rd brings 3.35; each stage of block 0 agrees with the CPU's until the experts; the router's logits agree at token 32 and the picks do not; **with the picks set as the CPU's, 0.0185** and no top token other. `TopK` alone is right at 1 to 80 rows, and each type's product at 33, 40 and 64 rows | to confirm: the test now sets picks within 0.02 of the next expert as the CPU's, on a device |
-| `window/`, 0.0124 to 0.015 (0.0191 on Metal) | several rows at once take other kernels than one row (cuBLAS in TF32 on CUDA; Metal's matrix kernels past 8 rows): a token at a time is within 3.4e-5, a prompt of 9 or more is not | the gap by prompt length: 0.0005 to 8 tokens, 0.013 from 9 | the limit on a device is 0.03 (AGENTS.md rule 15) |
-| `window/` on the block store, refused | the tiny model's head is 16 wide, and ggml-cuda compiles its attention for heads of 40, 64, 72, 80, 96, 112, 128, 192, 256, 320, 512 and 576 (`fattn.cu`, b13070); Metal has none for 16 either | `ReadsCells` asks the device for that kernel | skipped on such a device, with the reason. The real model's 64 query heads on one key head of 512 are asked for in `TestDeepSeek41sHeadReadsAStore`: passes on the CPU and on Metal, **not run on CUDA** |
+| `quant/`, 2.6 to 2.68 (3.35 on Metal) | picks of the random router that are near ties: block 0's token 32 takes expert 5 at 1.0695 over expert 0 at 1.0652, a device's rounding moves that score by 0.006, expert 0 is taken, and every later token reads it through the window | on Metal: prompts of 1 to 32 tokens within 0.0185 of the host pass, the 33rd brings 3.35; each stage of block 0 agrees with the CPU's until the experts; the router's logits agree at token 32 and the picks do not; with the picks set as the CPU's, 0.0185. `TopK` alone is right at 1 to 80 rows | of the 40 picks within 0.02 of the next expert, 4 were other on the card. With them set as the CPU's: **0.28 to 0.43 from the host pass** (limit 0.5; the CPU backend 0.33 to 0.35), 0.30 to 0.41 from llama.cpp: **passes** |
+| the same test, 1 or 2 top tokens of 36 other | the tiny model's random head: the reference holds those tops by 0.02 to 0.23, less than the 0.28 to 0.43 the card's low-bit kernels move the logits | the margins, printed by the test | a top held by less than the limit is named and not counted, on a device (AGENTS.md rule 16) |
+| `window/`, 0.0124 to 0.015 (0.0191 on Metal) | the card's f32 arithmetic is not the CPU's (cuBLAS in TF32, AGENTS.md): on the card a token at a time is 0.0124 too. On Metal it comes with several rows: a token at a time within 3.4e-5, a prompt of 9 or more 0.013 | the gap by prompt length on Metal; the test's three ways on the card | 0.0124 to 0.015, 0.0104 to 0.0174 from llama.cpp, every top token the same; the limit on a device is 0.03 (rule 15): **passes** |
+| `window/` on the block store, refused | the tiny model's head is 16 wide, and ggml-cuda compiles its attention for heads of 40, 64, 72, 80, 96, 112, 128, 192, 256, 320, 512 and 576 (`fattn.cu`, b13070); Metal has none for 16 either | `ReadsCells` asks the device for that kernel | skipped with that reason. The real model's 64 query heads on one key head of 512 (`TestDeepSeek41sHeadReadsAStore`): **the card has the kernel** |
 
-Left: a tiny model with a head of 64, so the store runs on a card (its reference is
-`reference.sh`'s to make again); picks with a margin in `gen_fixture.py`, so no test
-sets any. The products' rows in `go test ./ggml -run GGUF` stop at 32: 33, 40 and 64
-were run on Metal only.
+On the box's CPU backend the four tests pass as before, the store included, and the 64
+products of `go test ./ggml -run GGUF` pass on the card again.
+
+Left: the store itself has not run on a card, only been asked for: a tiny model with a
+head of 64 would run it (its reference is `reference.sh`'s to make again). Picks and
+tops with a margin in `gen_fixture.py`, so no test sets or excuses any. The products'
+rows stop at 32: 33, 40 and 64 were run on Metal only.
 
 What the reference settled, that the source alone left open: the rotation pairs each
 value with the one after it, not with the one half a head away.
