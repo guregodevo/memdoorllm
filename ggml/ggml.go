@@ -762,6 +762,10 @@ const ownPoolAge = 64
 // step), the clock of the kept buffers' age.
 var graphs atomic.Int64
 
+// Graphs is the graphs computed since the process began: a forward that
+// reads nothing back to the host is one.
+func Graphs() int64 { return graphs.Load() }
+
 // takeOwned is a buffer of size from the pool, else a new one; nil when
 // the device has no room. Called with memMu held.
 func (b *Backend) takeOwned(buft C.ggml_backend_buffer_type_t, size C.size_t) C.ggml_backend_buffer_t {

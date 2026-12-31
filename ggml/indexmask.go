@@ -124,6 +124,21 @@ func (b *Backend) IndexMask(s engine.Tensor, positions []int, T, r, k int) engin
 	})
 }
 
+// MaxPool is the highest of each k values of x's rows, [L, n] -> [L, n/k]
+// (engine.MaxPooler): ggml's pool of k.
+func (b *Backend) MaxPool(x engine.Tensor, k int) engine.Tensor {
+	tx := as(x)
+	L, n := tx.shape[0], tx.shape[1]
+	if n%k != 0 {
+		panic("ggml: a max pool of rows that are no multiple of the pool")
+	}
+	return b.op(engine.F32, []int{L, n / k}, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		return C.ggml_pool_1d(ctx, contig(ctx, f32(ctx, tx)), C.GGML_OP_POOL_MAX, C.int(k), C.int(k), 0) // ne (n/k, L)
+	})
+}
+
+var _ engine.MaxPooler = (*Backend)(nil)
+
 // RoPEAt is RoPE with token i of x at pos[i] (engine.PositionsRoPE).
 func (b *Backend) RoPEAt(x engine.Tensor, dims int, traditional bool, base, scale float32, pos engine.Tensor) engine.Tensor {
 	return b.ropeAt(as(x), dims, traditional, base, scale, as(pos), nil)

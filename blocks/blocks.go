@@ -565,7 +565,8 @@ func (m Model) LayerTokenBytes(i int) int64 {
 	if l.HeadDim > 0 {
 		d.HeadDim, d.KVHeads = l.HeadDim, l.KVHeads
 	}
-	return l.Mixer.Kind.TokenBytes(d) + l.FFN.Kind.TokenBytes(d) + l.Indexer.Kind.TokenBytes(d)
+	rows, keys := m.SlotWidths(i)
+	return l.Mixer.Kind.TokenBytes(d) + l.FFN.Kind.TokenBytes(d) + l.Indexer.Kind.TokenBytes(d) + int64(rows+keys)*int64(d.KVBytes)
 }
 
 // StateBytes is the bytes a conversation holds whatever its length.

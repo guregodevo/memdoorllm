@@ -92,10 +92,49 @@ func argmax(x []float32) int {
 	return at
 }
 
-func TestOpenHostRefusesThePartsNotWritten(t *testing.T) {
+// The whole tiny model is llama.cpp's: compressed rows of two tokens and
+// of one, the layers that pick them, the candidate blocks, the lookups,
+// YaRN's rotation, 36 tokens past every limit.
+func TestHostPassOfTheWholeModelIsLlamaCpps(t *testing.T) {
 	set, _ := tiny(t)
-	if _, err := OpenHost(set); err == nil || !strings.Contains(err.Error(), "not written") {
-		t.Fatalf("the whole tiny model opened: %v", err)
+	m, err := OpenHost(set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens, want := reference(t, "tiny/logits.f32", m.Vocab)
+	worst, other := against(t, m, tokens, want)
+	t.Logf("against llama.cpp: largest difference %.2g, the highest logit another at %d of %d tokens", worst, other, len(tokens))
+	if worst > 1e-4 || other > 0 {
+		t.Errorf("largest difference %.3g (limit 1e-4), %d tokens with another highest logit", worst, other)
+	}
+
+	// Each part of the rows reaches the logits: without it they are not
+	// llama.cpp's.
+	swap := func(name string) func(*Host) {
+		return func(h *Host) { w := h.w[name]; w[0], w[len(w)-1] = w[len(w)-1], w[0] }
+	}
+	for name, breakIt := range map[string]func(*Host){
+		"YaRN's scaling":             func(h *Host) { h.YarnFactor = 0 },
+		"YaRN's ramp":                func(h *Host) { h.YarnBetaSlow = 0.01 },
+		"the rows' own base":         func(h *Host) { h.CompressRopeBase = h.RopeBase },
+		"the rows a query reads":     func(h *Host) { h.TopK-- },
+		"the candidate blocks' size": func(h *Host) { h.CandBlock++ },
+		"the candidate blocks kept":  func(h *Host) { h.CandBlocks-- },
+		"a pair's weights":           swap("blk.1.attn_compressor_gate.weight"),
+		"a row's values":             swap("blk.3.attn_compressor_kv.weight"),
+		"a row's norm":               swap("blk.3.attn_compressor_norm.weight"),
+		"a row's index key":          swap("blk.3.indexer.attn_k.weight"),
+		"the index queries":          swap("blk.5.indexer.attn_q_b.weight"),
+		"the index heads' weights":   swap("blk.1.indexer.proj.weight"),
+	} {
+		broken, err := OpenHost(set)
+		if err != nil {
+			t.Fatal(err)
+		}
+		breakIt(broken)
+		if d, _ := against(t, broken, tokens, want); d < 1e-3 {
+			t.Errorf("%s: broken, and still within %.2g of llama.cpp", name, d)
+		}
 	}
 }
 
@@ -208,5 +247,43 @@ func TestHostPassWithTheLookupIsLlamaCpps(t *testing.T) {
 		if d, _ := against(t, broken, tokens, want); d < 1e-3 {
 			t.Errorf("%s: broken, and still within %.2g of llama.cpp", name, d)
 		}
+	}
+}
+
+// rows/ is the whole model with 16 index heads, llama.cpp's too, and no
+// query has two rows or two candidate blocks of one score at the edge of
+// its pick: taking equal scores in index order gives the same logits as
+// taking them in the reference's order. A device's pick is held to it.
+func TestHostPassOfTheRowsModelHasNoTiedPicks(t *testing.T) {
+	set, err := gguf.OpenSet("testdata/rows/model.gguf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { set.Close() })
+	m, err := OpenHost(set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens, want := reference(t, "rows/logits.f32", m.Vocab)
+	worst, other := against(t, m, tokens, want)
+	t.Logf("against llama.cpp: largest difference %.2g, the highest logit another at %d of %d tokens", worst, other, len(tokens))
+	if worst > 1e-4 || other > 0 {
+		t.Errorf("largest difference %.3g (limit 1e-4), %d tokens with another highest logit", worst, other)
+	}
+	m.pickInOrder = true
+	// The same rows, added in another order: f32's noise and no more.
+	if d, _ := against(t, m, tokens, want); d > 1e-4 {
+		t.Errorf("equal scores taken in index order: %.3g from llama.cpp, %.3g in the reference's order: a tie at the edge of a pick", d, worst)
+	}
+	// tiny/, with 2 index heads, has such ties: the check sees them.
+	tiny, _ := tiny(t)
+	h, err := OpenHost(tiny)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.pickInOrder = true
+	tokens, want = reference(t, "tiny/logits.f32", h.Vocab)
+	if d, _ := against(t, h, tokens, want); d < 1e-3 {
+		t.Errorf("tiny/ with equal scores taken in index order is %.3g from llama.cpp: its ties were expected to show", d)
 	}
 }

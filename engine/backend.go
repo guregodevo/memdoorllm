@@ -918,6 +918,13 @@ type DenseLinear interface {
 	LinearW(x, w Tensor) Tensor
 }
 
+// MaxPooler is the highest of each k values in a row: x [L, n], n a
+// multiple of k -> [L, n/k], in one op. A group of -Inf alone gives -Inf or
+// f32's lowest.
+type MaxPooler interface {
+	MaxPool(x Tensor, k int) Tensor
+}
+
 // Rectifier is relu(x), in one op.
 type Rectifier interface {
 	ReLU(x Tensor) Tensor

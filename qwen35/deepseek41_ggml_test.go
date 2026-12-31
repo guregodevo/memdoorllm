@@ -168,11 +168,25 @@ func held(t *testing.T, what string, got, host, llama [][]float32, hostLimit, ll
 	}
 	t.Logf("%s: %d of %d tokens within 5e-5 of the host pass with half keys, the furthest %.3g; llama.cpp's f32 logits within %.3g; top tokens differing: %d and %d",
 		what, close, len(got), dh, dl, th, tl)
-	if dh > hostLimit || dl > llamaLimit || th != 0 || tl != 0 || exact && 3*close < len(got) {
+	if dh > hostLimit || dl > llamaLimit || th != 0 || tl != 0 || exact && !ds41Remembers && 3*close < len(got) {
 		t.Errorf("%s: %.3g from the host pass (limit %g), %.3g from llama.cpp (limit %g), %d of %d tokens within 5e-5 (a third wanted), top tokens differing: %d and %d",
 			what, dh, hostLimit, dl, llamaLimit, close, len(got), th, tl)
 	}
 }
+
+// ds41Remembers: the check that a third of the tokens are within 5e-5 of
+// the host pass is not made (the limits are).
+//
+// The whole tiny model read as one prompt has one key value on a half
+// float's rounding boundary: layer 2's key of token 2, value 43, is
+// 1.0332031 in a prompt of 3 tokens, a token at a time and in the host
+// pass, and 1.0341797, the next half float, in a prompt of 4, 8 or 36
+// tokens, where ggml's kernels take four rows at a time. Until then the
+// prompt is within 4e-6 of the host pass. A window forgets such a key 4
+// tokens later; compressed rows are made of what read it and stay, so every
+// later token is 1e-4 to 2.5e-3 away (the limit is 5e-3), and 4 of 36 are
+// within 5e-5 where a token at a time has 25.
+var ds41Remembers bool
 
 // ds41Ran is how the last ds41Run's batched steps ran.
 var ds41Ran map[string]int
@@ -213,6 +227,12 @@ type ds41Routes struct {
 	pos    []int // the rows' tokens for a step of several conversations
 	forced int
 	other  int
+	// The rows' picks on the CPU, by index layer and token: the rows'
+	// scores and the mask of the slots read (ds41Routes.rows).
+	rowScores, rowMasks map[int][][]float32
+	ratio               map[int]int
+	rowPicks, rowOther  int
+	rowsOff             float64
 }
 
 // ds41Route reads the tokens on ggml's CPU backend and keeps each routed
@@ -241,11 +261,67 @@ func ds41Route(t *testing.T, b *ggml.Backend, dir string, ids []int32) *ds41Rout
 		r.picks, r.near = append(r.picks, got), append(r.near, near)
 		return idx
 	}
+	r.rowScores, r.rowMasks, r.ratio = map[int][][]float32{}, map[int][][]float32{}, map[int]int{}
+	RowPicked = func(layer, offset int, scores, mask engine.Tensor) engine.Tensor {
+		sv, mv := cb.Floats(scores), cb.Floats(mask)
+		L := mask.Shape()[0]
+		for i := 0; i < L; i++ {
+			r.rowScores[layer] = append(r.rowScores[layer], sv[i*len(sv)/L:(i+1)*len(sv)/L])
+			r.rowMasks[layer] = append(r.rowMasks[layer], mv[i*len(mv)/L:(i+1)*len(mv)/L])
+		}
+		r.ratio[layer] = m.Desc.Layers[layer].Ratio
+		return mask
+	}
 	m.forwardAllT(cb, cb.FromInt32(ids, len(ids)), len(ids), 0, m.NewCaches())
 	r.next = make([]int, len(r.picks))
-	RoutePicked = r.picked
-	t.Cleanup(func() { RoutePicked = nil })
+	RoutePicked, RowPicked = r.picked, r.rows
+	t.Cleanup(func() { RoutePicked, RowPicked = nil, nil })
 	return r
+}
+
+// rows sets a device's picks of compressed rows as the CPU's and holds the
+// scores they are picked by to the CPU's.
+//
+// As a routed block's last pick, a query's last row can be a rounding from
+// the next: rows/ read as a prompt on an M4's Metal took another row at
+// some queries, and the logits parted by 0.79. That the pick is right for
+// the scores it is given is TestDeepSeek41sDevicePicksAreTheHosts, on the
+// device's own scores; here the scores must be the CPU's to the device's
+// rounding (a wrong index query, key or weight is far past it), and with
+// the rows set as the CPU's the logits are held as every other model's.
+func (r *ds41Routes) rows(layer, offset int, scores, mask engine.Tensor) engine.Tensor {
+	sv, mv := r.b.Floats(scores), r.b.Floats(mask)
+	L, T := mask.Shape()[0], mask.Shape()[1]
+	nb := len(sv) / L
+	inf := float32(math.Inf(-1))
+	changed := false
+	for i := 0; i < L; i++ {
+		p := offset + i
+		cpuS, cpuM := r.rowScores[layer][p], r.rowMasks[layer][p]
+		for j := 0; j < (p+1)/r.ratio[layer]; j++ {
+			d := math.Abs(float64(sv[i*nb+j]-cpuS[j])) / math.Max(1, math.Abs(float64(cpuS[j])))
+			r.rowsOff = math.Max(r.rowsOff, d)
+		}
+		r.rowPicks++
+		other := false
+		for s := 0; s < T; s++ {
+			want := inf
+			if s <= p {
+				want = cpuM[s]
+			}
+			if mv[i*T+s] != want {
+				mv[i*T+s], other = want, true
+			}
+		}
+		if other {
+			r.rowOther++
+			changed = true
+		}
+	}
+	if !changed {
+		return mask
+	}
+	return r.b.FromFloats(mv, L, T)
 }
 
 // fresh is before a conversation read from its first token: its rows are
@@ -266,6 +342,12 @@ func (r *ds41Routes) at(pos []int) {
 func (r *ds41Routes) report() {
 	if r != nil {
 		r.t.Logf("picks within %g of the next expert on the CPU: %d set as the CPU's, %d of them other on this device", ds41NearTie, r.forced, r.other)
+		if r.rowPicks > 0 {
+			r.t.Logf("picks of rows: %d of %d queries' other on this device and set as the CPU's; the scores they are picked by within %.3g of the CPU's (limit %g)", r.rowOther, r.rowPicks, r.rowsOff, ds41DeviceLimit)
+			if r.rowsOff > ds41DeviceLimit {
+				r.t.Errorf("the rows' scores are %.3g from the CPU's (limit %g)", r.rowsOff, ds41DeviceLimit)
+			}
+		}
 	}
 }
 
@@ -276,10 +358,17 @@ func (r *ds41Routes) picked(pick, idx engine.Tensor) engine.Tensor {
 	L := idx.Shape()[1]
 	K := len(got) / L
 	changed := false
+	// A step that runs its conversations one after another (compressed
+	// rows) calls each block once a conversation: the rows of this call are
+	// then the conversations' after those of the calls before.
+	base := 0
+	if r.pos != nil && L < len(r.pos) {
+		base = (r.calls - 1) / len(r.picks) * L
+	}
 	for row := 0; row < L; row++ {
 		p := r.next[blk] + row
 		if r.pos != nil {
-			p = r.pos[row]
+			p = r.pos[base+row]
 		}
 		if p >= len(r.near[blk]) {
 			r.t.Fatalf("routed block %d: a row for token %d of %d", blk, p, len(r.near[blk]))
@@ -360,7 +449,9 @@ func ds41Run(t *testing.T, dir, llamaFile string, hostLimit, llamaLimit float64,
 	held(t, "a token at a time", got, host, llama, hostLimit, llamaLimit)
 
 	route.fresh()
+	ds41Remembers = m.hc.rows != nil
 	held(t, "one prompt", rows(m.forwardAllT(b, b.FromInt32(ids, len(ids)), len(ids), 0, m.NewCaches())), host, llama, hostLimit, llamaLimit)
+	ds41Remembers = false
 
 	caches = m.NewCaches()
 	route.fresh()
@@ -502,5 +593,194 @@ func TestDeepSeek41sHeadReadsAStore(t *testing.T) {
 	t.Cleanup(b.Close)
 	if !b.ReadsCells(64, 1, 512) {
 		t.Fatal("no attention kernel on this device for 64 query heads on one key head of 512: the real model's conversations cannot be kept in the store of cells")
+	}
+}
+
+// The whole tiny model: layers on the window alone, on compressed rows of
+// two tokens and of one, the layers that make and pick them, candidate
+// blocks, the rows' own rotation and the two lookups, past every limit in
+// 36 tokens.
+func TestDeepSeek41Rows(t *testing.T) {
+	hostRowPicks(t)
+	ds41Run(t, "tiny", "tiny/logits.f32", 5e-3, 2e-2, 0)
+}
+
+// hostRowPicks has the test's rows picked on the host: tiny/ has 2 index
+// heads, so rows no head matches score exactly 0 and the reference's pick
+// among them is its sort's order (HostRowPicks).
+func hostRowPicks(t *testing.T) {
+	was := HostRowPicks
+	HostRowPicks = true
+	t.Cleanup(func() { HostRowPicks = was })
+}
+
+// The same with the conversations' keys in the block store.
+func TestDeepSeek41RowsOnTheStore(t *testing.T) {
+	hostRowPicks(t)
+	ds41Run(t, "tiny", "tiny/logits.f32", 5e-3, 2e-2, 16*engine.CellBlock)
+}
+
+// A conversation cut back to any length goes on as if it had read no
+// further: the rows' caches hold a slot a token, so a cut inside a pair of
+// tokens leaves the first waiting, as it was. Cut at 13, the first of a
+// pair, and at 20, and read on: the same bits as the tokens read once.
+func TestDeepSeek41RowsAfterACut(t *testing.T) {
+	b := ggml.New()
+	t.Cleanup(b.Close)
+	b.SetScoresF32(true)
+	hostRowPicks(t)
+	ids := ds41Tokens(t)
+	m := ds41Model(t, b, "tiny")
+	read := func(caches []qwen.LayerCache, from, to int) [][]float32 {
+		var out [][]float32
+		for i := from; i < to; i++ {
+			out = append(out, b.Floats(b.Cast(m.forwardCachedT(b, b.FromInt32(ids[i:i+1], 1), 1, i, caches), engine.F32)))
+		}
+		return out
+	}
+	want := read(m.NewCaches(), 0, len(ids))
+	for _, cut := range []int{13, 20} {
+		caches := m.NewCaches()
+		read(caches, 0, 27)
+		for _, c := range caches {
+			if !c.CanTruncate(cut) {
+				t.Fatalf("a cache cannot be cut to %d tokens", cut)
+			}
+			c.Truncate(b, cut)
+		}
+		got := read(caches, cut, len(ids))
+		for i := range got {
+			for j := range got[i] {
+				if got[i][j] != want[cut+i][j] {
+					t.Fatalf("cut at %d: token %d's logit %d is %v, read once %v", cut, cut+i, j, got[i][j], want[cut+i][j])
+				}
+			}
+		}
+	}
+}
+
+// The rows' caches hold what the description counts a token (AGENTS.md
+// rule 7): a slot a token in each source layer, a head wide for the rows,
+// and for their index keys a head wide where two tokens make a row (the
+// first's scores wait there), the index key's width where one does.
+func TestDeepSeek41RowsBytesAreTheDescriptions(t *testing.T) {
+	b := ggml.New()
+	t.Cleanup(b.Close)
+	b.SetScoresF32(true)
+	ids := ds41Tokens(t)
+	m := ds41Model(t, b, "tiny")
+	caches := m.NewCaches()
+	m.forwardAllT(b, b.FromInt32(ids, len(ids)), len(ids), 0, caches)
+	hd, sources := m.Desc.Dims.HeadDim, 0
+	for i := range m.Blocks {
+		rows, keys := m.Desc.SlotWidths(i)
+		at, ok := m.hc.rowsAt[i]
+		if !ok {
+			if rows+keys != 0 {
+				t.Errorf("layer %d keeps no rows and the description counts %d and %d values a token", i, rows, keys)
+			}
+			continue
+		}
+		sources++
+		want := map[int]int{1: m.Desc.Rows.IndexDim, 2: hd}[m.Desc.Layers[i].Ratio]
+		if rows != hd || keys != want {
+			t.Errorf("layer %d (ratio %d): the description counts %d and %d values a token, a head is %d and the index keys' slot %d", i, m.Desc.Layers[i].Ratio, rows, keys, hd, want)
+		}
+		for which, c := range map[int]qwen.LayerCache{rows: caches[at], keys: caches[m.hc.rowKeysAt[i]]} {
+			k := c.(*qwen.KVCache).K
+			if s := k.Shape(); c.Len() != len(ids) || s[2] != len(ids) || s[3] != which {
+				t.Errorf("layer %d: a cache of %d tokens, shape %v: %d slots of %d", i, c.Len(), s, len(ids), which)
+			}
+		}
+		if got, without := m.Desc.LayerTokenBytes(i), m.Desc.Layers[i].Mixer.Kind.TokenBytes(m.Desc.Dims); got-without != int64(rows+keys)*int64(m.Desc.Dims.KVBytes) {
+			t.Errorf("layer %d: %d bytes a token, %d without its rows: %d values of %d bytes", i, got, without, rows+keys, m.Desc.Dims.KVBytes)
+		}
+	}
+	if sources != 2 {
+		t.Errorf("%d layers make rows: the tiny model has 2", sources)
+	}
+}
+
+// THE ROWS ARE PICKED ON THE DEVICE.
+//
+// rows/ is the whole tiny model with 16 index heads, so no two rows of a
+// query score the same and a pick is the model's, whatever sorts it. The
+// stack picks with the backend's top-k and its mask of the picks, no score
+// read back: a token at a time, a prompt, a prompt and a reply, and three
+// conversations in a step, on llama.cpp's logits.
+func TestDeepSeek41RowsPickedOnTheDevice(t *testing.T) {
+	ds41Run(t, "rows", "rows/logits.f32", 5e-3, 2e-2, 0)
+}
+
+// The same with the rows picked on the host: the fixture is held both ways.
+func TestDeepSeek41RowsPickedOnTheHost(t *testing.T) {
+	hostRowPicks(t)
+	ds41Run(t, "rows", "rows/logits.f32", 5e-3, 2e-2, 0)
+}
+
+// Every pick the device makes is the host's of the same scores, slot for
+// slot: each index layer, a token at a time and in a prompt, candidate
+// blocks and the queries with fewer rows than they may read included.
+func TestDeepSeek41sDevicePicksAreTheHosts(t *testing.T) {
+	b := ggml.New()
+	t.Cleanup(b.Close)
+	b.SetScoresF32(true)
+	ids := ds41Tokens(t)
+	m := ds41Model(t, b, "rows")
+	calls, queries, read := 0, 0, 0
+	RowPicksSeen = func(layer, offset int, device, host engine.Tensor) {
+		calls++
+		d, h := b.Floats(device), b.Floats(host)
+		L := device.Shape()[0]
+		T := len(d) / L
+		for i := 0; i < L; i++ {
+			queries++
+			for s := 0; s < T; s++ {
+				if d[i*T+s] == 0 {
+					read++
+				}
+				if d[i*T+s] != h[i*T+s] {
+					t.Fatalf("layer %d, the query at %d, slot %d: %v on the device, %v on the host", layer, offset+i, s, d[i*T+s], h[i*T+s])
+				}
+			}
+		}
+	}
+	t.Cleanup(func() { RowPicksSeen = nil })
+	caches := m.NewCaches()
+	for i := range ids {
+		m.forwardCachedT(b, b.FromInt32(ids[i:i+1], 1), 1, i, caches)
+	}
+	m.forwardAllT(b, b.FromInt32(ids, len(ids)), len(ids), 0, m.NewCaches())
+	t.Logf("%d picks of %d queries, %d slots read: the device's are the host's", calls, queries, read)
+	// 3 index layers, 36 forwards of a token and one of 36, less layer 1's
+	// first token, whose pair has made no row to pick.
+	if calls != 3*37-1 || queries != 3*72-1 {
+		t.Errorf("%d picks of %d queries: 110 of 215", calls, queries)
+	}
+}
+
+// No score is read back for a pick made on the device: a prompt's forward
+// is one graph, where the host's picks end a graph at each of the 3 index
+// layers to read its scores (AGENTS.md rule 3a asks a step that can be
+// recorded: one that reads nothing back).
+func TestDeepSeek41sDevicePickReadsNothingBack(t *testing.T) {
+	b := ggml.New()
+	t.Cleanup(b.Close)
+	b.SetScoresF32(true)
+	ids := ds41Tokens(t)
+	m := ds41Model(t, b, "rows")
+	graphs := func(host bool) int64 {
+		was := HostRowPicks
+		HostRowPicks = host
+		defer func() { HostRowPicks = was }()
+		caches := m.NewCaches()
+		from := ggml.Graphs()
+		b.Floats(b.Cast(m.forwardAllT(b, b.FromInt32(ids, len(ids)), len(ids), 0, caches), engine.F32))
+		return ggml.Graphs() - from
+	}
+	device, host := graphs(false), graphs(true)
+	t.Logf("a prompt's forward: %d graph(s) with the picks on the device, %d on the host", device, host)
+	if device != 1 || host != 4 {
+		t.Errorf("%d graphs with the picks on the device and %d on the host: 1, and 1 and one for each of the 3 index layers", device, host)
 	}
 }
