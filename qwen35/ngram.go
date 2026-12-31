@@ -160,9 +160,12 @@ func ngramRows(ids, hist []int32, mults, sizes []int64, n, headsPer int, eos int
 }
 
 // HostTables is the prefixes of d's tensors that stay on disk and are read
-// by row on the host: its n-gram tables.
+// by row on the host: its n-gram tables, and its lookup's one.
 func HostTables(d blocks.Model) []string {
 	var tables []string
+	if d.EngramTable.Kind != "" {
+		tables = append(tables, d.Prefix+d.EngramTable.Path+".")
+	}
 	for _, l := range d.Layers {
 		if l.NGram.Kind != "" {
 			tables = append(tables, d.Prefix+l.NGram.Path+".ple_embedding.")
@@ -187,6 +190,10 @@ func HostBytes(st *safetensors.File, d blocks.Model) int64 {
 		}
 		dt, shape, err := st.Info(name)
 		if err != nil {
+			continue
+		}
+		if _, _, foreign := safetensors.Foreign(dt); foreign {
+			n += st.Size(name) // a GGUF's packed blocks: no bytes a value
 			continue
 		}
 		size := int64(4)

@@ -174,9 +174,15 @@ func held(t *testing.T, what string, got, host, llama [][]float32, hostLimit, ll
 	}
 }
 
+// ds41Ran is how the last ds41Run's batched steps ran.
+var ds41Ran map[string]int
+
 // ds41OnDevice is whether the test's backend is a device, not the CPU;
 // ds41DeviceLimit what a prompt's logits may be from the references there.
 var ds41OnDevice bool
+
+// ds41OnDeviceWas is ds41OnDevice of the last ds41Run, kept past its end.
+var ds41OnDeviceWas bool
 
 const ds41DeviceLimit = 0.03
 
@@ -312,6 +318,7 @@ func ds41Run(t *testing.T, dir, llamaFile string, hostLimit, llamaLimit float64,
 	ids := ds41Tokens(t)
 	llama, host := ds41Logits(t, llamaFile, len(ids)), ds41Host(t, dir, ids)
 	ds41OnDevice = b.DeviceTotal() >= 0 // not the CPU
+	ds41OnDeviceWas = ds41OnDevice
 	t.Cleanup(func() { ds41OnDevice = false })
 	route := ds41Route(t, b, dir, ids)
 	m := ds41Model(t, b, dir)
@@ -403,6 +410,7 @@ func ds41Run(t *testing.T, dir, llamaFile string, hostLimit, llamaLimit float64,
 		}
 	}
 	t.Logf("steps by how they ran: %v", ran)
+	ds41Ran = ran
 	route.report()
 	for j, s := range starts {
 		held(t, "conversation "+strconv.Itoa(j)+" of 3 in one step", per[j], host[s:s+20], llama[s:s+20], hostLimit, llamaLimit)
@@ -431,6 +439,58 @@ func TestDeepSeek41WindowOnTheStore(t *testing.T) {
 // further to the host pass, which decodes them.
 func TestDeepSeek41OnTheBuildsWeightTypes(t *testing.T) {
 	ds41Run(t, "quant", "quant/logits.f32", 0.5, 0.5, 0)
+}
+
+// The window's model with the two lookup layers, its table in Q5_K as the
+// real build's, read by row where it lies in the file and never on the
+// device: a token at a time, a prompt, a prompt and a reply, and three
+// conversations in one step, each with its own tokens behind it.
+func TestDeepSeek41Lookup(t *testing.T) {
+	ds41Run(t, "lookup", "lookup/logits.f32", 5e-3, 2e-2, 0)
+}
+
+// The same with the conversations' keys in the block store.
+func TestDeepSeek41LookupOnTheStore(t *testing.T) {
+	ds41Run(t, "lookup", "lookup/logits.f32", 5e-3, 2e-2, 16*engine.CellBlock)
+}
+
+// The same with the batched step recorded and run again (AGENTS.md rule
+// 3a): the rows are then an input each run fills for its own tokens, read
+// from the table again, and a run that kept the recording's rows would give
+// its logits to every later token.
+func TestDeepSeek41LookupInARecordedStep(t *testing.T) {
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu") // the CPU backend records too; a card does by itself
+	reads := 0
+	countRuns = func() { reads++ }
+	t.Cleanup(func() { countRuns = nil })
+	ds41Run(t, "lookup", "lookup/logits.f32", 5e-3, 2e-2, 0)
+	if ds41Ran["replay"] == 0 && !ds41OnDeviceWas {
+		t.Errorf("no step ran from a recording: %v", ds41Ran)
+	}
+	if reads == 0 {
+		t.Error("the table was never read")
+	}
+	t.Logf("%d reads of the table", reads)
+}
+
+// The lookup's table stays on the host: it is counted as such, by the
+// bytes it takes in the file, so no budget gives it room on a device.
+func TestDeepSeek41sTableStaysOnTheHost(t *testing.T) {
+	b := ggml.New()
+	t.Cleanup(b.Close)
+	m, st, err := LoadGGUF(b, ds41+"lookup/model.gguf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	tables := HostTables(m.Desc)
+	if len(tables) != 1 {
+		t.Fatalf("tables kept on the host: %v", tables)
+	}
+	// 364 rows of 256 values in Q5_K: 176 bytes a row.
+	if got := HostBytes(st, m.Desc); got != 364*176 {
+		t.Errorf("%d bytes stay on the host, the table is %d", got, 364*176)
+	}
 }
 
 // The real model's attention, 64 query heads on one key head of 512

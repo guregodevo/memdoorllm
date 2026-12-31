@@ -56,8 +56,19 @@ func loadHyperStack(b engine.Backend, st *safetensors.File, prefix string, cfg q
 	h := &hyperStack{n: d.HC}
 	var err error
 	if d.HCSinkhorn > 0 {
-		if d.Engram != nil || d.Rows != nil {
-			return nil, fmt.Errorf("qwen35: a lookup before a layer, or compressed rows: not written yet")
+		if d.Rows != nil {
+			return nil, fmt.Errorf("qwen35: compressed rows: not written yet")
+		}
+		index := 0
+		for i, l := range d.Layers {
+			if l.Engram.Kind == "" {
+				continue
+			}
+			placeOn(b, place, i)
+			if layers[i].engram, err = loadEngram(b, st, prefix+l.Engram.Path, prefix+d.EngramTable.Path+".weight", d, cfg, index); err != nil {
+				return nil, err
+			}
+			index++
 		}
 		h.sink = true
 		h.layout(layers)
@@ -103,6 +114,9 @@ func (h *hyperStack) layout(layers []*Block) {
 		if l.ple != nil {
 			h.tailAt[i], h.histAt[i] = add(kindTail, i), add(kindHist, i)
 		}
+		if l.engram != nil {
+			h.histAt[i] = add(kindHist, i)
+		}
 	}
 }
 
@@ -115,6 +129,9 @@ func (m *Model) hyperCache(at int) qwen.LayerCache {
 	case kindTail:
 		return &LinearCache{}
 	case kindHist:
+		if m.Desc.NGram == nil {
+			return &histCache{eos: -1} // a lookup's: no token before the first
+		}
 		return &histCache{eos: m.Desc.NGram.EOS}
 	}
 	if m.Blocks[at].Linear != nil {
@@ -161,7 +178,7 @@ func (m *Model) hyperStreams(b engine.Backend, idsT engine.Tensor, S, offset int
 		each(-1, x)
 	}
 	if m.hc.sink {
-		h, _ := m.sinkStreams(b, x, func(i int, in engine.Tensor) engine.Tensor { return m.hyperMixer(b, i, in, caches, offset) }, each)
+		h, _ := m.sinkStreams(b, x, m.lookupOne(b, idsT, offset, caches), func(i int, in engine.Tensor) engine.Tensor { return m.hyperMixer(b, i, in, caches, offset) }, each)
 		return h
 	}
 	h := tile(b, x, m.hc.n)
@@ -182,13 +199,25 @@ func (m *Model) hyperStreams(b engine.Backend, idsT engine.Tensor, S, offset int
 	return h
 }
 
+// lookupOne is the lookups of one conversation's tokens idsT at offset on
+// caches, for sinkStreams: layer i's added to the streams h.
+func (m *Model) lookupOne(b engine.Backend, idsT engine.Tensor, offset int, caches []qwen.LayerCache) func(i int, h engine.Tensor) engine.Tensor {
+	var ids []int32
+	return func(i int, h engine.Tensor) engine.Tensor {
+		if ids == nil {
+			ids = b.Ints(idsT) // the n-grams are hashed on the host
+		}
+		return m.Blocks[i].engram.Forward(b, h, ids, []int{offset}, false, []*histCache{caches[m.hc.histAt[i]].(*histCache)})
+	}
+}
+
 // hyperForward is the logits of the last of S tokens [1, 1, vocab], or of
 // every one [1, S, vocab] with all.
 func (m *Model) hyperForward(b engine.Backend, idsT engine.Tensor, S, offset int, caches []qwen.LayerCache, all bool) engine.Tensor {
 	if m.hc.sink {
 		placeOn(b, m.place, 0)
 		x := b.Reshape(m.embed(b, idsT), 1, S, m.Cfg.Hidden)
-		h, pre := m.sinkStreams(b, x, func(i int, in engine.Tensor) engine.Tensor { return m.hyperMixer(b, i, in, caches, offset) }, nil)
+		h, pre := m.sinkStreams(b, x, m.lookupOne(b, idsT, offset, caches), func(i int, in engine.Tensor) engine.Tensor { return m.hyperMixer(b, i, in, caches, offset) }, nil)
 		return m.sinkHead(b, h, pre, all)
 	}
 	streams := m.hyperStreams(b, idsT, S, offset, caches, nil)
@@ -258,7 +287,14 @@ func (m *Model) hyperBatch(b engine.Backend, idsT engine.Tensor, offsets []int, 
 	placeOn(b, m.place, 0)
 	x := b.Reshape(m.embed(b, idsT), 1, B, m.Cfg.Hidden)
 	if m.hc.sink {
-		h, pre := m.sinkStreams(b, x, func(i int, in engine.Tensor) engine.Tensor {
+		lookup := func(i int, h engine.Tensor) engine.Tensor {
+			hists := make([]*histCache, B)
+			for j := range caches {
+				hists[j] = caches[j][m.hc.histAt[i]].(*histCache)
+			}
+			return m.Blocks[i].engram.Forward(b, h, ids, offsets, true, hists)
+		}
+		h, pre := m.sinkStreams(b, x, lookup, func(i int, in engine.Tensor) engine.Tensor {
 			return m.Blocks[i].Attn.ForwardBatch(b, in, kv(i), offsets)
 		}, nil)
 		return m.sinkHead(b, h, pre, true)

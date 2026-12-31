@@ -15,18 +15,25 @@ type Source interface {
 	TensorNames() []string
 	Info(name string) (typeName string, t gguf.TensorType, shape []int, err error)
 	F32(name string) ([]float32, []int, error)
+	// Rows decodes rows of a tensor of two dimensions and reads nothing
+	// else of it: the lookup's table, which stays on disk.
+	Rows(name string, rows []int) ([]float32, int, error)
 }
+
+// table is the lookup's one table: read by row, never decoded whole.
+const table = "per_layer_token_embd.weight"
 
 // Host is the model with its weights decoded on the host, and its pass in
 // plain Go, one token at a time: what the model computes, written to be read
 // and to be held to llama.cpp's logits, and what the pass on a device is
 // held to in turn. It is no way to serve: a real build does not fit decoded.
 //
-// So far it runs the layers whose attention reads the window alone and no
-// lookup; Open refuses a model with any other.
+// So far it runs the layers whose attention reads the window alone, and the
+// lookup; Open refuses a model with compressed rows.
 type Host struct {
 	Config
-	w map[string][]float32
+	w   map[string][]float32
+	src Source // the lookup's rows are read from it, token by token
 	// HalfKeys: a conversation keeps each key as a half float, as the
 	// stack's caches do (and llama.cpp's by default): the key the token's
 	// own query reads too. False: f32, the reference's.
@@ -55,11 +62,11 @@ func OpenHost(src Source) (*Host, error) {
 			return nil, fmt.Errorf("deepseek41: layer %d reads compressed rows (ratio %d): that part of the pass is not written", i, ratio)
 		}
 	}
-	if len(c.LookupLayers) > 0 {
-		return nil, fmt.Errorf("deepseek41: layers %v add a lookup: that part of the pass is not written", c.LookupLayers)
-	}
-	m := &Host{Config: c, w: map[string][]float32{}}
+	m := &Host{Config: c, w: map[string][]float32{}, src: src}
 	for name := range c.Tensors() {
+		if name == table {
+			continue
+		}
 		if m.w[name], _, err = src.F32(name); err != nil {
 			return nil, err
 		}
@@ -73,6 +80,8 @@ type Conversation struct {
 	pos int
 	// window is each layer's last keys, the newest last, Window at most.
 	window [][][]float32
+	// toks are the tokens read, which the lookup hashes the last of.
+	toks []int
 }
 
 // New starts a conversation.
@@ -95,8 +104,14 @@ func (cv *Conversation) Next(token int) ([]float32, error) {
 	// A block reads the streams through the weights the block before
 	// computed: the mix lags one block.
 	var pre []float32
+	cv.toks = append(cv.toks, token)
 	for l := 0; l < m.Layers; l++ {
 		b := fmt.Sprintf("blk.%d.", l)
+		if e := m.lookupAt(l); e >= 0 {
+			if err := m.lookup(cv, e, b, streams); err != nil {
+				return nil, err
+			}
+		}
 
 		attn := m.mix(streams, b+"hc_attn")
 		x := streams[0] // the first block has no mix before it
@@ -115,6 +130,96 @@ func (cv *Conversation) Next(token int) ([]float32, error) {
 	x := m.rms(weigh(streams, pre), m.w["output_norm.weight"])
 	cv.pos++
 	return matvec(m.w["output.weight"], x, m.Vocab), nil
+}
+
+// lookupAt is which of the model's lookups layer l adds, -1 for none.
+func (m *Host) lookupAt(l int) int {
+	for e, at := range m.LookupLayers {
+		if at == l {
+			return e
+		}
+	}
+	return -1
+}
+
+// LookupRows are the table's rows lookup e reads for a conversation's last
+// token: LookupHeads of them. toks are the conversation's tokens, the last
+// the one read now.
+//
+// The token and the NGram-1 before it are folded to ids (TokenMap). From
+// the first that has none, a token before the conversation's start or one
+// the map folds to -1, every older one reads as Pad's id. The hash rolls
+// over them: the id times its multiplier, XOR the next's, and after the
+// 2nd, 3rd, ... token each of PerNGram heads takes it modulo its size,
+// plus its offset in the table.
+func (c Config) LookupRows(e int, toks []int) []int {
+	n, per := c.NGram, c.PerNGram
+	heads := c.LookupHeads()
+	mult := c.Multiplier[e*n : (e+1)*n]
+	sizes, offs := c.Primes[e*heads:(e+1)*heads], c.Offsets[e*heads:(e+1)*heads]
+	pad := uint64(int64(c.TokenMap[c.Pad]))
+	rows := make([]int, heads)
+	var rolling uint64
+	blocked := false
+	for s := 0; s < n; s++ {
+		id := int32(-1)
+		if p := len(toks) - 1 - s; p >= 0 && toks[p] >= 0 && toks[p] < len(c.TokenMap) {
+			id = c.TokenMap[toks[p]]
+		}
+		blocked = blocked || id < 0
+		v := uint64(int64(id))
+		if blocked {
+			v = pad
+		}
+		if s == 0 {
+			rolling = v * mult[0]
+			continue
+		}
+		rolling ^= v * mult[s]
+		for h := 0; h < per; h++ {
+			col := (s-1)*per + h
+			rows[col] = int(rolling%sizes[col] + offs[col])
+		}
+	}
+	return rows
+}
+
+// lookup adds lookup e to the streams before its layer: the rows the last
+// tokens hash to, laid end to end, projected to a key for each stream and
+// one value. A stream's gate is how well it matches its key, each
+// RMS-normed, weighted by the layer's gate and summed over the square root
+// of the width: the sigmoid of that sum's signed square root. Each stream
+// adds the value times its gate.
+func (m *Host) lookup(cv *Conversation, e int, b string, streams [][]float32) error {
+	D, S := m.Hidden, m.Streams
+	rows, width, err := m.src.Rows(table, m.LookupRows(e, cv.toks))
+	if err != nil {
+		return err
+	}
+	if width != m.LookupDim {
+		return fmt.Errorf("deepseek41: the lookup's rows are %d wide, the model's %d", width, m.LookupDim)
+	}
+	kv := matvec(m.w[b+"engram_kv.weight"], rows, D*(S+1))
+	value, gate := kv[S*D:], m.w[b+"engram_gate.weight"]
+	for s, x := range streams {
+		xn, kn := m.rms(x, nil), m.rms(kv[s*D:(s+1)*D], nil)
+		sum := float32(0)
+		for i := range xn {
+			sum += xn[i] * kn[i] * gate[s*D+i]
+		}
+		sum /= float32(math.Sqrt(float64(D)))
+		root := float32(math.Sqrt(math.Max(math.Abs(float64(sum)), 1e-6)))
+		if sum < 0 {
+			root = -root
+		}
+		g := sigmoid(root)
+		next := make([]float32, D)
+		for i := range next {
+			next[i] = x[i] + value[i]*g
+		}
+		streams[s] = next
+	}
+	return nil
 }
 
 // mixes are a block's weights on the streams: pre reads them as one, post

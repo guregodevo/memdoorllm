@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""deepseek41/testdata/gen_fixture.py GGUF_PY OUT.gguf [window | quant LIBGGML_BASE [decoded]]
+"""deepseek41/testdata/gen_fixture.py GGUF_PY OUT.gguf [window | lookup LIBGGML_BASE | quant LIBGGML_BASE [decoded]]
 
 Writes a tiny model of DeepSeek V4.1 Flash's architecture ("deepseek41") as a
 GGUF: every kind of layer the real one has (window only, compressed rows of
@@ -14,6 +14,13 @@ reference.sh runs this.
 With "window", the model is the same sizes with every layer of ratio 0 and no
 lookup: the streams, the attention over the window, the experts and the head,
 and nothing else. The pass is written in that order, and held to each.
+
+With "lookup", the model is the window's with the two lookup layers and
+nothing else new: the hash of a token and the three before it, the rows of
+the one table, their projection and the gate on each stream. Its table is as
+the real build's: rows of 256 values in Q5_K, quantized by ggml (LIBGGML_BASE
+is its libggml-base.so). One token of tokens.txt is folded to no id (-1 in
+the token map), which stops the n-grams that reach it.
 
 With "quant", the model is window-only layers again, wide enough (256) for
 the 256-value weight types, its weights stored in the types the real build
@@ -48,6 +55,9 @@ PLE_LAYERS, NGRAM, PER, PD = [1, 4], 4, 2, 4
 PRIMES = [11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53]
 if sys.argv[3:] == ["window"]:
     RATIOS, KV_SRC, IDX_SRC, CAND_SRC, PLE_LAYERS = [0] * 6, [], [], -1, []
+LOOKUP = sys.argv[3:4] == ["lookup"]
+if LOOKUP:
+    RATIOS, KV_SRC, IDX_SRC, CAND_SRC, PD = [0] * 6, [], [], -1, 256
 QUANT = sys.argv[3:4] == ["quant"]
 DECODED = sys.argv[5:6] == ["decoded"]
 # A layer's experts' types (gate and up, down), as the real build mixes them.
@@ -178,14 +188,18 @@ if PLE_LAYERS:
     arr(f"{A}.ple.head_vocab_sizes", PRIMES, "UINT64")
     w.add_uint32(f"{A}.engram.pad_token_id", 2)
     w.add_uint32(f"{A}.engram.compressed_vocab_size", 23)
-    arr(f"{A}.engram.token_map", [t % 23 for t in range(VOCAB)], "INT32")
+    # In the lookup's model token 30 has no id: the n-grams reaching it stop there.
+    arr(f"{A}.engram.token_map", [-1 if LOOKUP and t == 30 else t % 23 for t in range(VOCAB)], "INT32")
 w.add_string("tokenizer.ggml.model", "no_vocab")
 
 put("token_embd.weight", lin(VOCAB, D, np.sqrt(D)), "Q8_0")
 w.add_tensor("output_norm.weight", norm(D))
 put("output.weight", lin(VOCAB, D, 3.0), "Q6_K")
 table = rng.standard_normal((sum(PRIMES), PD)).astype(np.float32)
-if PLE_LAYERS:
+if LOOKUP:
+    raw, qt = quantized(table, "Q5_K")
+    w.add_tensor("per_layer_token_embd.weight", raw, raw_dtype=qt)
+elif PLE_LAYERS:
     w.add_tensor("per_layer_token_embd.weight", table)
 
 n_cols = (NGRAM - 1) * PER

@@ -284,11 +284,14 @@ func (s *SinkhornHC) as(b engine.Backend, x, like engine.Tensor) engine.Tensor {
 // the streams [1, S, HC·d] and the weights the head reads them by. A block
 // reads the streams by the weights the block before computed: the first
 // reads the first stream, the head by the last block's.
-func (m *Model) sinkStreams(b engine.Backend, x engine.Tensor, mixer func(i int, in engine.Tensor) engine.Tensor, each func(layer int, h engine.Tensor)) (h, pre engine.Tensor) {
+func (m *Model) sinkStreams(b engine.Backend, x engine.Tensor, lookup func(i int, h engine.Tensor) engine.Tensor, mixer func(i int, in engine.Tensor) engine.Tensor, each func(layer int, h engine.Tensor)) (h, pre engine.Tensor) {
 	S := x.Shape()[1]
 	h = tile(b, x, m.hc.n)
 	for i, l := range m.Blocks {
 		placeOn(b, m.place, i)
+		if l.engram != nil {
+			h = lookup(i, h) // the layer's lookup, added before it
+		}
 		a := l.mixSK.weights(b, h)
 		in := b.Slice(h, 2, 0, m.Cfg.Hidden)
 		if pre != nil {
