@@ -28,8 +28,9 @@ const table = "per_layer_token_embd.weight"
 // and to be held to llama.cpp's logits, and what the pass on a device is
 // held to in turn. It is no way to serve: a real build does not fit decoded.
 //
-// So far it runs the layers whose attention reads the window alone, and the
-// lookup; Open refuses a model with compressed rows.
+// It runs every kind of layer the text model has: the window alone, the
+// compressed rows of two tokens and of one, the layers that pick them, the
+// candidate blocks and the lookup.
 type Host struct {
 	Config
 	w   map[string][]float32
@@ -57,11 +58,6 @@ func OpenHost(src Source) (*Host, error) {
 	if missing, wrong, unclaimed := c.Check(shapes); len(missing)+len(wrong)+len(unclaimed) > 0 {
 		return nil, fmt.Errorf("deepseek41: the file's tensors are not the model's: missing %v, of another shape %v, unknown %v", missing, wrong, unclaimed)
 	}
-	for i, ratio := range c.Ratio[:c.Layers] {
-		if ratio != 0 {
-			return nil, fmt.Errorf("deepseek41: layer %d reads compressed rows (ratio %d): that part of the pass is not written", i, ratio)
-		}
-	}
 	m := &Host{Config: c, w: map[string][]float32{}, src: src}
 	for name := range c.Tensors() {
 		if name == table {
@@ -82,11 +78,29 @@ type Conversation struct {
 	window [][][]float32
 	// toks are the tokens read, which the lookup hashes the last of.
 	toks []int
+	// rows are each source layer's compressed rows, the oldest first;
+	// waiting its tokens not yet made into a row (a ratio of 2: the first of
+	// a pair).
+	rows    [][]row
+	waiting [][]waiting
+	// picked is, for the token being read, the rows each index layer chose;
+	// cand the candidate blocks its source layer chose, nil for none yet.
+	picked [][]int
+	cand   map[int]bool
 }
+
+// row is a compressed row: its key, which is its value, and the key the
+// indexers score it by, each rotated by the position of its first token.
+type row struct{ key, index []float32 }
+
+// waiting is a token's share of a compressed row: its values and the
+// scores they are weighed by.
+type waiting struct{ kv, score []float32 }
 
 // New starts a conversation.
 func (m *Host) New() *Conversation {
-	return &Conversation{m: m, window: make([][][]float32, m.Layers)}
+	return &Conversation{m: m, window: make([][][]float32, m.Layers),
+		rows: make([][]row, m.Layers), waiting: make([][]waiting, m.Layers), picked: make([][]int, m.Layers)}
 }
 
 // Next runs one token and returns the logits after it.
@@ -105,6 +119,7 @@ func (cv *Conversation) Next(token int) ([]float32, error) {
 	// computed: the mix lags one block.
 	var pre []float32
 	cv.toks = append(cv.toks, token)
+	cv.cand = nil
 	for l := 0; l < m.Layers; l++ {
 		b := fmt.Sprintf("blk.%d.", l)
 		if e := m.lookupAt(l); e >= 0 {
@@ -322,16 +337,15 @@ func (mx mixes) write(streams [][]float32, out []float32) [][]float32 {
 func (m *Host) attention(cv *Conversation, l int, x []float32) []float32 {
 	b := fmt.Sprintf("blk.%d.", l)
 	H, heads := m.HeadDim, m.Heads
-	base := m.RopeBase
 
 	// Queries through a rank; one key, which is the value.
 	qr := m.rms(matvec(m.w[b+"attn_q_a.weight"], x, m.QRank), m.w[b+"attn_q_a_norm.weight"])
 	q := matvec(m.w[b+"attn_q_b.weight"], qr, heads*H)
 	for h := 0; h < heads; h++ {
-		m.rotate(q[h*H:(h+1)*H], cv.pos, base, 1)
+		m.rotate(q[h*H:(h+1)*H], cv.pos, l, 1)
 	}
 	kv := m.rms(matvec(m.w[b+"attn_kv.weight"], x, H), m.w[b+"attn_kv_a_norm.weight"])
-	m.rotate(kv, cv.pos, base, 1)
+	m.rotate(kv, cv.pos, l, 1)
 	if m.HalfKeys {
 		if raw, err := safetensors.EncodeFloats("F16", kv); err == nil {
 			kv, _ = safetensors.DecodeFloats("F16", raw)
@@ -342,15 +356,20 @@ func (m *Host) attention(cv *Conversation, l int, x []float32) []float32 {
 		win = win[len(win)-m.Window:]
 	}
 	cv.window[l] = win
+	// The compressed rows this token reads, after the window's keys.
+	keys := win
+	for _, j := range m.compressed(cv, l, x, qr) {
+		keys = append(keys[:len(keys):len(keys)], cv.rows[m.KVSourceOf(l)][j].key)
+	}
 
 	// Each head's softmax has a learned sink: a share that reads nothing.
 	scale := 1 / math.Sqrt(float64(H))
 	out := make([]float32, heads*H)
-	score := make([]float64, len(win))
+	score := make([]float64, len(keys))
 	for h := 0; h < heads; h++ {
 		qh := q[h*H : (h+1)*H]
 		top := float64(m.w[b+"attn_sinks.weight"][h])
-		for j, k := range win {
+		for j, k := range keys {
 			score[j] = float64(dot(qh, k)) * scale
 			top = math.Max(top, score[j])
 		}
@@ -360,7 +379,7 @@ func (m *Host) attention(cv *Conversation, l int, x []float32) []float32 {
 			sum += score[j]
 		}
 		oh := out[h*H : (h+1)*H]
-		for j, k := range win {
+		for j, k := range keys {
 			p := float32(score[j] / sum)
 			for i, v := range k {
 				oh[i] += p * v
@@ -368,7 +387,7 @@ func (m *Host) attention(cv *Conversation, l int, x []float32) []float32 {
 		}
 		// The values are the keys, rotated by their positions: the
 		// output's rotation is undone by the query's.
-		m.rotate(oh, cv.pos, base, -1)
+		m.rotate(oh, cv.pos, l, -1)
 	}
 
 	// The heads in groups, each through its own rank, then one projection.
@@ -382,16 +401,202 @@ func (m *Host) attention(cv *Conversation, l int, x []float32) []float32 {
 	return matvec(m.w[b+"attn_output_b.weight"], low, m.Hidden)
 }
 
-// rotate turns the last Rope values of a head by a position, each value
-// with the one after it (RoPE, ggml's "normal" pairing), sign -1 to turn
-// back.
-func (m *Host) rotate(x []float32, pos int, base float64, sign float32) {
+// compressed makes layer l's compressed row when its token completes one,
+// and returns the rows of its source this token reads: x is the layer's
+// normed input, qr the query's rank values.
+//
+// A source layer (KVSource) makes a row of each Ratio tokens: their values
+// (attn_compressor_kv of the input) added value by value, weighed by the
+// softmax over the tokens of their scores (attn_compressor_gate; one token
+// is its values), normed, and rotated by the position of the first. The
+// row's index key is the row before rotation through indexer.attn_k,
+// normed, rotated the same.
+//
+// A token sees the rows whose tokens it has all read, its own row too. Of
+// those an index layer (IndexSource) picks TopK: a row's score is the sum
+// over the index heads of relu(index query · index key) times the head's
+// weight (indexer.proj of the input over the square root of the heads'
+// values). The candidate source keeps besides the CandBlocks blocks of
+// CandBlock rows with the highest score in them, the newest row's block
+// always; an index layer after it picks among those blocks' rows only. A
+// layer that is no index layer reads what the nearest one before it picked.
+func (m *Host) compressed(cv *Conversation, l int, x, qr []float32) []int {
+	ratio := m.Ratio[l]
+	if ratio == 0 {
+		return nil
+	}
+	b := fmt.Sprintf("blk.%d.", l)
+	H, pos := m.HeadDim, cv.pos
+	src := m.KVSourceOf(l)
+	if src == l {
+		w := waiting{kv: matvec(m.w[b+"attn_compressor_kv.weight"], x, H), score: make([]float32, H)}
+		if ratio > 1 {
+			w.score = matvec(m.w[b+"attn_compressor_gate.weight"], x, H)
+		}
+		cv.waiting[l] = append(cv.waiting[l], w)
+		if (pos+1)%ratio == 0 {
+			comp := make([]float32, H)
+			col := make([]float32, ratio)
+			for i := range comp {
+				for j, t := range cv.waiting[l] {
+					col[j] = t.score[i]
+				}
+				softmax(col)
+				for j, t := range cv.waiting[l] {
+					comp[i] += t.kv[i] * col[j]
+				}
+			}
+			cv.waiting[l] = nil
+			comp = m.rms(comp, m.w[b+"attn_compressor_norm.weight"])
+			index := m.rms(matvec(m.w[b+"indexer.attn_k.weight"], comp, m.IndexDim), m.w[b+"indexer.k_norm.weight"])
+			first := pos + 1 - ratio
+			m.rotate(index, first, l, 1)
+			m.rotate(comp, first, l, 1)
+			cv.rows[l] = append(cv.rows[l], row{key: comp, index: index})
+		}
+	}
+	n := (pos + 1) / ratio
+	if n == 0 {
+		return nil
+	}
+	rows := cv.rows[src][:n]
+	idx := m.IndexSourceOf(l)
+	if idx != l {
+		return cv.picked[idx]
+	}
+	IH, ID := m.IndexHeads, m.IndexDim
+	iq := matvec(m.w[b+"indexer.attn_q_b.weight"], qr, IH*ID)
+	iw := matvec(m.w[b+"indexer.proj.weight"], x, IH)
+	for h := 0; h < IH; h++ {
+		m.rotate(iq[h*ID:(h+1)*ID], pos, l, 1)
+		iw[h] /= float32(math.Sqrt(float64(IH * ID)))
+	}
+	score := make([]float32, n)
+	for j, r := range rows {
+		for h := 0; h < IH; h++ {
+			if d := dot(iq[h*ID:(h+1)*ID], r.index); d > 0 {
+				score[j] += d * iw[h]
+			}
+		}
+	}
+	bs := m.CandBlock
+	switch {
+	case m.CandSource == l:
+		best := make([]float32, (n+bs-1)/bs)
+		for i := range best {
+			best[i] = float32(math.Inf(-1))
+		}
+		for j, v := range score {
+			best[j/bs] = max(best[j/bs], v)
+		}
+		best[(n-1)/bs] += 1e30 // the newest row's block is always kept
+		cv.cand = map[int]bool{}
+		for _, blk := range topK(best, min(m.CandBlocks, len(best))) {
+			cv.cand[blk] = true
+		}
+	case m.CandSource >= 0 && m.CandSource < l && cv.cand != nil:
+		for j := range score {
+			if !cv.cand[j/bs] {
+				score[j] = float32(math.Inf(-1))
+			}
+		}
+	}
+	cv.picked[l] = topK(score, min(m.TopK, n))
+	return cv.picked[l]
+}
+
+// topK is the k highest of v, in no order. Between equal scores it takes
+// what the reference takes: ggml's top-k is the C++ library's partial sort
+// (GNU's: a heap of the first k, each later value taking the place of the
+// heap's lowest when it is higher), and a tiny model has equal scores, a row
+// no index head matches scoring exactly 0. The real model's 32 heads leave
+// none to speak of; a device's top-k need not agree on them.
+func topK(v []float32, k int) []int {
+	n := len(v)
+	at := make([]int, n)
+	for i := range at {
+		at[i] = i
+	}
+	if k >= n {
+		return at
+	}
+	less := func(a, b int) bool { return v[a] > v[b] } // the heap's order: its top is the lowest
+	heap := at[:k]
+	push := func(hole, top, val int) {
+		for parent := (hole - 1) / 2; hole > top && less(heap[parent], val); parent = (hole - 1) / 2 {
+			heap[hole] = heap[parent]
+			hole = parent
+		}
+		heap[hole] = val
+	}
+	adjust := func(hole, val int) {
+		top, child := hole, hole
+		for child < (k-1)/2 {
+			child = 2 * (child + 1)
+			if less(heap[child], heap[child-1]) {
+				child--
+			}
+			heap[hole] = heap[child]
+			hole = child
+		}
+		if k&1 == 0 && child == (k-2)/2 {
+			child = 2 * (child + 1)
+			heap[hole] = heap[child-1]
+			hole = child - 1
+		}
+		push(hole, top, val)
+	}
+	if k >= 2 {
+		for parent := (k - 2) / 2; ; parent-- {
+			adjust(parent, heap[parent])
+			if parent == 0 {
+				break
+			}
+		}
+	}
+	for i := k; i < n; i++ {
+		if less(at[i], heap[0]) {
+			val := at[i]
+			at[i] = heap[0]
+			adjust(0, val)
+		}
+	}
+	return append([]int(nil), heap...)
+}
+
+// rotate turns the last Rope values of x by position pos, each value with
+// the one after it, sign -1 to undo it. A layer that reads compressed rows
+// rotates by its own base with YaRN's long-context scaling: a pair's angle
+// is the position's divided by the factor, but for the fastest pairs, which
+// keep it, with a ramp between (the pairs whose turn in YarnContext tokens
+// is between YarnBetaFast and YarnBetaSlow). ggml's scale of the values is
+// cancelled by llama.cpp for this model: none.
+func (m *Host) rotate(x []float32, pos, l int, sign float32) {
 	n := m.Rope
 	x = x[len(x)-n:]
+	base, yarn := m.RopeBase, false
+	if m.Ratio[l] != 0 {
+		base, yarn = m.CompressRopeBase, m.YarnFactor != 0
+	}
+	var low, high float32
+	if yarn {
+		dim := func(beta float64) float64 {
+			return float64(n) * math.Log(float64(m.YarnContext)/(beta*2*math.Pi)) / (2 * math.Log(base))
+		}
+		low = float32(math.Max(0, math.Floor(dim(m.YarnBetaFast))))
+		high = float32(math.Min(float64(n-1), math.Ceil(dim(m.YarnBetaSlow))))
+	}
 	step := float32(math.Pow(base, -2/float64(n)))
 	theta := float32(pos)
 	for i := 0; i < n/2; i++ {
-		c, s := float32(math.Cos(float64(theta))), sign*float32(math.Sin(float64(theta)))
+		angle := theta
+		if yarn {
+			y := (float32(i) - low) / max(0.001, high-low)
+			ramp := 1 - min(1, max(0, y))
+			slow := theta / float32(m.YarnFactor)
+			angle = slow*(1-ramp) + theta*ramp
+		}
+		c, s := float32(math.Cos(float64(angle))), sign*float32(math.Sin(float64(angle)))
 		a, b := x[2*i], x[2*i+1]
 		x[2*i], x[2*i+1] = a*c-b*s, a*s+b*c
 		theta *= step
