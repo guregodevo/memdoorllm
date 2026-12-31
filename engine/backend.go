@@ -341,6 +341,18 @@ type StridedScorer interface {
 	StridedScores(q, x Tensor, r, off, n int) Tensor
 }
 
+// SlotGatherer is a backend that takes, for each of the first B rows of a
+// pool's keys x [rows, 1, room, D], its slots idx [B, m] (ints) of the slots
+// off, off+r, ...: [B, m, D] in f32, read where they lie. A step reads the
+// few keys it attends over (a window's, an indexer's picks) and no other;
+// the slots are a step's input or its own picks, so the step is recorded.
+// RoPEAtFreqs is PositionsRoPE's RoPEAt with explicit frequencies (as
+// RoPEFreqs): rows rotated at positions that are not the step's own.
+type SlotGatherer interface {
+	GatherSlots(x Tensor, r, off int, idx Tensor) Tensor
+	RoPEAtFreqs(x Tensor, dims int, traditional bool, scale float32, pos, freqs Tensor) Tensor
+}
+
 // BlockPicker is a backend that picks, of B rows' block scores s [B, nb],
 // row j at positions[j], the k highest of its blocks wholly in its past
 // (done = (positions[j]+1)/r of them): picks [B, k] (ints) and the

@@ -261,7 +261,9 @@ func (m *Model) hyperForward(b engine.Backend, idsT engine.Tensor, S, offset int
 // the picks made on b's device (RowsPastBudget). Else past it a row's keys
 // are picked on the host.
 func (m *Model) RecordsAt(b engine.Backend, offsets []int) bool {
-	if RowsAlone(m.Desc) {
+	if m.Desc.Rows != nil && !RowsBatched(b) {
+		// Compressed rows on a backend that does not pick or gather on the
+		// device: each conversation's step is a forward of its own.
 		return false
 	}
 	if m.hc == nil || m.cells != nil || RowsPastBudget(b) {
@@ -322,8 +324,17 @@ func (m *Model) hyperBatch(b engine.Backend, idsT engine.Tensor, offsets []int, 
 			}
 			return m.Blocks[i].engram.Forward(b, h, ids, offsets, true, hists)
 		}
+		rows := &rowBatch{rows: map[int]engine.Pool{}, keys: map[int]engine.Pool{}, picks: map[int]engine.Tensor{}, mask: map[int]engine.Tensor{}}
 		h, pre := m.sinkStreams(b, x, lookup, func(i int, in engine.Tensor) engine.Tensor {
-			return m.Blocks[i].Attn.ForwardBatch(b, in, kv(i), offsets)
+			a := m.Blocks[i].Attn
+			if a.rows == nil {
+				return a.ForwardBatch(b, in, kv(i), offsets)
+			}
+			var rowsC, keysC []*qwen.KVCache
+			if at, ok := m.hc.rowsAt[i]; ok {
+				rowsC, keysC = kv(at), kv(m.hc.rowKeysAt[i])
+			}
+			return a.forwardRowsBatch(b, in, kv(i), rowsC, keysC, offsets, rows)
 		}, nil)
 		return m.sinkHead(b, h, pre, true)
 	}

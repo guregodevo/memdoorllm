@@ -104,13 +104,15 @@ type Plan struct {
 	// step is recorded and replayed, 0 for any length (the indexers'
 	// budget, qwen35.RecordsUnder).
 	RecordBudget int
-	// RowsAlone is whether a batched step runs its conversations one after
-	// another, unrecorded (qwen35.RowsAlone: compressed rows). PromptChunk
-	// is then the tokens of a prompt a forward reads at Context in the
+	// Rows is whether the model has compressed rows, RowKeys the keys a
+	// row of a step then attends over whatever the conversation's length
+	// (qwen35.RowKeys: the step is one forward, recorded). PromptChunk
+	// is the tokens of a prompt a forward reads at Context in the
 	// room the streams leave (qwen35.RowsChunk; 0: not one), PromptBytes
 	// its scores' working memory and PromptMost that of the engine's own
 	// chunk (promptRowsTokens), which a model without rows reads.
-	RowsAlone               bool
+	Rows                    bool
+	RowKeys                 int
 	PromptChunk             int
 	PromptBytes, PromptMost int64
 	// PicksOnDevice is whether rows past that budget pick their keys on the
@@ -525,8 +527,8 @@ func planFor(a arch, cfg qwen.Config, in planIn) Plan {
 
 	// A prompt's chunk over compressed rows: its scores grow with the
 	// chunk times the context, so the chunk is the one the room allows.
-	if in.desc != nil && qwen35.RowsAlone(*in.desc) {
-		p.RowsAlone = true
+	if in.desc != nil && in.desc.Rows != nil {
+		p.Rows, p.RowKeys = true, qwen35.RowKeys(*in.desc)
 		p.Arch = mixersOf(*in.desc) + " on streams, compressed rows picked by an indexer"
 		notes = append(notes, "the streams' share and the fast paths are those measured for models on streams, on Qwen4 (defaults.go): none was measured on a model with compressed rows")
 		room := max(0, p.Device-weights-p.Reserve-int64(p.Streams)*p.Cache)
@@ -689,7 +691,7 @@ func (a arch) name() string {
 // Recorded is whether the decode step of conversations of Context tokens is
 // recorded and replayed, by the model's own rule.
 func (p Plan) Recorded() bool {
-	return p.Batched && !p.RowsAlone && (p.PicksOnDevice || qwen35.RecordsUnder(p.RecordBudget, []int{p.Context - 1}))
+	return p.Batched && (p.PicksOnDevice || qwen35.RecordsUnder(p.RecordBudget, []int{p.Context - 1}))
 }
 
 // indexMaskEnv is the fast path that keeps rows past the indexers' budget
@@ -753,9 +755,7 @@ func (p Plan) refusals(l Limits) []string {
 		return []string{fmt.Sprintf("the weights (%s) do not fit the device (%s)", gb(p.Weights()), gb(p.Device))}
 	}
 	if l.Recorded && !p.Recorded() {
-		if p.RowsAlone {
-			r = append(r, "recorded: compressed rows: a step runs its conversations one after another, each computed as it comes (qwen35.RowsAlone)")
-		} else if p.Batched {
+		if p.Batched {
 			r = append(r, fmt.Sprintf("recorded: a conversation of %d tokens is past the indexers' budget of %d, its decode step is computed as it comes (%s is off)", p.Context, p.RecordBudget, indexMaskEnv))
 		} else {
 			r = append(r, "recorded: this model decodes one conversation at a time, with no batched step to record")
@@ -802,8 +802,7 @@ func (p Plan) notes(a arch) []string {
 	if p.Device <= p.Weights() {
 		return []string{fmt.Sprintf("the weights (%s) do not fit the device (%s)", gb(p.Weights()), gb(p.Device))}
 	}
-	if p.RowsAlone {
-		n = append(n, "compressed rows: a step of several conversations runs them one after another, each a forward on its own caches and masks, and is not recorded (qwen35.RowsAlone): a step's time grows with the streams")
+	if p.Rows {
 		switch {
 		case p.PromptChunk == 0:
 			n = append(n, fmt.Sprintf("no room for a prompt: one token read at %d tokens of context takes more than the streams leave", p.Context))
@@ -913,12 +912,12 @@ func (p Plan) String() string {
 	default:
 		row("token budget", "none")
 	}
-	if p.RowsAlone {
+	if p.Rows {
 		row("prompt", fmt.Sprintf("%d tokens a forward at %d tokens of context: %s of scores over the compressed rows", p.PromptChunk, p.Context, gb(p.PromptBytes)))
 	}
 	switch {
-	case p.RowsAlone:
-		row("decode step", fmt.Sprintf("%d conversations one after another, not recorded (compressed rows)", p.Streams))
+	case p.Rows && p.Recorded():
+		row("decode step", fmt.Sprintf("%d rows in one step, recorded once and replayed; a row attends over %d keys at any length (its window's and its picked rows', gathered)", p.Streams, p.RowKeys))
 	case !p.Batched:
 		row("decode step", "one conversation at a time")
 	case p.RecordBudget == 0:

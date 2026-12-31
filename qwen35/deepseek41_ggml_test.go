@@ -473,7 +473,10 @@ func ds41Run(t *testing.T, dir, llamaFile string, hostLimit, llamaLimit float64,
 			}
 		}
 	}
-	starts := []int{3, 5, 9} // conversation j's prompt is the first starts[j] tokens
+	// Conversation j's prompt is the first starts[j] tokens: odd and even, so
+	// a row of two tokens ends in some rows of a step and waits in others,
+	// and one shorter than the window, whose first slots hold no token.
+	starts := []int{1, 6, 9}
 	batch := make([][]qwen.LayerCache, len(starts))
 	for j, s := range starts {
 		ses := m.NewSession()
@@ -828,10 +831,157 @@ func TestDeepSeek41sPromptMemoryIsThePlans(t *testing.T) {
 		}
 	}
 	_, m := measure("window", 512)
-	if n := RowsPromptBytes(m.Desc, m.Cfg.NHeads, 512, 512); n != 0 || RowsAlone(m.Desc) {
-		t.Errorf("a model without rows is counted %d bytes of scores, alone %v", n, RowsAlone(m.Desc))
+	if n := RowsPromptBytes(m.Desc, m.Cfg.NHeads, 512, 512); n != 0 || RowKeys(m.Desc) != 0 {
+		t.Errorf("a model without rows is counted %d bytes of scores, %d keys a row", n, RowKeys(m.Desc))
 	}
 	if RowsChunk(m.Desc, m.Cfg.NHeads, 2048, 4096, 1) != 2048 {
 		t.Error("a model without rows is read in a smaller chunk")
+	}
+}
+
+// A step of several conversations with compressed rows is one forward,
+// recorded and replayed (AGENTS.md rules 3 and 3a): rows/ with the CPU
+// backend recording, each conversation's logits those it gets alone, held
+// as every other run's.
+func TestDeepSeek41RowsInARecordedStep(t *testing.T) {
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu") // the CPU backend records too; a card does by itself
+	ds41Run(t, "rows", "rows/logits.f32", 5e-3, 2e-2, 0)
+	if ds41Ran["replay"] == 0 && !ds41OnDeviceWas {
+		t.Errorf("no step ran from a recording: %v", ds41Ran)
+	}
+}
+
+// A step's nodes do not grow with its conversations (AGENTS.md rule 3):
+// rows/ steps 2 and 4 conversations at odd and even positions in graphs of
+// the same nodes, to the few a step's routes move them by (window/, with no
+// rows, counted 4,608 and 4,620). Run a conversation at a time (the picks
+// held to the host's), 4 take twice the nodes of 2: what the count would
+// show.
+func TestDeepSeek41RowsStepDoesNotGrowWithItsRows(t *testing.T) {
+	ids := ds41Tokens(t)
+	nodes := func(B int, host bool) int {
+		was := HostRowPicks
+		HostRowPicks = host
+		defer func() { HostRowPicks = was }()
+		b := ggml.New()
+		defer b.Close()
+		b.SetScoresF32(true)
+		m := ds41Model(t, b, "rows")
+		b.PinAll()
+		batch := make([][]qwen.LayerCache, B)
+		for j := range batch {
+			ses := m.NewSession()
+			ses.Prefill(b, ids[:3+j], nil)
+			batch[j] = ses.Caches
+			for _, c := range batch[j] {
+				b.Pin(c.Tensors()...)
+			}
+		}
+		d := m.NewBatchDecoder()
+		n := 0
+		for step := 0; step < 3; step++ {
+			next, offsets := make([]int32, B), make([]int, B)
+			for j := range next {
+				next[j], offsets[j] = ids[3+j+step], 3+j+step
+			}
+			b.TakeStats()
+			d.Step(b, next, offsets, batch)
+			n = b.TakeStats().Nodes // the last step's: the pools are made by then
+			for j := range batch {
+				for _, c := range batch[j] {
+					b.Pin(c.Tensors()...)
+				}
+			}
+		}
+		return n
+	}
+	two, four := nodes(2, false), nodes(4, false)
+	aloneTwo, aloneFour := nodes(2, true), nodes(4, true)
+	t.Logf("a step's nodes: %d for 2 conversations and %d for 4 in one forward; %d and %d a conversation at a time", two, four, aloneTwo, aloneFour)
+	if d := four - two; two == 0 || d > two/50 || -d > two/50 {
+		t.Errorf("a step of 4 conversations has %d nodes, of 2 %d: want the same within 2%%", four, two)
+	}
+	if aloneFour < aloneTwo*3/2 {
+		t.Errorf("a conversation at a time, 4 take %d nodes and 2 %d: the count does not show a step that grows", aloneFour, aloneTwo)
+	}
+}
+
+// Long conversations in a recorded step are the ones read alone (AGENTS.md
+// rule 4), past what the 36 reference tokens reach: three conversations of
+// rows/ step 150 tokens together, with pools of 16 spare slots made again
+// as they fill and the candidate blocks full, and each step's logits are
+// held to the same conversation's read as one prompt.
+func TestDeepSeek41RowsLongInARecordedStep(t *testing.T) {
+	if ds41OnDevice {
+		t.Skip("near-tied picks part a device's rows from themselves read another way; the CPU backend holds this")
+	}
+	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
+	t.Setenv("MEMDOORLLM_POOL_SPARE", "16")
+	b := ggml.New()
+	t.Cleanup(b.Close)
+	b.SetScoresF32(true)
+	m := ds41Model(t, b, "rows")
+	V := m.Cfg.Vocab
+	const steps = 150
+	starts := []int{2, 7, 12}
+	seqs := make([][]int32, len(starts))
+	want := make([][]float32, len(starts))
+	for j, s := range starts {
+		seqs[j] = make([]int32, s+steps)
+		for i := range seqs[j] {
+			seqs[j][i] = int32((i*(7+2*j) + 3 + j) % V)
+		}
+		n := len(seqs[j])
+		want[j] = b.Floats(b.Cast(m.forwardAllT(b, b.FromInt32(seqs[j], n), n, 0, m.NewCaches()), engine.F32))
+	}
+	b.PinAll()
+	batch := make([][]qwen.LayerCache, len(starts))
+	pin := func() {
+		for _, cs := range batch {
+			for _, c := range cs {
+				b.Pin(c.Tensors()...)
+			}
+		}
+	}
+	for j, s := range starts {
+		ses := m.NewSession()
+		ses.Prefill(b, seqs[j][:s], nil)
+		batch[j] = ses.Caches
+	}
+	pin()
+	d := m.NewBatchDecoder()
+	ran := map[string]int{}
+	worst, tops := 0.0, 0
+	for step := 0; step < steps; step++ {
+		next, offsets := make([]int32, len(starts)), make([]int, len(starts))
+		for j, s := range starts {
+			next[j], offsets[j] = seqs[j][s+step], s+step
+		}
+		got := d.Step(b, next, offsets, batch)
+		ran[d.Ran()]++
+		pin()
+		for j, s := range starts {
+			g, w := got[j*V:(j+1)*V], want[j][(s+step)*V:(s+step+1)*V]
+			gi, wi := 0, 0
+			for v := range g {
+				worst = math.Max(worst, math.Abs(float64(g[v]-w[v])))
+				if g[v] > g[gi] {
+					gi = v
+				}
+				if w[v] > w[wi] {
+					wi = v
+				}
+			}
+			if gi != wi {
+				tops++
+			}
+		}
+	}
+	t.Logf("%d steps of 3 conversations, to %d tokens: %v; the furthest logit %.3g from the conversation read as one prompt, %d top tokens other", steps, starts[2]+steps, ran, worst, tops)
+	if worst > 5e-3 || tops != 0 {
+		t.Errorf("a step's logits are %.3g from the conversation's read alone (limit 5e-3), %d top tokens other", worst, tops)
+	}
+	if ran["replay"] < steps/2 {
+		t.Errorf("%v: fewer than half the steps ran from a recording", ran)
 	}
 }
