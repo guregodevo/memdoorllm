@@ -17,13 +17,13 @@
   <img alt="Platforms" src="https://img.shields.io/badge/macOS%20(Apple%20silicon)%20%C2%B7%20Linux%20amd64%20%C2%B7%20arm64-lightgrey">
 </p>
 
-**Open source, Apache 2.0, and yours to run.** Point your coding agents at it as an OpenAI-compatible server. One Go binary, no Python.
+**Open source, Apache 2.0.** An OpenAI-compatible server for coding agents. One Go binary, no Python.
 
-memdoorllm runs the model behind your coding agents, on the GPUs (graphics processors) you own or rent: one GPU, or several in one machine. An agent does not chat: it sends many requests for one task, each with a long prompt that starts like the last one, and it works beside other agents on the same GPUs. memdoorllm is built for that load. The more requests a GPU finishes, the less each agent costs.
+memdoorllm runs the model behind coding agents on your GPUs: one, or several in one machine. An agent sends many requests for one task. Each has a long prompt that starts like the last one. Several agents share the GPUs. memdoorllm is built for that load. A GPU that finishes more requests costs less per agent.
 
-**Scale out, not up.** The usual way to serve a larger model or more agents is a larger, costlier GPU. memdoorllm adds GPUs instead: it splits one model over the ordinary consumer GPUs of a machine and runs them at the same time. Capacity grows with each GPU you add, at the price of commodity hardware.
+**Scaling out.** A larger model or more agents usually needs a larger GPU. memdoorllm splits one model over the consumer GPUs of a machine and runs them at the same time. A second GPU adds capacity at the price of a consumer GPU.
 
-Speed below is in tokens a second: how fast the reply is written.
+Speeds are in tokens a second.
 
 <a id="what-is-memdoorllm"></a>
 <a id="where-it-is-good"></a>
@@ -33,22 +33,22 @@ Speed below is in tokens a second: how fast the reply is written.
 
 | For coding agents | What it means | Measured |
 | --- | --- | --- |
-| **Built for a team of agents** | Many agents work at once on one GPU, and each request comes back in seconds | Qwen3.8-27B, 8 coding agents on one RTX 5090: 144–149 requests finished in 5 minutes, a median request of 13.8–15.2 s |
-| **A team shares one prompt** | Agents that work from the same instructions keep one copy in GPU memory, not one each: 40% more output from the same GPU | 7 agents on a 9,000-word prompt, RTX 3090: 147 to 206 tokens a second |
-| **Scales out on commodity GPUs** | One model is split over the consumer GPUs of a machine and they work at once: a second GPU gives nearly twice the work, and serves long prompts that one GPU refuses | Qwen4-35B-A3B on two RTX 3090s against one, on the same machine: 40 short requests at 1,023–1,029 tokens a second against 536–549 (1.9×); prompts of 15,000 and 30,000 tokens served ([finding 432](docs/performance.md), `MEMDOORLLM_GGML_DEVICES=2`) |
-| **Fast turns** | An agent waits little for each reply | One stream on an RTX 5090: Inkling 2 Mini 199.0 tokens a second, Qwen3.8-27B 84.0, Muse Glimmer 30B 78.0 |
-| **Tool calls that parse** | A grammar keeps every tool call well-formed, so an agent's turn is not lost to a broken call | Returned as OpenAI `tool_calls` ([Serve](docs/serve.md)) |
-| **Decisions from one read** | An agent's yes/no, choice and score questions are answered without writing a reply | `POST /v1/systemone` ([Decisions](docs/decisions.md)) |
-| **Large coding models on small GPUs** | A model larger than the GPU's memory still runs | Qwen4-35B-A3B on a 32 GB GPU; Inkling 2 Mini on a host with less memory than the model |
-| **The newest model, without new code** | The engine reads how a model is built from the model's own files, so a new release can run with no engineering work | Muse Glimmer 30B runs with no code written for it |
+| **Built for a team of agents** | Many agents work at once on one GPU | Qwen3.8-27B, 8 coding agents on one RTX 5090: 144–149 requests finished in 5 minutes, a median request of 13.8–15.2 s |
+| **A team shares one prompt** | Agents on the same instructions keep one copy in GPU memory. 40% more output from the same GPU | 7 agents on a 9,000-word prompt, RTX 3090: 147 to 206 tokens a second |
+| **Scales out on commodity GPUs** | One model is split over the consumer GPUs of a machine. A second GPU gives 1.9× the work and serves long prompts that one GPU refuses | Qwen4-35B-A3B on two RTX 3090s against one, on the same machine: 40 short requests at 1,023–1,029 tokens a second against 536–549 (1.9×); prompts of 15,000 and 30,000 tokens served ([finding 432](docs/performance.md), `MEMDOORLLM_GGML_DEVICES=2`) |
+| **Fast turns** | The speed of one reply | One stream on an RTX 5090: Inkling 2 Mini 199.0 tokens a second, Qwen3.8-27B 84.0, Muse Glimmer 30B 78.0 |
+| **Tool calls that parse** | A grammar keeps every tool call well-formed | Returned as OpenAI `tool_calls` ([Serve](docs/serve.md)) |
+| **Decisions from one read** | Yes/no, choice and score questions answered without writing a reply | `POST /v1/systemone` ([Decisions](docs/decisions.md)) |
+| **Large coding models on small GPUs** | A model larger than the GPU's memory runs | Qwen4-35B-A3B on a 32 GB GPU; Inkling 2 Mini on a host with less memory than the model |
+| **The newest model, without new code** | The engine reads a model's structure from its files. A new release can run with no new code | Muse Glimmer 30B runs with no code written for it |
 | **From a laptop to a multi-GPU box** | One binary, no Python, no root, for a Mac and for NVIDIA GPUs from an RTX 3090 to an H100 | [Hardware](#hardware) |
 | **Ahead of other engines** | Measured on the same hardware, one engine at a time | 1.8× the agent requests of vLLM and replies 13% to 23% faster; ahead of llama.cpp and Ollama on a Mac ([Benchmarks](docs/benchmarks.md)) |
 
-Every number and the commands behind it: [Benchmarks](docs/benchmarks.md).
+Numbers and commands: [Benchmarks](docs/benchmarks.md).
 
 <a id="where-it-is-going"></a>
 
-**Where it is going.** Open models are getting much larger while using a small part of themselves for each token ("flash" models), and a new one ships every few weeks. memdoorllm's aim is to run them for a whole team of agents on one machine, on the day they ship: [Roadmap](docs/roadmap.md).
+**Next.** Open models are getting larger and use a small part of themselves for each token ("flash" models). A new one ships every few weeks. The aim is to run them for a team of agents on one machine on the day they ship. [Roadmap](docs/roadmap.md)
 
 ## Models
 
@@ -58,7 +58,7 @@ Every number and the commands behind it: [Benchmarks](docs/benchmarks.md).
 | | |
 | --- | --- |
 | **Runs on** | a 32 GB GPU, one RTX 3090, or two RTX 3090s with the model split over both |
-| **Good for** | a team of agents on one system prompt, which they share on the GPU |
+| **Good for** | a team of agents that share one system prompt on the GPU |
 | **Package** | `qwen4` |
 
 [Agents that share a prompt](docs/serve.md#agents-that-share-a-prompt)
@@ -72,7 +72,7 @@ Every number and the commands behind it: [Benchmarks](docs/benchmarks.md).
 | --- | --- |
 | **Weights** | `mlx-community/Qwen3.8-27B-4bit`, and the 0.8B and 9B |
 | **Runs on** | NVIDIA from an A100 to an RTX 5090, 20 streams on a 32 GB GPU; Apple silicon |
-| **Good for** | a team of coding agents: 8 agents finish 144–149 requests in 5 minutes on one RTX 5090 |
+| **Good for** | a team of coding agents. 8 agents finish 144–149 requests in 5 minutes on one RTX 5090 |
 | **Package** | `qwen35` |
 
 [Benchmarks](docs/benchmarks.md#next-to-vllm) · [Many requests on one GPU](docs/serve.md#many-requests-on-one-gpu)
@@ -86,7 +86,7 @@ Every number and the commands behind it: [Benchmarks](docs/benchmarks.md).
 | --- | --- |
 | **Weights** | `RadixArk/Muse-Glimmer-q4-MLX` |
 | **Runs on** | an RTX 5090 |
-| **Good for** | proof of the design: it runs from its own files with no code written for it |
+| **Good for** | a new architecture: it runs from its files with no code written for it |
 | **Package** | `blocks`, run by `qwen35` |
 
 [Benchmarks](docs/benchmarks.md#next-to-vllm) · [How it works](docs/how-it-works.md)
@@ -100,7 +100,7 @@ Every number and the commands behind it: [Benchmarks](docs/benchmarks.md).
 | --- | --- |
 | **Weights** | `mlx-community/Inkling-2-Mini-4bit`, text and images |
 | **Runs on** | a 32 GB GPU at 40 streams; a host with less memory than the model |
-| **Good for** | the fastest replies of the models here: 199.0 tokens a second on an RTX 5090 |
+| **Good for** | fast replies: 199.0 tokens a second on an RTX 5090 |
 | **Package** | `inkling2` |
 
 [Benchmarks](docs/benchmarks.md#next-to-vllm)
@@ -114,7 +114,7 @@ Every number and the commands behind it: [Benchmarks](docs/benchmarks.md).
 | --- | --- |
 | **Weights** | MLX safetensors from `huggingface.co/mlx-community` |
 | **Runs on** | a 16 GB Mac, an NVIDIA GPU, a CPU |
-| **Good for** | a laptop: ahead of llama.cpp and Ollama on an M4 Mac |
+| **Good for** | a laptop. Ahead of llama.cpp and Ollama on an M4 Mac |
 | **Package** | `qwen`; Gemma 2 from `blocks` |
 
 [One request at a time](docs/benchmarks.md#one-request-at-a-time)
