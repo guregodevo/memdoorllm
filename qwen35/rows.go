@@ -3,9 +3,11 @@ package qwen35
 import (
 	"fmt"
 	"math"
+	"sync/atomic"
 
 	"github.com/guregodevo/memdoorllm/blocks"
 	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"github.com/guregodevo/memdoorllm/qwen"
 	"github.com/guregodevo/memdoorllm/safetensors"
 )
@@ -65,8 +67,18 @@ type Rows struct {
 type rowPass struct {
 	rows, keys map[int]engine.Tensor
 	picks      map[int]engine.Tensor
-	cand       []map[int]bool
-	candMask   engine.Tensor
+	// windows are the window's masks made in this pass, by their queries,
+	// keys, padding and window: the layers of a chunk read the same one
+	// (windowMask).
+	windows map[[5]int]engine.Tensor
+	// last is the layer that asked for a window's mask last: a layer at
+	// or before it begins another forward, whose masks are its own.
+	last int
+	// place is each layer's device, nil for one (Model.place): a mask is
+	// shared by the layers of a device.
+	place    []int
+	cand     []map[int]bool
+	candMask engine.Tensor
 }
 
 // HostRowPicks makes every pick of rows on the host from the scores read
@@ -142,6 +154,9 @@ func loadRows(b engine.Backend, st *safetensors.File, prefix string, cfg qwen.Co
 		}
 	}
 	a.rows = r
+	if can, ok := b.(engine.MaskedAttentionFor); ok {
+		rowsFlashCard.Store(rowsFlashOn && can.CanSDPAMasked(a.NHeads, 1, flashKeys, flashKeys, a.HeadDim))
+	}
 	return nil
 }
 
@@ -246,15 +261,28 @@ func (r *Rows) pick(b engine.Backend, a *Attention, x, qr, keys engine.Tensor, o
 	iq = a.rope(b, b.Transpose(a.Rank.front(b, iq), 0, 2, 1, 3), offset) // [1, IH, L, ID]
 	iw := b.ScalarMul(b.Cast(r.WProj.Forward(b, x), engine.F32), float32(1/math.Sqrt(float64(IH*ID))))
 	rk := b.Reshape(b.Slice(b.Slice(keys, 3, 0, ID), 2, 0, nb*r.Ratio), nb, r.Ratio, ID)
-	kt := b.Transpose(b.Reshape(b.Cast(b.Slice(rk, 1, r.Ratio-1, r.Ratio), engine.F32), 1, nb, ID), 0, 2, 1)
-	s := b.MatMul(b.Reshape(b.Cast(iq, engine.F32), 1, IH*L, ID), kt) // [1, IH·L, nb]
-	s = relu(b, b.(engine.LoopOps), s)
-	s = b.Mul(b.Reshape(s, IH, L, nb), b.Reshape(b.Transpose(iw, 2, 1, 0), IH, L, 1))
-	s = b.Reshape(b.ScalarMul(b.Mean(s, 0), float32(IH)), L, nb)
+	var s engine.Tensor
+	if is, ok := b.(engine.IndexScorer); ok && indexOpOn {
+		// One op, no score a head held (as llama.cpp's lightning indexer).
+		s, _ = is.IndexScores(b.Reshape(b.Transpose(iq, 0, 2, 1, 3), L, IH, ID), b.Slice(rk, 1, r.Ratio-1, r.Ratio), iw)
+	}
+	if s == nil {
+		kt := b.Transpose(b.Reshape(b.Cast(b.Slice(rk, 1, r.Ratio-1, r.Ratio), engine.F32), 1, nb, ID), 0, 2, 1)
+		s = b.MatMul(b.Reshape(b.Cast(iq, engine.F32), 1, IH*L, ID), kt) // [1, IH·L, nb]
+		s = relu(b, b.(engine.LoopOps), s)
+		s = b.Mul(b.Reshape(s, IH, L, nb), b.Reshape(b.Transpose(iw, 2, 1, 0), IH, L, 1))
+		s = b.Reshape(b.ScalarMul(b.Mean(s, 0), float32(IH)), L, nb)
+	}
 	var m engine.Tensor
 	bp, picks := b.(engine.BlockPicker)
 	_, pools := b.(engine.MaxPooler)
 	if _, steps := b.(rowStepper); picks && pools && steps && !HostRowPicks {
+		if a.rowsFlashFor(b, L) {
+			// A mask of the rows alone, [L, nb], for rowsFlash: a row a
+			// key, as llama.cpp's compressed keys, not a slot a token.
+			ps, sv := r.picksOf(b, bp, s, positions(offset, L), nb)
+			return bp.PickedMask(ps, sv, positions(offset, L), nb, 1)
+		}
 		m = r.pickOn(b, bp, s, offset, L, T, nb)
 		if RowPicksSeen != nil {
 			RowPicksSeen(r.layer, offset, m, r.pickHost(b, b.Floats(s), offset, L, T, nb))
@@ -402,7 +430,17 @@ func (a *Attention) forwardRows(b engine.Backend, x engine.Tensor, cache, rowsC,
 	r, p := a.rows, a.rows.pass
 	L, H, hd := x.Shape()[1], a.NHeads, a.HeadDim
 	q, k, qr := a.Rank.projectRank(b, x, L, H, hd)
-	q = a.rope(b, b.Transpose(q, 0, 2, 1, 3), offset)
+	// A chunk that takes rowsFlash keeps its queries as they lie, [1, L,
+	// H, hd] (engine.TokenLayout): moved to the rotation's layout and to
+	// the attention's and back, a 2,048-token chunk of DeepSeek V4.1 Flash
+	// copied 52 GB (MEMDOORLLM_GGML_COPIES, 2027-01-01).
+	tl, laid := b.(engine.TokenLayout)
+	laid = laid && a.rowsFlashFor(b, L)
+	if laid {
+		q = a.ropeTokens(tl, q, offset, false)
+	} else {
+		q = a.rope(b, b.Transpose(q, 0, 2, 1, 3), offset)
+	}
 	k = a.rope(b, b.Transpose(k, 0, 2, 1, 3), offset)
 	keep := 0
 	if L > 1 {
@@ -421,22 +459,38 @@ func (a *Attention) forwardRows(b engine.Backend, x engine.Tensor, cache, rowsC,
 	// its window and its picks.
 	Tk, Tr := k.Shape()[2], rows.Shape()[2]
 	T := Tk + Tr
-	inf := float32(math.Inf(-1))
-	window := make([]float32, L*Tk)
-	for i := 0; i < L; i++ {
-		at := Tk - L + i // the query's own key
-		for t := 0; t < Tk; t++ {
-			if t > at || t <= at-a.Window {
-				window[i*Tk+t] = inf
-			}
-		}
-	}
-	mask := b.Concat(b.FromFloats(window, L, Tk), picks, 1)
 	dt := engine.F32
 	rr, hasDT := b.(engine.RawReader)
 	if hasDT {
 		dt = rr.DTypeOf(q)
 	}
+	if a.rowsFlashFor(b, L) {
+		// The window's keys alone: the cache gave every key it holds, and
+		// a query reads none before its window (a 2,048-token chunk at
+		// 30k tokens was given 30k keys and as many rows under a mask).
+		if w := L + a.Window - 1; Tk > w {
+			k, Tk = b.Slice(k, 2, Tk-w, Tk), w
+		}
+	}
+	if out, ok := a.rowsFlash(b, q, k, rows, picks, L, Tk, Tr, laid); ok {
+		if hasDT {
+			out = b.Cast(out, dt)
+		}
+		if laid {
+			out = b.Reshape(out, 1, L, H*hd)
+		} else {
+			out = b.Reshape(b.Transpose(out, 0, 2, 1, 3), 1, L, H*hd)
+		}
+		if AttnSeen != nil {
+			qs := q
+			if laid {
+				qs = b.Transpose(q, 0, 2, 1, 3)
+			}
+			AttnSeen(qs, k, k, out)
+		}
+		return a.Rank.out(b, a, out, positions(offset, L))
+	}
+	mask := b.Concat(p.windowMask(b, r.layer, L, Tk, 0, a.Window), picks, 1)
 	keys := b.Reshape(b.Concat(b.Cast(k, engine.F32), b.Cast(rows, engine.F32), 2), 1, T, hd)
 	scores := b.ScalarMul(b.MatMul(b.Reshape(b.Cast(q, engine.F32), 1, H*L, hd), b.Transpose(keys, 0, 2, 1)), a.Scale)
 	scores = b.Add(b.Reshape(scores, H, L, T), mask)
@@ -452,6 +506,112 @@ func (a *Attention) forwardRows(b engine.Backend, x engine.Tensor, cache, rowsC,
 	}
 	return a.Rank.out(b, a, out, positions(offset, L))
 }
+
+// rowsFlash is forwardRows' attention as one op that holds no scores
+// (engine.MaskedAttention, ggml's flash attention with the layer's sinks),
+// as llama.cpp builds it (deepseek4.cpp build_attn_mha): q [1, H, L, hd]
+// over the window's keys k [1, 1, Tk, hd] then the rows [1, 1, Tr, hd],
+// the values the keys, under mask [L, T] -> [1, H, L, hd]. Computed as
+// scores, a concat with the sink and a softmax, a 1,024-token chunk at
+// 12k tokens held four nodes of 3 GB, [T, L, 64] in f32, and a 26k prompt
+// found no room on two 96 GB cards (2027-01-01). The keys are padded to
+// the kernel's multiple, the padding masked. ok false where the backend
+// has no such op for these shapes.
+func (a *Attention) rowsFlash(b engine.Backend, q, k, rows, picks engine.Tensor, L, Tk, Tr int, laid bool) (engine.Tensor, bool) {
+	if !a.rowsFlashFor(b, L) {
+		return nil, false
+	}
+	ma, rr := b.(engine.MaskedAttention), b.(engine.RawReader)
+	if nb := picks.Shape()[1]; nb != Tr {
+		// The picks are of the rows alone (Rows.pick): the rows' own
+		// slots are the keys, the last of each Ratio.
+		ratio := a.rows.Ratio
+		rows = b.Reshape(b.Slice(b.Reshape(b.Slice(rows, 2, 0, nb*ratio), nb, ratio, a.HeadDim), 1, ratio-1, ratio), 1, 1, nb, a.HeadDim)
+		Tr = nb
+	}
+	pad := (flashKeys - (Tk+Tr)%flashKeys) % flashKeys
+	// The padding first, masked in the window's part: the mask is joined
+	// once (a join for the padding was a second [L, T]).
+	if pad > 0 {
+		k = b.Concat(b.Cast(engine.Zeros(b, 1, 1, pad, a.HeadDim), rr.DTypeOf(k)), k, 2)
+	}
+	keys := b.Concat(k, b.Cast(rows, rr.DTypeOf(k)), 2)
+	mask := b.Concat(a.rows.pass.windowMask(b, a.rows.layer, L, Tk, pad, a.Window), picks, 1)
+	defer a.sinks(b)()
+	// The most keys a query reads: its window and its picks (llama.cpp's
+	// n_kv_max). The kernel then reads only those where it pays.
+	keep := min(a.Window, Tk) + min(a.rows.Dims.TopK, Tr)
+	if laid {
+		return b.(engine.TokenLayout).SDPAMaskedTokens(q, keys, keys, a.Scale, mask, keep)
+	}
+	return ma.SDPAMasked(q, keys, keys, a.Scale, mask, keep)
+}
+
+// windowMask is the window's part of a chunk's mask, [L, pad+Tk] of 0 and
+// -Inf: after pad keys no query reads, query i of L, whose own key is the
+// i-th of the last L of Tk, reads it and the window-1 before it. Made once
+// a pass: each layer made its own on the host, 18 of 17 MiB a chunk of
+// DeepSeek V4.1 Flash, 3.6 s of a 10,000-token prompt's 12.6 (Go's
+// profile, 2027-01-01).
+func (p *rowPass) windowMask(b engine.Backend, layer, L, Tk, pad, window int) engine.Tensor {
+	if layer <= p.last {
+		p.windows = nil
+	}
+	p.last = layer
+	dev := 0
+	if p.place != nil {
+		dev = p.place[min(layer, len(p.place)-1)]
+	}
+	key := [5]int{L, Tk, pad, window, dev}
+	if m, ok := p.windows[key]; ok {
+		return m
+	}
+	inf := float32(math.Inf(-1))
+	w := pad + Tk
+	mask := make([]float32, L*w)
+	for i := 0; i < L; i++ {
+		row := mask[i*w : (i+1)*w]
+		at := pad + Tk - L + i // the query's own key
+		for t := range row {
+			if t > at || t <= at-window || t < pad {
+				row[t] = inf
+			}
+		}
+	}
+	m := b.FromFloats(mask, L, w)
+	if p.windows == nil {
+		p.windows = map[[5]int]engine.Tensor{}
+	}
+	p.windows[key] = m
+	return m
+}
+
+// rowsFlashFor reports whether a chunk of L queries takes rowsFlash on b:
+// its op is there for the layer's heads, whatever the keys (they are
+// padded to its multiple).
+func (a *Attention) rowsFlashFor(b engine.Backend, L int) bool {
+	_, ma := b.(engine.MaskedAttention)
+	_, rr := b.(engine.RawReader)
+	can, ok := b.(engine.MaskedAttentionFor)
+	return ma && rr && ok && rowsFlashOn && can.CanSDPAMasked(a.NHeads, 1, L, flashKeys, a.HeadDim)
+}
+
+// rowsFlashCard: the backend a model with compressed rows was loaded on
+// has rowsFlash's op for its heads (Rank's load), so a prompt's plan
+// counts no score a head (RowsPromptBytes). False until a model loads: a
+// plan made without one counts the scores held.
+var rowsFlashCard atomic.Bool
+
+// flashKeys is the multiple of keys ggml-cuda's flash kernel for heads 512
+// wide takes (ggml flashHeads).
+const flashKeys = 256
+
+// indexOpOn is MEMDOORLLM_INDEX_OP, 0 for a prompt's index scores as a
+// matmul, a relu and a product (Rows.pick).
+var indexOpOn = envvar.Getenv("MEMDOORLLM_INDEX_OP") != "0"
+
+// rowsFlashOn is MEMDOORLLM_ROWS_FLASH, 0 for the scores held (rowsFlash).
+var rowsFlashOn = envvar.Getenv("MEMDOORLLM_ROWS_FLASH") != "0"
 
 // A batched step (AGENTS.md rules 3 and 3a): B conversations' next tokens
 // in one forward whose nodes do not grow with B, and no host-made value but
@@ -683,7 +843,7 @@ func RowKeys(d blocks.Model) int {
 // and rows/ (24) tell the two apart, 10.8 and 5.3 bytes on ggml's CPU
 // backend at 512 and 1,024 tokens (TestDeepSeek41sPromptMemoryIsThePlans).
 const (
-	rowAttnBytes  = 12
+	rowAttnBytes  = 13
 	rowIndexBytes = 8
 )
 
@@ -706,9 +866,18 @@ func RowsPromptBytes(d blocks.Model, heads, chunk, context int) int64 {
 			continue
 		}
 		keys := min(chunk+l.Window-1, context) + context
-		n := int64(heads) * int64(chunk) * int64(keys) * rowAttnBytes
+		// One flash attention holds the mask, not a score a head
+		// (rowsFlash); the index op a score a row, not a head (IndexScores).
+		n := int64(chunk) * int64(keys) * rowAttnBytes
+		if !rowsFlashCard.Load() {
+			n *= int64(heads)
+		}
 		if l.PickFrom == i {
-			n += int64(d.Rows.IndexHeads) * int64(chunk) * int64(context/d.Layers[l.RowsFrom].Ratio) * rowIndexBytes
+			ih := int64(d.Rows.IndexHeads)
+			if indexOpOn {
+				ih = 1
+			}
+			n += ih * int64(chunk) * int64(context/d.Layers[l.RowsFrom].Ratio) * rowIndexBytes
 		}
 		most = max(most, n)
 	}

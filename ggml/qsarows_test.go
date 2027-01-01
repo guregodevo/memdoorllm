@@ -49,7 +49,7 @@ func TestEachGroupOverItsPickedKeysIsTheDenseMaskedAttention(t *testing.T) {
 		picks, sv := g.PickBlocks(g.FromFloats(s, c.L, nb), pos, c.r, min(c.k, nb))
 		m := g.PickedMask(picks, sv, pos, T, c.r)
 		scale := float32(1 / math.Sqrt(float64(c.D)))
-		dense := g.Floats(g.sdpaMasked(q, k, v, scale, m, 0))
+		dense := g.Floats(g.sdpaMasked(q, k, v, scale, m, 0, false))
 		got := g.sdpaPicked(q, k, v, scale, as(m).picked)
 		if got == nil {
 			t.Fatalf("%+v: sdpaPicked does not apply", c)

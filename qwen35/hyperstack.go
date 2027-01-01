@@ -62,7 +62,7 @@ func loadHyperStack(b engine.Backend, st *safetensors.File, prefix string, cfg q
 	var err error
 	if d.HCSinkhorn > 0 {
 		if d.Rows != nil {
-			h.rows = &rowPass{rows: map[int]engine.Tensor{}, keys: map[int]engine.Tensor{}, picks: map[int]engine.Tensor{}}
+			h.rows = &rowPass{rows: map[int]engine.Tensor{}, keys: map[int]engine.Tensor{}, picks: map[int]engine.Tensor{}, place: place}
 			for i, l := range d.Layers {
 				if l.Ratio == 0 {
 					continue

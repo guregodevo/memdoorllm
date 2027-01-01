@@ -773,6 +773,21 @@ func (a *Attention) rope(b engine.Backend, x engine.Tensor, offset int) engine.T
 	return a.ropeFirst(b, x, offset)
 }
 
+// ropeTokens is rope for x laid out [1, L, H, hd] on a backend that
+// rotates it there (engine.TokenLayout).
+func (a *Attention) ropeTokens(tl engine.TokenLayout, x engine.Tensor, offset int, back bool) engine.Tensor {
+	if a.NoRope {
+		return x
+	}
+	f := func() engine.Tensor {
+		return tl.RoPETokens(x, a.RopeDims, a.RopeTraditional, a.RopeBase, 1.0, offset, a.RopeFreqs)
+	}
+	if a.RopeLast {
+		return a.within(tl, x, back, f)
+	}
+	return f()
+}
+
 // ropeFirst is rope over a head's first RopeDims values.
 func (a *Attention) ropeFirst(b engine.Backend, x engine.Tensor, offset int) engine.Tensor {
 	if a.RopeFreqs != nil {
