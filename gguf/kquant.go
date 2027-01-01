@@ -47,22 +47,26 @@ func dequantQ5K(p []byte, out []float32) []float32 {
 	d := f16(binary.LittleEndian.Uint16(p[0:2]))
 	min := f16(binary.LittleEndian.Uint16(p[2:4]))
 	scales, qh, qs := p[4:16], p[16:48], p[48:176]
-	for g := 0; g < 4; g++ { // 64 values: two groups of 32 sharing 32 bytes of nibbles
-		ql := qs[32*g : 32*g+32]
-		for half := 0; half < 2; half++ {
-			sc, m := scaleMinK4(2*g+half, scales)
-			dl, ml := d*float32(sc), min*float32(m)
-			bit := uint8(1) << uint(2*g+half)
-			for l := 0; l < 32; l++ {
-				v := ql[l] & 0xF
-				if half == 1 {
-					v = ql[l] >> 4
-				}
-				if qh[l]&bit != 0 {
-					v += 16
-				}
-				out = append(out, float32(dl*float32(v))-ml)
-			}
+	at := len(out)
+	out = append(out, make([]float32, kValues)...)
+	y := out[at : at+kValues]
+	// 64 values a group: two halves of 32 sharing 32 bytes of nibbles, a
+	// fifth bit each in qh. Both halves in one pass, no branch a value: a
+	// lookup's rows are decoded on the host every step (78% of the host's
+	// time on DeepSeek V4.1 Flash before, 2027-01-01).
+	for g := 0; g < 4; g++ {
+		ql := qs[32*g : 32*g+32 : 32*g+32]
+		sc1, m1 := scaleMinK4(2*g, scales)
+		sc2, m2 := scaleMinK4(2*g+1, scales)
+		d1, ml1 := d*float32(sc1), min*float32(m1)
+		d2, ml2 := d*float32(sc2), min*float32(m2)
+		y1, y2 := y[64*g:64*g+32:64*g+32], y[64*g+32:64*g+64:64*g+64]
+		sh := uint(2 * g)
+		hi := qh[:32:32]
+		for l := 0; l < 32; l++ {
+			h := hi[l] >> sh
+			y1[l] = float32(d1*float32(ql[l]&0xF|h&1<<4)) - ml1
+			y2[l] = float32(d2*float32(ql[l]>>4|h&2<<3)) - ml2
 		}
 	}
 	return out

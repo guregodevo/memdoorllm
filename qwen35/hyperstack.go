@@ -82,6 +82,9 @@ func loadHyperStack(b engine.Backend, st *safetensors.File, prefix string, cfg q
 			if layers[i].engram, err = loadEngram(b, st, prefix+l.Engram.Path, prefix+d.EngramTable.Path+".weight", d, cfg, index); err != nil {
 				return nil, err
 			}
+			if index == 0 {
+				warmTable(prefix+d.EngramTable.Path+".weight", layers[i].engram.table.m)
+			}
 			index++
 		}
 		h.sink = true
