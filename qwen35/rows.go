@@ -443,13 +443,12 @@ func (a *Attention) forwardRows(b engine.Backend, x engine.Tensor, cache, rowsC,
 			}
 		}
 	}
-	mask := b.Concat(b.FromFloats(window, L, Tk), picks, 1)
 	dt := engine.F32
 	rr, hasDT := b.(engine.RawReader)
 	if hasDT {
 		dt = rr.DTypeOf(q)
 	}
-	if out, ok := a.rowsFlash(b, q, k, rows, mask, L, T); ok {
+	if out, ok := a.rowsFlash(b, q, k, rows, window, picks, L, Tk, Tr); ok {
 		if hasDT {
 			out = b.Cast(out, dt)
 		}
@@ -459,6 +458,7 @@ func (a *Attention) forwardRows(b engine.Backend, x engine.Tensor, cache, rowsC,
 		}
 		return a.Rank.out(b, a, out, positions(offset, L))
 	}
+	mask := b.Concat(b.FromFloats(window, L, Tk), picks, 1)
 	keys := b.Reshape(b.Concat(b.Cast(k, engine.F32), b.Cast(rows, engine.F32), 2), 1, T, hd)
 	scores := b.ScalarMul(b.MatMul(b.Reshape(b.Cast(q, engine.F32), 1, H*L, hd), b.Transpose(keys, 0, 2, 1)), a.Scale)
 	scores = b.Add(b.Reshape(scores, H, L, T), mask)
@@ -485,23 +485,31 @@ func (a *Attention) forwardRows(b engine.Backend, x engine.Tensor, cache, rowsC,
 // found no room on two 96 GB cards (2027-01-01). The keys are padded to
 // the kernel's multiple, the padding masked. ok false where the backend
 // has no such op for these shapes.
-func (a *Attention) rowsFlash(b engine.Backend, q, k, rows, mask engine.Tensor, L, T int) (engine.Tensor, bool) {
+func (a *Attention) rowsFlash(b engine.Backend, q, k, rows engine.Tensor, window []float32, picks engine.Tensor, L, Tk, Tr int) (engine.Tensor, bool) {
 	ma, ok := b.(engine.MaskedAttention)
 	rr, hasDT := b.(engine.RawReader)
 	can, _ := b.(engine.MaskedAttentionFor)
-	if !ok || !hasDT || !rowsFlashOn || can == nil || !can.CanSDPAMasked(a.NHeads, 1, L, (T+flashKeys-1)/flashKeys*flashKeys, a.HeadDim) {
+	pad := (flashKeys - (Tk+Tr)%flashKeys) % flashKeys
+	if !ok || !hasDT || !rowsFlashOn || can == nil || !can.CanSDPAMasked(a.NHeads, 1, L, pad+Tk+Tr, a.HeadDim) {
 		return nil, false
 	}
-	keys := b.Concat(k, b.Cast(rows, rr.DTypeOf(k)), 2)
-	if pad := (flashKeys - T%flashKeys) % flashKeys; pad > 0 {
-		hd := a.HeadDim
-		keys = b.Concat(keys, b.Cast(engine.Zeros(b, 1, 1, pad, hd), rr.DTypeOf(k)), 2)
-		inf := make([]float32, L*pad)
-		for i := range inf {
-			inf[i] = float32(math.Inf(-1))
+	// The padding first, masked in the window's part made on the host: the
+	// mask is joined once (a join for the padding was a second [L, T]).
+	if pad > 0 {
+		k = b.Concat(b.Cast(engine.Zeros(b, 1, 1, pad, a.HeadDim), rr.DTypeOf(k)), k, 2)
+		padded := make([]float32, L*(pad+Tk))
+		inf := float32(math.Inf(-1))
+		for i := 0; i < L; i++ {
+			row := padded[i*(pad+Tk) : (i+1)*(pad+Tk)]
+			for t := 0; t < pad; t++ {
+				row[t] = inf
+			}
+			copy(row[pad:], window[i*Tk:(i+1)*Tk])
 		}
-		mask = b.Concat(mask, b.FromFloats(inf, L, pad), 1)
+		window = padded
 	}
+	keys := b.Concat(k, b.Cast(rows, rr.DTypeOf(k)), 2)
+	mask := b.Concat(b.FromFloats(window, L, pad+Tk), picks, 1)
 	defer a.sinks(b)()
 	return ma.SDPAMasked(q, keys, keys, a.Scale, mask, 0)
 }
