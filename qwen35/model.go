@@ -580,6 +580,11 @@ func LoadDescribed(b engine.Backend, st *safetensors.File, cfg qwen.Config, d bl
 		return nil, err
 	}
 	if d.Head != nil {
+		// With the last layer: on the first device (where the streams'
+		// weights left the backend) a step sent its last state back for
+		// the head, 0.4 ms of DeepSeek V4.1 Flash's 15 on two RTX PRO
+		// 6000 (nsys, 2027-01-01).
+		placeOn(b, place, len(layers))
 		gs, bits := cfg.QuantFor(prefix + d.Head.Path)
 		if m.LMHead, err = qwen.LoadQuantLinear(b, st, prefix+d.Head.Path, gs, bits, false); err != nil {
 			return nil, err
@@ -591,6 +596,7 @@ func LoadDescribed(b engine.Backend, st *safetensors.File, cfg qwen.Config, d bl
 func (m *Model) head(b engine.Backend, h engine.Tensor) engine.Tensor {
 	var out engine.Tensor
 	if m.LMHead != nil {
+		placeOn(b, m.place, len(m.Blocks))
 		out = m.LMHead.Forward(b, h)
 	} else {
 		out = m.Embed.AsLinear(b, h)
