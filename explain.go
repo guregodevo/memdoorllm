@@ -332,10 +332,14 @@ func (w layerWeights) over(d blocks.Model, place []int, devs int) []DevicePlan {
 
 // bestSplit is the layers on the first of two devices that leave the less
 // on the fuller one, of their weights and streams conversations of context
-// tokens, and what the two then hold.
+// tokens, and what the two then hold. A layer stays with the layer whose
+// compressed rows or picks it reads (splitKeeps): 0 when no cut does.
 func (w layerWeights) bestSplit(d blocks.Model, streams, context int) (int, [2]int64) {
 	best, held := 0, [2]int64{}
 	for k := 1; k < len(w.layers); k++ {
+		if !splitKeeps(d, k) {
+			continue
+		}
 		lay := w.over(d, qwen35.LayerSplit(len(w.layers), 2, k), 2)
 		h := [2]int64{lay[0].held(streams, context), lay[1].held(streams, context)}
 		if best == 0 || max(h[0], h[1]) < max(held[0], held[1]) {
@@ -343,6 +347,24 @@ func (w layerWeights) bestSplit(d blocks.Model, streams, context int) (int, [2]i
 		}
 	}
 	return best, held
+}
+
+// splitKeeps reports whether the first k layers on one device leave every
+// layer on the device of the layer whose compressed rows and picks it
+// reads: those are views of that layer's caches, read where they lie.
+// DeepSeek V4.1 Flash's layers 20 to 39 read layer 20's rows: cut at 22
+// the load ended at "a view read from device 0 on device 1" (2027-01-01).
+func splitKeeps(d blocks.Model, k int) bool {
+	for i := k; i < len(d.Layers); i++ {
+		l := d.Layers[i]
+		if l.Ratio == 0 {
+			continue
+		}
+		if (l.RowsFrom >= 0 && l.RowsFrom < k) || (l.PickFrom >= 0 && l.PickFrom < k) {
+			return false
+		}
+	}
+	return true
 }
 
 // analyzeSaid is Analyze of every load, said first: Explain's, with no

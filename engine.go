@@ -553,7 +553,9 @@ func open(modelDir string, planned bool) (*Engine, error) {
 				// (the plan's own count, Explain's).
 				k, held := weightsByLayer(desc, st, cfg).bestSplit(desc, 1, 2048)
 				qwen35.SplitFirst = k
-				fmt.Fprintf(os.Stderr, "memdoorllm: the first %d of %d layers on the first device: the two then hold %.1f and %.1f GB (MEMDOORLLM_GGML_SPLIT=N sets it)\n", k, len(desc.Layers), float64(held[0])/1e9, float64(held[1])/1e9)
+				if k > 0 {
+					fmt.Fprintf(os.Stderr, "memdoorllm: the first %d of %d layers on the first device: the two then hold %.1f and %.1f GB (MEMDOORLLM_GGML_SPLIT=N sets it)\n", k, len(desc.Layers), float64(held[0])/1e9, float64(held[1])/1e9)
+				}
 			}
 		}
 		m, err := qwen35.LoadDescribed(b, st, cfg, desc)
