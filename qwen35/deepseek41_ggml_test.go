@@ -625,6 +625,21 @@ func TestDeepSeek41RowsOnTheStore(t *testing.T) {
 	ds41Run(t, "tiny", "tiny/logits.f32", 5e-3, 2e-2, 16*engine.CellBlock)
 }
 
+// THE ROWS MODEL ON THE STORE STEPS AND DOES NOT END THE SERVER: rows/
+// picks on the device, so its step of several conversations is one forward
+// (RowsBatched), and that forward reads each row's window from a pool the
+// store does not hold. DeepSeek V4.1 Flash with MEMDOORLLM_CELLS=auto on two
+// cards answered "#" and ended there (2027-01-01). The tests above hold the
+// picks to the host's, which steps a conversation at a time: they did not
+// run that forward. On the store each conversation now steps by itself
+// (#603: the step together), recorded or not, and gives the reference.
+func TestDeepSeek41RowsPickedOnTheDeviceOnTheStore(t *testing.T) {
+	for _, replay := range []string{"", "cpu"} {
+		t.Setenv("MEMDOORLLM_GGML_REPLAY", replay)
+		ds41Run(t, "rows", "rows/logits.f32", 5e-3, 2e-2, 16*engine.CellBlock)
+	}
+}
+
 // ds41Last is the model ds41Run last loaded, ds41Backend its backend and
 // ds41Devices the devices of it.
 var (

@@ -670,7 +670,8 @@ Two RTX PRO 6000 Blackwell Max-Q (96 GB each), 251 GB of host memory, rented and
    2.2 ms (llama.cpp's, in TF32, 0.6), 393 row copies 0.9, casts to f16, row gathers and
    concats 1.3 more than llama.cpp's. When replies end and others begin the cards idle
    (a buffer allocated for each layer's cache): it delays first tokens, not the rate.
-   The store of cells does not yet run this model's batched step (finding 492).
+   The store of cells does not yet run this model's batched step: on it each
+   conversation steps by itself (#603).
 2. One stream: 67.5 against 76. 0.9 ms between steps (the n-gram table is read on the host)
    and 1.1 ms of kernels not attributed.
 3. Four 64k-token prompts at once end the server, card 1 out of memory (#600).
