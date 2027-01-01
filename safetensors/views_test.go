@@ -71,6 +71,9 @@ func TestJoinedRowsReadAsOneTensor(t *testing.T) {
 				t.Errorf("%s row %d mapped as %v, want %v", name, r, got, row)
 			}
 		}
+		if m.Warm(); m.Bytes() != int64(len(want)) {
+			t.Errorf("%s: %d bytes of rows, want %d", name, m.Bytes(), len(want))
+		}
 		if m.Row(shape[0]) != nil {
 			t.Errorf("%s has a row past its last", name)
 		}

@@ -3,6 +3,8 @@ package safetensors
 import (
 	"encoding/binary"
 	"fmt"
+	"sync"
+	"sync/atomic"
 )
 
 // Rows is rows [From, To) of the tensor Name.
@@ -207,6 +209,42 @@ func (m *MappedRows) Row(r int) []byte {
 		r -= p.rows
 	}
 	return nil
+}
+
+// Bytes is the bytes of the rows.
+func (m *MappedRows) Bytes() int64 {
+	var n int64
+	for _, p := range m.parts {
+		n += int64(len(p.data))
+	}
+	return n
+}
+
+// Warm reads every row from the file into the host's memory, in order, so
+// a row read later is not a read of the disk. It returns when all are in.
+func (m *MappedRows) Warm() {
+	const page, stride = 4096, 1 << 30
+	var read atomic.Uint64 // the bytes read are summed, so the reads are kept
+	for _, p := range m.parts {
+		// A stride at a time, a few of them at once: each is read in
+		// order, which the system reads ahead of.
+		var wg sync.WaitGroup
+		gate := make(chan struct{}, 4)
+		for at := 0; at < len(p.data); at += stride {
+			wg.Add(1)
+			gate <- struct{}{}
+			go func(d []byte) {
+				defer wg.Done()
+				var x byte
+				for i := 0; i < len(d); i += page {
+					x ^= d[i]
+				}
+				read.Add(uint64(x))
+				<-gate
+			}(p.data[at:min(at+stride, len(p.data))])
+		}
+		wg.Wait()
+	}
 }
 
 // MapRows is Map for a tensor read by row, joined ones too: each part of it
