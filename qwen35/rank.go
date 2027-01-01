@@ -213,6 +213,14 @@ func (r *Rank) out(b engine.Backend, a *Attention, o engine.Tensor, pos []int) e
 		x := a.ropeTokens(tl, b.Reshape(o, 1, L, H, hd), pos[0], true)
 		return r.groups(b, a, b.Reshape(x, 1, L, H*hd))
 	}
+	if rr, ok := b.(engine.RowRoPE); ok && r.last && rowRoPE {
+		// A step's rows, turned back as they lie [1, L, H, hd]: the
+		// rotation's layout was a permuted copy there and one back, a
+		// layer (Qwen4's lesson, RoPERows; finding 493).
+		x := b.Reshape(o, 1, L, H, hd)
+		x = a.within(b, x, true, func() engine.Tensor { return a.ropeRowsFirst(rr, x, pos) })
+		return r.groups(b, a, b.Reshape(x, 1, L, H*hd))
+	}
 	if r.last {
 		// Turned back where the values are: no flip, no move.
 		x := b.Transpose(b.Reshape(o, 1, L, H, hd), 0, 2, 1, 3) // [1, H, L, hd]
@@ -431,9 +439,14 @@ func (m *Model) sinkStreams(b engine.Backend, x engine.Tensor, lookup func(i int
 			h = lookup(i, h) // the layer's lookup, added before it
 		}
 		a := l.mixSK.weights(b, h)
-		in := b.Slice(h, 2, 0, m.Cfg.Hidden)
+		// The first block reads the first stream; the others by the
+		// weights of the block before. The slice was made for each and
+		// read by the first alone: a copy of a row a layer.
+		var in engine.Tensor
 		if pre != nil {
 			in = l.mixSK.read(b, h, pre)
+		} else {
+			in = b.Slice(h, 2, 0, m.Cfg.Hidden)
 		}
 		h = l.mixSK.write(b, h, mixer(i, l.InputNorm.Forward(b, b.Reshape(in, 1, S, m.Cfg.Hidden))), a)
 		f := l.ffnSK.weights(b, h)

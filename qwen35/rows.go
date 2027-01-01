@@ -754,8 +754,13 @@ func (r *Rows) pickBatch(b engine.Backend, a *Attention, x, qr engine.Tensor, ke
 	B, IH, ID := len(offsets), d.IndexHeads, d.IndexDim
 	nb := keys.Room() / r.Ratio
 	iq := b.Reshape(r.WQ.Forward(b, qr), 1, B, IH, ID)
-	iq = a.ropePositions(b.(engine.RowAttention), b.Transpose(a.Rank.front(b, iq), 0, 2, 1, 3), offsets) // [1, IH, B, ID]
-	iq = b.Reshape(b.Transpose(b.Cast(iq, engine.F32), 2, 1, 0, 3), B, IH, ID)
+	if rr, ok := b.(engine.RowRoPE); ok && rowRoPE {
+		// Rotated as they lie, a row then an index head (RoPERows).
+		iq = b.Reshape(b.Cast(a.ropeRows(rr, a.Rank.front(b, iq), offsets), engine.F32), B, IH, ID)
+	} else {
+		iq = a.ropePositions(b.(engine.RowAttention), b.Transpose(a.Rank.front(b, iq), 0, 2, 1, 3), offsets) // [1, IH, B, ID]
+		iq = b.Reshape(b.Transpose(b.Cast(iq, engine.F32), 2, 1, 0, 3), B, IH, ID)
+	}
 	iw := b.ScalarMul(b.Cast(r.WProj.Forward(b, x), engine.F32), float32(1/math.Sqrt(float64(IH*ID))))
 	s := b.(engine.StridedScorer).StridedScores(iq, keys.Tensors()[0], r.Ratio, r.Ratio-1, nb) // [B, IH, nb]
 	s = b.Mul(relu(b, b.(engine.LoopOps), s), b.Reshape(iw, B, IH, 1))
@@ -775,10 +780,20 @@ func (a *Attention) forwardRowsBatch(b engine.Backend, x engine.Tensor, caches, 
 	B, H, hd, W := len(offsets), a.NHeads, a.HeadDim, a.Window
 	ra, st, sg := b.(engine.RowAttention), b.(engine.RelRows), b.(engine.SlotGatherer)
 	q, k, qr := a.Rank.projectRank(b, x, B, H, hd)
-	q = a.ropePositions(ra, b.Transpose(q, 0, 2, 1, 3), offsets) // [1, H, B, hd]
-	k = a.ropePositions(ra, b.Transpose(k, 0, 2, 1, 3), offsets) // [1, 1, B, hd]
+	var kk engine.Tensor
+	if rr, ok := b.(engine.RowRoPE); ok && rowRoPE {
+		// Rotated where the projection left them, [1, B, H, hd]: the
+		// heads-first layout the attention names is a view of it, which
+		// its op reads as it lies (Qwen4's lesson, RoPERows).
+		q = b.Transpose(a.ropeRows(rr, q, offsets), 0, 2, 1, 3) // [1, H, B, hd]
+		k = a.ropeRows(rr, k, offsets)                          // [1, B, 1, hd]
+		kk = b.Reshape(k, B, 1, 1, hd)
+	} else {
+		q = a.ropePositions(ra, b.Transpose(q, 0, 2, 1, 3), offsets) // [1, H, B, hd]
+		k = a.ropePositions(ra, b.Transpose(k, 0, 2, 1, 3), offsets) // [1, 1, B, hd]
+		kk = b.Transpose(k, 2, 1, 0, 3)                              // [B, 1, 1, hd]
+	}
 	pool := a.pooled(b.(engine.KVPooler), caches, offsets)
-	kk := b.Transpose(k, 2, 1, 0, 3) // [B, 1, 1, hd]
 	pool.Append(kk, kk, offsets)
 	for j, c := range caches {
 		c.Grow(offsets[j] + 1)

@@ -2417,7 +2417,7 @@ func (b *Backend) ownPending(x *tensor) bool {
 		C.ggml_free(ctx)
 		return false
 	}
-	b.extra = append(b.extra, C.ggml_cpy(b.rec, x.t, t))
+	b.extra = append(b.extra, sited(C.ggml_cpy(b.rec, x.t, t)))
 	b.extraDeps = append(b.extraDeps, &tensor{deps: x.deps, via: x.via}) // what the node reads, until the flush
 	b.pending[i].wp, b.pending[i].strong = weak.Pointer[tensor]{}, nil
 	x.t, x.ctx, x.deps, x.via = t, ctx, nil, nil
@@ -3664,7 +3664,7 @@ func (b *Backend) writeCacheFrom(grp *batch, shape []int, src *C.struct_ggml_ten
 		dst = C.ggml_view_4d(b.rec, base, m[0], m[1], m[2], m[3], base.nb[1], base.nb[2], base.nb[3], C.size_t(off)*C.size_t(base.nb[1]))
 	}
 	C.ggml_backend_view_init(dst)
-	b.extra = append(b.extra, C.ggml_cpy(b.rec, src, dst))
+	b.extra = append(b.extra, sited(C.ggml_cpy(b.rec, src, dst)))
 	b.extraDeps = append(b.extraDeps, dep)
 }
 

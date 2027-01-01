@@ -195,7 +195,7 @@ func (s *cellStore) Resize(cells int, from []int32) {
 				}
 				dst := words(ctx, out.grp.base, cells, h)
 				C.ggml_backend_view_init(dst)
-				b.extra = append(b.extra, C.ggml_cpy(ctx, src, dst))
+				b.extra = append(b.extra, sited(C.ggml_cpy(ctx, src, dst)))
 			}
 			b.extraDeps = append(b.extraDeps, old, out)
 			if list != nil {
@@ -302,7 +302,7 @@ func (s *cellStore) Append(k, v engine.Tensor, at []int) {
 	write := func(dst, x *tensor) {
 		// ne (D, 1, Hk, B) to (D, B, Hk, 1): a row a cell
 		src := C.ggml_cont(ctx, C.ggml_permute(ctx, contig(ctx, f32(ctx, x)), 0, 3, 2, 1))
-		b.extra = append(b.extra, C.ggml_set_rows(ctx, dst.grp.base, src, idx))
+		b.extra = append(b.extra, sited(C.ggml_set_rows(ctx, dst.grp.base, src, idx)))
 		b.extraDeps = append(b.extraDeps, x, cells)
 	}
 	write(s.k, tk)
@@ -364,7 +364,7 @@ func (s *cellStore) KeyGroups(at []int, r int, w engine.Tensor, eps float32, rop
 	x = C.ggml_mean(ctx, C.ggml_cont(ctx, C.ggml_permute(ctx, x, 1, 0, 2, 3))) // ne (1, D, B)
 	x = C.ggml_mul(ctx, C.ggml_rms_norm(ctx, C.ggml_reshape_3d(ctx, x, i64(D), 1, i64(B)), C.float(eps)), contig(ctx, tw.t))
 	x = C.ggml_rope_ext(ctx, x, contig(ctx, pos.t), nil, C.int(ropeDims), C.GGML_ROPE_TYPE_NEOX, 0, C.float(base), C.float(r), 1, 0, 0, 0)
-	b.extra = append(b.extra, C.ggml_set_rows(ctx, s.k.grp.base, C.ggml_reshape_2d(ctx, x, i64(D), i64(B)), contig(ctx, last.t)))
+	b.extra = append(b.extra, sited(C.ggml_set_rows(ctx, s.k.grp.base, C.ggml_reshape_2d(ctx, x, i64(D), i64(B)), contig(ctx, last.t))))
 	b.extraDeps = append(b.extraDeps, cells, last, pos, tw)
 }
 

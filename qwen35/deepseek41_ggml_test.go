@@ -935,6 +935,65 @@ func TestDeepSeek41RowsInARecordedStep(t *testing.T) {
 	}
 }
 
+// A STEP'S ROWS ARE ROTATED WHERE THEY LIE (AGENTS.md rule 22, Qwen4's
+// RoPERows): the queries, the keys and the attention's output of a step of
+// several conversations go to RoPE as the projection left them, a row then
+// a head. They were moved heads first and back, a permuted copy each way.
+// rows/ and window/ give what they give with the copies (MEMDOORLLM_ROW_ROPE=0),
+// recorded and not, and a step of 4 conversations of rows/ takes fewer nodes.
+func TestDeepSeek41sStepRotatesItsRowsWhereTheyLie(t *testing.T) {
+	for _, replay := range []string{"", "cpu"} {
+		for _, on := range []bool{true, false} {
+			t.Setenv("MEMDOORLLM_GGML_REPLAY", replay)
+			was := SetRowRoPE(on)
+			ds41Run(t, "rows", "rows/logits.f32", 5e-3, 2e-2, 0)
+			ds41Run(t, "window", "window/logits.f32", 5e-3, 2e-2, 0)
+			SetRowRoPE(was)
+		}
+	}
+	nodes := func(on bool) int {
+		defer SetRowRoPE(SetRowRoPE(on))
+		ids := ds41Tokens(t)
+		b := ggml.New()
+		defer b.Close()
+		b.SetScoresF32(true)
+		m := ds41Model(t, b, "rows")
+		b.PinAll()
+		const B = 4
+		batch := make([][]qwen.LayerCache, B)
+		for j := range batch {
+			ses := m.NewSession()
+			ses.Prefill(b, ids[:3+j], nil)
+			batch[j] = ses.Caches
+			for _, c := range batch[j] {
+				b.Pin(c.Tensors()...)
+			}
+		}
+		d := m.NewBatchDecoder()
+		n := 0
+		for step := 0; step < 3; step++ {
+			next, offsets := make([]int32, B), make([]int, B)
+			for j := range next {
+				next[j], offsets[j] = ids[3+j+step], 3+j+step
+			}
+			b.TakeStats()
+			d.Step(b, next, offsets, batch)
+			n = b.TakeStats().Nodes
+			for j := range batch {
+				for _, c := range batch[j] {
+					b.Pin(c.Tensors()...)
+				}
+			}
+		}
+		return n
+	}
+	with, without := nodes(true), nodes(false)
+	t.Logf("a step of 4 conversations of rows/: %d nodes rotated where they lie, %d moved and back", with, without)
+	if with >= without {
+		t.Errorf("a step rotated where its rows lie takes %d nodes, %d with the copies: want fewer", with, without)
+	}
+}
+
 // A step's nodes do not grow with its conversations (AGENTS.md rule 3):
 // rows/ steps 2 and 4 conversations at odd and even positions in graphs of
 // the same nodes, to the few a step's routes move them by (window/, with no

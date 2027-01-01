@@ -661,6 +661,7 @@ Two RTX PRO 6000 Blackwell Max-Q (96 GB each), 251 GB of host memory, rented and
 | A repeated 10k prompt | 7.36 s, then 0.11 and 0.10 s (llama.cpp 0.04 s): cut back and reused since #598 | 489, 492 |
 | The store of cells on two devices (`MEMDOORLLM_CELLS=auto`) | tiny models on two CPU devices. On the cards it takes card 1 whole and a batched step of compressed rows fails (`rows.go:820`): opt-in | 490, 492 |
 | The Sinkhorn mixer's f32 products of 4 to 8 rows by ggml-cuda's vector kernel, not cuBLAS without TF32 | 4 streams 122-126 -> 165-171 tok/s, 8 streams 163-167 -> 231-245; llama.cpp 197-204 and 272 | 491 |
+| A step's rows rotated where they lie, no slice nobody reads, a pool's write without a copy | the tiny step of 4 conversations: 178 -> 135 copies; not run on the cards | 493 |
 
 **Open, by what it costs against llama.cpp:**
 
