@@ -641,3 +641,22 @@ back was not read.
 
 What the reference settled, that the source alone left open: the rotation pairs each
 value with the one after it, not with the one half a head away.
+
+### The real build on two cards (2026-12-31 and 2027-01-01)
+
+Two RTX PRO 6000 Blackwell Max-Q (96 GB each), 251 GB of host memory, rented and set up by
+`gpudoor up --offer ... --gpus 2 --onstart examples/deepseek-v41-flash.sh` (gpudoor #143):
+300.5 GB fetched in 17 minutes. `MEMDOORLLM_GGML_DEVICES=2`, `MEMDOORLLM_PLAN_STATS=0`.
+
+| | Result | Finding |
+|---|---|---|
+| Loads | 165.3 GB on the devices, the table on the host, ~4 minutes | 480 |
+| Right replies, repeated requests, three turns, four at once | after #584 | 480 |
+| The table in the host's memory at load | one stream 12-14 -> 25.5 tok/s | 481 |
+| ggml's ops for the Sinkhorn streams, the grouped output, the clamp; one batch | one stream 25 -> 57 tok/s, four 50 -> 128 | 482 |
+| llama.cpp on the same box | ahead in every cell: 64.8 and 143.2 tok/s, a 2,262-token prompt in 2.64 s against 3.37 | 483 |
+
+**Open:** the drift on these cards and the `0, 10` reply (finding 484); what a cut back to a
+prefix leaves behind (`Session.NoCut`); `analyze` on this build (a cuBLAS error in its batched
+forward before #584, not run again, so the server ran with `MEMDOORLLM_PLAN_STATS=0`); prompts
+read one after another; the prompt read's copies (finding 483).
