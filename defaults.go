@@ -45,6 +45,10 @@ type arch struct {
 	// and routed experts (Qwen4's, blocks.Model.HC). Its fast paths are its
 	// own list: those measured on it.
 	hyper bool
+	// sink: the streams are mixed by a Sinkhorn-normalized matrix
+	// (DeepSeek V4.1's, blocks.Model.HCSinkhorn), hyper besides: a fast
+	// path measured on Qwen4 alone that lost on it is off for it.
+	sink bool
 	// plain: attention and MLP layers only, on the delta net
 	// architecture's batched stack (qwen35.LoadDescribed): a model with no
 	// family, described from its checkpoint. Its cache a token is its
@@ -101,7 +105,7 @@ func archFor(cfg qwen.Config, desc blocks.Model, onDescription bool) arch {
 	if desc.HC > 0 {
 		// On streams: its architecture is its own (arch.hyper), with the
 		// fast paths measured on it (AGENTS.md rule 9), not Qwen3.8's.
-		a = arch{hyper: true}
+		a = arch{hyper: true, sink: desc.HCSinkhorn > 0}
 		if onDescription {
 			// Counted again after the self-check (recountStreams).
 			a.stateBytes = desc.StateBytes()
@@ -178,7 +182,10 @@ var fastPaths = func() []fastPath {
 	// the first token the same; greedy replies the same bits; peak memory
 	// the same. Two groups, as measured; more over more GPUs is opt-in.
 	out = append(out, fastPath{"MEMDOORLLM_ROW_GROUPS", "2", func(a arch, cuda bool, parallel int) bool {
-		return cuda && a.hyper && parallel >= 4 // over two GPUs and more: fastPathDevices
+		// DeepSeek V4.1 Flash on 2× RTX PRO 6000 (2027-01-01, one run
+		// each): the two groups took turns, each busy half the time, 4
+		// streams 85 tok/s; one batch of 4 rows, 115.
+		return cuda && a.hyper && !a.sink && parallel >= 4 // over two GPUs and more: fastPathDevices
 	}})
 	// Its mixers' mean over 4 streams and its experts' sum over 8 as an
 	// average pooling (ggml.meanPool): alternated twice on the RTX 5090

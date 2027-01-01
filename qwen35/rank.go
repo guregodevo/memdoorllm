@@ -29,7 +29,11 @@ type Rank struct {
 	// OutA is each group's rank, OutB the projection of them all.
 	OutA []*qwen.QuantLinear
 	OutB *qwen.QuantLinear
-	Dims blocks.RankDims
+	// OutAll is every group's rank as one dense weight, on a backend that
+	// takes the groups in one op (engine.GroupedLinear); OutA is then its
+	// fallback, made of the same rows.
+	OutAll engine.Tensor
+	Dims   blocks.RankDims
 	// flip negates the second of each rotated pair, [hd]: RoPE between two
 	// flips turns a head back.
 	flip engine.Tensor
@@ -71,6 +75,15 @@ func loadRank(b engine.Backend, st *safetensors.File, prefix string, cfg qwen.Co
 		return nil, err
 	}
 	// wo_a's rows are the groups' ranks one after another.
+	if _, ok := b.(engine.GroupedLinear); ok {
+		if _, _, err := st.Info(prefix + ".wo_a.scales"); err != nil {
+			all, err := lin("wo_a")
+			if err != nil {
+				return nil, err
+			}
+			r.OutAll = all.Weight
+		}
+	}
 	for g := 0; g < d.OutGroups; g++ {
 		rows := make([]int, d.OutRank)
 		for i := range rows {
@@ -100,6 +113,14 @@ func loadRank(b engine.Backend, st *safetensors.File, prefix string, cfg qwen.Co
 	r.flip = b.FromFloats(flip, hd)
 	a.Rank = r
 	return a, nil
+}
+
+// as is x in like's type.
+func (r *Rank) as(b engine.Backend, x, like engine.Tensor) engine.Tensor {
+	if rr, ok := b.(engine.RawReader); ok {
+		return b.Cast(x, rr.DTypeOf(like))
+	}
+	return x
 }
 
 // front is x [1, L, heads, hd] with each head's last Rope values first.
@@ -149,6 +170,11 @@ func (r *Rank) out(b engine.Backend, a *Attention, o engine.Tensor, pos []int) e
 	n := r.Dims.Rope
 	x = b.Reshape(b.Concat(b.Slice(x, 3, n, hd), b.Slice(x, 3, 0, n), 3), 1, L, H*hd)
 	in := H * hd / r.Dims.OutGroups
+	if r.OutAll != nil {
+		if low := b.(engine.GroupedLinear).LinearGroups(x, r.OutAll, r.Dims.OutGroups); low != nil {
+			return r.OutB.Forward(b, r.as(b, low, x))
+		}
+	}
 	var low engine.Tensor
 	for g, p := range r.OutA {
 		y := p.Forward(b, b.Slice(x, 2, g*in, (g+1)*in))
@@ -177,6 +203,7 @@ type SinkhornHC struct {
 	Fn           *qwen.QuantLinear
 	scale, base  engine.Tensor // [(2+HC)·HC] f32: a scale a part, repeated
 	ones         engine.Tensor // [HC·d]
+	scale3       engine.Tensor // the 3 scales as filed (engine.SinkhornMixer)
 	HC, D        int
 	Iters        int
 	Eps, NormEps float32
@@ -185,7 +212,12 @@ type SinkhornHC struct {
 // sinkWeights are a block's weights over S rows: pre [1, S, HC] reads the
 // streams as one, post [1, S, HC] and comb [S, HC, HC] (destination, then
 // source) write the block's output back.
-type sinkWeights struct{ pre, post, comb engine.Tensor }
+type sinkWeights struct {
+	pre, post, comb engine.Tensor
+	// mix is comb as a backend's own op made it (engine.SinkhornMixer),
+	// [S, source, destination]; comb is then nil.
+	mix engine.Tensor
+}
 
 func loadSinkhornHC(b engine.Backend, st *safetensors.File, prefix string, d blocks.Model, cfg qwen.Config) (*SinkhornHC, error) {
 	n := d.HC
@@ -223,6 +255,7 @@ func loadSinkhornHC(b engine.Backend, st *safetensors.File, prefix string, d blo
 		ones[i] = 1
 	}
 	s.scale, s.base, s.ones = b.FromFloats(scale, len(scale)), b.FromFloats(base, len(base)), b.FromFloats(ones, len(ones))
+	s.scale3 = b.FromFloats(sc, 3)
 	return s, nil
 }
 
@@ -239,6 +272,11 @@ func (s *SinkhornHC) weights(b engine.Backend, h engine.Tensor) sinkWeights {
 	w := sinkWeights{
 		pre:  b.ScalarAdd(b.Sigmoid(b.Slice(v, 2, 0, n)), s.Eps),
 		post: b.ScalarMul(b.Sigmoid(b.Slice(v, 2, n, 2*n)), 2),
+	}
+	if sm, ok := b.(engine.SinkhornMixer); ok {
+		if w.mix = sm.SinkComb(raw, s.scale3, s.base, s.Eps, s.Iters, n); w.mix != nil {
+			return w
+		}
 	}
 	// comb [S, source, destination]: a softmax over each source's
 	// destinations, then each destination's sum and each source's brought
@@ -263,6 +301,11 @@ func (s *SinkhornHC) weights(b engine.Backend, h engine.Tensor) sinkWeights {
 // weight pre [1, S, HC], added.
 func (s *SinkhornHC) read(b engine.Backend, h, pre engine.Tensor) engine.Tensor {
 	S := h.Shape()[1]
+	if sm, ok := b.(engine.SinkhornMixer); ok {
+		if x := sm.SinkRead(h, pre, s.HC); x != nil {
+			return s.as(b, x, h)
+		}
+	}
 	x := b.Mul(b.Reshape(b.Cast(h, engine.F32), 1, S, s.HC, s.D), b.Reshape(pre, 1, S, s.HC, 1))
 	return s.as(b, b.ScalarMul(b.Mean(x, 2), float32(s.HC)), h)
 }
@@ -271,6 +314,12 @@ func (s *SinkhornHC) read(b engine.Backend, h, pre engine.Tensor) engine.Tensor 
 // of the streams as they were.
 func (s *SinkhornHC) write(b engine.Backend, h, x engine.Tensor, w sinkWeights) engine.Tensor {
 	S := h.Shape()[1]
+	if w.mix != nil {
+		if out := b.(engine.SinkhornMixer).SinkWrite(h, x, w.post, w.mix, s.HC); out != nil {
+			return s.as(b, out, h)
+		}
+		w.comb = b.Transpose(w.mix, 0, 2, 1)
+	}
 	kept := b.MatMul(w.comb, b.Reshape(b.Cast(h, engine.F32), S, s.HC, s.D)) // [S, HC, d]
 	added := b.Mul(b.Reshape(b.Cast(x, engine.F32), S, 1, s.D), b.Reshape(w.post, S, s.HC, 1))
 	return s.as(b, b.Reshape(b.Add(kept, added), 1, S, s.HC*s.D), h)

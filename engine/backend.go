@@ -595,6 +595,26 @@ type StreamMixer interface {
 	NormWeightBroadcasts() bool
 }
 
+// SinkhornMixer is a backend with ops for hyper-connections whose streams
+// are mixed by a Sinkhorn-normalized matrix (DeepSeek V4.1's), as
+// llama.cpp's graph of them uses (ggml_dsv4_hc_comb, _pre, _post). Each
+// returns nil when the op is off or does not take these shapes.
+type SinkhornMixer interface {
+	// SinkComb is the matrix [rows, hc, hc] (source, destination) of raw
+	// [.., rows, (2+hc)*hc]: its last hc*hc values times scale[2] plus
+	// base's, a softmax over each source's destinations plus eps, then
+	// each destination's sum and each source's brought to 1 in turn, iters
+	// times. scale is 3 values, base (2+hc)*hc.
+	SinkComb(raw, scale, base Tensor, eps float32, iters, hc int) Tensor
+	// SinkRead is the streams h [.., rows, hc*d] added by the weights pre
+	// [.., rows, hc]: [.., rows, d], f32.
+	SinkRead(h, pre Tensor, hc int) Tensor
+	// SinkWrite is each stream's share of x [.., rows, d] by post
+	// [.., rows, hc] plus the streams h mixed by comb (SinkComb's): f32,
+	// of h's shape.
+	SinkWrite(h, x, post, comb Tensor, hc int) Tensor
+}
+
 // TokenInputs is a backend whose recorded step takes inputs the model
 // makes of the step's tokens on the host.
 type TokenInputs interface {
@@ -930,6 +950,15 @@ type DenseLinear interface {
 	LinearW(x, w Tensor) Tensor
 }
 
+// GroupedLinear is a projection in groups as one op: x [.., rows, groups*in]
+// and w [groups*out, in], group g's rows its out rows one after another,
+// give [.., rows, groups*out], group g of x by group g of w, as
+// llama.cpp's graph takes DeepSeek V4's wo_a (one ggml_mul_mat over the
+// groups). nil when the op is off or does not take these.
+type GroupedLinear interface {
+	LinearGroups(x, w Tensor, groups int) Tensor
+}
+
 // MaxPooler is the highest of each k values in a row: x [L, n], n a
 // multiple of k -> [L, n/k], in one op. A group of -Inf alone gives -Inf or
 // f32's lowest.
@@ -958,6 +987,13 @@ type XIELUer interface {
 // u = clamp(up, -limit, limit), (u + 1) · g · σ(alpha · g).
 type ClampedSwiGLU interface {
 	SwiGLUClamped(gate, up Tensor, alpha, limit float32) Tensor
+}
+
+// SwiGLUClamper is DeepSeek V4's clamped SwiGLU as one op (ggml_swiglu_clamp,
+// as llama.cpp's graph takes it): silu(min(gate, limit)) · up, up within
+// ±limit. nil when the op is off.
+type SwiGLUClamper interface {
+	SwiGLUClamp(gate, up Tensor, limit float32) Tensor
 }
 
 // ScaledExperts is GatherModeMatmul with each expert's own scale applied in
