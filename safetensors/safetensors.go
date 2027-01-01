@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 )
 
 type entry struct {
@@ -50,7 +51,11 @@ type File struct {
 	metadata map[string]string
 
 	mapMu sync.Mutex
-	maps  map[mapKey]mapped // Map's mappings, by where the tensor lies
+	// closing is set by Close, which then waits for warming: the reads of
+	// mapped rows under way (MappedRows.Warm).
+	closing atomic.Bool
+	warming sync.WaitGroup
+	maps    map[mapKey]mapped // Map's mappings, by where the tensor lies
 
 	// stacks are tensors made of others of one shape, one a row (Stack),
 	// by name; parts are the tensors they hold, no longer listed.
@@ -370,6 +375,10 @@ func (s *File) Size(name string) int64 {
 
 func (s *File) Close() error {
 	var firstErr error
+	s.mapMu.Lock()
+	s.closing.Store(true)
+	s.mapMu.Unlock()
+	s.warming.Wait()
 	s.mapMu.Lock()
 	for name, m := range s.maps {
 		if err := unmapRegion(m.region); err != nil && firstErr == nil {
