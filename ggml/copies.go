@@ -22,9 +22,25 @@ import (
 // first, once a node count. AGENTS.md rule 22: the copies of a prompt and
 // of a step are counted by model line before a GPU is timed. A trace of
 // ops (MEMDOORLLM_GGML_TRACE) does not show the conts an op makes inside.
-var copiesOn = envvar.Getenv("MEMDOORLLM_GGML_COPIES") == "1"
+//
+// MEMDOORLLM_GGML_COPIES=count lists every line, the most copies first: a
+// decode step's copies are small and many, and each is a kernel (DeepSeek
+// V4.1 Flash's step of 4 rows: 393 row copies, finding 491).
+var (
+	copiesOn      = envvar.Getenv("MEMDOORLLM_GGML_COPIES") == "1" || copiesByCount
+	copiesByCount = envvar.Getenv("MEMDOORLLM_GGML_COPIES") == "count"
+)
 
 var copiesSeen = map[int]bool{}
+
+// sited names the model's line that made n, a node recorded outside op (a
+// cache's write, run first at the flush), when copies are counted.
+func sited(n *C.struct_ggml_tensor) *C.struct_ggml_tensor {
+	if copiesOn {
+		noteNodeSite(n, modelSite())
+	}
+	return n
+}
 
 // copyOp reports whether a node of op copies its source's bytes.
 func copyOp(op C.enum_ggml_op) bool {
@@ -71,11 +87,19 @@ func reportCopies(g *C.struct_ggml_cgraph) {
 	for k := range by {
 		keys = append(keys, k)
 	}
-	sort.Slice(keys, func(i, j int) bool { return by[keys[i]].bytes > by[keys[j]].bytes })
+	sort.Slice(keys, func(i, j int) bool {
+		if copiesByCount && by[keys[i]].n != by[keys[j]].n {
+			return by[keys[i]].n > by[keys[j]].n
+		}
+		if by[keys[i]].bytes != by[keys[j]].bytes {
+			return by[keys[i]].bytes > by[keys[j]].bytes
+		}
+		return keys[i] < keys[j]
+	})
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "ggml copies: a graph of %d nodes copies %d times, %.1f MiB\n", n, all.n, float64(all.bytes)/(1<<20))
 	for i, k := range keys {
-		if i == 24 {
+		if i == 24 && !copiesByCount {
 			break
 		}
 		fmt.Fprintf(&sb, "  %5d  %9.2f MiB  %s\n", by[k].n, float64(by[k].bytes)/(1<<20), k)

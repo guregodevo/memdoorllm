@@ -143,14 +143,14 @@ func (b *Backend) RelCellsWrite(kc, vc, k, v, cells engine.Tensor) {
 			// What the clip and the norm read is held, not their results:
 			// a result held is computed though nothing reads it.
 			kvWrites.Add(1)
-			b.extra = append(b.extra, nd)
+			b.extra = append(b.extra, sited(nd))
 			b.extraDeps = append(b.extraDeps, &tensor{deps: tk.deps, via: tk.via}, &tensor{deps: tv.deps, via: tv.via}, tc, tkc, tvc)
 			return
 		}
 	}
 	idx := C.ggml_reshape_3d(ctx, tc.t, cB, 1, 1)
-	b.extra = append(b.extra, C.ggml_set_rows(ctx, tkc.grp.base, rows(tk), idx))
-	b.extra = append(b.extra, C.ggml_set_rows(ctx, tvc.grp.base, rows(tv), idx))
+	b.extra = append(b.extra, sited(C.ggml_set_rows(ctx, tkc.grp.base, rows(tk), idx)))
+	b.extra = append(b.extra, sited(C.ggml_set_rows(ctx, tvc.grp.base, rows(tv), idx)))
 	b.extraDeps = append(b.extraDeps, tk, tv, tc, tkc, tvc)
 }
 

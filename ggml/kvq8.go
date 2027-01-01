@@ -105,7 +105,7 @@ func (b *Backend) writeQ8(base *C.struct_ggml_tensor, j int, x *tensor, off int)
 		dst = C.ggml_view_4d(b.rec, base, base.ne[0], base.ne[1], base.ne[2], 1, base.nb[1], base.nb[2], base.nb[3], C.size_t(j)*C.size_t(base.nb[3]))
 		C.ggml_backend_view_init(dst)
 	}
-	b.extra = append(b.extra, C.ggml_set_rows(b.rec, dst, contig(b.rec, q8Source(b.rec, x)), idx.t))
+	b.extra = append(b.extra, sited(C.ggml_set_rows(b.rec, dst, contig(b.rec, q8Source(b.rec, x)), idx.t)))
 	b.extraDeps = append(b.extraDeps, x, idx)
 }
 

@@ -106,7 +106,7 @@ func (b *Backend) writeCacheRowAt(grp *batch, x *tensor, j, off int) {
 		dst = C.ggml_view_4d(b.rec, base, m[0], m[1], m[2], m[3], base.nb[1], base.nb[2], base.nb[3], C.size_t(j)*C.size_t(base.nb[3])+C.size_t(off)*C.size_t(base.nb[1]))
 	}
 	C.ggml_backend_view_init(dst)
-	b.extra = append(b.extra, C.ggml_cpy(b.rec, cacheSource(b.rec, x), dst))
+	b.extra = append(b.extra, sited(C.ggml_cpy(b.rec, cacheSource(b.rec, x), dst)))
 	b.extraDeps = append(b.extraDeps, x)
 }
 
@@ -175,7 +175,9 @@ func (p *kvPool) Append(k, v engine.Tensor, at []int) {
 		vIdx = b.hereLocked(vIdx)
 	}
 	ctx := b.rec
-	src := C.ggml_cont(ctx, f32(ctx, tk)) // ne (D, 1, Hk, B)
+	// The rows as they lie when they are contiguous (a step's keys rotated
+	// where the projection left them): set_rows reads them there.
+	src := contig(ctx, f32(ctx, tk)) // ne (D, 1, Hk, B)
 	if p.k.kv8() {
 		src = C.ggml_cont(ctx, q8Source(ctx, tk))
 	}
@@ -188,21 +190,21 @@ func (p *kvPool) Append(k, v engine.Tensor, at []int) {
 		C.ggml_backend_view_init(v)
 		return v
 	}
-	b.extra = append(b.extra, C.ggml_set_rows(ctx, firstRows(p.k.grp.base), src, idx))
+	b.extra = append(b.extra, sited(C.ggml_set_rows(ctx, firstRows(p.k.grp.base), src, idx)))
 	b.extraDeps = append(b.extraDeps, tk, kIdx)
 	if p.v == nil {
 		b.mu.Unlock()
 		return
 	}
-	vs := C.ggml_cont(ctx, f32(ctx, tv)) // ne (Dv, 1, Hk, B)
+	vs := contig(ctx, f32(ctx, tv)) // ne (Dv, 1, Hk, B)
 	if p.v.grp.vt {
 		base := p.v.grp.base
 		dst := C.ggml_view_2d(ctx, base, 1, C.int64_t(numel(shapeOf(base))), base.nb[0], 0)
 		C.ggml_backend_view_init(dst)
-		b.extra = append(b.extra, C.ggml_set_rows(ctx, dst, C.ggml_reshape_2d(ctx, vs, 1, C.int64_t(B*m)), vIdx.t))
+		b.extra = append(b.extra, sited(C.ggml_set_rows(ctx, dst, C.ggml_reshape_2d(ctx, vs, 1, C.int64_t(B*m)), vIdx.t)))
 		b.extraDeps = append(b.extraDeps, tv, vIdx)
 	} else {
-		b.extra = append(b.extra, C.ggml_set_rows(ctx, firstRows(p.v.grp.base), vs, idx))
+		b.extra = append(b.extra, sited(C.ggml_set_rows(ctx, firstRows(p.v.grp.base), vs, idx)))
 		b.extraDeps = append(b.extraDeps, tv)
 	}
 	b.mu.Unlock()
@@ -237,7 +239,7 @@ func (p *kvPool) WriteAt(k, idx engine.Tensor) {
 		C.ggml_backend_view_init(base)
 	}
 	i := C.ggml_reshape_3d(ctx, contig(ctx, ti.t), 1, 1, C.int64_t(B))
-	b.extra = append(b.extra, C.ggml_set_rows(ctx, base, src, i))
+	b.extra = append(b.extra, sited(C.ggml_set_rows(ctx, base, src, i)))
 	b.extraDeps = append(b.extraDeps, tk, ti)
 }
 
@@ -597,7 +599,7 @@ func (b *Backend) WriteRow(dst engine.Tensor, j int, src engine.Tensor) {
 	g := len(d.shape) - 1
 	row := C.ggml_view_4d(b.rec, d.t, m[0], m[1], m[2], m[3], d.t.nb[1], d.t.nb[2], d.t.nb[3], C.size_t(j)*C.size_t(d.t.nb[g]))
 	C.ggml_backend_view_init(row)
-	b.extra = append(b.extra, C.ggml_cpy(b.rec, s.t, row))
+	b.extra = append(b.extra, sited(C.ggml_cpy(b.rec, s.t, row)))
 	b.extraDeps = append(b.extraDeps, s, d)
 	if b.rowsHeld == 0 {
 		b.flushLocked()

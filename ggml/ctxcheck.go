@@ -89,11 +89,22 @@ var nodeSites sync.Map // *C.struct_ggml_tensor -> string
 // noteNodeSite names the code that recorded node and the nodes under it
 // made in the same call (views, conts), when checking.
 func noteNodeSite(node *C.struct_ggml_tensor, where string) {
-	for t, d := node, 0; t != nil && d < 4; t, d = t.src[0], d+1 {
-		if _, ok := nodeSites.Load(t); ok {
-			break
-		}
-		nodeSites.Store(t, where)
+	noteNodeSites(node, where, 0)
+}
+
+// noteNodeSites names t and every source under it not named yet, 4 deep: a
+// copy of an op's second or third input (a weight's view made contiguous)
+// was counted at no line when only the first source was followed.
+func noteNodeSites(t *C.struct_ggml_tensor, where string, depth int) {
+	if t == nil || depth == 4 {
+		return
+	}
+	if _, ok := nodeSites.Load(t); ok {
+		return
+	}
+	nodeSites.Store(t, where)
+	for _, src := range t.src {
+		noteNodeSites(src, where, depth+1)
 	}
 }
 
