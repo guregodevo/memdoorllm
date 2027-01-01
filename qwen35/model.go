@@ -1085,8 +1085,20 @@ func layerDevices(b engine.Backend, n int) []int {
 		return nil
 	}
 	k, _ := strconv.Atoi(envvar.Getenv("MEMDOORLLM_GGML_SPLIT"))
+	if k == 0 {
+		k = SplitFirst
+	}
 	return LayerSplit(n, p.Devices(), k)
 }
+
+// SplitFirst is the layers on the first of two devices when
+// MEMDOORLLM_GGML_SPLIT does not say, 0 for as many on each: the split
+// that leaves the two devices holding the same, which the plan counts from
+// the checkpoint before it is read (llm bestSplit). As many layers on each
+// left DeepSeek V4.1 Flash's second RTX PRO 6000 2 GB free of 96 and its
+// first 20: a 2,048-token chunk of a long prompt found no room and was
+// read 256 tokens at a time (2027-01-01).
+var SplitFirst int
 
 // LayerSplit is the device of each of n layers over devs devices: as many
 // whole layers on each, in order, or the first `first` of them on the
