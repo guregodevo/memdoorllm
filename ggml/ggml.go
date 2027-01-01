@@ -4668,7 +4668,10 @@ func (b *Backend) SDPAMasked(q, k, v engine.Tensor, scale float32, mask engine.T
 // and a product they were three nodes of 2.3 GB for a 2,048-token chunk
 // over 9,216 rows of DeepSeek V4.1 Flash, and a 26k prompt found no room
 // beside the weights on two 96 GB cards (2027-01-01).
-func (b *Backend) IndexScores(q, k, w engine.Tensor) engine.Tensor {
+func (b *Backend) IndexScores(q, k, w engine.Tensor) (engine.Tensor, bool) {
+	if !b.cpu && !b.IsCUDA() {
+		return nil, false // Metal has no kernel for it
+	}
 	tq, tk, tw := as(q), as(k), as(w)
 	L, IH, D, n := tq.shape[0], tq.shape[1], tq.shape[2], tk.shape[0]
 	return b.op(engine.F32, []int{L, n}, []*tensor{tq, tk, tw}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
@@ -4679,7 +4682,7 @@ func (b *Backend) IndexScores(q, k, w engine.Tensor) engine.Tensor {
 		// the pick (PickBlocks).
 		m := C.ggml_fill(ctx, C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_F16, C.int64_t(n), C.int64_t(L)), 0)
 		return C.ggml_reshape_2d(ctx, C.ggml_lightning_indexer(ctx, qq, kk, ww, m), C.int64_t(n), C.int64_t(L))
-	})
+	}), true
 }
 
 var _ engine.IndexScorer = (*Backend)(nil)

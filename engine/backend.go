@@ -179,9 +179,10 @@ type MaskedAttention interface {
 // IndexScorer is a backend with an indexer's scores as one op that holds
 // no score a head: L queries q [L, IH, D] over n keys k [n, 1, D] with the
 // heads' weights w [1, L, IH] (f32) -> [L, n] (f32), the sum over heads of
-// w · relu(q · k) (ggml's lightning indexer, as llama.cpp's DeepSeek V4).
+// w · relu(q · k) (ggml's lightning indexer, as llama.cpp's DeepSeek V4);
+// ok false where the backend's device has no such op.
 type IndexScorer interface {
-	IndexScores(q, k, w Tensor) Tensor
+	IndexScores(q, k, w Tensor) (s Tensor, ok bool)
 }
 
 // MaskedAttentionFor says before any node is made whether SDPAMasked has

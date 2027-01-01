@@ -254,8 +254,9 @@ func (r *Rows) pick(b engine.Backend, a *Attention, x, qr, keys engine.Tensor, o
 	var s engine.Tensor
 	if is, ok := b.(engine.IndexScorer); ok && indexOpOn {
 		// One op, no score a head held (as llama.cpp's lightning indexer).
-		s = is.IndexScores(b.Reshape(b.Transpose(iq, 0, 2, 1, 3), L, IH, ID), b.Slice(rk, 1, r.Ratio-1, r.Ratio), iw)
-	} else {
+		s, _ = is.IndexScores(b.Reshape(b.Transpose(iq, 0, 2, 1, 3), L, IH, ID), b.Slice(rk, 1, r.Ratio-1, r.Ratio), iw)
+	}
+	if s == nil {
 		kt := b.Transpose(b.Reshape(b.Cast(b.Slice(rk, 1, r.Ratio-1, r.Ratio), engine.F32), 1, nb, ID), 0, 2, 1)
 		s = b.MatMul(b.Reshape(b.Cast(iq, engine.F32), 1, IH*L, ID), kt) // [1, IH·L, nb]
 		s = relu(b, b.(engine.LoopOps), s)
