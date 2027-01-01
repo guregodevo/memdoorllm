@@ -267,6 +267,9 @@ func graphStats(g *C.struct_ggml_cgraph) string {
 
 // noteGraph prints g's report once for its size, with the flag on.
 func noteGraph(g *C.struct_ggml_cgraph) {
+	if copiesOn {
+		reportCopies(g)
+	}
 	if !graphStatOn {
 		return
 	}
