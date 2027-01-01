@@ -24,6 +24,9 @@ import (
 // as the stack rotates it, its rotated part first; the checkpoint has it
 // last.
 type Rank struct {
+	// last: the rotated values stay a head's last (Attention.RopeLast);
+	// false: front moves them first and out moves them back.
+	last   bool
 	QA, QB *qwen.QuantLinear
 	QANorm *qwen.RMSNorm
 	KV     *qwen.QuantLinear
@@ -119,6 +122,10 @@ func loadRank(b engine.Backend, st *safetensors.File, prefix string, cfg qwen.Co
 		s.SetAccF32(true)
 	}
 	exactGEMM()
+	if _, ok := b.(engine.HeadRoPE); ok && ropeInPlace {
+		a.RopeLast = true
+		r.last = true
+	}
 	a.Rank = r
 	return a, nil
 }
@@ -150,8 +157,19 @@ func (r *Rank) as(b engine.Backend, x, like engine.Tensor) engine.Tensor {
 	return x
 }
 
+// ropeInPlace rotates a rank attention's values where they are, a head's
+// last Rope ones (engine.HeadRoPE), as llama.cpp's graph does. Moved to
+// the front and back, a layer of a prompt made 4 slices and 2 concats of
+// its queries and keys, 2 products with a sign and 2 slices and a concat
+// of its output: copies of every token's heads. MEMDOORLLM_ROPE_IN_PLACE=0
+// moves them.
+var ropeInPlace = envvar.Getenv("MEMDOORLLM_ROPE_IN_PLACE") != "0"
+
 // front is x [1, L, heads, hd] with each head's last Rope values first.
 func (r *Rank) front(b engine.Backend, x engine.Tensor) engine.Tensor {
+	if r.last {
+		return x // rotated where they are (Attention.RopeLast)
+	}
 	hd := x.Shape()[3]
 	return b.Concat(b.Slice(x, 3, hd-r.Dims.Rope, hd), b.Slice(x, 3, 0, hd-r.Dims.Rope), 3)
 }
@@ -178,6 +196,13 @@ func (r *Rank) projectRank(b engine.Backend, x engine.Tensor, L, H, hd int) (q, 
 // it, then the groups' ranks and the projection.
 func (r *Rank) out(b engine.Backend, a *Attention, o engine.Tensor, pos []int) engine.Tensor {
 	L, H, hd := len(pos), a.NHeads, a.HeadDim
+	if r.last {
+		// Turned back where the values are: no flip, no move.
+		x := b.Transpose(b.Reshape(o, 1, L, H, hd), 0, 2, 1, 3) // [1, H, L, hd]
+		ra := b.(engine.RowAttention)
+		x = a.within(b, x, true, func() engine.Tensor { return a.ropePositionsFirst(ra, x, pos) })
+		return r.groups(b, a, b.Reshape(b.Transpose(x, 0, 2, 1, 3), 1, L, H*hd))
+	}
 	x := b.Mul(b.Transpose(b.Reshape(o, 1, L, H, hd), 0, 2, 1, 3), r.flip) // [1, H, L, hd]
 	if ra, ok := b.(engine.RowAttention); ok {
 		x = a.ropePositions(ra, x, pos)
@@ -195,8 +220,13 @@ func (r *Rank) out(b engine.Backend, a *Attention, o engine.Tensor, pos []int) e
 	}
 	x = b.Transpose(b.Mul(x, r.flip), 0, 2, 1, 3) // [1, L, H, hd]
 	n := r.Dims.Rope
-	x = b.Reshape(b.Concat(b.Slice(x, 3, n, hd), b.Slice(x, 3, 0, n), 3), 1, L, H*hd)
-	in := H * hd / r.Dims.OutGroups
+	return r.groups(b, a, b.Reshape(b.Concat(b.Slice(x, 3, n, hd), b.Slice(x, 3, 0, n), 3), 1, L, H*hd))
+}
+
+// groups is the heads' rows x [1, L, H·hd], as the checkpoint lays them
+// out, through the groups' ranks and the projection.
+func (r *Rank) groups(b engine.Backend, a *Attention, x engine.Tensor) engine.Tensor {
+	in := a.NHeads * a.HeadDim / r.Dims.OutGroups
 	if r.OutAll != nil {
 		if low := b.(engine.GroupedLinear).LinearGroups(x, r.OutAll, r.Dims.OutGroups); low != nil {
 			return r.OutB.Forward(b, r.as(b, low, x))
