@@ -64,6 +64,9 @@ type KVCache struct {
 	// reply being begun (LengthHinter), 0 when not told: a pool made for
 	// it has room for the reply, and is not made again when the row fills.
 	upTo int
+	// forked says a fork may still read this cache's buffer (Fork): it is
+	// not cut back in place.
+	forked bool
 	// hk, hv are the keys and values in host memory while the conversation
 	// is parked (Park), parkedN tokens of them; K and V are then nil.
 	hk, hv  engine.HostCopy
@@ -111,6 +114,7 @@ func (c *KVCache) Fork(b engine.Backend, n int) (LayerCache, bool) {
 	if c.V != nil {
 		f.V = b.Slice(c.V, 2, 0, n)
 	}
+	c.forked = true
 	return f, true
 }
 
@@ -296,16 +300,22 @@ func (c *KVCache) Truncate(b engine.Backend, n int) {
 	if n >= c.K.Shape()[2] {
 		return
 	}
-	c.K = cutCache(b, c.K, n)
+	// A cache that was forked is cut by a slice: the fork reads the
+	// buffer until its first append, and the tokens this cache reads next
+	// would be written over the fork's. The slice moves to a buffer of its
+	// own at its first append, and the fork keeps the old one.
+	inPlace := !c.forked
+	c.forked = false
+	c.K = cutCache(b, c.K, n, inPlace)
 	if c.V != nil {
-		c.V = cutCache(b, c.V, n)
+		c.V = cutCache(b, c.V, n, inPlace)
 	}
 }
 
-// cutCache is the first n tokens of a cache: where they lie on a backend
-// that cuts a cache in place, a slice otherwise.
-func cutCache(b engine.Backend, t engine.Tensor, n int) engine.Tensor {
-	if cc, ok := b.(engine.CacheCutter); ok {
+// cutCache is the first n tokens of a cache: where they lie, if inPlace, on
+// a backend that cuts a cache in place, a slice otherwise.
+func cutCache(b engine.Backend, t engine.Tensor, n int, inPlace bool) engine.Tensor {
+	if cc, ok := b.(engine.CacheCutter); ok && inPlace {
 		if out, ok := cc.CutCache(t, n); ok {
 			return out
 		}

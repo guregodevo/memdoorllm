@@ -197,12 +197,15 @@ func TestAServerOfAGGUFDecodesRepliesTogether(t *testing.T) {
 // build (two RTX PRO 6000, 2027-01-01), where the prompt was then read
 // again from its start: 7 s for 10,000 tokens, llama.cpp 0.04 s.
 func TestAServerOfAGGUFAnswersARepeatedRequestTheSame(t *testing.T) {
-	for _, replay := range []string{"", "cpu"} {
+	// The rows, the lookup's tail and tokens, the window: each kind of cache
+	// the real build holds.
+	for _, c := range []struct{ name, replay string }{{"rows", ""}, {"rows", "cpu"}, {"lookup", ""}, {"lookup", "cpu"}, {"window", ""}, {"window", "cpu"}} {
+		name, replay := c.name, c.replay
 		t.Setenv("MEMDOORLLM_BACKEND", "ggml")
 		t.Setenv("MEMDOORLLM_JIT_CACHE", t.TempDir())
 		t.Setenv("MEMDOORLLM_GGML_REPLAY", replay)
 		const vocab, n = 40, 24
-		dir := ggufDir(t, "rows", vocab)
+		dir := ggufDir(t, name, vocab)
 		e, err := Open(dir)
 		if err != nil {
 			t.Fatal(err)
@@ -219,12 +222,12 @@ func TestAServerOfAGGUFAnswersARepeatedRequestTheSame(t *testing.T) {
 			want   string
 		}{{prompt, want}, {prompt, want}, {other, wantOther}, {prompt, want}} {
 			if got := ask(c.prompt); got != c.want {
-				t.Errorf("replay %q, request %d: %s, want the host pass's %s", replay, i+1, got, c.want)
+				t.Errorf("%s, replay %q, request %d: %s, want the host pass's %s", name, replay, i+1, got, c.want)
 			}
-			t.Logf("replay %q, request %d reused %d tokens", replay, i+1, reused)
+			t.Logf("%s, replay %q, request %d reused %d tokens", name, replay, i+1, reused)
 			// All but the last token, which is read for its logits.
 			if i == 1 && reused < len(prompt)-1 {
-				t.Errorf("replay %q: the request asked again reused %d tokens of its prompt, want %d or more", replay, reused, len(prompt)-1)
+				t.Errorf("%s, replay %q: the request asked again reused %d tokens of its prompt, want %d or more", name, replay, reused, len(prompt)-1)
 			}
 		}
 		e.Close()
