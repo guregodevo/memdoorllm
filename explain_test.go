@@ -165,10 +165,11 @@ func TestAPlanSaysWhatAStepReadsOfTheExperts(t *testing.T) {
 	}
 }
 
-// OVER TWO GPUS A PLAN SAYS WHAT EACH HOLDS, AND THE SPLIT THAT EVENS IT:
-// the layers go as many on each (qwen35.LayerSplit), the embedding with the
-// first, so a model with a large embedding fills the first device more; and
-// the fast path measured over two GPUs is on there only.
+// OVER TWO GPUS A PLAN SAYS WHAT EACH HOLDS, SPLIT AS A LOAD SPLITS THEM:
+// the layers that leave the two holding the most alike (bestSplit,
+// qwen35.SplitFirst), the embedding with the first, so a model with a
+// large embedding keeps fewer layers there; and the fast path measured
+// over two GPUs is on there only.
 func TestAPlanOverTwoGPUsSaysWhatEachHolds(t *testing.T) {
 	desc := blocks.Model{Layers: make([]blocks.Layer, 4)}
 	w := layerWeights{embed: 6e9, layers: []int64{1e9, 1e9, 1e9, 1e9}}
@@ -178,19 +179,19 @@ func TestAPlanOverTwoGPUsSaysWhatEachHolds(t *testing.T) {
 	if p.Devices != 2 || p.Device != 2*25.3e9 || len(p.Layout) != 2 {
 		t.Fatalf("%d devices of %d together, layout %+v", p.Devices, p.Device, p.Layout)
 	}
-	if l := p.Layout; l[0].First != 0 || l[0].Last != 1 || l[1].First != 2 || l[1].Last != 3 || l[0].Weights != 8e9 || l[1].Weights != 2e9 {
-		t.Errorf("layout %+v, want layers 0-1 with 8 GB and 2-3 with 2 GB", l)
+	if l := p.Layout; l[0].First != 0 || l[0].Last != 0 || l[1].First != 1 || l[1].Last != 3 || l[0].Weights != 7e9 || l[1].Weights != 3e9 {
+		t.Errorf("layout %+v, want layer 0 with 7 GB and 1-3 with 3 GB", l)
 	}
-	if p.BestSplit != 1 || p.BestHeld != [2]int64{7e9, 3e9} || !hasNote(p, "MEMDOORLLM_GGML_SPLIT=1") {
-		t.Errorf("best split %d holding %v, notes %q", p.BestSplit, p.BestHeld, p.Notes)
+	if p.BestSplit != 0 || hasNote(p, "MEMDOORLLM_GGML_SPLIT=") {
+		t.Errorf("the split that evens them is the plan's: best split %d, notes %q", p.BestSplit, p.Notes)
 	}
 	if !slices.Contains(p.FastPaths, "MEMDOORLLM_ROW_GROUPS=2") || !hasNote(p, "no generated kernel runs") {
 		t.Errorf("two GPUs: fast paths %v, notes %q", p.FastPaths, p.Notes)
 	}
-	// The split asked for is the plan's, and nothing better is said.
-	in.Split = 1
-	if p := planFor(a, qwen.Config{ModelType: "qwen4_moe"}, in); p.Layout[0].Last != 0 || p.Layout[0].Weights != 7e9 || p.BestSplit != 0 {
-		t.Errorf("split 1: layout %+v, best %d", p.Layout, p.BestSplit)
+	// A split asked for is the plan's, and the better one is said.
+	in.Split = 2
+	if p := planFor(a, qwen.Config{ModelType: "qwen4_moe"}, in); p.Layout[0].Last != 1 || p.Layout[0].Weights != 8e9 || p.BestSplit != 1 || p.BestHeld != [2]int64{7e9, 3e9} || !hasNote(p, "MEMDOORLLM_GGML_SPLIT=1") {
+		t.Errorf("split 2: layout %+v, best %d holding %v, notes %q", p.Layout, p.BestSplit, p.BestHeld, p.Notes)
 	}
 	// One GPU: no layout, and the two-GPU fast path is off.
 	in.Split, in.Devices = 0, 1
@@ -199,7 +200,7 @@ func TestAPlanOverTwoGPUsSaysWhatEachHolds(t *testing.T) {
 	}
 	// A device past its memory is said, though the sum fits.
 	big := layerWeights{embed: 20e9, layers: []int64{4e9, 4e9, 1e9, 1e9}}
-	in = planIn{Target: Target{DeviceBytes: 25.3e9, Devices: 2, Streams: 8}, checkpoint: 30e9, described: true, desc: &desc, weights: &big}
+	in = planIn{Target: Target{DeviceBytes: 25.3e9, Devices: 2, Streams: 8, Split: 2}, checkpoint: 30e9, described: true, desc: &desc, weights: &big}
 	if p := planFor(a, qwen.Config{ModelType: "qwen4_moe"}, in); !hasNote(p, "device 0 holds 28.00 GB of weights") {
 		t.Errorf("28 GB on a device of 25.3: %q", p.Notes)
 	}
