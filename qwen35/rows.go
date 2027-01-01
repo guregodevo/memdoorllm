@@ -267,6 +267,12 @@ func (r *Rows) pick(b engine.Backend, a *Attention, x, qr, keys engine.Tensor, o
 	bp, picks := b.(engine.BlockPicker)
 	_, pools := b.(engine.MaxPooler)
 	if _, steps := b.(rowStepper); picks && pools && steps && !HostRowPicks {
+		if a.rowsFlashFor(b, L) {
+			// A mask of the rows alone, [L, nb], for rowsFlash: a row a
+			// key, as llama.cpp's compressed keys, not a slot a token.
+			ps, sv := r.picksOf(b, bp, s, positions(offset, L), nb)
+			return bp.PickedMask(ps, sv, positions(offset, L), nb, 1)
+		}
 		m = r.pickOn(b, bp, s, offset, L, T, nb)
 		if RowPicksSeen != nil {
 			RowPicksSeen(r.layer, offset, m, r.pickHost(b, b.Floats(s), offset, L, T, nb))
@@ -486,13 +492,18 @@ func (a *Attention) forwardRows(b engine.Backend, x engine.Tensor, cache, rowsC,
 // the kernel's multiple, the padding masked. ok false where the backend
 // has no such op for these shapes.
 func (a *Attention) rowsFlash(b engine.Backend, q, k, rows engine.Tensor, window []float32, picks engine.Tensor, L, Tk, Tr int) (engine.Tensor, bool) {
-	ma, ok := b.(engine.MaskedAttention)
-	rr, hasDT := b.(engine.RawReader)
-	can, _ := b.(engine.MaskedAttentionFor)
-	pad := (flashKeys - (Tk+Tr)%flashKeys) % flashKeys
-	if !ok || !hasDT || !rowsFlashOn || can == nil || !can.CanSDPAMasked(a.NHeads, 1, L, pad+Tk+Tr, a.HeadDim) {
+	if !a.rowsFlashFor(b, L) {
 		return nil, false
 	}
+	ma, rr := b.(engine.MaskedAttention), b.(engine.RawReader)
+	if nb := picks.Shape()[1]; nb != Tr {
+		// The picks are of the rows alone (Rows.pick): the rows' own
+		// slots are the keys, the last of each Ratio.
+		ratio := a.rows.Ratio
+		rows = b.Reshape(b.Slice(b.Reshape(b.Slice(rows, 2, 0, nb*ratio), nb, ratio, a.HeadDim), 1, ratio-1, ratio), 1, 1, nb, a.HeadDim)
+		Tr = nb
+	}
+	pad := (flashKeys - (Tk+Tr)%flashKeys) % flashKeys
 	// The padding first, masked in the window's part made on the host: the
 	// mask is joined once (a join for the padding was a second [L, T]).
 	if pad > 0 {
@@ -512,6 +523,16 @@ func (a *Attention) rowsFlash(b engine.Backend, q, k, rows engine.Tensor, window
 	mask := b.Concat(b.FromFloats(window, L, pad+Tk), picks, 1)
 	defer a.sinks(b)()
 	return ma.SDPAMasked(q, keys, keys, a.Scale, mask, 0)
+}
+
+// rowsFlashFor reports whether a chunk of L queries takes rowsFlash on b:
+// its op is there for the layer's heads, whatever the keys (they are
+// padded to its multiple).
+func (a *Attention) rowsFlashFor(b engine.Backend, L int) bool {
+	_, ma := b.(engine.MaskedAttention)
+	_, rr := b.(engine.RawReader)
+	can, ok := b.(engine.MaskedAttentionFor)
+	return ma && rr && ok && rowsFlashOn && can.CanSDPAMasked(a.NHeads, 1, L, flashKeys, a.HeadDim)
 }
 
 // rowsFlashCard: the backend a model with compressed rows was loaded on
