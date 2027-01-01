@@ -43,8 +43,8 @@ func TestTheFlashKernelToldTheKeysAQueryKeepsIsTheMaskedAttention(t *testing.T) 
 		m := g.FromFloats(mask, c.L, T)
 		scale := float32(1 / math.Sqrt(float64(c.D)))
 		keep := c.k*c.r + c.r - 1
-		dense := g.Floats(g.sdpaMasked(q, k, v, scale, m, 0))
-		rows := g.Floats(g.sdpaMasked(q, k, v, scale, m, keep))
+		dense := g.Floats(g.sdpaMasked(q, k, v, scale, m, 0, false))
+		rows := g.Floats(g.sdpaMasked(q, k, v, scale, m, keep, false))
 		worst := 0.0
 		for i := range dense {
 			if math.IsNaN(float64(rows[i])) {

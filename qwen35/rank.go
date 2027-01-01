@@ -196,6 +196,12 @@ func (r *Rank) projectRank(b engine.Backend, x engine.Tensor, L, H, hd int) (q, 
 // it, then the groups' ranks and the projection.
 func (r *Rank) out(b engine.Backend, a *Attention, o engine.Tensor, pos []int) engine.Tensor {
 	L, H, hd := len(pos), a.NHeads, a.HeadDim
+	if tl, ok := b.(engine.TokenLayout); ok && r.last && L > 1 && consecutive(pos) {
+		// A prompt's rows, turned back as they lie: no move to the
+		// rotation's layout and back.
+		x := a.ropeTokens(tl, b.Reshape(o, 1, L, H, hd), pos[0], true)
+		return r.groups(b, a, b.Reshape(x, 1, L, H*hd))
+	}
 	if r.last {
 		// Turned back where the values are: no flip, no move.
 		x := b.Transpose(b.Reshape(o, 1, L, H, hd), 0, 2, 1, 3) // [1, H, L, hd]
@@ -221,6 +227,16 @@ func (r *Rank) out(b engine.Backend, a *Attention, o engine.Tensor, pos []int) e
 	x = b.Transpose(b.Mul(x, r.flip), 0, 2, 1, 3) // [1, L, H, hd]
 	n := r.Dims.Rope
 	return r.groups(b, a, b.Reshape(b.Concat(b.Slice(x, 3, n, hd), b.Slice(x, 3, 0, n), 3), 1, L, H*hd))
+}
+
+// consecutive reports whether pos is pos[0], pos[0]+1, ...
+func consecutive(pos []int) bool {
+	for i, p := range pos {
+		if p != pos[0]+i {
+			return false
+		}
+	}
+	return len(pos) > 0
 }
 
 // groups is the heads' rows x [1, L, H·hd], as the checkpoint lays them

@@ -4249,6 +4249,22 @@ func ropeOp(ctx *C.struct_ggml_context, x, pos, c *C.struct_ggml_tensor, dims, m
 }
 
 func (b *Backend) ropeAt(tx *tensor, dims int, traditional bool, base, scale float32, tpos, freqs *tensor) engine.Tensor {
+	return b.ropeLaid(tx, dims, traditional, base, scale, tpos, freqs, false)
+}
+
+// RoPETokens is engine.TokenLayout's rotation: x [1, L, H, D] is ne
+// (D, H, L, 1), as ggml's rope reads it, so nothing is moved.
+func (b *Backend) RoPETokens(x engine.Tensor, dims int, traditional bool, base, scale float32, offset int, freqs engine.Tensor) engine.Tensor {
+	tx := as(x)
+	var fr *tensor
+	if freqs != nil {
+		fr, base = as(freqs), 1
+	}
+	return b.ropeLaid(tx, dims, traditional, base, scale, b.positionsFor(offset, tx.shape[1]), fr, true)
+}
+
+// ropeLaid is ropeAt, tokens for x laid out [B, L, H, D].
+func (b *Backend) ropeLaid(tx *tensor, dims int, traditional bool, base, scale float32, tpos, freqs *tensor, tokens bool) engine.Tensor {
 	mode := C.int(C.GGML_ROPE_TYPE_NEOX)
 	if traditional {
 		mode = C.GGML_ROPE_TYPE_NORMAL
@@ -4261,6 +4277,9 @@ func (b *Backend) ropeAt(tx *tensor, dims int, traditional bool, base, scale flo
 		// way, where the permuted copies were four nodes a layer of a
 		// decode step.
 		swap := func(t *C.struct_ggml_tensor) *C.struct_ggml_tensor {
+			if tokens {
+				return contig(ctx, t)
+			}
 			if t.ne[1] == 1 || t.ne[2] == 1 {
 				return C.ggml_reshape_4d(ctx, contig(ctx, t), t.ne[0], t.ne[2], t.ne[1], t.ne[3])
 			}
@@ -4647,12 +4666,28 @@ func SetFreshFlash(on bool) bool {
 // where llama.cpp took 11.4 (RTX 3090, finding 443). keep is passed on
 // with MEMDOORLLM_GGML_PROMPT_SPARSE.
 func (b *Backend) SDPAMasked(q, k, v engine.Tensor, scale float32, mask engine.Tensor, keep int) (engine.Tensor, bool) {
+	return b.sdpaMaskedLaid(q, k, v, scale, mask, keep, false)
+}
+
+// SDPAMaskedTokens is SDPAMasked with the queries and the result laid out
+// [1, L, H, D] (engine.TokenLayout): the kernel reads the queries through
+// a view and its result is in that layout already.
+func (b *Backend) SDPAMaskedTokens(q, k, v engine.Tensor, scale float32, mask engine.Tensor, keep int) (engine.Tensor, bool) {
+	return b.sdpaMaskedLaid(q, k, v, scale, mask, keep, true)
+}
+
+var _ engine.TokenLayout = (*Backend)(nil)
+
+func (b *Backend) sdpaMaskedLaid(q, k, v engine.Tensor, scale float32, mask engine.Tensor, keep int, tokens bool) (engine.Tensor, bool) {
 	tq, tk, tv := as(q), as(k), as(v)
 	H, Lq, Dv := tq.shape[1], tq.shape[2], tv.shape[3]
+	if tokens {
+		H, Lq = Lq, H
+	}
 	if tq.shape[0] != 1 || tk.kv8() || tv.kv8() || Dv != tk.shape[3] || !b.CanSDPAMasked(H, tk.shape[1], Lq, tk.shape[2], Dv) {
 		return nil, false
 	}
-	if ps := as(mask).picked; ps != nil && b.sinks == nil && b.JITAvailable() {
+	if ps := as(mask).picked; ps != nil && b.sinks == nil && !tokens && b.JITAvailable() {
 		if out := b.sdpaPicked(q, k, v, scale, ps); out != nil {
 			return out, true
 		}
@@ -4660,7 +4695,7 @@ func (b *Backend) SDPAMasked(q, k, v engine.Tensor, scale float32, mask engine.T
 	if !promptSparse {
 		keep = 0
 	}
-	return b.sdpaMasked(q, k, v, scale, mask, keep), true
+	return b.sdpaMasked(q, k, v, scale, mask, keep, tokens), true
 }
 
 // IndexScores is engine.IndexScorer by ggml's lightning indexer: the
@@ -4702,9 +4737,14 @@ func (b *Backend) CanSDPAMasked(H, kvh, L, T, d int) bool {
 var promptSparse = envvar.Getenv("MEMDOORLLM_GGML_PROMPT_SPARSE") == "1"
 
 // sdpaMasked is SDPAMasked's op, keep > 0 the most keys a query reads.
-func (b *Backend) sdpaMasked(q, k, v engine.Tensor, scale float32, mask engine.Tensor, keep int) engine.Tensor {
+func (b *Backend) sdpaMasked(q, k, v engine.Tensor, scale float32, mask engine.Tensor, keep int, tokens bool) engine.Tensor {
 	tq, tk, tv, tm := as(q), as(k), as(v), as(mask)
 	H, Lq, Dv := tq.shape[1], tq.shape[2], tv.shape[3]
+	shape := []int{1, H, Lq, Dv}
+	if tokens {
+		H, Lq = Lq, H
+		shape = []int{1, Lq, H, Dv}
+	}
 	// The layer's sinks (SetSinks), as llama.cpp gives them to the kernel.
 	sk := b.sinks
 	// f16 as the kernel reads it: keys and values that are, are read
@@ -4715,20 +4755,27 @@ func (b *Backend) sdpaMasked(q, k, v engine.Tensor, scale float32, mask engine.T
 		}
 		return C.ggml_cast(ctx, t, C.GGML_TYPE_F16)
 	}
-	return b.op(engine.F32, []int{1, H, Lq, Dv}, withSinks([]*tensor{tq, tk, tv, tm}, sk), func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+	return b.op(engine.F32, shape, withSinks([]*tensor{tq, tk, tv, tm}, sk), func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		kk := half(ctx, tk.t)
 		vv := kk
 		if tv.t != tk.t {
 			vv = half(ctx, tv.t) // a value cache kept transposed, copied back
 		}
 		m := C.ggml_cast(ctx, contig(ctx, tm.t), C.GGML_TYPE_F16)
-		r := C.ggml_flash_attn_ext(ctx, f32(ctx, tq), kk, vv, m, C.float(scale), 0, C.float(b.softcap)) // ne (Dv, H, Lq, 1)
+		qq := f32(ctx, tq)
+		if tokens {
+			qq = C.ggml_permute(ctx, qq, 0, 2, 1, 3) // ne (D, Lq, H, 1), a view, as llama.cpp gives it
+		}
+		r := C.ggml_flash_attn_ext(ctx, qq, kk, vv, m, C.float(scale), 0, C.float(b.softcap)) // ne (Dv, H, Lq, 1)
 		C.ggml_prec_set_acc(r, C.GGML_PREC_F32)
 		if sk != nil {
 			C.ggml_flash_attn_ext_set_sinks(r, sk.t)
 		}
 		if keep > 0 {
 			C.ggml_flash_attn_ext_set_n_kv_max(r, C.int32_t(keep))
+		}
+		if tokens {
+			return r // [1, Lq, H, Dv] as it is
 		}
 		return C.ggml_cont(ctx, C.ggml_permute(ctx, r, 0, 2, 1, 3)) // ne (Dv, Lq, H, 1)
 	})

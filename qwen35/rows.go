@@ -420,7 +420,17 @@ func (a *Attention) forwardRows(b engine.Backend, x engine.Tensor, cache, rowsC,
 	r, p := a.rows, a.rows.pass
 	L, H, hd := x.Shape()[1], a.NHeads, a.HeadDim
 	q, k, qr := a.Rank.projectRank(b, x, L, H, hd)
-	q = a.rope(b, b.Transpose(q, 0, 2, 1, 3), offset)
+	// A chunk that takes rowsFlash keeps its queries as they lie, [1, L,
+	// H, hd] (engine.TokenLayout): moved to the rotation's layout and to
+	// the attention's and back, a 2,048-token chunk of DeepSeek V4.1 Flash
+	// copied 52 GB (MEMDOORLLM_GGML_COPIES, 2027-01-01).
+	tl, laid := b.(engine.TokenLayout)
+	laid = laid && a.rowsFlashFor(b, L)
+	if laid {
+		q = a.ropeTokens(tl, q, offset, false)
+	} else {
+		q = a.rope(b, b.Transpose(q, 0, 2, 1, 3), offset)
+	}
 	k = a.rope(b, b.Transpose(k, 0, 2, 1, 3), offset)
 	keep := 0
 	if L > 1 {
@@ -454,13 +464,21 @@ func (a *Attention) forwardRows(b engine.Backend, x engine.Tensor, cache, rowsC,
 	if hasDT {
 		dt = rr.DTypeOf(q)
 	}
-	if out, ok := a.rowsFlash(b, q, k, rows, window, picks, L, Tk, Tr); ok {
+	if out, ok := a.rowsFlash(b, q, k, rows, window, picks, L, Tk, Tr, laid); ok {
 		if hasDT {
 			out = b.Cast(out, dt)
 		}
-		out = b.Reshape(b.Transpose(out, 0, 2, 1, 3), 1, L, H*hd)
+		if laid {
+			out = b.Reshape(out, 1, L, H*hd)
+		} else {
+			out = b.Reshape(b.Transpose(out, 0, 2, 1, 3), 1, L, H*hd)
+		}
 		if AttnSeen != nil {
-			AttnSeen(q, k, k, out)
+			qs := q
+			if laid {
+				qs = b.Transpose(q, 0, 2, 1, 3)
+			}
+			AttnSeen(qs, k, k, out)
 		}
 		return a.Rank.out(b, a, out, positions(offset, L))
 	}
@@ -491,7 +509,7 @@ func (a *Attention) forwardRows(b engine.Backend, x engine.Tensor, cache, rowsC,
 // found no room on two 96 GB cards (2027-01-01). The keys are padded to
 // the kernel's multiple, the padding masked. ok false where the backend
 // has no such op for these shapes.
-func (a *Attention) rowsFlash(b engine.Backend, q, k, rows engine.Tensor, window []float32, picks engine.Tensor, L, Tk, Tr int) (engine.Tensor, bool) {
+func (a *Attention) rowsFlash(b engine.Backend, q, k, rows engine.Tensor, window []float32, picks engine.Tensor, L, Tk, Tr int, laid bool) (engine.Tensor, bool) {
 	if !a.rowsFlashFor(b, L) {
 		return nil, false
 	}
@@ -522,6 +540,9 @@ func (a *Attention) rowsFlash(b engine.Backend, q, k, rows engine.Tensor, window
 	keys := b.Concat(k, b.Cast(rows, rr.DTypeOf(k)), 2)
 	mask := b.Concat(b.FromFloats(window, L, pad+Tk), picks, 1)
 	defer a.sinks(b)()
+	if laid {
+		return b.(engine.TokenLayout).SDPAMaskedTokens(q, keys, keys, a.Scale, mask, 0)
+	}
 	return ma.SDPAMasked(q, keys, keys, a.Scale, mask, 0)
 }
 
