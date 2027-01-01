@@ -826,7 +826,7 @@ func TestDeepSeek41sPromptMemoryIsThePlans(t *testing.T) {
 				t.Errorf("%s/: PromptBytes(%d) is %d, under the %d the forward took", dir, L, m.PromptBytes(L), got[i])
 			}
 		}
-		if r := float64(got[1]) / float64(got[0]); r < 3.8 || r > 4.2 {
+		if r := float64(got[1]) / float64(got[0]); r < 3.6 || r > 4.2 { // the masks and the rows' scores, no longer a head each, leave the linear parts a larger share
 			t.Errorf("%s/: twice the tokens took %.2f times the memory, want 4", dir, r)
 		}
 	}

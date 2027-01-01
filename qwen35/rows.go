@@ -3,6 +3,7 @@ package qwen35
 import (
 	"fmt"
 	"math"
+	"sync/atomic"
 
 	"github.com/guregodevo/memdoorllm/blocks"
 	"github.com/guregodevo/memdoorllm/engine"
@@ -143,6 +144,9 @@ func loadRows(b engine.Backend, st *safetensors.File, prefix string, cfg qwen.Co
 		}
 	}
 	a.rows = r
+	if can, ok := b.(engine.MaskedAttentionFor); ok {
+		rowsFlashCard.Store(rowsFlashOn && can.CanSDPAMasked(a.NHeads, 1, flashKeys, flashKeys, a.HeadDim))
+	}
 	return nil
 }
 
@@ -247,11 +251,17 @@ func (r *Rows) pick(b engine.Backend, a *Attention, x, qr, keys engine.Tensor, o
 	iq = a.rope(b, b.Transpose(a.Rank.front(b, iq), 0, 2, 1, 3), offset) // [1, IH, L, ID]
 	iw := b.ScalarMul(b.Cast(r.WProj.Forward(b, x), engine.F32), float32(1/math.Sqrt(float64(IH*ID))))
 	rk := b.Reshape(b.Slice(b.Slice(keys, 3, 0, ID), 2, 0, nb*r.Ratio), nb, r.Ratio, ID)
-	kt := b.Transpose(b.Reshape(b.Cast(b.Slice(rk, 1, r.Ratio-1, r.Ratio), engine.F32), 1, nb, ID), 0, 2, 1)
-	s := b.MatMul(b.Reshape(b.Cast(iq, engine.F32), 1, IH*L, ID), kt) // [1, IH·L, nb]
-	s = relu(b, b.(engine.LoopOps), s)
-	s = b.Mul(b.Reshape(s, IH, L, nb), b.Reshape(b.Transpose(iw, 2, 1, 0), IH, L, 1))
-	s = b.Reshape(b.ScalarMul(b.Mean(s, 0), float32(IH)), L, nb)
+	var s engine.Tensor
+	if is, ok := b.(engine.IndexScorer); ok && indexOpOn {
+		// One op, no score a head held (as llama.cpp's lightning indexer).
+		s = is.IndexScores(b.Reshape(b.Transpose(iq, 0, 2, 1, 3), L, IH, ID), b.Slice(rk, 1, r.Ratio-1, r.Ratio), iw)
+	} else {
+		kt := b.Transpose(b.Reshape(b.Cast(b.Slice(rk, 1, r.Ratio-1, r.Ratio), engine.F32), 1, nb, ID), 0, 2, 1)
+		s = b.MatMul(b.Reshape(b.Cast(iq, engine.F32), 1, IH*L, ID), kt) // [1, IH·L, nb]
+		s = relu(b, b.(engine.LoopOps), s)
+		s = b.Mul(b.Reshape(s, IH, L, nb), b.Reshape(b.Transpose(iw, 2, 1, 0), IH, L, 1))
+		s = b.Reshape(b.ScalarMul(b.Mean(s, 0), float32(IH)), L, nb)
+	}
 	var m engine.Tensor
 	bp, picks := b.(engine.BlockPicker)
 	_, pools := b.(engine.MaxPooler)
@@ -495,9 +505,19 @@ func (a *Attention) rowsFlash(b engine.Backend, q, k, rows, mask engine.Tensor, 
 	return ma.SDPAMasked(q, keys, keys, a.Scale, mask, 0)
 }
 
+// rowsFlashCard: the backend a model with compressed rows was loaded on
+// has rowsFlash's op for its heads (Rank's load), so a prompt's plan
+// counts no score a head (RowsPromptBytes). False until a model loads: a
+// plan made without one counts the scores held.
+var rowsFlashCard atomic.Bool
+
 // flashKeys is the multiple of keys ggml-cuda's flash kernel for heads 512
 // wide takes (ggml flashHeads).
 const flashKeys = 256
+
+// indexOpOn is MEMDOORLLM_INDEX_OP, 0 for a prompt's index scores as a
+// matmul, a relu and a product (Rows.pick).
+var indexOpOn = envvar.Getenv("MEMDOORLLM_INDEX_OP") != "0"
 
 // rowsFlashOn is MEMDOORLLM_ROWS_FLASH, 0 for the scores held (rowsFlash).
 var rowsFlashOn = envvar.Getenv("MEMDOORLLM_ROWS_FLASH") != "0"
@@ -755,9 +775,18 @@ func RowsPromptBytes(d blocks.Model, heads, chunk, context int) int64 {
 			continue
 		}
 		keys := min(chunk+l.Window-1, context) + context
-		n := int64(heads) * int64(chunk) * int64(keys) * rowAttnBytes
+		// One flash attention holds the mask, not a score a head
+		// (rowsFlash); the index op a score a row, not a head (IndexScores).
+		n := int64(chunk) * int64(keys) * rowAttnBytes
+		if !rowsFlashCard.Load() {
+			n *= int64(heads)
+		}
 		if l.PickFrom == i {
-			n += int64(d.Rows.IndexHeads) * int64(chunk) * int64(context/d.Layers[l.RowsFrom].Ratio) * rowIndexBytes
+			ih := int64(d.Rows.IndexHeads)
+			if indexOpOn {
+				ih = 1
+			}
+			n += ih * int64(chunk) * int64(context/d.Layers[l.RowsFrom].Ratio) * rowIndexBytes
 		}
 		most = max(most, n)
 	}
