@@ -333,3 +333,65 @@ func TestPlanStatsOfAGGUFAreItsDirectorys(t *testing.T) {
 		t.Errorf("the directory's statistics are in %s, the file's in %s", a, b)
 	}
 }
+
+// WITH NO STREAMS TOLD, ANALYZE MEASURES SEVERAL TOGETHER: its loads were
+// capped by the 1 an unset MEMDOORLLM_PARALLEL starts at, and a plan of 64
+// streams was made from loads of one.
+func TestAnalyzeWithNoStreamsToldMeasuresSeveralTogether(t *testing.T) {
+	keep := parallel
+	defer func() { parallel = keep }()
+	parallel = 1
+	most := func() int {
+		n := 0
+		for _, s := range analyzeShapes(40000, analyzeStreams()) {
+			n = max(n, s.Streams)
+		}
+		return n
+	}
+	if n := most(); n != 32 {
+		t.Errorf("no streams told: loads of up to %d streams, want 32", n)
+	}
+	t.Setenv("MEMDOORLLM_PARALLEL", "4")
+	parallel = 4
+	if n := most(); n != 4 {
+		t.Errorf("4 streams told: loads of up to %d streams, want 4", n)
+	}
+	// A load under the floor ends those no smaller, and no other.
+	slow := []AnalyzeShape{{Streams: 4, Tokens: 2048}}
+	for _, c := range []struct {
+		s    AnalyzeShape
+		skip bool
+	}{{AnalyzeShape{Streams: 8, Tokens: 2048}, true}, {AnalyzeShape{Streams: 4, Tokens: 8192}, true},
+		{AnalyzeShape{Streams: 2, Tokens: 32768}, false}, {AnalyzeShape{Streams: 8, Tokens: 256}, false}} {
+		if noSmaller(slow, c.s) != c.skip {
+			t.Errorf("after 4 streams of 2,048 tokens under the floor, %d streams of %d: skipped %v, want %v", c.s.Streams, c.s.Tokens, !c.skip, c.skip)
+		}
+	}
+}
+
+// A SERVER'S STREAMS STOP WHERE ONE STREAM'S MEASURED RATE FALLS UNDER THE
+// FLOOR ASKED: the memory's count with no floor, and with nothing measured.
+func TestStreamsStopWhereOneStreamFallsUnderTheFloor(t *testing.T) {
+	cell := func(streams int, one float64) PlanCell {
+		return PlanCell{Load: "burst", Streams: streams, PromptTokens: 2048, ReplyTokens: 256, TokS: one * float64(streams), OneStream: one}
+	}
+	// DeepSeek V4.1 Flash on two RTX PRO 6000 (2027-01-01).
+	s := PlanStats{Cells: []PlanCell{cell(1, 69), cell(2, 57), cell(4, 30), cell(8, 20)}}
+	for _, c := range []struct {
+		floor float64
+		want  int
+	}{{0, 64}, {20, 8}, {30, 4}, {50, 2}, {60, 1}, {80, 1}} {
+		n, why := s.streamsAtRate(64, c.floor)
+		if n != c.want || (n != 64) != (why != "") {
+			t.Errorf("a floor of %.0f tok/s: %d streams (%q), want %d", c.floor, n, why, c.want)
+		}
+	}
+	if n, why := (PlanStats{}).streamsAtRate(64, 60); n != 64 || why != "" {
+		t.Errorf("nothing measured: %d streams (%q), want the memory's 64", n, why)
+	}
+	// A load out of memory holds no floor.
+	s.Cells[1].NoRoom = 1
+	if n, _ := s.streamsAtRate(64, 50); n != 1 {
+		t.Errorf("2 streams out of memory: %d streams at 50 tok/s, want 1", n)
+	}
+}
