@@ -308,7 +308,26 @@ func (e *Experts) ForwardFrom(b engine.Backend, x, stream engine.Tensor) engine.
 		}
 		return idx
 	}
+	// The choice and its weights in the backend's router kernels where it
+	// has them (engine.ScoredRouter): as ten ops a layer they were most of
+	// what a step of DeepSeek V4.1 Flash ran beyond llama.cpp's, whose
+	// router is one kernel (nsys, 2027-01-01). The sum is divided as it
+	// is: the 1e-20 added below is under a float's last bit of it.
+	scaled := false
+	if sr, ok := b.(engine.ScoredRouter); ok && (e.Sigmoid || e.SqrtSoftplus) && e.SelBias != nil && e.Groups <= 1 && e.NormTopk && RoutePicked == nil {
+		kind, scale := engine.RouteSigmoid, float32(1)
+		if e.SqrtSoftplus {
+			kind = engine.RouteSqrtSoftplus
+		}
+		if e.Scale != 0 {
+			scale = e.Scale
+		}
+		if idx, weights = sr.RouteScored(logits, e.SelBias, K, scale, kind); idx != nil {
+			scaled = true
+		}
+	}
 	switch {
+	case scaled:
 	case e.Sigmoid || e.SqrtSoftplus || e.SelBias != nil:
 		// The bias picks the experts, the scores weigh them: sigmoids
 		// (DeepSeek V3's, GLM's), or a softmax (ERNIE 4.5's).
@@ -343,7 +362,7 @@ func (e *Experts) ForwardFrom(b engine.Backend, x, stream engine.Tensor) engine.
 	if RouteSeen != nil {
 		RouteSeen(idx, weights, x)
 	}
-	if e.Scale != 0 && e.Scale != 1 {
+	if e.Scale != 0 && e.Scale != 1 && !scaled {
 		weights = b.ScalarMul(weights, e.Scale)
 	}
 	if e.PerExpert != nil {

@@ -177,6 +177,21 @@ func routeOne() bool { return envvar.Getenv("MEMDOORLLM_GGML_ROUTE_ONE") == "1" 
 // (engine.RelAttention): nil, nil on the CPU, with the flag off, on a ggml
 // without the patch or with more than 1,024 experts.
 func (b *Backend) Route(logits, bias engine.Tensor, k int, scale float32) (idx, weights engine.Tensor) {
+	return b.route(logits, bias, k, scale, engine.RouteSigmoid)
+}
+
+// RouteScored is Route with the score of a logit named
+// (engine.ScoredRouter): nil, nil on a ggml whose route.py has one score.
+func (b *Backend) RouteScored(logits, bias engine.Tensor, k int, scale float32, kind int) (idx, weights engine.Tensor) {
+	if !b.routeScoresPatched() {
+		return nil, nil
+	}
+	return b.route(logits, bias, k, scale, kind)
+}
+
+var _ engine.ScoredRouter = (*Backend)(nil)
+
+func (b *Backend) route(logits, bias engine.Tensor, k int, scale float32, kind int) (idx, weights engine.Tensor) {
 	tl, tb := as(logits), as(bias)
 	if len(tl.shape) != 3 || tl.shape[0] != 1 {
 		return nil, nil
@@ -195,6 +210,7 @@ func (b *Backend) Route(logits, bias engine.Tensor, k int, scale float32) (idx, 
 			n := C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_I32, cK, 2*cL)
 			n.op = C.GGML_OP_TOP_K
 			n.op_params[1] = 7
+			n.op_params[3] = C.int32_t(kind)
 			*(*C.float)(unsafe.Pointer(&n.op_params[2])) = C.float(scale)
 			n.src[0] = contig(ctx, f32(ctx, tl))
 			n.src[1] = contig(ctx, f32(ctx, tb))
@@ -214,6 +230,7 @@ func (b *Backend) Route(logits, bias engine.Tensor, k int, scale float32) (idx, 
 	idx = b.op(engine.I32, []int{1, L, k}, []*tensor{tl, tb}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		n := C.ggml_top_k(ctx, contig(ctx, f32(ctx, tl)), C.int(k))
 		n.op_params[1] = 3
+		n.op_params[3] = C.int32_t(kind)
 		n.src[1] = contig(ctx, f32(ctx, tb))
 		return C.ggml_reshape_3d(ctx, n, cK, cL, 1)
 	})
@@ -222,6 +239,7 @@ func (b *Backend) Route(logits, bias engine.Tensor, k int, scale float32) (idx, 
 		n := C.ggml_top_k(ctx, contig(ctx, f32(ctx, tl)), C.int(k))
 		n._type = C.GGML_TYPE_F32
 		n.op_params[1] = 4
+		n.op_params[3] = C.int32_t(kind)
 		*(*C.float)(unsafe.Pointer(&n.op_params[2])) = C.float(scale)
 		n.src[1] = contig(ctx, ti.t)
 		return C.ggml_reshape_3d(ctx, n, cK, cL, 1)

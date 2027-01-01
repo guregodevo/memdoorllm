@@ -52,6 +52,10 @@ static int memdoorllm_route_patched(void) { return memdoorllm_conv_update_marker
 // choice and the weights in one kernel, is in.
 static int memdoorllm_route_one_patched(void) { return memdoorllm_conv_update_marker("memdoorllm_route_v2"); }
 
+// memdoorllm_route_scores_patched reports whether route.py's kernels take
+// the score of a logit from op_params[3].
+static int memdoorllm_route_scores_patched(void) { return memdoorllm_conv_update_marker("memdoorllm_route_v3"); }
+
 // memdoorllm_rel_one_patched reports whether the library has
 // scripts/ggml-patches/rel-one.py.
 static int memdoorllm_rel_one_patched(void) { return memdoorllm_conv_update_marker("memdoorllm_rel_one_v1"); }
@@ -307,6 +311,7 @@ func graphUIDPatched() bool { return C.memdoorllm_graph_uid(nil) == 1 }
 var (
 	routeMarker      = sync.OnceValue(func() bool { return C.memdoorllm_route_patched() == 1 })
 	routeOneMarker   = sync.OnceValue(func() bool { return C.memdoorllm_route_one_patched() == 1 })
+	routeScoreMarker = sync.OnceValue(func() bool { return C.memdoorllm_route_scores_patched() == 1 })
 	relOneMarker     = sync.OnceValue(func() bool { return C.memdoorllm_rel_one_patched() == 1 })
 	gateTailMarker   = sync.OnceValue(func() bool { return C.memdoorllm_gate_tail_patched() == 1 })
 	gateDownMarker   = sync.OnceValue(func() bool { return C.memdoorllm_gate_down_patched() == 1 })
@@ -324,6 +329,8 @@ var (
 func (b *Backend) routePatched() bool { return !b.cpu && routeMarker() }
 
 func (b *Backend) routeOnePatched() bool { return !b.cpu && routeOneMarker() }
+
+func (b *Backend) routeScoresPatched() bool { return !b.cpu && routeScoreMarker() }
 
 // relOnePatched reports whether this backend's ggml has rel-one.py.
 func (b *Backend) relOnePatched() bool { return !b.cpu && relOneMarker() }
