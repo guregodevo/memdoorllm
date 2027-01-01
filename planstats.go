@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/guregodevo/memdoorllm/envvar"
@@ -158,6 +159,13 @@ func planStatsPath(modelDir string, device int64, devices int) string {
 			return ""
 		}
 		d = filepath.Join(u, "memdoorllm", "jit")
+	}
+	// The checkpoint, however it was named: a directory holding one build
+	// in GGUF is that build's file (ggufOf). analyze keyed a directory's
+	// statistics by the directory and a server by the file it opened, and
+	// found none (DeepSeek V4.1 Flash, 2027-01-01: analyzed twice).
+	if g, err := ggufOf(modelDir); err == nil {
+		modelDir = g
 	}
 	abs, _ := filepath.Abs(modelDir)
 	// A card's memory as a backend reads it moves by a few MiB with the
@@ -391,7 +399,41 @@ type planParam struct {
 	// whole): ANALYZE measures its KL as the same prompt read in those
 	// chunks, against a floor of two other chunkings (rule 9).
 	Chunk bool
-	Why   string
+	// Requests: its value is a count of requests taken together. Values
+	// at or above a load's requests do the same there, and are measured
+	// as one (#553: 6, 20 and 40 on a burst of 4, 94.6 to 94.9 tok/s).
+	Requests bool
+	Why      string
+}
+
+// values is the values to measure at streams requests with def the
+// default, def first: of the values that many requests cannot tell apart,
+// the default if it is one of them, else the smallest.
+func (p planParam) values(def string, streams int) []string {
+	out := []string{def}
+	same := ""
+	if n, err := strconv.Atoi(def); p.Requests && err == nil && n >= streams {
+		same = def
+	}
+	for _, v := range p.Values {
+		if v == def {
+			continue
+		}
+		if n, err := strconv.Atoi(v); p.Requests && err == nil && n >= streams {
+			if same != "" {
+				continue
+			}
+			same = v
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+// inStore reports whether a's conversations are kept in the store of cells
+// (defaults.go, MEMDOORLLM_CELLS): fixed rows do nothing there (finding 463).
+func inStore(a arch) bool {
+	return (a.hyper || a.plain || a.deltaNet) && envvar.Getenv("MEMDOORLLM_CELLS") != "0"
 }
 
 func fixed(v string) func(arch, int) string { return func(arch, int) string { return v } }
@@ -413,7 +455,7 @@ var planParams = []planParam{
 			return "0"
 		}, SameBits: false,
 		Why: "the 27B, 20 arrivals: a stream's longest gap 0.54 -> 0.20 s at 512, 0.12 at 256 with the first token 0.06 s later; a burst of 12 -7% (finding 95)"},
-	{Env: "MEMDOORLLM_PREFILL_ALL", Values: []string{"1", "6", "20", "40"}, Valid: func(a arch, streams, _ int) bool { return streams >= 2 },
+	{Env: "MEMDOORLLM_PREFILL_ALL", Values: []string{"1", "6", "20", "40"}, Requests: true, Valid: func(a arch, streams, _ int) bool { return streams >= 2 },
 		Default: func(a arch, streams int) string {
 			if streams >= 6 {
 				return "20"
@@ -433,7 +475,7 @@ var planParams = []planParam{
 		Why: "draws past the candidates: 68 of 20,000 with 84, 11 with 256 (Inkling 2)"},
 	{Env: "MEMDOORLLM_GGML_JIT_FUSE", Values: []string{"0", "1"}, Default: fixed("0"), Valid: anyArch, SameBits: true,
 		Why: "Inkling 2 Mini loses every load with it, Qwen4-35B gains 1-2% and lost a burst of 40 by 2.6% in a round (finding 394)"},
-	{Env: "MEMDOORLLM_FIXED_ROWS", Values: []string{"0", "1"}, Valid: func(a arch, streams, _ int) bool { return streams >= 2 },
+	{Env: "MEMDOORLLM_FIXED_ROWS", Values: []string{"0", "1"}, Valid: func(a arch, streams, _ int) bool { return streams >= 2 && !inStore(a) },
 		Default: func(a arch, streams int) string {
 			if streams >= 2 && (a.deltaNet || a.relAttn || a.plain) {
 				return "1"
@@ -709,7 +751,7 @@ func (s PlanStats) Todo(a arch, streams, devices int, stateBytes int64) (points 
 			if p.Env != c.Env {
 				continue
 			}
-			for _, v := range p.Values {
+			for _, v := range p.values(c.Default, streams) {
 				if !contains(c.Measured, v) {
 					cells = append(cells, p.Env+"="+v)
 				}

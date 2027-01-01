@@ -2,6 +2,8 @@ package llm
 
 import (
 	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -279,5 +281,55 @@ func TestEveryParametersDefaultIsOneOfItsValues(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// VALUES A LOAD'S REQUESTS CANNOT TELL APART ARE MEASURED AS ONE (#553), and
+// fixed rows are not a model in the store's to measure.
+func TestAnalyzeSkipsWhatItsLoadsCannotTellApart(t *testing.T) {
+	var all, rows planParam
+	for _, p := range planParams {
+		switch p.Env {
+		case "MEMDOORLLM_PREFILL_ALL":
+			all = p
+		case "MEMDOORLLM_FIXED_ROWS":
+			rows = p
+		}
+	}
+	for _, c := range []struct {
+		def     string
+		streams int
+		want    []string
+	}{
+		{"1", 4, []string{"1", "6"}},        // 6, 20 and 40 take all 4
+		{"20", 8, []string{"20", "1", "6"}}, // the default stands for 20 and 40
+		{"20", 40, []string{"20", "1", "6", "40"}},
+		{"1", 64, []string{"1", "6", "20", "40"}},
+	} {
+		if got := all.values(c.def, c.streams); !slices.Equal(got, c.want) {
+			t.Errorf("PREFILL_ALL from %s at %d requests: %v, want %v", c.def, c.streams, got, c.want)
+		}
+	}
+	if rows.Valid(arch{hyper: true}, 4, 1) || rows.Valid(arch{plain: true}, 4, 1) {
+		t.Error("fixed rows are measured for a model kept in the store")
+	}
+	if !rows.Valid(arch{relAttn: true}, 4, 1) {
+		t.Error("fixed rows are not measured for a model outside the store")
+	}
+}
+
+// A CHECKPOINT'S STATISTICS ARE FOUND BY ITS DIRECTORY AND BY ITS FILE: a
+// directory of one build in GGUF names that build.
+func TestPlanStatsOfAGGUFAreItsDirectorys(t *testing.T) {
+	t.Setenv("MEMDOORLLM_JIT_CACHE", t.TempDir())
+	dir := t.TempDir()
+	file := filepath.Join(dir, "m-00001-of-00002.gguf")
+	for _, f := range []string{file, filepath.Join(dir, "m-00002-of-00002.gguf")} {
+		if err := os.WriteFile(f, []byte("GGUF"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if a, b := planStatsPath(dir, 204e9, 2), planStatsPath(file, 204e9, 2); a != b {
+		t.Errorf("the directory's statistics are in %s, the file's in %s", a, b)
 	}
 }

@@ -313,7 +313,9 @@ func (e *Engine) analyzeParams(s AnalyzeShape, n int, base int64, used func() in
 	}
 	// run measures every load once with the values set, as cells of
 	// param=value, round r.
+	left := 0 // runs not yet made, the chosen values' against the defaults' aside
 	run := func(param, value string, r int) error {
+		left--
 		for k, l := range loads {
 			// Every run from the same state, as arms compared must be
 			// (rule 14): the sessions reset, rows a value of another kept
@@ -331,6 +333,9 @@ func (e *Engine) analyzeParams(s AnalyzeShape, n int, base int64, used func() in
 			cell.Param, cell.Value, cell.Load, cell.Round = param, value, l.name, r
 			cell.Ceiling = ceiling(cell.Streams, l.s.Tokens+l.s.Reply)
 			stats.Cells = append(stats.Cells, cell)
+			if log != nil && k == 0 && left >= 0 {
+				fmt.Fprintf(log, "analyze: %d runs left after this one\n", left)
+			}
 			if log != nil {
 				fmt.Fprintf(log, "analyze: %s=%s run %d, %s of %d x %d tokens: %.1f tok/s%s, one stream %.1f, first token p50 %.2f s p90 %.2f, longest gap p90 %.2f s, %.2f -> %.2f GB%s\n",
 					param, value, r+1, l.name, l.s.Streams, l.s.Tokens, cell.TokS, cell.share(), cell.OneStream, cell.FirstP50, cell.FirstP90, cell.GapP90, float64(from)/1e9, float64(cell.Peak)/1e9, noRoomSaid(cell.NoRoom))
@@ -348,6 +353,13 @@ func (e *Engine) analyzeParams(s AnalyzeShape, n int, base int64, used func() in
 		}
 	}()
 	var chosen, defaults [][2]string
+	// What will be measured, so the log can say what is left.
+	type todo struct {
+		par    planParam
+		def    string
+		values []string
+	}
+	var todos []todo
 	for _, par := range planParams {
 		if !par.Valid(e.arch, s.Streams, devices) || (only != nil && !slices.Contains(only, par.Env)) {
 			continue
@@ -372,8 +384,20 @@ func (e *Engine) analyzeParams(s AnalyzeShape, n int, base int64, used func() in
 			continue
 		}
 		keep = append(keep, func() { setParam(par.Env, def); os.Unsetenv(par.Env) })
+		// Values this load's requests cannot tell apart run once (#553).
+		values := par.values(def, s.Streams)
+		if log != nil && len(values) < len(par.Values) {
+			fmt.Fprintf(log, "analyze: %s: %v of %v measured, %d requests do the same with the others\n", par.Env, values, par.Values, s.Streams)
+		}
+		todos = append(todos, todo{par, def, values})
+		left += planRounds * len(values)
+	}
+	if log != nil {
+		fmt.Fprintf(log, "analyze: %d runs of %d loads for %d parameters\n", left, len(loads), len(todos))
+	}
+	for _, t := range todos {
+		par, def, values := t.par, t.def, t.values
 		stats.Cells = slices.DeleteFunc(stats.Cells, func(c PlanCell) bool { return c.Param == par.Env })
-		values := append([]string{def}, slices.DeleteFunc(slices.Clone(par.Values), func(v string) bool { return v == def })...)
 		// A chunk size's KL: the prompt read in its chunks against the
 		// default's, and the floor of two other chunkings (rule 9,
 		// playbook 7.8).
