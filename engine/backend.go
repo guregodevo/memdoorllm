@@ -204,6 +204,16 @@ type MaskedAttentionFor interface {
 	CanSDPAMasked(H, kvh, L, T, d int) bool
 }
 
+// StepAttention is a backend with one op for a decode step's attention
+// over keys gathered for each row, the values the keys: row j of q
+// [1, H, B, d] over keys [B, N, d] under mask [B, N] of 0 and -Inf, with
+// the sinks set (SetSinks) -> [B, 1, H, d]. ok false where it has none
+// for these shapes (CanSDPAStep says so before any node is made).
+type StepAttention interface {
+	CanSDPAStep(H, N, d int) bool
+	SDPAStep(q, keys Tensor, scale float32, mask Tensor) Tensor
+}
+
 // RowAttention is a backend that runs one decode step's attention for B
 // conversations as one op (a batched decode step): q [B, H, 1, D] and,
 // for conversation j, its cache's keys and values ks[j], vs[j]
