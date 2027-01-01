@@ -1,0 +1,84 @@
+//go:build ggml
+
+package ggml
+
+/*
+#include "ggml.h"
+*/
+import "C"
+
+import (
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+
+	"github.com/guregodevo/memdoorllm/envvar"
+)
+
+// copiesOn is MEMDOORLLM_GGML_COPIES=1: each graph of 100 nodes and more
+// prints the nodes that copy (a cont, a copy or cast, a concat, a repeat),
+// their count and bytes by the model's line that made them, the largest
+// first, once a node count. AGENTS.md rule 22: the copies of a prompt and
+// of a step are counted by model line before a GPU is timed. A trace of
+// ops (MEMDOORLLM_GGML_TRACE) does not show the conts an op makes inside.
+var copiesOn = envvar.Getenv("MEMDOORLLM_GGML_COPIES") == "1"
+
+var copiesSeen = map[int]bool{}
+
+// copyOp reports whether a node of op copies its source's bytes.
+func copyOp(op C.enum_ggml_op) bool {
+	switch op {
+	case C.GGML_OP_CONT, C.GGML_OP_CPY, C.GGML_OP_DUP, C.GGML_OP_CONCAT, C.GGML_OP_REPEAT:
+		return true
+	}
+	return false
+}
+
+// reportCopies prints g's copying nodes by the model line that made them.
+func reportCopies(g *C.struct_ggml_cgraph) {
+	n := int(C.ggml_graph_n_nodes(g))
+	if n < 100 || copiesSeen[n] {
+		return
+	}
+	copiesSeen[n] = true
+	type row struct {
+		n     int
+		bytes int64
+	}
+	by := map[string]*row{}
+	var all row
+	for i := 0; i < n; i++ {
+		t := C.ggml_graph_node(g, C.int(i))
+		if !copyOp(t.op) {
+			continue
+		}
+		site := "?"
+		if s, ok := nodeSites.Load(t); ok {
+			site = s.(string)
+		}
+		k := strings.ToLower(C.GoString(C.ggml_op_name(t.op))) + " at " + site
+		if by[k] == nil {
+			by[k] = &row{}
+		}
+		nb := int64(C.ggml_nbytes(t))
+		by[k].n++
+		by[k].bytes += nb
+		all.n++
+		all.bytes += nb
+	}
+	keys := make([]string, 0, len(by))
+	for k := range by {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return by[keys[i]].bytes > by[keys[j]].bytes })
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "ggml copies: a graph of %d nodes copies %d times, %.1f MiB\n", n, all.n, float64(all.bytes)/(1<<20))
+	for i, k := range keys {
+		if i == 24 {
+			break
+		}
+		fmt.Fprintf(&sb, "  %5d  %9.2f MiB  %s\n", by[k].n, float64(by[k].bytes)/(1<<20), k)
+	}
+	fmt.Fprint(os.Stderr, sb.String())
+}

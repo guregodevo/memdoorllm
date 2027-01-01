@@ -1365,6 +1365,8 @@ func (b *Backend) op(dt engine.DType, shape []int, inputs []*tensor, fn func(ctx
 	restore(moved)
 	if ctxCheck {
 		noteNodeSite(node, stackNames(4))
+	} else if copiesOn {
+		noteNodeSite(node, modelSite())
 	}
 	out := &tensor{t: node, shape: append([]int(nil), shape...), dt: dt}
 	if len(b.devs) > 1 {
