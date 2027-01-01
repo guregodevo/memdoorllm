@@ -417,7 +417,7 @@ func (b *Backend) stagedSends(ss []send, p *stepPipe) {
 				}
 			}
 		}
-		if from == nil || to == nil || from == to || !b.staged(s, from) {
+		if from == nil || to == nil || from == to || sendDirect || !b.staged(s, from) {
 			if pipeLog && sendLogs < 40 {
 				sendLogs++
 				fmt.Fprintf(os.Stderr, "pipe: a send of %d bytes from device %d to %d by ggml's copy (%s, %s)\n", int(C.ggml_nbytes(s.dst)), b.devOfT(s.src), b.devOfT(s.dst), C.GoString(&s.src.name[0]), C.GoString(C.ggml_op_desc(s.src)))
@@ -442,6 +442,11 @@ func (b *Backend) stagedSends(ss []send, p *stepPipe) {
 
 // sendLogs counts the sends the pipe log described.
 var sendLogs int
+
+// sendDirect (MEMDOORLLM_GGML_SEND=direct): a recorded step's copies
+// between devices are ggml's own (a peer copy where the cards have peer
+// access), not staged through memory each device pinned.
+var sendDirect = envvar.Getenv("MEMDOORLLM_GGML_SEND") == "direct"
 
 // devOfT is the device t's memory is on, -1 for none.
 func (b *Backend) devOfT(t *C.struct_ggml_tensor) int { return b.devOf(&tensor{t: t}) }

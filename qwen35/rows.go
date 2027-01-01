@@ -610,6 +610,11 @@ const flashKeys = 256
 // matmul, a relu and a product (Rows.pick).
 var indexOpOn = envvar.Getenv("MEMDOORLLM_INDEX_OP") != "0"
 
+// stepFlashOn: a decode step's rows attention is one op where the backend
+// has it (engine.StepAttention); MEMDOORLLM_STEP_FLASH=0 for the product,
+// the softmax and the product.
+var stepFlashOn = envvar.Getenv("MEMDOORLLM_STEP_FLASH") != "0"
+
 // rowsFlashOn is MEMDOORLLM_ROWS_FLASH, 0 for the scores held (rowsFlash).
 var rowsFlashOn = envvar.Getenv("MEMDOORLLM_ROWS_FLASH") != "0"
 
@@ -772,6 +777,22 @@ func (a *Attention) forwardRowsBatch(b engine.Backend, x engine.Tensor, caches, 
 	if r.WQ != nil {
 		p.picks[r.layer], p.mask[r.layer] = r.pickBatch(b, a, x, qr, p.keys[r.from], offsets)
 	}
+	// One op for the step where the backend has it (engine.StepAttention):
+	// the keys padded to its multiple by slots gathered again and masked,
+	// before the window's.
+	sa, flash := b.(engine.StepAttention)
+	pad := 0
+	if flash = flash && stepFlashOn; flash {
+		n := W
+		if picks := p.picks[r.pickFrom]; picks != nil {
+			n += picks.Shape()[1]
+		}
+		pad = (flashKeys - n%flashKeys) % flashKeys
+		if flash = sa.CanSDPAStep(H, n+pad, hd); !flash {
+			pad = 0
+		}
+	}
+	W, lo := W+pad, pad
 	// The window's slots, the query's own last; those before the
 	// conversation's first token are masked.
 	slots := st.StepRowInts(offsets, func(ps []int) []int32 {
@@ -787,7 +808,7 @@ func (a *Attention) forwardRowsBatch(b engine.Backend, x engine.Tensor, caches, 
 		out := make([]float32, 0, len(ps)*W)
 		for _, p := range ps {
 			for w := 0; w < W; w++ {
-				if p-W+1+w < 0 {
+				if p-W+1+w < 0 || w < lo {
 					out = append(out, float32(math.Inf(-1)))
 				} else {
 					out = append(out, 0)
@@ -807,6 +828,15 @@ func (a *Attention) forwardRowsBatch(b engine.Backend, x engine.Tensor, caches, 
 	rr, hasDT := b.(engine.RawReader)
 	if hasDT {
 		dt = rr.DTypeOf(q)
+	}
+	if flash {
+		done := a.sinks(b)
+		out := sa.SDPAStep(q, keys, a.Scale, mask)
+		done()
+		if hasDT {
+			out = b.Cast(out, dt)
+		}
+		return a.Rank.out(b, a, b.Reshape(out, 1, B, H*hd), offsets)
 	}
 	qq := b.Reshape(b.Transpose(b.Cast(q, engine.F32), 2, 1, 0, 3), B, H, hd)
 	scores := b.ScalarMul(b.MatMul(qq, b.Transpose(keys, 0, 2, 1)), a.Scale) // [B, H, N]
