@@ -243,12 +243,12 @@ type Backend struct {
 	// ops (scripts/ggml-patches/gdn-decode.py).
 	gdnFuseOnce      sync.Once
 	gdnFusePatched   bool
-	gdnFuseHolds     bool                              // the patch takes the rows on and held (memdoorllm_gdn_decode_v2)
-	gdnPromptPatched bool                              // scripts/ggml-patches/gdn-prompt.py is in
-	gdnMMAPatched    bool                              // scripts/ggml-patches/gdn-mma.py is in
-	samplePatched    bool                              // scripts/ggml-patches/sample.py is in
-	cellIns          map[*engine.CellTable]*cellInputs // cellStore: a recorded step's inputs, shared by its layers
-	laidOut          int64                             // the largest graph laid out since LaidOut, kept while metering
+	gdnFuseHolds     bool                         // the patch takes the rows on and held (memdoorllm_gdn_decode_v2)
+	gdnPromptPatched bool                         // scripts/ggml-patches/gdn-prompt.py is in
+	gdnMMAPatched    bool                         // scripts/ggml-patches/gdn-mma.py is in
+	samplePatched    bool                         // scripts/ggml-patches/sample.py is in
+	cellIns          map[cellInputsOf]*cellInputs // cellStore: a recorded step's inputs, shared by its layers
+	laidOut          int64                        // the largest graph laid out since LaidOut, kept while metering
 	metering         bool
 	rowsHeld         int                    // WriteRowsTogether: row writes wait for one flush
 	rowsFreed        []*tensor              // WriteRowsTogether: freed after its flush
@@ -2363,6 +2363,15 @@ func (b *Backend) own(x *tensor) {
 			return
 		}
 		b.flushLocked() // pending: computed now, into a batch
+	} else if x.grp != nil && x.grp.base == nil && b.rec0 == nil && (len(b.pending) > 0 || len(b.extra) > 0) {
+		// A result computed before what is pending: the pending nodes may
+		// read it where it lies, in its batch, which its move lets go. On
+		// two devices a layer's rows are computed when the model passes to
+		// the next device and read by the layers there; the logits pinned
+		// first and copied at the flush (ownPending) left those readers
+		// pending while the rows moved, and the flush read a freed batch
+		// (DeepSeek V4.1's rows on the store of cells, two CPU devices).
+		b.flushLocked()
 	}
 	b.ownLocked(x)
 }

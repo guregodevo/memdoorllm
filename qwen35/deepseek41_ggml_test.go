@@ -412,6 +412,7 @@ func ds41Run(t *testing.T, dir, llamaFile string, hostLimit, llamaLimit float64,
 	t.Cleanup(func() { ds41OnDevice = false })
 	route := ds41Route(t, b, dir, ids)
 	m := ds41Model(t, b, dir)
+	ds41Last, ds41Devices, ds41Backend = m, b.Devices(), b
 	if cells > 0 {
 		// The conversations' keys in the block store, as a server keeps them.
 		was := engine.MoveRows
@@ -622,6 +623,70 @@ func hostRowPicks(t *testing.T) {
 func TestDeepSeek41RowsOnTheStore(t *testing.T) {
 	hostRowPicks(t)
 	ds41Run(t, "tiny", "tiny/logits.f32", 5e-3, 2e-2, 16*engine.CellBlock)
+}
+
+// ds41Last is the model ds41Run last loaded, ds41Backend its backend and
+// ds41Devices the devices of it.
+var (
+	ds41Last    *Model
+	ds41Devices int
+	ds41Backend *ggml.Backend
+)
+
+// THE STORE HOLDS A MODEL THAT LIES ON TWO DEVICES: each layer's keys and
+// values in a store on the layer's device, the blocks' table the one they
+// share. The three tiny models, split by layers over two devices, give on
+// the store what they give on one: a token at a time, a prompt, a prompt
+// and a reply, and three conversations in one step, recorded and not.
+// Before, a model on several devices took no store (SetCells), so DeepSeek
+// V4.1 Flash on two cards kept its conversations in pools and shared no
+// prefix between them.
+//
+// On the CPU the two devices read each other's memory: what is held is
+// that the stores are made, resized and read with the model passing from
+// one device to the other. A result moved out of its batch while the other
+// device's pending nodes read it there was found so (own).
+func TestDeepSeek41OnTheStoreOverTwoDevices(t *testing.T) {
+	for _, dir := range []string{"window", "tiny", "lookup"} {
+		for _, replay := range []string{"", "cpu"} {
+			t.Run(dir+"/replay="+replay, func(t *testing.T) {
+				t.Setenv("MEMDOORLLM_GGML_DEVICES", "2")
+				t.Setenv("MEMDOORLLM_GGML_REPLAY", replay)
+				if dir == "tiny" {
+					hostRowPicks(t)
+				}
+				ds41Run(t, dir, dir+"/logits.f32", 5e-3, 2e-2, 16*engine.CellBlock)
+				m := ds41Last
+				if ds41Devices < 2 {
+					t.Skip("one device here: nothing was split")
+				}
+				on := map[int]int{}
+				for _, l := range m.cellLayers() {
+					if *l.pool == nil {
+						t.Fatalf("layer %d has no store", l.layer)
+					}
+					on[m.place[l.layer]] += 2 * l.hk * (l.d + l.dv)
+				}
+				if len(on) != 2 {
+					t.Fatalf("the stores lie on %d devices, want 2: %v", len(on), on)
+				}
+				// A token is counted at the fuller device's part, times the
+				// devices: what the least free device's memory is counted in.
+				if got, want := m.CellBytes(), int64(2*max(on[0], on[1])); got != want {
+					t.Errorf("a token of the store is counted %d bytes, want %d: twice the part of the device that holds the most, %v", got, want, on)
+				}
+				// The store grows and shrinks, each layer's on its device.
+				for _, n := range []int{32 * engine.CellBlock, 16 * engine.CellBlock} {
+					if !m.ResizeCells(ds41Backend, n) {
+						t.Fatalf("the store was not resized to %d tokens", n)
+					}
+					if got, _ := m.Cells(); got != n {
+						t.Errorf("the store holds %d tokens after its resize, want %d", got, n)
+					}
+				}
+			})
+		}
+	}
 }
 
 // A conversation cut back to any length goes on as if it had read no

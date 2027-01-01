@@ -181,13 +181,25 @@ func (m *Model) dropCells(sw engine.Sweeper) {
 	sw.Sweep()
 }
 
-// CellBytes is what a token takes in the stores of cells.
+// CellBytes is what a token takes in the stores of cells, as the device's
+// free memory is counted. On several devices that is the free memory of
+// the fullest times the devices (engine.DeviceMemory), so a token is what
+// it takes on the device whose layers hold the most of it, times the
+// devices: the store fits where every device has room for its own part.
 func (m *Model) CellBytes() int64 {
-	per := 0
+	on := map[int]int{}
 	for _, l := range m.cellLayers() {
-		per += 2 * l.hk * (l.d + l.dv) // f16
+		d := 0
+		if m.place != nil {
+			d = m.place[l.layer]
+		}
+		on[d] += 2 * l.hk * (l.d + l.dv) // f16
 	}
-	return int64(per)
+	most := 0
+	for _, n := range on {
+		most = max(most, n)
+	}
+	return int64(most * max(len(on), 1))
 }
 
 // Cells is the tokens of the model's store and the blocks of it no
@@ -218,6 +230,7 @@ func (m *Model) ResizeCells(b engine.Backend, n int) (ok bool) {
 	}()
 	return m.cells.table.Resize(n, func(from []int32) {
 		for _, l := range m.cellLayers() {
+			placeOn(b, m.place, l.layer) // its buffer on its layer's device
 			(*l.pool).Resize(n, from)
 		}
 	})
@@ -238,6 +251,16 @@ type cells struct {
 	table *engine.CellTable
 	lent  map[int]int
 	pools []*cellPool // every layer's
+	// on makes the device of pool i's layer the current one, on a model
+	// that lies on several: a store is read and written on its own.
+	on func(i int)
+}
+
+// place makes the device of pool i's layer the current one.
+func (c *cells) place(i int) {
+	if c.on != nil {
+		c.on(i)
+	}
 }
 
 // copyTail copies tokens lo to hi of conversation from to conversation to's,
@@ -249,12 +272,14 @@ func (c *cells) copyTail(from, to, lo, hi int, own func()) {
 	}
 	ks, vs := make([]engine.Tensor, len(c.pools)), make([]engine.Tensor, len(c.pools))
 	for i, p := range c.pools {
+		c.place(i)
 		ks[i], vs[i] = p.CellStore.Tokens(from, lo, hi)
 	}
 	if own != nil {
 		own()
 	}
 	for i, p := range c.pools {
+		c.place(i)
 		p.Write(to, lo, ks[i], vs[i])
 	}
 }
@@ -266,20 +291,21 @@ type cellLayer struct {
 	attn      *Attention // nil for an indexer's raw keys
 	hk, d, dv int
 	budget    int // the tokens a row reads all of, 0 for no indexer
+	layer     int // whose device the store lies on (placeOn)
 }
 
 // cellLayers are the model's layers whose keys and values a store holds:
 // every attention its description gives, and an indexer's raw keys.
 func (m *Model) cellLayers() []cellLayer {
 	var out []cellLayer
-	for _, l := range m.Blocks {
+	for i, l := range m.Blocks {
 		if l.Attn == nil {
 			continue
 		}
-		c := cellLayer{pool: &l.Attn.cells, attn: l.Attn, hk: l.Attn.NKVHeads, d: l.Attn.HeadDim, dv: l.Attn.HeadDim}
+		c := cellLayer{pool: &l.Attn.cells, attn: l.Attn, hk: l.Attn.NKVHeads, d: l.Attn.HeadDim, dv: l.Attn.HeadDim, layer: i}
 		if x := l.indexed; x != nil {
 			c.budget = x.Idx.Budget
-			out = append(out, c, cellLayer{pool: &x.Idx.cells, hk: 1, d: x.Idx.Dim, budget: x.Idx.Budget})
+			out = append(out, c, cellLayer{pool: &x.Idx.cells, hk: 1, d: x.Idx.Dim, budget: x.Idx.Budget, layer: i})
 			continue
 		}
 		out = append(out, c)
@@ -290,11 +316,12 @@ func (m *Model) cellLayers() []cellLayer {
 // SetCells gives every attention layer a store of n tokens (CellsWanted),
 // before any conversation is read. False, nothing changed, where it cannot:
 // a backend with no such store or no kernel that reads one of the layers'
-// heads from it, a model whose blocks' keys are not kept (Indexer.Pooled) or
-// that lies on several devices.
+// heads from it, a model whose blocks' keys are not kept (Indexer.Pooled).
+// On a model that lies on several devices each layer's store is on the
+// layer's device, and the table is the one they share.
 func (m *Model) SetCells(b engine.Backend, n int) bool {
 	cp, ok := b.(engine.CellPooler)
-	if !ok || m.place != nil || !engine.MoveRows {
+	if !ok || !engine.MoveRows {
 		return false
 	}
 	for _, l := range m.Blocks {
@@ -315,7 +342,9 @@ func (m *Model) SetCells(b engine.Backend, n int) bool {
 		return false
 	}
 	c := &cells{table: engine.NewCellTable(n), lent: map[int]int{}}
+	c.on = func(i int) { placeOn(b, m.place, layers[i].layer) }
 	for _, l := range layers {
+		placeOn(b, m.place, l.layer) // a layer's store on the layer's device
 		*l.pool = &cellPool{cp.CellStore(c.table, l.hk, l.d, l.dv), c, l.budget}
 		c.pools = append(c.pools, *l.pool)
 	}

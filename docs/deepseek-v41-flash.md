@@ -655,9 +655,19 @@ Two RTX PRO 6000 Blackwell Max-Q (96 GB each), 251 GB of host memory, rented and
 | The table in the host's memory at load | one stream 12-14 -> 25.5 tok/s | 481 |
 | ggml's ops for the Sinkhorn streams, the grouped output, the clamp; one batch | one stream 25 -> 57 tok/s, four 50 -> 128 | 482 |
 | llama.cpp on the same box | ahead in every cell: 64.8 and 143.2 tok/s, a 2,262-token prompt in 2.64 s against 3.37 | 483 |
+| A prompt's rank attention as flash attention, rows picked by index, the window's mask made once | first token 1.69, 7.26, 18.1 s at 2.5k, 10k, 30k tokens; llama.cpp 2.94, 8.85, 22.3 s | 487 |
+| The step's attention as one op, the head on the last card, direct copies between cards | one stream 64.3 -> 69.1 tok/s; llama.cpp 76-78 | 488 |
+| 2, 4, 8 streams | 115, 119-126, 163 tok/s; llama.cpp 130, 197-204, 272 | 488 |
+| A repeated 10k prompt | 7 s, read again from its start; llama.cpp 0.04 s. Cut back and reused since #598, on the tiny models only | 489 |
+| The store of cells on two devices (`MEMDOORLLM_CELLS=auto`) | tiny models on two CPU devices; not run on the cards | 490 |
 
-**Open:** the drift on these cards and the `0, 10` reply (finding 484); a repeated prompt's time on the cards, now that it is cut back and
-reused (finding 489: the cut was a view of freed memory; fixed on the tiny model, not run on a
-GPU); `analyze` on this build (a cuBLAS error in its batched
-forward before #584, not run again, so the server ran with `MEMDOORLLM_PLAN_STATS=0`); prompts
-read one after another; the prompt read's copies (finding 483).
+**Open, by what it costs against llama.cpp:**
+
+1. Several streams: 60% of llama.cpp at 4 and 8. A step takes 14.5, 17.4, 32 and 49 ms at
+   1, 2, 4 and 8 streams. The step of 4 rows was not profiled (the box was stopped during
+   its capture); llama.cpp's was (`/root/lkern4.csv` on the box).
+2. One stream: 69 against 76. 0.9 ms between steps (the n-gram table is read on the host)
+   and 1.1 ms of kernels not attributed.
+3. On the cards, not run: the repeated prompt after #598 (finding 489), the store on two
+   devices (finding 490), `analyze` with several streams (#597).
+4. The drift on these cards and the `0, 10` reply (finding 484).
