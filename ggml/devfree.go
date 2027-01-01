@@ -10,9 +10,12 @@ package ggml
 
 typedef int (*memdoorllm_mem_info_fn)(size_t *, size_t *);
 
+typedef int (*memdoorllm_set_dev_fn)(int);
+static memdoorllm_set_dev_fn memdoorllm_set_dev = NULL;
+
 // memdoorllm_cuda_mem_info is the CUDA runtime's cudaMemGetInfo in the copy
-// ggml's CUDA backend loaded, when the host has one CUDA device and it is
-// not integrated (no unified memory, whose free memory ggml reads from the
+// ggml's CUDA backend loaded, when none of the host's CUDA devices is
+// integrated (no unified memory, whose free memory ggml reads from the
 // host's); NULL otherwise.
 static memdoorllm_mem_info_fn memdoorllm_cuda_mem_info(void) {
 	if (getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY") != NULL) return NULL;
@@ -24,13 +27,22 @@ static memdoorllm_mem_info_fn memdoorllm_cuda_mem_info(void) {
 	int (*attr)(int *, int, int) = (int (*)(int *, int, int)) dlsym(h, "cudaDeviceGetAttribute");
 	memdoorllm_mem_info_fn info = (memdoorllm_mem_info_fn) dlsym(h, "cudaMemGetInfo");
 	if (count == NULL || attr == NULL || info == NULL) return NULL;
-	int n = 0, integrated = 1;
-	if (count(&n) != 0 || n != 1) return NULL;
-	if (attr(&integrated, 18, 0) != 0 || integrated != 0) return NULL; // cudaDevAttrIntegrated
+	int n = 0;
+	if (count(&n) != 0 || n < 1) return NULL;
+	for (int i = 0; i < n; i++) {
+		int integrated = 1;
+		if (attr(&integrated, 18, i) != 0 || integrated != 0) return NULL; // cudaDevAttrIntegrated
+	}
+	memdoorllm_set_dev = (memdoorllm_set_dev_fn) dlsym(h, "cudaSetDevice");
 	return info;
 }
 
-static int64_t memdoorllm_cuda_free(memdoorllm_mem_info_fn f) {
+// memdoorllm_cuda_free is the free memory of CUDA device dev, of the
+// thread's device when dev is negative; -1 when it cannot be read. ggml-cuda
+// sets its device before every call of its own, so the thread's device is
+// free to change here.
+static int64_t memdoorllm_cuda_free(memdoorllm_mem_info_fn f, int dev) {
+	if (dev >= 0 && (memdoorllm_set_dev == NULL || memdoorllm_set_dev(dev) != 0)) return -1;
 	size_t free = 0, total = 0;
 	if (f(&free, &total) != 0) return -1;
 	return (int64_t) free;
@@ -46,25 +58,42 @@ import (
 	"github.com/guregodevo/memdoorllm/engine"
 )
 
-// fastFree is MEMDOORLLM_GGML_FAST_FREE=1: the device's free memory is read
-// with cudaMemGetInfo alone. ggml's device query also calls
+// fastFree, off with MEMDOORLLM_GGML_FAST_FREE=0: the device's free memory is
+// read with cudaMemGetInfo alone. ggml's device query also calls
 // cudaGetDeviceProperties each time, to check for unified memory: 0.78 ms a
-// call on an RTX 5090, asked about three times a prompt (finding 212).
-func fastFree() bool { return envvar.Getenv("MEMDOORLLM_GGML_FAST_FREE") == "1" }
+// call on an RTX 5090, asked about three times a prompt (finding 212). It
+// is the same number, so every model reads it so. It was on for Inkling 2
+// and one device alone until DeepSeek V4.1 Flash on two cards: 90 calls in
+// 3 s of four replies, 86 ms with neither card at work (finding 492).
+func fastFree() bool { return envvar.Getenv("MEMDOORLLM_GGML_FAST_FREE") != "0" }
 
 var cudaMemInfo = sync.OnceValue(func() C.memdoorllm_mem_info_fn { return C.memdoorllm_cuda_mem_info() })
 
-// cudaFree is the device's free memory read with cudaMemGetInfo, false when
-// fastFree is off or the host is not one discrete CUDA device.
+// cudaFree is the current device's free memory read with cudaMemGetInfo,
+// false when fastFree is off or a CUDA device of the host is integrated.
 func (b *Backend) cudaFree() (int64, bool) {
-	if b.cpu || !fastFree() {
+	if !fastFree() {
+		return 0, false
+	}
+	return b.cudaFreeOn(b.cur)
+}
+
+// cudaFreeOn is the free memory of the backend's device d read with
+// cudaMemGetInfo, false when it cannot be: the backend's devices are the
+// CUDA devices 0, 1, ... in order (memdoorllm_gpu_init).
+func (b *Backend) cudaFreeOn(d int) (int64, bool) {
+	if b.cpu {
 		return 0, false
 	}
 	f := cudaMemInfo()
 	if f == nil {
 		return 0, false
 	}
-	free := int64(C.memdoorllm_cuda_free(f))
+	dev := C.int(-1)
+	if len(b.devs) > 1 {
+		dev = C.int(d)
+	}
+	free := int64(C.memdoorllm_cuda_free(f, dev))
 	return free, free >= 0
 }
 
@@ -73,11 +102,9 @@ func (b *Backend) cudaFree() (int64, bool) {
 // made at every flush (askRoom), where ggml's read, 0.78 ms, cost a burst of
 // 8 and 40 short prompts at 20 streams of the 27B 0.4% (finding 384).
 func (b *Backend) quickFree() int64 {
-	if !b.cpu && len(b.devs) < 2 {
-		if f := cudaMemInfo(); f != nil {
-			if free := int64(C.memdoorllm_cuda_free(f)); free >= 0 {
-				return free
-			}
+	if !b.cpu {
+		if free, ok := b.cudaFreeOn(b.cur); ok {
+			return free
 		}
 	}
 	return b.devFree() - lateBytes()
