@@ -2071,6 +2071,34 @@ func (rs *recording) free() {
 	}
 }
 
+// CutCache is a cache cut back to its first n tokens where they lie: a
+// shorter view of the same buffer, which the next append writes at n
+// (engine.CacheCutter). The caller lets the longer view go. False for a
+// tensor that is not a cache in a buffer of its own: it is sliced.
+//
+// A slice of a cache is a view of the cache's memory until something gives
+// it its own, and a sweep freed that memory with the longer view once the
+// session had let it go: the keys kept read as zeros, and a request asked
+// again answered other tokens (DeepSeek V4.1 Flash, 2027-01-01).
+func (b *Backend) CutCache(cache engine.Tensor, n int) (engine.Tensor, bool) {
+	x := as(cache)
+	if x.grp == nil || x.grp.base == nil || x.replay || len(x.shape) != 4 || x.cacheLen != x.shape[2] || n <= 0 || n >= x.cacheLen {
+		return nil, false
+	}
+	shape := padTokens(x.shape, n)
+	out := &tensor{shape: shape, dt: x.dt, grp: x.grp, cacheLen: n}
+	memMu.Lock()
+	x.grp.refs++
+	memMu.Unlock()
+	b.mu.Lock()
+	out.t = b.cacheView(x.grp, shape)
+	b.mu.Unlock()
+	b.track(out)
+	return out, true
+}
+
+var _ engine.CacheCutter = (*Backend)(nil)
+
 // CacheView is a cache the recorded step read, viewed at n tokens
 // (engine.StepReplayer).
 func (b *Backend) CacheView(cache engine.Tensor, n int) engine.Tensor {

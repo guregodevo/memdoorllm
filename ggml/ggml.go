@@ -2515,15 +2515,44 @@ func (b *Backend) Sweep() {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	// What a pinned result still reads where it lies is kept with it: a
+	// cut of a cache is a view of the cache's memory until it has its own
+	// (flushLocked, aliased), and the longer cache, which its session let
+	// go at the cut, was freed here under it. The keys kept then read as
+	// zeros or as what took their place: a request asked again answered
+	// other tokens (DeepSeek V4.1 Flash, 2027-01-01).
+	// Its inputs alone, and theirs: once computed a result reads nothing
+	// else, and what its pending inputs read (via) is a whole forward's
+	// temporaries.
+	var held map[*tensor]bool
+	var hold func(ds []*tensor)
+	hold = func(ds []*tensor) {
+		for _, d := range ds {
+			if d != nil && !held[d] {
+				if held == nil {
+					held = map[*tensor]bool{}
+				}
+				held[d] = true
+				hold(d.deps)
+			}
+		}
+	}
+	for wp := range b.tracked {
+		if t := wp.Value(); t != nil && !t.freed && t.pin && len(t.deps) > 0 {
+			hold(t.deps)
+		}
+	}
 	for wp := range b.tracked {
 		t := wp.Value()
 		if t == nil || t.freed {
 			delete(b.tracked, wp)
 			continue
 		}
-		if !t.pin {
+		if !t.pin && !held[t] {
 			t.free()
 			delete(b.tracked, wp)
+		} else if !t.pin {
+			b.loose.Store(true) // freed by a later sweep, once nothing reads it
 		}
 	}
 }

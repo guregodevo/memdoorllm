@@ -186,26 +186,33 @@ func TestAServerOfAGGUFDecodesRepliesTogether(t *testing.T) {
 	}
 }
 
-// THE SAME REQUEST ASKED AGAIN GETS THE SAME REPLY, with the step recorded
-// (as on a card) and not: a conversation that has decoded is not cut back
-// to the prefix a new prompt shares with it (Session.NoCut), and a lone
-// conversation's step on compressed rows is not replayed. Before, the
-// second reply parted from the first at its second token, and with
-// MEMDOORLLM_GGML_REPLAY=cpu the first parted from the host pass at its
-// third: both seen first on the real build (two RTX PRO 6000, 2027-01-01).
+// THE SAME REQUEST ASKED AGAIN GETS THE SAME REPLY, AND READS ITS PROMPT
+// ONCE, with the step recorded (as on a card) and not: the caches are cut
+// back to the prefix the new prompt shares, where they lie
+// (engine.CacheCutter), and a lone conversation's step on compressed rows
+// is not replayed. Before, the second reply parted from the first at its
+// second token: the cut was a view of the longer cache's memory, freed
+// with it at the next sweep. With MEMDOORLLM_GGML_REPLAY=cpu the first
+// parted from the host pass at its third. Both seen first on the real
+// build (two RTX PRO 6000, 2027-01-01), where the prompt was then read
+// again from its start: 7 s for 10,000 tokens, llama.cpp 0.04 s.
 func TestAServerOfAGGUFAnswersARepeatedRequestTheSame(t *testing.T) {
-	for _, replay := range []string{"", "cpu"} {
+	// The rows, the lookup's tail and tokens, the window: each kind of cache
+	// the real build holds.
+	for _, c := range []struct{ name, replay string }{{"rows", ""}, {"rows", "cpu"}, {"lookup", ""}, {"lookup", "cpu"}, {"window", ""}, {"window", "cpu"}} {
+		name, replay := c.name, c.replay
 		t.Setenv("MEMDOORLLM_BACKEND", "ggml")
 		t.Setenv("MEMDOORLLM_JIT_CACHE", t.TempDir())
 		t.Setenv("MEMDOORLLM_GGML_REPLAY", replay)
 		const vocab, n = 40, 24
-		dir := ggufDir(t, "rows", vocab)
+		dir := ggufDir(t, name, vocab)
 		e, err := Open(dir)
 		if err != nil {
 			t.Fatal(err)
 		}
+		reused := -1
 		ask := func(prompt []int) string {
-			return strings.Join(strings.Fields(e.Chat([]Message{{Role: "user", Content: wordsOf(prompt)}}, Options{MaxTokens: n, RepeatPenalty: 1, IgnoreStops: true})), " ")
+			return strings.Join(strings.Fields(e.Chat([]Message{{Role: "user", Content: wordsOf(prompt)}}, Options{MaxTokens: n, RepeatPenalty: 1, IgnoreStops: true, OnReused: func(k int) { reused = k }})), " ")
 		}
 		prompt, other := []int{3, 17, 8, 29, 11}, []int{3, 17, 8, 2, 30, 7}
 		want, _ := hostReply(t, filepath.Join(dir, "model.gguf"), prompt, n)
@@ -215,7 +222,12 @@ func TestAServerOfAGGUFAnswersARepeatedRequestTheSame(t *testing.T) {
 			want   string
 		}{{prompt, want}, {prompt, want}, {other, wantOther}, {prompt, want}} {
 			if got := ask(c.prompt); got != c.want {
-				t.Errorf("replay %q, request %d: %s, want the host pass's %s", replay, i+1, got, c.want)
+				t.Errorf("%s, replay %q, request %d: %s, want the host pass's %s", name, replay, i+1, got, c.want)
+			}
+			t.Logf("%s, replay %q, request %d reused %d tokens", name, replay, i+1, reused)
+			// All but the last token, which is read for its logits.
+			if i == 1 && reused < len(prompt)-1 {
+				t.Errorf("%s, replay %q: the request asked again reused %d tokens of its prompt, want %d or more", name, replay, reused, len(prompt)-1)
 			}
 		}
 		e.Close()

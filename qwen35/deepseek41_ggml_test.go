@@ -4,6 +4,7 @@ package qwen35
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math"
 	"os"
 	"slices"
@@ -996,5 +997,46 @@ func TestDeepSeek41RowsLongInARecordedStep(t *testing.T) {
 	}
 	if ran["replay"] < steps/2 {
 		t.Errorf("%v: fewer than half the steps ran from a recording", ran)
+	}
+}
+
+// A CONVERSATION FORKED FROM ANOTHER KEEPS ITS TOKENS WHEN THE OTHER IS CUT
+// BACK AND GOES ON. A fork's keys are a view of the source's buffer until
+// its first append; a source cut back in place (engine.CacheCutter) would
+// write its next tokens over the ones the fork still reads, so a cache that
+// was forked is cut by a slice and moves to a buffer of its own. And the
+// source's longer cache, which the session lets go at the cut, is not freed
+// by a sweep while the fork reads it.
+func TestAForkKeepsItsTokensWhenItsSourceIsCutBack(t *testing.T) {
+	b := ggml.New()
+	defer b.Close()
+	b.SetScoresF32(true)
+	m := ds41Model(t, b, "window")
+	b.PinAll()
+	ids := ds41Tokens(t)
+	p := qwen.SampleParams{}
+	const n, k, gen = 12, 9, 8
+	other := append(append([]int32(nil), ids[:4]...), ids[20:28]...) // parts from the prompt at 4
+	want := m.NewSession().Generate(b, ids[:n], gen, p)
+	wantOther := m.NewSession().Generate(b, other, gen, p)
+
+	src := m.NewSession()
+	if got := src.Generate(b, ids[:n], gen, p); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("the source's reply %v, want %v", got, want)
+	}
+	fork := m.NewSession()
+	if !fork.ForkFrom(b, src, ids[:k]) {
+		t.Skip("the model's caches are not forked")
+	}
+	// The source is cut back to 4 tokens and reads 8 others over the ones
+	// the fork holds.
+	if got := src.Generate(b, other, gen, p); fmt.Sprint(got) != fmt.Sprint(wantOther) {
+		t.Errorf("the source cut back replies %v, want %v", got, wantOther)
+	}
+	if got := fork.Generate(b, ids[:n], gen, p); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("the fork replies %v after its source was cut back, want %v", got, want)
+	}
+	if fork.Reused != k {
+		t.Errorf("the fork reused %d tokens, want %d", fork.Reused, k)
 	}
 }

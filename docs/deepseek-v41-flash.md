@@ -656,7 +656,8 @@ Two RTX PRO 6000 Blackwell Max-Q (96 GB each), 251 GB of host memory, rented and
 | ggml's ops for the Sinkhorn streams, the grouped output, the clamp; one batch | one stream 25 -> 57 tok/s, four 50 -> 128 | 482 |
 | llama.cpp on the same box | ahead in every cell: 64.8 and 143.2 tok/s, a 2,262-token prompt in 2.64 s against 3.37 | 483 |
 
-**Open:** the drift on these cards and the `0, 10` reply (finding 484); what a cut back to a
-prefix leaves behind (`Session.NoCut`); `analyze` on this build (a cuBLAS error in its batched
+**Open:** the drift on these cards and the `0, 10` reply (finding 484); a repeated prompt's time on the cards, now that it is cut back and
+reused (finding 489: the cut was a view of freed memory; fixed on the tiny model, not run on a
+GPU); `analyze` on this build (a cuBLAS error in its batched
 forward before #584, not run again, so the server ran with `MEMDOORLLM_PLAN_STATS=0`); prompts
 read one after another; the prompt read's copies (finding 483).
