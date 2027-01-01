@@ -160,6 +160,13 @@ func planStatsPath(modelDir string, device int64, devices int) string {
 		}
 		d = filepath.Join(u, "memdoorllm", "jit")
 	}
+	// The checkpoint, however it was named: a directory holding one build
+	// in GGUF is that build's file (ggufOf). analyze keyed a directory's
+	// statistics by the directory and a server by the file it opened, and
+	// found none (DeepSeek V4.1 Flash, 2027-01-01: analyzed twice).
+	if g, err := ggufOf(modelDir); err == nil {
+		modelDir = g
+	}
 	abs, _ := filepath.Abs(modelDir)
 	// A card's memory as a backend reads it moves by a few MiB with the
 	// driver: the nearest 0.1 GB names the card.

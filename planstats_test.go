@@ -2,6 +2,8 @@ package llm
 
 import (
 	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -313,5 +315,21 @@ func TestAnalyzeSkipsWhatItsLoadsCannotTellApart(t *testing.T) {
 	}
 	if !rows.Valid(arch{relAttn: true}, 4, 1) {
 		t.Error("fixed rows are not measured for a model outside the store")
+	}
+}
+
+// A CHECKPOINT'S STATISTICS ARE FOUND BY ITS DIRECTORY AND BY ITS FILE: a
+// directory of one build in GGUF names that build.
+func TestPlanStatsOfAGGUFAreItsDirectorys(t *testing.T) {
+	t.Setenv("MEMDOORLLM_JIT_CACHE", t.TempDir())
+	dir := t.TempDir()
+	file := filepath.Join(dir, "m-00001-of-00002.gguf")
+	for _, f := range []string{file, filepath.Join(dir, "m-00002-of-00002.gguf")} {
+		if err := os.WriteFile(f, []byte("GGUF"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if a, b := planStatsPath(dir, 204e9, 2), planStatsPath(file, 204e9, 2); a != b {
+		t.Errorf("the directory's statistics are in %s, the file's in %s", a, b)
 	}
 }
