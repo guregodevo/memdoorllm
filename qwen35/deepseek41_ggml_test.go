@@ -912,13 +912,16 @@ func TestDeepSeek41RowsStepDoesNotGrowWithItsRows(t *testing.T) {
 // as they fill and the candidate blocks full, and each step's logits are
 // held to the same conversation's read as one prompt.
 func TestDeepSeek41RowsLongInARecordedStep(t *testing.T) {
-	if ds41OnDevice {
-		t.Skip("near-tied picks part a device's rows from themselves read another way; the CPU backend holds this")
-	}
 	t.Setenv("MEMDOORLLM_GGML_REPLAY", "cpu")
 	t.Setenv("MEMDOORLLM_POOL_SPARE", "16")
 	b := ggml.New()
 	t.Cleanup(b.Close)
+	// Asked of this backend, not of a test that ran before: run alone or
+	// first, the test was not skipped on a card (an RTX 5090: 2.25 to 3.4
+	// from the read alone, a pick of rows turned at a near tie).
+	if b.DeviceTotal() >= 0 {
+		t.Skip("near-tied picks part a device's rows from themselves read another way; the CPU backend holds this")
+	}
 	b.SetScoresF32(true)
 	m := ds41Model(t, b, "rows")
 	V := m.Cfg.Vocab
