@@ -193,6 +193,7 @@ func widen(raw []byte, bits int) []byte {
 type MappedRows struct {
 	row   int
 	parts []mappedPart
+	file  *File // whose Close ends a Warm and waits for it
 }
 
 type mappedPart struct {
@@ -221,9 +222,23 @@ func (m *MappedRows) Bytes() int64 {
 }
 
 // Warm reads every row from the file into the host's memory, in order, so
-// a row read later is not a read of the disk. It returns when all are in.
+// a row read later is not a read of the disk. It returns when all are in,
+// or when the file is closed: Close unmaps the rows, and a read of them
+// after that is a fault (a test that closed its model while its table was
+// still being read ended the process, 2027-01-01).
 func (m *MappedRows) Warm() {
 	const page, stride = 4096, 1 << 30
+	if f := m.file; f != nil {
+		f.mapMu.Lock()
+		if f.closing.Load() {
+			f.mapMu.Unlock()
+			return
+		}
+		f.warming.Add(1)
+		f.mapMu.Unlock()
+		defer f.warming.Done()
+	}
+	closing := func() bool { return m.file != nil && m.file.closing.Load() }
 	var read atomic.Uint64 // the bytes read are summed, so the reads are kept
 	for _, p := range m.parts {
 		// A stride at a time, a few of them at once: each is read in
@@ -237,6 +252,9 @@ func (m *MappedRows) Warm() {
 				defer wg.Done()
 				var x byte
 				for i := 0; i < len(d); i += page {
+					if i%(256*page) == 0 && closing() {
+						break
+					}
 					x ^= d[i]
 				}
 				read.Add(uint64(x))
@@ -262,7 +280,7 @@ func (s *File) MapRows(name string) (*MappedRows, error) {
 	if parts == nil {
 		parts = []part{{e, 0, e.Shape[0]}}
 	}
-	m := &MappedRows{row: int(e.rowBytes())}
+	m := &MappedRows{row: int(e.rowBytes()), file: s}
 	for _, p := range parts {
 		data, err := s.mapEntry(p.e)
 		if err != nil {

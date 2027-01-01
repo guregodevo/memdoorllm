@@ -140,3 +140,26 @@ func TestAddOne(t *testing.T) {
 		}
 	}
 }
+
+// Closing a file ends the reading of its mapped rows into memory and
+// waits for it: the rows are unmapped, and a read of them after that is a
+// fault that ends the process (a model closed while its lookup table was
+// still warming, 2027-01-01).
+func TestClosingAFileEndsTheWarmingOfItsRows(t *testing.T) {
+	big := make([]uint32, 1<<20) // 4 MiB: 1,024 pages
+	for i := range big {
+		big[i] = uint32(i)
+	}
+	for round := 0; round < 20; round++ {
+		st := openWith(t, map[string]Entry{"t": {"U32", []int{len(big) / 2, 2}, words(big...)}})
+		m, err := st.MapRows("t")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() { m.Warm(); close(done) }()
+		st.Close()
+		<-done
+		m.Warm() // after the close: nothing is read
+	}
+}
