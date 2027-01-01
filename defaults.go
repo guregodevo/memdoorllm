@@ -909,6 +909,12 @@ func resolveAffine8(b engine.Backend, st *safetensors.File, cfg qwen.Config, wei
 		float64(more)/1e9, 100*affine8Share, float64(device-weights)/1e9)
 }
 
+// severalDevices reports whether b holds a model over more than one device.
+func severalDevices(b engine.Backend) bool {
+	d, ok := b.(interface{ Devices() int })
+	return ok && d.Devices() > 1
+}
+
 // resolveFastPaths turns on, before the model loads, the fast paths
 // measured better for this backend and model, each one whose env var is
 // not set (an env var set, to 0 among others, decides it). It prints what
@@ -920,6 +926,13 @@ func resolveFastPaths(b engine.Backend, a arch, modelType string) {
 	}
 	var on []string
 	for k, v := range unsetFastPaths(defaultFastPaths(cuda, a, parallel), os.LookupEnv) {
+		if k == "MEMDOORLLM_CELLS" && severalDevices(b) {
+			// The store of a model on several devices, each layer's on its
+			// own, is tested on two CPU devices, which read each other's
+			// memory: until it has run on two GPUs it is asked for
+			// (MEMDOORLLM_CELLS=auto), and the conversations stay in pools.
+			continue
+		}
 		n, _ := strconv.Atoi(v)
 		applyFastPath(k, v, n)
 		if ggmlFastPath != nil {

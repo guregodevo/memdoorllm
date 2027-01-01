@@ -40,6 +40,13 @@ type cellInputs struct {
 	made map[string]engine.Tensor
 }
 
+// cellInputsOf names the stores that share their inputs: those of one
+// table on one device.
+type cellInputsOf struct {
+	table *engine.CellTable
+	dev   int
+}
+
 // once is f's tensor, the one the step being recorded has under name and at
 // if a layer before made it.
 func (s *cellStore) once(name string, at []int, f func() engine.Tensor) engine.Tensor {
@@ -64,12 +71,13 @@ func (s *cellStore) once(name string, at []int, f func() engine.Tensor) engine.T
 // CellStore is an empty store (engine.CellPooler).
 func (b *Backend) CellStore(t *engine.CellTable, hk, d, dv int) engine.CellStore {
 	if b.cellIns == nil {
-		b.cellIns = map[*engine.CellTable]*cellInputs{}
+		b.cellIns = map[cellInputsOf]*cellInputs{}
 	}
-	if b.cellIns[t] == nil {
-		b.cellIns[t] = &cellInputs{}
+	of := cellInputsOf{t, b.cur} // a device's layers share theirs
+	if b.cellIns[of] == nil {
+		b.cellIns[of] = &cellInputs{}
 	}
-	s := &cellStore{b: b, table: t, hk: hk, d: d, dv: dv, in: b.cellIns[t]}
+	s := &cellStore{b: b, table: t, hk: hk, d: d, dv: dv, in: b.cellIns[of]}
 	s.k = b.poolBuffer([]int{1, hk, t.Cells(), d}, false, C.GGML_TYPE_F16)
 	if dv > 0 {
 		s.v = b.poolBuffer([]int{1, hk, t.Cells(), dv}, false, C.GGML_TYPE_F16)
