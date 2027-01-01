@@ -2,7 +2,9 @@ package qwen35
 
 import (
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
+	"os"
 
 	"github.com/guregodevo/memdoorllm/blocks"
 	"github.com/guregodevo/memdoorllm/engine"
@@ -111,8 +113,33 @@ func loadRank(b engine.Backend, st *safetensors.File, prefix string, cfg qwen.Co
 		}
 	}
 	r.flip = b.FromFloats(flip, hd)
+	// Its values are its keys, read from an f16 cache: their products in
+	// f32 (ggml SetAccF32).
+	if s, ok := b.(interface{ SetAccF32(bool) }); ok {
+		s.SetAccF32(true)
+	}
+	exactGEMM()
 	a.Rank = r
 	return a, nil
+}
+
+// exactGEMM turns off TF32 in NVIDIA's libraries for this process, before
+// cuBLAS makes its handle (ggml-cuda makes it at the first product it
+// gives cuBLAS): an f32 product of several columns then keeps f32's 24
+// bits where TF32 keeps 10. A rank attention over compressed rows is f32
+// products of a prompt's queries by its keys, the Sinkhorn mixes and the
+// rows' scores: with TF32 DeepSeek V4.1's tiny models were 0.03 to 0.04
+// from the host pass on an RTX 5090 and 7 of 17 tests failed, without it
+// 0.0005 to 0.008 and the 16 that hold on a device pass (2027-01-01).
+// MEMDOORLLM_GGML_TF32=1 keeps TF32; an NVIDIA_TF32_OVERRIDE already set is
+// left as it is.
+func exactGEMM() {
+	if envvar.Getenv("MEMDOORLLM_GGML_TF32") == "1" {
+		return
+	}
+	if _, set := os.LookupEnv("NVIDIA_TF32_OVERRIDE"); !set {
+		os.Setenv("NVIDIA_TF32_OVERRIDE", "0")
+	}
 }
 
 // as is x in like's type.

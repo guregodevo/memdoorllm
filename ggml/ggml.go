@@ -34,6 +34,21 @@ package ggml
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 
+// memdoorllm_acc_f32 asks f32 accumulation of every product of an f16
+// matrix among t and the nodes it reads, depth deep, that asks for none.
+static void memdoorllm_acc_f32(struct ggml_tensor * t, int depth) {
+    if (t == NULL || depth < 0) {
+        return;
+    }
+    if (t->op == GGML_OP_MUL_MAT && t->src[0] != NULL && t->src[0]->type == GGML_TYPE_F16 &&
+            ggml_prec_get_acc(t) != GGML_PREC_F32) {
+        ggml_prec_set_acc(t, GGML_PREC_F32);
+    }
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        memdoorllm_acc_f32(t->src[i], depth - 1);
+    }
+}
+
 static struct ggml_context * memdoorllm_ctx(size_t mem) {
 	struct ggml_init_params p = { mem, NULL, true };
 	return ggml_init(p);
@@ -187,6 +202,8 @@ type Backend struct {
 	// repack is the CPU's weight-repacking buffer type, nil on a device:
 	// where a dense 4-bit weight goes as Q4_K (see q4K).
 	repack C.ggml_backend_buffer_type_t
+	// accF32: every product of an f16 matrix in f32 (SetAccF32).
+	accF32 bool
 	// scoresF32: attention's q·k in f32 (SetScoresF32).
 	scoresF32 bool
 	// fp4Q8: the FP4 experts' input quantized to 8 bits, not 4
@@ -1339,6 +1356,9 @@ func (b *Backend) op(dt engine.DType, shape []int, inputs []*tensor, fn func(ctx
 		b.newRec()
 	}
 	node := fn(b.rec)
+	if b.accF32 {
+		C.memdoorllm_acc_f32(node, 6)
+	}
 	restore(moved)
 	if ctxCheck {
 		noteNodeSite(node, stackNames(4))
@@ -4524,6 +4544,26 @@ var _ engine.SwiGLUClamper = (*Backend)(nil)
 // SetAttnSoftcap caps the attention's scores at c (c·tanh(s/c), Gemma 2's
 // attn_logit_softcapping) in every attention after it, 0 for none.
 func (b *Backend) SetAttnSoftcap(c float32) { b.softcap = c }
+
+// SetAccF32 sets whether every product of an f16 matrix (a cache's keys
+// by the queries, its values by the softmax) is accumulated in f32, as
+// llama.cpp asks of its attention (build_attn_mha). At the default
+// precision ggml-cuda adds such a product in f16 where the device's f16 is
+// fast, and gives it f16's 11 bits: on Blackwell, where its vector kernel
+// takes up to 8 columns, a token's attention was 1e-4 off a layer and
+// DeepSeek V4.1's tiny models' logits 0.01 to 0.04 from the host pass
+// (an RTX 5090, 2027-01-01; 0.0124 -> 0.0014 for the one product a lone
+// token reads). The CPU ignores it. MEMDOORLLM_GGML_ACC_F32=1 or 0 sets it
+// for every model instead.
+func (b *Backend) SetAccF32(on bool) {
+	switch envvar.Getenv("MEMDOORLLM_GGML_ACC_F32") {
+	case "1":
+		on = true
+	case "0":
+		on = false
+	}
+	b.accF32 = on
+}
 
 // SetScoresF32 sets whether attention's q·k is accumulated in f32
 // (scores): on for a model with no family, as the engine opens one.
