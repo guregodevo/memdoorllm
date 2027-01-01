@@ -193,6 +193,13 @@ func TestAPlanOverTwoGPUsSaysWhatEachHolds(t *testing.T) {
 	if p := planFor(a, qwen.Config{ModelType: "qwen4_moe"}, in); p.Layout[0].Last != 1 || p.Layout[0].Weights != 8e9 || p.BestSplit != 1 || p.BestHeld != [2]int64{7e9, 3e9} || !hasNote(p, "MEMDOORLLM_GGML_SPLIT=1") {
 		t.Errorf("split 2: layout %+v, best %d holding %v, notes %q", p.Layout, p.BestSplit, p.BestHeld, p.Notes)
 	}
+	// A layer stays with the layer whose rows it reads: the cut that
+	// evens the weights is not taken when it parts them.
+	rows := blocks.Model{Layers: []blocks.Layer{{}, {Ratio: 2, RowsFrom: 1, PickFrom: 1}, {Ratio: 2, RowsFrom: 1, PickFrom: 1}, {Ratio: 2, RowsFrom: 1, PickFrom: 1}}}
+	even := layerWeights{layers: []int64{1e9, 1e9, 1e9, 1e9}}
+	if k, _ := even.bestSplit(rows, 1, 0); k != 1 {
+		t.Errorf("layers 1 to 3 read layer 1's rows: the first %d layers on the first device, want 1", k)
+	}
 	// One GPU: no layout, and the two-GPU fast path is off.
 	in.Split, in.Devices = 0, 1
 	if p := planFor(a, qwen.Config{ModelType: "qwen4_moe"}, in); len(p.Layout) != 0 || slices.Contains(p.FastPaths, "MEMDOORLLM_ROW_GROUPS=2") {
