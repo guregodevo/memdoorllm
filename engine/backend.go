@@ -141,6 +141,15 @@ type KVAppender interface {
 	AppendKV(buf, view Tensor, n int, x Tensor) (newBuf, newView Tensor)
 }
 
+// CacheCutter is implemented by backends that cut a cache back to a prefix
+// where it lies: no copy of what is kept, and the next append writes after
+// it in the same buffer.
+type CacheCutter interface {
+	// CutCache is cache [B, H, L, D] at its first n tokens, the longer one
+	// let go by the caller; false when cache is not cut in place.
+	CutCache(cache Tensor, n int) (Tensor, bool)
+}
+
 // PoolWriter is a pool that writes k [B, Hk, 1, D] at row j's slot idx[j]
 // (ints), after the writes before it in the step: where a step's own
 // results go other than at its tokens.

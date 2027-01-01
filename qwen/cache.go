@@ -296,10 +296,21 @@ func (c *KVCache) Truncate(b engine.Backend, n int) {
 	if n >= c.K.Shape()[2] {
 		return
 	}
-	c.K = b.Slice(c.K, 2, 0, n)
+	c.K = cutCache(b, c.K, n)
 	if c.V != nil {
-		c.V = b.Slice(c.V, 2, 0, n)
+		c.V = cutCache(b, c.V, n)
 	}
+}
+
+// cutCache is the first n tokens of a cache: where they lie on a backend
+// that cuts a cache in place, a slice otherwise.
+func cutCache(b engine.Backend, t engine.Tensor, n int) engine.Tensor {
+	if cc, ok := b.(engine.CacheCutter); ok {
+		if out, ok := cc.CutCache(t, n); ok {
+			return out
+		}
+	}
+	return b.Slice(t, 2, 0, n)
 }
 
 // Tensors returns the live K/V tensors (none while empty).
