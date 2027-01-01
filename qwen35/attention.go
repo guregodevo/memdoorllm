@@ -54,6 +54,9 @@ type Attention struct {
 	RopeTraditional bool
 	// NoRope: q and k are not rotated (blocks.Layer.NoRope).
 	NoRope bool
+	// RopeLast: the RopeDims values rotated are a head's last, turned where
+	// they are (engine.HeadRoPE); false: its first.
+	RopeLast bool
 	// QKNormAfterRope: the per-head q and k norms run on the rotated q and
 	// k (Hunyuan's), not before RoPE; set by the engine's self-check.
 	QKNormAfterRope bool
@@ -764,10 +767,25 @@ func (a *Attention) rope(b engine.Backend, x engine.Tensor, offset int) engine.T
 	if a.NoRope {
 		return x
 	}
+	if a.RopeLast {
+		return a.within(b, x, false, func() engine.Tensor { return a.ropeFirst(b, x, offset) })
+	}
+	return a.ropeFirst(b, x, offset)
+}
+
+// ropeFirst is rope over a head's first RopeDims values.
+func (a *Attention) ropeFirst(b engine.Backend, x engine.Tensor, offset int) engine.Tensor {
 	if a.RopeFreqs != nil {
 		return b.RoPEFreqs(x, a.RopeDims, a.RopeTraditional, 1.0, offset, a.RopeFreqs)
 	}
 	return b.RoPE(x, a.RopeDims, a.RopeTraditional, a.RopeBase, 1.0, offset)
+}
+
+// within is rope's RoPE of x turning each head's last RopeDims values where
+// they are (engine.HeadRoPE), back for the inverse turn. b is the backend.
+func (a *Attention) within(b any, x engine.Tensor, back bool, rope func() engine.Tensor) engine.Tensor {
+	sh := x.Shape()
+	return b.(engine.HeadRoPE).RoPEWithin(sh[len(sh)-1]-a.RopeDims, back, rope)
 }
 
 // ropePositions is rope with token i of x at pos[i] (engine.RowAttention).
@@ -775,6 +793,13 @@ func (a *Attention) ropePositions(ra engine.RowAttention, x engine.Tensor, pos [
 	if a.NoRope {
 		return x
 	}
+	if a.RopeLast {
+		return a.within(ra, x, false, func() engine.Tensor { return a.ropePositionsFirst(ra, x, pos) })
+	}
+	return a.ropePositionsFirst(ra, x, pos)
+}
+
+func (a *Attention) ropePositionsFirst(ra engine.RowAttention, x engine.Tensor, pos []int) engine.Tensor {
 	if a.RopeFreqs != nil {
 		return ra.(engine.RowRoPEFreqs).RoPEPositionsFreqs(x, a.RopeDims, a.RopeTraditional, 1.0, pos, a.RopeFreqs)
 	}
@@ -787,6 +812,13 @@ func (a *Attention) ropeRows(rr engine.RowRoPE, x engine.Tensor, pos []int) engi
 	if a.NoRope {
 		return x
 	}
+	if a.RopeLast {
+		return a.within(rr, x, false, func() engine.Tensor { return a.ropeRowsFirst(rr, x, pos) })
+	}
+	return a.ropeRowsFirst(rr, x, pos)
+}
+
+func (a *Attention) ropeRowsFirst(rr engine.RowRoPE, x engine.Tensor, pos []int) engine.Tensor {
 	if a.RopeFreqs != nil {
 		return rr.(engine.RowRoPEFreqs).RoPERowsFreqs(x, a.RopeDims, a.RopeTraditional, 1.0, pos, a.RopeFreqs)
 	}

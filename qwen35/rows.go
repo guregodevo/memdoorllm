@@ -150,7 +150,13 @@ func loadRows(b engine.Backend, st *safetensors.File, prefix string, cfg qwen.Co
 func (r *Rows) rotated(b engine.Backend, a *Attention, x engine.Tensor, first, step int) engine.Tensor {
 	n, D := x.Shape()[1], x.Shape()[2]
 	x = b.Transpose(a.Rank.front(b, b.Reshape(x, 1, n, 1, D)), 0, 2, 1, 3)
-	return b.RoPEFreqs(x, a.RopeDims, a.RopeTraditional, float32(step), first/step, a.RopeFreqs)
+	rope := func() engine.Tensor {
+		return b.RoPEFreqs(x, a.RopeDims, a.RopeTraditional, float32(step), first/step, a.RopeFreqs)
+	}
+	if a.RopeLast {
+		return a.within(b, x, false, rope)
+	}
+	return rope()
 }
 
 // make adds the slots of x's L tokens at offset to the layer's caches and
@@ -484,7 +490,13 @@ func RowsBatched(b engine.Backend) bool {
 func (r *Rows) rotatedAt(b engine.Backend, a *Attention, x, pos engine.Tensor) engine.Tensor {
 	n, D := x.Shape()[1], x.Shape()[2]
 	x = b.Transpose(a.Rank.front(b, b.Reshape(x, 1, n, 1, D)), 0, 2, 1, 3)
-	return b.(engine.SlotGatherer).RoPEAtFreqs(x, a.RopeDims, a.RopeTraditional, 1.0, pos, a.RopeFreqs)
+	rope := func() engine.Tensor {
+		return b.(engine.SlotGatherer).RoPEAtFreqs(x, a.RopeDims, a.RopeTraditional, 1.0, pos, a.RopeFreqs)
+	}
+	if a.RopeLast {
+		return a.within(b, x, false, rope)
+	}
+	return rope()
 }
 
 // makeBatch is make for B conversations' next tokens x [1, B, hidden], row

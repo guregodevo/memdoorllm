@@ -247,6 +247,17 @@ type RowRoPE interface {
 	RoPERows(x Tensor, dims int, traditional bool, base, scale float32, pos []int) Tensor
 }
 
+// HeadRoPE is a backend whose RoPE turns the dims values of a head from
+// offs on and leaves the others where they are, forward or back (the
+// inverse turn): every RoPE made inside rope is that one. A model whose
+// rotated values are a head's last ones (DeepSeek V4.1's) is then rotated
+// in place, as llama.cpp's graph does (ggml_rope_set_offset,
+// ggml_rope_ext_back), where it was moved to the front and back by a slice
+// and a concat each way.
+type HeadRoPE interface {
+	RoPEWithin(offs int, back bool, rope func() Tensor) Tensor
+}
+
 // RowRoPEFreqs is RowAttention's and RowRoPE's RoPE with explicit per-dim
 // frequencies, as RoPEFreqs (theta_i = pos*scale/freqs[i]): a scaled RoPE
 // (Llama 3's, linear) in a batched step.

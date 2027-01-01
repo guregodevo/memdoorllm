@@ -182,6 +182,9 @@ import (
 // Backend is one ggml backend (CPU, or the device MEMDOORLLM_GGML_DEVICE names)
 // behind the engine's interface. One generation at a time, as the others.
 type Backend struct {
+	// ropeOffs and ropeBack are RoPEWithin's, for the RoPE being made.
+	ropeOffs int
+	ropeBack bool
 	// graphPeak is GraphPeak's: the largest layout since it was read.
 	graphPeak int64
 	// recGen counts the recording contexts: a tensor's view is of one.
@@ -4197,13 +4200,50 @@ func (b *Backend) ropeRows(x engine.Tensor, dims int, traditional bool, base, sc
 	if traditional {
 		mode = C.GGML_ROPE_TYPE_NORMAL
 	}
+	offs, back := b.ropeWithin()
 	return b.op(engine.F32, tx.shape, []*tensor{tx, tpos, freqs}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		var c *C.struct_ggml_tensor
 		if freqs != nil {
 			c = f32(ctx, freqs)
 		}
-		return C.ggml_rope_ext(ctx, contig(ctx, f32(ctx, tx)), tpos.t, c, C.int(dims), mode, 0, C.float(base), C.float(scale), 0, 1, 32, 1)
+		return ropeOp(ctx, contig(ctx, f32(ctx, tx)), tpos.t, c, C.int(dims), mode, C.float(base), C.float(scale), offs, back)
 	})
+}
+
+// RoPEWithin is engine.HeadRoPE: the RoPEs made inside rope turn dims
+// values of a head from offs on, back for the inverse turn.
+func (b *Backend) RoPEWithin(offs int, back bool, rope func() engine.Tensor) engine.Tensor {
+	b.mu.Lock()
+	b.ropeOffs, b.ropeBack = offs, back
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		b.ropeOffs, b.ropeBack = 0, false
+		b.mu.Unlock()
+	}()
+	return rope()
+}
+
+// ropeWithin is what RoPEWithin set for the RoPE being made.
+func (b *Backend) ropeWithin() (offs int, back bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.ropeOffs, b.ropeBack
+}
+
+// ropeOp is ggml's rope of x at pos, from offs on in each head, back for
+// the inverse turn.
+func ropeOp(ctx *C.struct_ggml_context, x, pos, c *C.struct_ggml_tensor, dims, mode C.int, base, scale C.float, offs int, back bool) *C.struct_ggml_tensor {
+	var r *C.struct_ggml_tensor
+	if back {
+		r = C.ggml_rope_ext_back(ctx, x, pos, c, dims, mode, 0, base, scale, 0, 1, 32, 1)
+	} else {
+		r = C.ggml_rope_ext(ctx, x, pos, c, dims, mode, 0, base, scale, 0, 1, 32, 1)
+	}
+	if offs > 0 {
+		r = C.ggml_rope_set_offset(r, C.int(offs))
+	}
+	return r
 }
 
 func (b *Backend) ropeAt(tx *tensor, dims int, traditional bool, base, scale float32, tpos, freqs *tensor) engine.Tensor {
@@ -4211,6 +4251,7 @@ func (b *Backend) ropeAt(tx *tensor, dims int, traditional bool, base, scale flo
 	if traditional {
 		mode = C.GGML_ROPE_TYPE_NORMAL
 	}
+	offs, back := b.ropeWithin()
 	return b.op(engine.F32, tx.shape, []*tensor{tx, tpos, freqs}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		x := f32(ctx, tx)
 		// memdoorllm [B,H,L,D] is ne (D,L,H,B); rope wants (D,H,L,B). With one
@@ -4227,7 +4268,7 @@ func (b *Backend) ropeAt(tx *tensor, dims int, traditional bool, base, scale flo
 		if freqs != nil {
 			fr = f32(ctx, freqs)
 		}
-		r := C.ggml_rope_ext(ctx, swap(x), tpos.t, fr, C.int(dims), mode, 0, C.float(base), C.float(scale), 0, 1, 32, 1)
+		r := ropeOp(ctx, swap(x), tpos.t, fr, C.int(dims), mode, C.float(base), C.float(scale), offs, back)
 		return swap(r)
 	})
 }
