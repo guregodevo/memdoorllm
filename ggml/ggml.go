@@ -1329,7 +1329,7 @@ func (b *Backend) op(dt engine.DType, shape []int, inputs []*tensor, fn func(ctx
 				ins = append(ins, fmt.Sprintf("%v/%d", in.shape, in.dt))
 			}
 		}
-		fmt.Fprintf(os.Stderr, "ggml op %s:%d %s -> %v\n", file[strings.LastIndex(file, "/")+1:], line, strings.Join(ins, " "), shape)
+		fmt.Fprintf(os.Stderr, "ggml op %s:%d %s -> %v at %s\n", file[strings.LastIndex(file, "/")+1:], line, strings.Join(ins, " "), shape, modelSite())
 	}
 	var moved []crossing
 	if len(b.devs) > 1 {
@@ -2115,6 +2115,23 @@ var (
 	// and stops at the first NaN or Inf, naming the op that made it.
 	check = envvar.Getenv("MEMDOORLLM_GGML_CHECK") == "1"
 )
+
+// modelSite is the first caller outside this package, file:line: the
+// model's line that asked for the op being traced. A step's nodes are
+// counted by it before a kernel is written (playbook 6.14).
+func modelSite() string {
+	pc := make([]uintptr, 16)
+	frames := runtime.CallersFrames(pc[:runtime.Callers(3, pc)])
+	for {
+		f, more := frames.Next()
+		if !strings.Contains(f.Function, "/ggml.") {
+			return fmt.Sprintf("%s:%d", f.File[strings.LastIndex(f.File, "/")+1:], f.Line)
+		}
+		if !more {
+			return "?"
+		}
+	}
+}
 
 // devFree is the free memory of the backend's device in bytes, 0 when it
 // names none.
@@ -3892,6 +3909,69 @@ func (b *Backend) StreamCombine(h, x, scaled engine.Tensor, at, hc int) engine.T
 
 var _ engine.StreamMixer = (*Backend)(nil)
 
+// sinkOps takes Sinkhorn hyper-connections as ggml's ops for them
+// (ggml_dsv4_hc_comb, _pre, _post), as llama.cpp's graph does: one kernel
+// where the softmax and each normalization were a mean, two scales and a
+// division. DeepSeek V4.1 Flash's step alone was ~19,000 kernels, 37% of
+// them scales and 17% divisions (two RTX PRO 6000, 2027-01-01).
+// MEMDOORLLM_GGML_SINK_OPS=0 builds them from the small ops. Read at each
+// graph build.
+func sinkOps() bool { return envvar.Getenv("MEMDOORLLM_GGML_SINK_OPS") != "0" }
+
+// SinkComb is engine.SinkhornMixer's matrix. ggml's op is written for 4
+// streams.
+func (b *Backend) SinkComb(raw, scale, base engine.Tensor, eps float32, iters, hc int) engine.Tensor {
+	tr, ts, tb := as(raw), as(scale), as(base)
+	nd, M := len(tr.shape), (2+hc)*hc
+	if !sinkOps() || hc != 4 || iters < 1 || nd > 4 || tr.shape[nd-1] != M || len(ts.shape) != 1 || ts.shape[0] < 3 || len(tb.shape) != 1 || tb.shape[0] != M {
+		return nil
+	}
+	rows := rowsOf(tr.shape)
+	return b.op(engine.F32, []int{rows, hc, hc}, []*tensor{tr, ts, tb}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		m2 := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tr)), C.int64_t(M), C.int64_t(rows))
+		return C.ggml_dsv4_hc_comb(ctx, m2, f32(ctx, ts), f32(ctx, tb), C.float(eps), C.int32_t(iters))
+	})
+}
+
+// SinkRead is engine.SinkhornMixer's read of the streams.
+func (b *Backend) SinkRead(h, pre engine.Tensor, hc int) engine.Tensor {
+	th, tp := as(h), as(pre)
+	nd := len(th.shape)
+	if !sinkOps() || nd > 4 || th.shape[nd-1]%hc != 0 || tp.shape[len(tp.shape)-1] != hc || rowsOf(tp.shape) != rowsOf(th.shape) {
+		return nil
+	}
+	D, rows := th.shape[nd-1]/hc, rowsOf(th.shape)
+	shape := append(append([]int(nil), th.shape[:nd-1]...), D)
+	return b.op(engine.F32, shape, []*tensor{th, tp}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		x3 := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, th)), C.int64_t(D), C.int64_t(hc), C.int64_t(rows))
+		w2 := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tp)), C.int64_t(hc), C.int64_t(rows))
+		m := ne(shape)
+		return C.ggml_reshape_4d(ctx, C.ggml_dsv4_hc_pre(ctx, x3, w2), m[0], m[1], m[2], m[3])
+	})
+}
+
+// SinkWrite is engine.SinkhornMixer's write back to the streams.
+func (b *Backend) SinkWrite(h, x, post, comb engine.Tensor, hc int) engine.Tensor {
+	th, tx, tp, tc := as(h), as(x), as(post), as(comb)
+	nd := len(th.shape)
+	if !sinkOps() || nd > 4 || th.shape[nd-1]%hc != 0 {
+		return nil
+	}
+	D, rows := th.shape[nd-1]/hc, rowsOf(th.shape)
+	if tx.shape[len(tx.shape)-1] != D || rowsOf(tx.shape) != rows || tp.shape[len(tp.shape)-1] != hc || rowsOf(tp.shape) != rows || !slices.Equal(tc.shape, []int{rows, hc, hc}) {
+		return nil
+	}
+	return b.op(engine.F32, th.shape, []*tensor{th, tx, tp, tc}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		x2 := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tx)), C.int64_t(D), C.int64_t(rows))
+		h3 := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, th)), C.int64_t(D), C.int64_t(hc), C.int64_t(rows))
+		p2 := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tp)), C.int64_t(hc), C.int64_t(rows))
+		m := ne(th.shape)
+		return C.ggml_reshape_4d(ctx, C.ggml_dsv4_hc_post(ctx, x2, h3, p2, contig(ctx, f32(ctx, tc))), m[0], m[1], m[2], m[3])
+	})
+}
+
+var _ engine.SinkhornMixer = (*Backend)(nil)
+
 func (b *Backend) LayerNorm(x, weight, bias engine.Tensor, eps float32) engine.Tensor {
 	tx, tw, tb := as(x), as(weight), as(bias)
 	return b.op(engine.F32, tx.shape, []*tensor{tx, tw, tb}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
@@ -4389,6 +4469,34 @@ func (b *Backend) LinearW(x, w engine.Tensor) engine.Tensor {
 
 var _ engine.DenseLinear = (*Backend)(nil)
 
+// groupLinear (MEMDOORLLM_GGML_GROUP_LINEAR=0 turns it off) takes a
+// projection in groups as one ggml_mul_mat over the groups. DeepSeek V4.1
+// Flash's attention output as 8 projections and the 7 concats that joined
+// them was ~23 kernels a layer, 40 layers a step (2027-01-01).
+func groupLinear() bool { return envvar.Getenv("MEMDOORLLM_GGML_GROUP_LINEAR") != "0" }
+
+// LinearGroups is engine.GroupedLinear's projection: the weight read as
+// [in, out, groups] where it lies, the rows' groups as its batches.
+func (b *Backend) LinearGroups(x, w engine.Tensor, groups int) engine.Tensor {
+	tx, tw := as(x), as(w)
+	nd := len(tx.shape)
+	if !groupLinear() || groups < 1 || nd > 4 || len(tw.shape) != 2 || tw.shape[0]%groups != 0 || tx.shape[nd-1] != groups*tw.shape[1] {
+		return nil
+	}
+	in, out, rows := tw.shape[1], tw.shape[0]/groups, rowsOf(tx.shape)
+	shape := append(append([]int(nil), tx.shape[:nd-1]...), groups*out)
+	return b.op(engine.F32, shape, []*tensor{tx, tw}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		w3 := C.ggml_reshape_3d(ctx, tw.t, C.int64_t(in), C.int64_t(out), C.int64_t(groups))
+		x3 := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tx)), C.int64_t(in), C.int64_t(groups), C.int64_t(rows))
+		y := C.ggml_mul_mat(ctx, w3, C.ggml_cont(ctx, C.ggml_permute(ctx, x3, 0, 2, 1, 3))) // [out, rows, groups]
+		y = C.ggml_cont_2d(ctx, C.ggml_permute(ctx, y, 0, 2, 1, 3), C.int64_t(out*groups), C.int64_t(rows))
+		m := ne(shape)
+		return C.ggml_reshape_4d(ctx, y, m[0], m[1], m[2], m[3])
+	})
+}
+
+var _ engine.GroupedLinear = (*Backend)(nil)
+
 // SwiGLUClamped is gpt-oss's SwiGLU (engine.ClampedSwiGLU), one op.
 func (b *Backend) SwiGLUClamped(gate, up engine.Tensor, alpha, limit float32) engine.Tensor {
 	return b.binary(gate, up, func(ctx *C.struct_ggml_context, x, y *C.struct_ggml_tensor) *C.struct_ggml_tensor {
@@ -4397,6 +4505,21 @@ func (b *Backend) SwiGLUClamped(gate, up engine.Tensor, alpha, limit float32) en
 }
 
 var _ engine.ClampedSwiGLU = (*Backend)(nil)
+
+// SwiGLUClamp is DeepSeek V4's clamped SwiGLU (engine.SwiGLUClamper), one
+// op: as three minimums of two subtractions and a relu each, two scales, a
+// SiLU and a product it was 13 kernels an expert layer.
+// MEMDOORLLM_GGML_SWIGLU_CLAMP=0 builds it from those.
+func (b *Backend) SwiGLUClamp(gate, up engine.Tensor, limit float32) engine.Tensor {
+	if envvar.Getenv("MEMDOORLLM_GGML_SWIGLU_CLAMP") == "0" || !slices.Equal(as(gate).shape, as(up).shape) {
+		return nil
+	}
+	return b.binary(gate, up, func(ctx *C.struct_ggml_context, x, y *C.struct_ggml_tensor) *C.struct_ggml_tensor {
+		return C.ggml_swiglu_clamp(ctx, contig(ctx, x), contig(ctx, y), C.float(limit))
+	}, false)
+}
+
+var _ engine.SwiGLUClamper = (*Backend)(nil)
 
 // SetAttnSoftcap caps the attention's scores at c (c·tanh(s/c), Gemma 2's
 // attn_logit_softcapping) in every attention after it, 0 for none.

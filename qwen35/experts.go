@@ -401,6 +401,11 @@ func (e *Experts) ForwardFrom(b engine.Backend, x, stream engine.Tensor) engine.
 // swigluClamp is DeepSeek V4's clamped SwiGLU: silu(min(g, limit)) · u, u
 // within ±limit.
 func swigluClamp(b engine.Backend, g, u engine.Tensor, limit float32) engine.Tensor {
+	if sc, ok := b.(engine.SwiGLUClamper); ok {
+		if h := sc.SwiGLUClamp(g, u, limit); h != nil {
+			return h
+		}
+	}
 	lo := b.(engine.LoopOps)
 	lim := b.FromFloats([]float32{limit}, 1)
 	u = b.ScalarMul(lo.Minimum(b.ScalarMul(lo.Minimum(u, lim), -1), lim), -1) // max(min(u, l), -l)
