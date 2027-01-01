@@ -6,6 +6,7 @@ import (
 
 	"github.com/guregodevo/memdoorllm/blocks"
 	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"github.com/guregodevo/memdoorllm/qwen"
 	"github.com/guregodevo/memdoorllm/safetensors"
 )
@@ -437,6 +438,16 @@ func (a *Attention) forwardRows(b engine.Backend, x engine.Tensor, cache, rowsC,
 	if hasDT {
 		dt = rr.DTypeOf(q)
 	}
+	if out, ok := a.rowsFlash(b, q, k, rows, mask, L, T); ok {
+		if hasDT {
+			out = b.Cast(out, dt)
+		}
+		out = b.Reshape(b.Transpose(out, 0, 2, 1, 3), 1, L, H*hd)
+		if AttnSeen != nil {
+			AttnSeen(q, k, k, out)
+		}
+		return a.Rank.out(b, a, out, positions(offset, L))
+	}
 	keys := b.Reshape(b.Concat(b.Cast(k, engine.F32), b.Cast(rows, engine.F32), 2), 1, T, hd)
 	scores := b.ScalarMul(b.MatMul(b.Reshape(b.Cast(q, engine.F32), 1, H*L, hd), b.Transpose(keys, 0, 2, 1)), a.Scale)
 	scores = b.Add(b.Reshape(scores, H, L, T), mask)
@@ -452,6 +463,43 @@ func (a *Attention) forwardRows(b engine.Backend, x engine.Tensor, cache, rowsC,
 	}
 	return a.Rank.out(b, a, out, positions(offset, L))
 }
+
+// rowsFlash is forwardRows' attention as one op that holds no scores
+// (engine.MaskedAttention, ggml's flash attention with the layer's sinks),
+// as llama.cpp builds it (deepseek4.cpp build_attn_mha): q [1, H, L, hd]
+// over the window's keys k [1, 1, Tk, hd] then the rows [1, 1, Tr, hd],
+// the values the keys, under mask [L, T] -> [1, H, L, hd]. Computed as
+// scores, a concat with the sink and a softmax, a 1,024-token chunk at
+// 12k tokens held four nodes of 3 GB, [T, L, 64] in f32, and a 26k prompt
+// found no room on two 96 GB cards (2027-01-01). The keys are padded to
+// the kernel's multiple, the padding masked. ok false where the backend
+// has no such op for these shapes.
+func (a *Attention) rowsFlash(b engine.Backend, q, k, rows, mask engine.Tensor, L, T int) (engine.Tensor, bool) {
+	ma, ok := b.(engine.MaskedAttention)
+	rr, hasDT := b.(engine.RawReader)
+	if !ok || !hasDT || !rowsFlashOn {
+		return nil, false
+	}
+	keys := b.Concat(k, b.Cast(rows, rr.DTypeOf(k)), 2)
+	if pad := (flashKeys - T%flashKeys) % flashKeys; pad > 0 {
+		hd := a.HeadDim
+		keys = b.Concat(keys, b.Cast(engine.Zeros(b, 1, 1, pad, hd), rr.DTypeOf(k)), 2)
+		inf := make([]float32, L*pad)
+		for i := range inf {
+			inf[i] = float32(math.Inf(-1))
+		}
+		mask = b.Concat(mask, b.FromFloats(inf, L, pad), 1)
+	}
+	defer a.sinks(b)()
+	return ma.SDPAMasked(q, keys, keys, a.Scale, mask, 0)
+}
+
+// flashKeys is the multiple of keys ggml-cuda's flash kernel for heads 512
+// wide takes (ggml flashHeads).
+const flashKeys = 256
+
+// rowsFlashOn is MEMDOORLLM_ROWS_FLASH, 0 for the scores held (rowsFlash).
+var rowsFlashOn = envvar.Getenv("MEMDOORLLM_ROWS_FLASH") != "0"
 
 // A batched step (AGENTS.md rules 3 and 3a): B conversations' next tokens
 // in one forward whose nodes do not grow with B, and no host-made value but

@@ -4649,10 +4649,10 @@ func SetFreshFlash(on bool) bool {
 func (b *Backend) SDPAMasked(q, k, v engine.Tensor, scale float32, mask engine.Tensor, keep int) (engine.Tensor, bool) {
 	tq, tk, tv := as(q), as(k), as(v)
 	H, Lq, Dv := tq.shape[1], tq.shape[2], tv.shape[3]
-	if !freshFlash || b.flash || b.cpu || Lq < 32 || tq.shape[0] != 1 || tk.kv8() || tv.kv8() || b.sinks != nil || !flashHeads(tk.shape[3], Dv, H, tk.shape[1], tk.shape[2]) {
+	if !freshFlash || b.flash || b.cpu || Lq < 32 || tq.shape[0] != 1 || tk.kv8() || tv.kv8() || !flashHeads(tk.shape[3], Dv, H, tk.shape[1], tk.shape[2]) {
 		return nil, false
 	}
-	if ps := as(mask).picked; ps != nil && b.JITAvailable() {
+	if ps := as(mask).picked; ps != nil && b.sinks == nil && b.JITAvailable() {
 		if out := b.sdpaPicked(q, k, v, scale, ps); out != nil {
 			return out, true
 		}
@@ -4675,12 +4675,28 @@ var promptSparse = envvar.Getenv("MEMDOORLLM_GGML_PROMPT_SPARSE") == "1"
 func (b *Backend) sdpaMasked(q, k, v engine.Tensor, scale float32, mask engine.Tensor, keep int) engine.Tensor {
 	tq, tk, tv, tm := as(q), as(k), as(v), as(mask)
 	H, Lq, Dv := tq.shape[1], tq.shape[2], tv.shape[3]
-	return b.op(engine.F32, []int{1, H, Lq, Dv}, []*tensor{tq, tk, tv, tm}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
-		kk := C.ggml_cast(ctx, contig(ctx, tk.t), C.GGML_TYPE_F16)
-		vv := C.ggml_cast(ctx, contig(ctx, tv.t), C.GGML_TYPE_F16) // a value cache kept transposed, copied back
+	// The layer's sinks (SetSinks), as llama.cpp gives them to the kernel.
+	sk := b.sinks
+	// f16 as the kernel reads it: keys and values that are, are read
+	// where they lie (AGENTS.md rule 22).
+	half := func(ctx *C.struct_ggml_context, t *C.struct_ggml_tensor) *C.struct_ggml_tensor {
+		if t = contig(ctx, t); t._type == C.GGML_TYPE_F16 {
+			return t
+		}
+		return C.ggml_cast(ctx, t, C.GGML_TYPE_F16)
+	}
+	return b.op(engine.F32, []int{1, H, Lq, Dv}, withSinks([]*tensor{tq, tk, tv, tm}, sk), func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		kk := half(ctx, tk.t)
+		vv := kk
+		if tv.t != tk.t {
+			vv = half(ctx, tv.t) // a value cache kept transposed, copied back
+		}
 		m := C.ggml_cast(ctx, contig(ctx, tm.t), C.GGML_TYPE_F16)
 		r := C.ggml_flash_attn_ext(ctx, f32(ctx, tq), kk, vv, m, C.float(scale), 0, C.float(b.softcap)) // ne (Dv, H, Lq, 1)
 		C.ggml_prec_set_acc(r, C.GGML_PREC_F32)
+		if sk != nil {
+			C.ggml_flash_attn_ext_set_sinks(r, sk.t)
+		}
 		if keep > 0 {
 			C.ggml_flash_attn_ext_set_n_kv_max(r, C.int32_t(keep))
 		}
