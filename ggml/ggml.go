@@ -4783,6 +4783,41 @@ func (b *Backend) sdpaMasked(q, k, v engine.Tensor, scale float32, mask engine.T
 
 var _ engine.MaskedAttention = (*Backend)(nil)
 
+// CanSDPAStep reports whether SDPAStep has an op for H heads d wide over N
+// gathered keys (engine.StepAttention).
+func (b *Backend) CanSDPAStep(H, N, d int) bool {
+	return freshFlash && !b.flash && !b.cpu && flashHeads(d, d, H, 1, N)
+}
+
+// SDPAStep is a decode step's attention over each row's gathered keys as
+// one flash attention with the layer's sinks (engine.StepAttention), a
+// row a stream of the op, as llama.cpp's step is one fused node a layer
+// (build_attn_mha): q [1, H, B, d] read as it lies, keys [B, N, d], mask
+// [B, N] -> [B, 1, H, d]. As a product, a sink joined, a softmax and a
+// product it was 16 kernels a layer of DeepSeek V4.1 Flash's step.
+func (b *Backend) SDPAStep(q, keys engine.Tensor, scale float32, mask engine.Tensor) engine.Tensor {
+	tq, tk, tm := as(q), as(keys), as(mask)
+	H, B, D, N := tq.shape[1], tq.shape[2], tq.shape[3], tk.shape[1]
+	sk := b.sinks
+	return b.op(engine.F32, []int{B, 1, H, D}, withSinks([]*tensor{tq, tk, tm}, sk), func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		kk := contig(ctx, tk.t)
+		if kk._type != C.GGML_TYPE_F16 {
+			kk = C.ggml_cast(ctx, kk, C.GGML_TYPE_F16)
+		}
+		kk = C.ggml_reshape_4d(ctx, kk, C.int64_t(D), C.int64_t(N), 1, C.int64_t(B))
+		m := C.ggml_reshape_4d(ctx, C.ggml_cast(ctx, contig(ctx, tm.t), C.GGML_TYPE_F16), C.int64_t(N), 1, 1, C.int64_t(B))
+		qq := C.ggml_permute(ctx, f32(ctx, tq), 0, 3, 2, 1)                                   // ne (D, 1, H, B), a view
+		r := C.ggml_flash_attn_ext(ctx, qq, kk, kk, m, C.float(scale), 0, C.float(b.softcap)) // ne (D, H, 1, B)
+		C.ggml_prec_set_acc(r, C.GGML_PREC_F32)
+		if sk != nil {
+			C.ggml_flash_attn_ext_set_sinks(r, sk.t)
+		}
+		return r
+	})
+}
+
+var _ engine.StepAttention = (*Backend)(nil)
+
 // SDPARows is one decode step's attention for B conversations in one op
 // (engine.RowAttention): row j of q [B, H, 1, D] over its own cache's keys
 // and values ks[j], vs[j] [1, Hk, Lj, D], as SDPA's three ops read them
