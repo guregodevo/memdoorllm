@@ -599,6 +599,10 @@ func planFor(a arch, cfg qwen.Config, in planIn) Plan {
 	}
 	if p.Devices > 1 {
 		n := len(in.weights.layers)
+		if in.Split == 0 && p.Devices == 2 && n > 1 {
+			// As a load splits them with no flag (qwen35.SplitFirst).
+			in.Split, _ = in.weights.bestSplit(*in.desc, 1, 2048)
+		}
 		p.Layout = in.weights.over(*in.desc, qwen35.LayerSplit(n, p.Devices, in.Split), p.Devices)
 		if p.Devices == 2 && n > 1 {
 			k, held := in.weights.bestSplit(*in.desc, p.Streams, context)
