@@ -154,6 +154,13 @@ func loadRows(b engine.Backend, st *safetensors.File, prefix string, cfg qwen.Co
 		}
 	}
 	a.rows = r
+	if l.PickFrom == i {
+		_, op := b.(engine.IndexScorer)
+		if can, ok := b.(engine.IndexScoresFor); ok {
+			op = can.CanIndexScores(d.Rows.IndexHeads, d.Rows.IndexDim)
+		}
+		indexOpCard.Store(op)
+	}
 	if can, ok := b.(engine.MaskedAttentionFor); ok {
 		rowsFlashCard.Store(rowsFlashOn && can.CanSDPAMasked(a.NHeads, 1, flashKeys, flashKeys, a.HeadDim))
 	}
@@ -602,6 +609,11 @@ func (a *Attention) rowsFlashFor(b engine.Backend, L int) bool {
 // plan made without one counts the scores held.
 var rowsFlashCard atomic.Bool
 
+// indexOpCard: the backend a model that picks rows was loaded on takes its
+// index scores as one op (engine.IndexScorer), so a plan counts a score a
+// row; else a score an index head, as the three ops hold.
+var indexOpCard atomic.Bool
+
 // flashKeys is the multiple of keys ggml-cuda's flash kernel for heads 512
 // wide takes (ggml flashHeads).
 const flashKeys = 256
@@ -904,7 +916,7 @@ func RowsPromptBytes(d blocks.Model, heads, chunk, context int) int64 {
 		}
 		if l.PickFrom == i {
 			ih := int64(d.Rows.IndexHeads)
-			if indexOpOn {
+			if indexOpOn && indexOpCard.Load() {
 				ih = 1
 			}
 			n += ih * int64(chunk) * int64(context/d.Layers[l.RowsFrom].Ratio) * rowIndexBytes

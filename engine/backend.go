@@ -205,6 +205,13 @@ type IndexScorer interface {
 	IndexScores(q, k, w Tensor) (s Tensor, ok bool)
 }
 
+// IndexScoresFor is an IndexScorer that says, before a forward, whether
+// its device takes queries of heads heads of dim values: what a plan of a
+// prompt's memory counts (the op holds no score a head).
+type IndexScoresFor interface {
+	CanIndexScores(heads, dim int) bool
+}
+
 // MaskedAttentionFor says before any node is made whether SDPAMasked has
 // an op for L queries of H heads over T keys of kvh heads, d wide: a
 // caller that must join or pad its keys for the op does not when there is

@@ -2162,9 +2162,6 @@ func modelSite() string {
 // names none.
 func (b *Backend) devFree() int64 {
 	late := lateBytes()
-	if len(b.devs) > 1 {
-		return int64(C.memdoorllm_dev_free(b.be)) + late
-	}
 	if free, ok := b.cudaFree(); ok {
 		return free + late
 	}
@@ -2174,8 +2171,15 @@ func (b *Backend) devFree() int64 {
 // leastFree is the free bytes of the device with the fewest.
 func (b *Backend) leastFree() int64 {
 	least := int64(-1)
-	for _, d := range b.devs {
-		if f := int64(C.memdoorllm_dev_free(d.be)); least < 0 || f < least {
+	for i, d := range b.devs {
+		f, ok := int64(0), false
+		if fastFree() {
+			f, ok = b.cudaFreeOn(i)
+		}
+		if !ok {
+			f = int64(C.memdoorllm_dev_free(d.be))
+		}
+		if least < 0 || f < least {
 			least = f
 		}
 	}
@@ -4747,6 +4751,9 @@ func (b *Backend) IndexScores(q, k, w engine.Tensor) (engine.Tensor, bool) {
 	}
 	tq, tk, tw := as(q), as(k), as(w)
 	L, IH, D, n := tq.shape[0], tq.shape[1], tq.shape[2], tk.shape[0]
+	if !b.CanIndexScores(IH, D) {
+		return nil, false
+	}
 	return b.op(engine.F32, []int{L, n}, []*tensor{tq, tk, tw}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		qq := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tq)), C.int64_t(D), C.int64_t(IH), C.int64_t(L))
 		kk := C.ggml_reshape_3d(ctx, contig(ctx, tk.t), C.int64_t(D), 1, C.int64_t(n))
@@ -4759,6 +4766,20 @@ func (b *Backend) IndexScores(q, k, w engine.Tensor) (engine.Tensor, bool) {
 }
 
 var _ engine.IndexScorer = (*Backend)(nil)
+
+// CanIndexScores is engine.IndexScoresFor. ggml-cuda's kernel takes
+// queries of 128 values in 4, 16, 32 or 64 heads
+// (ggml_cuda_lightning_indexer_supported) and aborts on another shape: a
+// tiny model's 12 values in 2 heads ended its tests on a GPU (two RTX PRO
+// 6000, 2027-01-01, finding 492). Those take the three ops.
+func (b *Backend) CanIndexScores(heads, dim int) bool {
+	if b.cpu {
+		return true
+	}
+	return b.IsCUDA() && dim == 128 && (heads == 4 || heads == 16 || heads == 32 || heads == 64)
+}
+
+var _ engine.IndexScoresFor = (*Backend)(nil)
 
 // CanSDPAMasked reports whether SDPAMasked has an op for these shapes
 // (engine.MaskedAttentionFor), keys and values both d wide.

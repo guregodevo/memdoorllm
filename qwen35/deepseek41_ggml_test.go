@@ -902,6 +902,18 @@ func TestDeepSeek41sPromptMemoryIsThePlans(t *testing.T) {
 			t.Errorf("%s/: twice the tokens took %.2f times the memory, want 4", dir, r)
 		}
 	}
+	// Where the device has no index op for the model's queries (ggml-cuda:
+	// another shape than 128 values in 4, 16, 32 or 64 heads) the three ops
+	// hold a score an index head, and the plan counts them (finding 492).
+	_, rows := measure("rows", 512)
+	op := indexOpCard.Load()
+	with := RowsPromptBytes(rows.Desc, rows.Cfg.NHeads, 512, 512)
+	indexOpCard.Store(false)
+	without := RowsPromptBytes(rows.Desc, rows.Cfg.NHeads, 512, 512)
+	indexOpCard.Store(op)
+	if rows.Desc.Rows.IndexHeads < 2 || without <= with && op {
+		t.Errorf("rows/: the plan counts %d bytes without the index op and %d with it, %d index heads: want more without", without, with, rows.Desc.Rows.IndexHeads)
+	}
 	_, m := measure("window", 512)
 	if n := RowsPromptBytes(m.Desc, m.Cfg.NHeads, 512, 512); n != 0 || RowKeys(m.Desc) != 0 {
 		t.Errorf("a model without rows is counted %d bytes of scores, %d keys a row", n, RowKeys(m.Desc))

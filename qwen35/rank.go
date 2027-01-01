@@ -140,12 +140,23 @@ func loadRank(b engine.Backend, st *safetensors.File, prefix string, cfg qwen.Co
 // 0.0005 to 0.008 and the 16 that hold on a device pass (2027-01-01).
 // MEMDOORLLM_GGML_TF32=1 keeps TF32; an NVIDIA_TF32_OVERRIDE already set is
 // left as it is.
+//
+// Without TF32 cuBLAS takes 120 us for a product of a small f32 matrix by
+// a few columns: the Sinkhorn mixer's [24, 20480] by a step's 4 rows, 74
+// times a step, was 8.85 ms of DeepSeek V4.1 Flash's 33.9 ms of kernels,
+// and 4 streams decoded at 125 tok/s where TF32 gave 171 (finding 491). So
+// such a product, up to 8 columns, goes to ggml-cuda's own f32 kernel
+// (scripts/ggml-patches/f32-cols.py), which already took up to 3.
+// MEMDOORLLM_GGML_F32_COLS=0 leaves them to cuBLAS.
 func exactGEMM() {
 	if envvar.Getenv("MEMDOORLLM_GGML_TF32") == "1" {
 		return
 	}
 	if _, set := os.LookupEnv("NVIDIA_TF32_OVERRIDE"); !set {
 		os.Setenv("NVIDIA_TF32_OVERRIDE", "0")
+	}
+	if _, set := os.LookupEnv("MEMDOORLLM_GGML_F32_COLS"); !set {
+		os.Setenv("MEMDOORLLM_GGML_F32_COLS", "1")
 	}
 }
 
