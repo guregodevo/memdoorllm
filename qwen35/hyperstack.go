@@ -269,6 +269,15 @@ func (m *Model) RecordsAt(b engine.Backend, offsets []int) bool {
 		// device: each conversation's step is a forward of its own.
 		return false
 	}
+	if m.Desc.Rows != nil && m.cells != nil {
+		// Compressed rows on the store of cells: the step of several
+		// conversations gathers each row's window from a pool's rows
+		// (forwardRowsBatch), which the store does not hold. Until it reads
+		// the cells, each conversation's step is a forward of its own:
+		// DeepSeek V4.1 Flash with MEMDOORLLM_CELLS=auto ended at its first
+		// step, "index out of range [0] with length 0" (finding 492, #603).
+		return false
+	}
 	if m.hc == nil || m.cells != nil || RowsPastBudget(b) {
 		return true
 	}
