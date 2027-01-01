@@ -4692,7 +4692,7 @@ func (b *Backend) sdpaMaskedLaid(q, k, v engine.Tensor, scale float32, mask engi
 			return out, true
 		}
 	}
-	if !promptSparse {
+	if !promptSparse && !tokens {
 		keep = 0
 	}
 	return b.sdpaMasked(q, k, v, scale, mask, keep, tokens), true

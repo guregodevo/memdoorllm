@@ -464,6 +464,14 @@ func (a *Attention) forwardRows(b engine.Backend, x engine.Tensor, cache, rowsC,
 	if hasDT {
 		dt = rr.DTypeOf(q)
 	}
+	if a.rowsFlashFor(b, L) {
+		// The window's keys alone: the cache gave every key it holds, and
+		// a query reads none before its window (a 2,048-token chunk at
+		// 30k tokens was given 30k keys and as many rows under a mask).
+		if w := L + a.Window - 1; Tk > w {
+			k, Tk = b.Slice(k, 2, Tk-w, Tk), w
+		}
+	}
 	if out, ok := a.rowsFlash(b, q, k, rows, picks, L, Tk, Tr, laid); ok {
 		if hasDT {
 			out = b.Cast(out, dt)
@@ -530,10 +538,13 @@ func (a *Attention) rowsFlash(b engine.Backend, q, k, rows, picks engine.Tensor,
 	keys := b.Concat(k, b.Cast(rows, rr.DTypeOf(k)), 2)
 	mask := b.Concat(a.rows.pass.windowMask(b, a.rows.layer, L, Tk, pad, a.Window), picks, 1)
 	defer a.sinks(b)()
+	// The most keys a query reads: its window and its picks (llama.cpp's
+	// n_kv_max). The kernel then reads only those where it pays.
+	keep := min(a.Window, Tk) + min(a.rows.Dims.TopK, Tr)
 	if laid {
-		return b.(engine.TokenLayout).SDPAMaskedTokens(q, keys, keys, a.Scale, mask, 0)
+		return b.(engine.TokenLayout).SDPAMaskedTokens(q, keys, keys, a.Scale, mask, keep)
 	}
-	return ma.SDPAMasked(q, keys, keys, a.Scale, mask, 0)
+	return ma.SDPAMasked(q, keys, keys, a.Scale, mask, keep)
 }
 
 // windowMask is the window's part of a chunk's mask, [L, pad+Tk] of 0 and
