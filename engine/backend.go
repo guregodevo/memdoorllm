@@ -176,6 +176,14 @@ type MaskedAttention interface {
 	SDPAMasked(q, k, v Tensor, scale float32, mask Tensor, keep int) (out Tensor, ok bool)
 }
 
+// MaskedAttentionFor says before any node is made whether SDPAMasked has
+// an op for L queries of H heads over T keys of kvh heads, d wide: a
+// caller that must join or pad its keys for the op does not when there is
+// none.
+type MaskedAttentionFor interface {
+	CanSDPAMasked(H, kvh, L, T, d int) bool
+}
+
 // RowAttention is a backend that runs one decode step's attention for B
 // conversations as one op (a batched decode step): q [B, H, 1, D] and,
 // for conversation j, its cache's keys and values ks[j], vs[j]

@@ -477,7 +477,8 @@ func (a *Attention) forwardRows(b engine.Backend, x engine.Tensor, cache, rowsC,
 func (a *Attention) rowsFlash(b engine.Backend, q, k, rows, mask engine.Tensor, L, T int) (engine.Tensor, bool) {
 	ma, ok := b.(engine.MaskedAttention)
 	rr, hasDT := b.(engine.RawReader)
-	if !ok || !hasDT || !rowsFlashOn {
+	can, _ := b.(engine.MaskedAttentionFor)
+	if !ok || !hasDT || !rowsFlashOn || can == nil || !can.CanSDPAMasked(a.NHeads, 1, L, (T+flashKeys-1)/flashKeys*flashKeys, a.HeadDim) {
 		return nil, false
 	}
 	keys := b.Concat(k, b.Cast(rows, rr.DTypeOf(k)), 2)

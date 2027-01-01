@@ -4649,7 +4649,7 @@ func SetFreshFlash(on bool) bool {
 func (b *Backend) SDPAMasked(q, k, v engine.Tensor, scale float32, mask engine.Tensor, keep int) (engine.Tensor, bool) {
 	tq, tk, tv := as(q), as(k), as(v)
 	H, Lq, Dv := tq.shape[1], tq.shape[2], tv.shape[3]
-	if !freshFlash || b.flash || b.cpu || Lq < 32 || tq.shape[0] != 1 || tk.kv8() || tv.kv8() || !flashHeads(tk.shape[3], Dv, H, tk.shape[1], tk.shape[2]) {
+	if tq.shape[0] != 1 || tk.kv8() || tv.kv8() || Dv != tk.shape[3] || !b.CanSDPAMasked(H, tk.shape[1], Lq, tk.shape[2], Dv) {
 		return nil, false
 	}
 	if ps := as(mask).picked; ps != nil && b.sinks == nil && b.JITAvailable() {
@@ -4661,6 +4661,12 @@ func (b *Backend) SDPAMasked(q, k, v engine.Tensor, scale float32, mask engine.T
 		keep = 0
 	}
 	return b.sdpaMasked(q, k, v, scale, mask, keep), true
+}
+
+// CanSDPAMasked reports whether SDPAMasked has an op for these shapes
+// (engine.MaskedAttentionFor), keys and values both d wide.
+func (b *Backend) CanSDPAMasked(H, kvh, L, T, d int) bool {
+	return freshFlash && !b.flash && !b.cpu && L >= 32 && flashHeads(d, d, H, kvh, T)
 }
 
 // promptSparse (MEMDOORLLM_GGML_PROMPT_SPARSE=1): SDPAMasked tells the
