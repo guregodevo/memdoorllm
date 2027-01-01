@@ -204,6 +204,20 @@ type MaskedAttentionFor interface {
 	CanSDPAMasked(H, kvh, L, T, d int) bool
 }
 
+// ScoredRouter is a backend whose Route (RelAttention) takes the score of
+// a logit by name: idx [1, L, k], the k largest of score(logit) + bias,
+// and weights [1, L, k], the score of each chosen logit over the sum of
+// its row's chosen, times scale. Nil, nil where it has none.
+type ScoredRouter interface {
+	RouteScored(logits, bias Tensor, k int, scale float32, kind int) (idx, weights Tensor)
+}
+
+// A router's scores (ScoredRouter).
+const (
+	RouteSigmoid      = 0 // sigmoid(logit)
+	RouteSqrtSoftplus = 1 // sqrt(softplus(logit))
+)
+
 // StepAttention is a backend with one op for a decode step's attention
 // over keys gathered for each row, the values the keys: row j of q
 // [1, H, B, d] over keys [B, N, d] under mask [B, N] of 0 and -Inf, with
