@@ -67,8 +67,18 @@ type Rows struct {
 type rowPass struct {
 	rows, keys map[int]engine.Tensor
 	picks      map[int]engine.Tensor
-	cand       []map[int]bool
-	candMask   engine.Tensor
+	// windows are the window's masks made in this pass, by their queries,
+	// keys, padding and window: the layers of a chunk read the same one
+	// (windowMask).
+	windows map[[5]int]engine.Tensor
+	// last is the layer that asked for a window's mask last: a layer at
+	// or before it begins another forward, whose masks are its own.
+	last int
+	// place is each layer's device, nil for one (Model.place): a mask is
+	// shared by the layers of a device.
+	place    []int
+	cand     []map[int]bool
+	candMask engine.Tensor
 }
 
 // HostRowPicks makes every pick of rows on the host from the scores read
@@ -449,22 +459,12 @@ func (a *Attention) forwardRows(b engine.Backend, x engine.Tensor, cache, rowsC,
 	// its window and its picks.
 	Tk, Tr := k.Shape()[2], rows.Shape()[2]
 	T := Tk + Tr
-	inf := float32(math.Inf(-1))
-	window := make([]float32, L*Tk)
-	for i := 0; i < L; i++ {
-		at := Tk - L + i // the query's own key
-		for t := 0; t < Tk; t++ {
-			if t > at || t <= at-a.Window {
-				window[i*Tk+t] = inf
-			}
-		}
-	}
 	dt := engine.F32
 	rr, hasDT := b.(engine.RawReader)
 	if hasDT {
 		dt = rr.DTypeOf(q)
 	}
-	if out, ok := a.rowsFlash(b, q, k, rows, window, picks, L, Tk, Tr, laid); ok {
+	if out, ok := a.rowsFlash(b, q, k, rows, picks, L, Tk, Tr, laid); ok {
 		if hasDT {
 			out = b.Cast(out, dt)
 		}
@@ -482,7 +482,7 @@ func (a *Attention) forwardRows(b engine.Backend, x engine.Tensor, cache, rowsC,
 		}
 		return a.Rank.out(b, a, out, positions(offset, L))
 	}
-	mask := b.Concat(b.FromFloats(window, L, Tk), picks, 1)
+	mask := b.Concat(p.windowMask(b, r.layer, L, Tk, 0, a.Window), picks, 1)
 	keys := b.Reshape(b.Concat(b.Cast(k, engine.F32), b.Cast(rows, engine.F32), 2), 1, T, hd)
 	scores := b.ScalarMul(b.MatMul(b.Reshape(b.Cast(q, engine.F32), 1, H*L, hd), b.Transpose(keys, 0, 2, 1)), a.Scale)
 	scores = b.Add(b.Reshape(scores, H, L, T), mask)
@@ -509,7 +509,7 @@ func (a *Attention) forwardRows(b engine.Backend, x engine.Tensor, cache, rowsC,
 // found no room on two 96 GB cards (2027-01-01). The keys are padded to
 // the kernel's multiple, the padding masked. ok false where the backend
 // has no such op for these shapes.
-func (a *Attention) rowsFlash(b engine.Backend, q, k, rows engine.Tensor, window []float32, picks engine.Tensor, L, Tk, Tr int, laid bool) (engine.Tensor, bool) {
+func (a *Attention) rowsFlash(b engine.Backend, q, k, rows, picks engine.Tensor, L, Tk, Tr int, laid bool) (engine.Tensor, bool) {
 	if !a.rowsFlashFor(b, L) {
 		return nil, false
 	}
@@ -522,28 +522,57 @@ func (a *Attention) rowsFlash(b engine.Backend, q, k, rows engine.Tensor, window
 		Tr = nb
 	}
 	pad := (flashKeys - (Tk+Tr)%flashKeys) % flashKeys
-	// The padding first, masked in the window's part made on the host: the
-	// mask is joined once (a join for the padding was a second [L, T]).
+	// The padding first, masked in the window's part: the mask is joined
+	// once (a join for the padding was a second [L, T]).
 	if pad > 0 {
 		k = b.Concat(b.Cast(engine.Zeros(b, 1, 1, pad, a.HeadDim), rr.DTypeOf(k)), k, 2)
-		padded := make([]float32, L*(pad+Tk))
-		inf := float32(math.Inf(-1))
-		for i := 0; i < L; i++ {
-			row := padded[i*(pad+Tk) : (i+1)*(pad+Tk)]
-			for t := 0; t < pad; t++ {
-				row[t] = inf
-			}
-			copy(row[pad:], window[i*Tk:(i+1)*Tk])
-		}
-		window = padded
 	}
 	keys := b.Concat(k, b.Cast(rows, rr.DTypeOf(k)), 2)
-	mask := b.Concat(b.FromFloats(window, L, pad+Tk), picks, 1)
+	mask := b.Concat(a.rows.pass.windowMask(b, a.rows.layer, L, Tk, pad, a.Window), picks, 1)
 	defer a.sinks(b)()
 	if laid {
 		return b.(engine.TokenLayout).SDPAMaskedTokens(q, keys, keys, a.Scale, mask, 0)
 	}
 	return ma.SDPAMasked(q, keys, keys, a.Scale, mask, 0)
+}
+
+// windowMask is the window's part of a chunk's mask, [L, pad+Tk] of 0 and
+// -Inf: after pad keys no query reads, query i of L, whose own key is the
+// i-th of the last L of Tk, reads it and the window-1 before it. Made once
+// a pass: each layer made its own on the host, 18 of 17 MiB a chunk of
+// DeepSeek V4.1 Flash, 3.6 s of a 10,000-token prompt's 12.6 (Go's
+// profile, 2027-01-01).
+func (p *rowPass) windowMask(b engine.Backend, layer, L, Tk, pad, window int) engine.Tensor {
+	if layer <= p.last {
+		p.windows = nil
+	}
+	p.last = layer
+	dev := 0
+	if p.place != nil {
+		dev = p.place[min(layer, len(p.place)-1)]
+	}
+	key := [5]int{L, Tk, pad, window, dev}
+	if m, ok := p.windows[key]; ok {
+		return m
+	}
+	inf := float32(math.Inf(-1))
+	w := pad + Tk
+	mask := make([]float32, L*w)
+	for i := 0; i < L; i++ {
+		row := mask[i*w : (i+1)*w]
+		at := pad + Tk - L + i // the query's own key
+		for t := range row {
+			if t > at || t <= at-window || t < pad {
+				row[t] = inf
+			}
+		}
+	}
+	m := b.FromFloats(mask, L, w)
+	if p.windows == nil {
+		p.windows = map[[5]int]engine.Tensor{}
+	}
+	p.windows[key] = m
+	return m
 }
 
 // rowsFlashFor reports whether a chunk of L queries takes rowsFlash on b:
@@ -803,7 +832,7 @@ func RowKeys(d blocks.Model) int {
 // and rows/ (24) tell the two apart, 10.8 and 5.3 bytes on ggml's CPU
 // backend at 512 and 1,024 tokens (TestDeepSeek41sPromptMemoryIsThePlans).
 const (
-	rowAttnBytes  = 12
+	rowAttnBytes  = 13
 	rowIndexBytes = 8
 )
 
