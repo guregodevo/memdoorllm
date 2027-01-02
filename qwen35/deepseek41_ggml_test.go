@@ -245,7 +245,19 @@ func ds41Route(t *testing.T, b *ggml.Backend, dir string, ids []int32) *ds41Rout
 		return nil
 	}
 	r := &ds41Routes{t: t, b: b}
-	t.Setenv("MEMDOORLLM_GGML_DEVICE", "cpu")
+	// The CPU's backend, for this reference alone: left set for the test,
+	// a second ds41Run of one test opened its backend on the CPU and the
+	// first run's hooks read the closed card's tensors ("tensor buffer not
+	// set", two RTX PRO 6000, 2027-01-02).
+	was, had := os.LookupEnv("MEMDOORLLM_GGML_DEVICE")
+	os.Setenv("MEMDOORLLM_GGML_DEVICE", "cpu")
+	defer func() {
+		if had {
+			os.Setenv("MEMDOORLLM_GGML_DEVICE", was)
+		} else {
+			os.Unsetenv("MEMDOORLLM_GGML_DEVICE")
+		}
+	}()
 	cb := ggml.New()
 	defer cb.Close()
 	cb.SetScoresF32(true)
@@ -402,6 +414,7 @@ func (r *ds41Routes) picked(pick, idx engine.Tensor) engine.Tensor {
 // held to the references: a token at a time on a conversation's caches, one
 // prompt, and a prompt then a reply.
 func ds41Run(t *testing.T, dir, llamaFile string, hostLimit, llamaLimit float64, cells int) {
+	RoutePicked, RowPicked = nil, nil // a run before this one's, in the same test
 	b := ggml.New()
 	t.Cleanup(b.Close)
 	b.SetScoresF32(true) // as the engine opens a described model
@@ -968,6 +981,7 @@ func TestDeepSeek41sStepRotatesItsRowsWhereTheyLie(t *testing.T) {
 	}
 	nodes := func(on bool) int {
 		defer SetRowRoPE(SetRowRoPE(on))
+		RoutePicked, RowPicked = nil, nil // ds41Run's, which read its backend's tensors
 		ids := ds41Tokens(t)
 		b := ggml.New()
 		defer b.Close()
@@ -1014,6 +1028,10 @@ func TestDeepSeek41sStepRotatesItsRowsWhereTheyLie(t *testing.T) {
 // step's logits, one after the other, the model, and the last step's
 // nodes.
 func ds41Steps(t *testing.T, dir string, B, n int) ([]float32, *Model, int) {
+	// ds41Run's hooks set a device's picks as the CPU's and read its
+	// backend's tensors: on a card they ended this backend's step at
+	// "tensor buffer not set" (2027-01-02).
+	RoutePicked, RowPicked = nil, nil
 	ids := ds41Tokens(t)
 	b := ggml.New()
 	t.Cleanup(b.Close)
