@@ -976,6 +976,33 @@ func resolveStreams(b engine.Backend, a arch, weights int64) {
 // the constants above are one model's figures on one card, and a card they
 // were not measured on got streams it could not hold (#488, #502). It
 // reports whether it did. Without statistics nothing changes.
+// streamFloor is MEMDOORLLM_STREAM_TOKS: the fewest tokens a second one
+// stream decodes at, 0 for none asked. A server that counts its streams
+// (no MEMDOORLLM_PARALLEL) takes no more than ANALYZE measured holding it.
+func streamFloor() float64 { return float64(envFloat32("MEMDOORLLM_STREAM_TOKS", 0)) }
+
+// streamsAtRate is streams, or fewer: the most streams whose measured
+// load (a burst of 2,048-token prompts or the shortest longer, at main's
+// settings) decoded one stream at floor tok/s or more, and why. The
+// memory's count stands with no floor and with no such load measured: a
+// rate is promised only from a measurement (SLA). One stream stays when no
+// load held the floor.
+func (s PlanStats) streamsAtRate(streams int, floor float64) (int, string) {
+	if floor <= 0 || streams <= 1 {
+		return streams, ""
+	}
+	n, _, why := s.streamsFor(SLA{Load: "burst", StreamTokS: floor}, plainStreamTokens)
+	switch {
+	case n == 0 && strings.HasPrefix(why, "no "):
+		return streams, "" // nothing measured
+	case n == 0:
+		return 1, fmt.Sprintf("no load measured decodes one stream at %.0f tok/s (%s)", floor, why)
+	case n < streams:
+		return n, fmt.Sprintf("%d is the most measured decoding one stream at %.0f tok/s or more", n, floor)
+	}
+	return streams, ""
+}
+
 // unfitKept opens resolveMeasured's reason when statistics were kept and
 // give no memory model, as against none kept.
 const unfitKept = "kept, and no model of them: "
@@ -1003,6 +1030,10 @@ func resolveMeasured(b engine.Backend, a arch, modelDir string, stateBytes int64
 	_, budgetSet := envvar.Lookup("MEMDOORLLM_TOKEN_BUDGET")
 	if !streamsSet {
 		parallel = m.streams(device, a.tokenBytes, stateBytes, plainStreamTokens)
+		if n, why := stats.streamsAtRate(parallel, streamFloor()); n < parallel {
+			fmt.Fprintf(os.Stderr, "memdoorllm: %d streams, not the %d the memory holds: %s (MEMDOORLLM_STREAM_TOKS)\n", n, parallel, why)
+			parallel = n
+		}
 	}
 	if !budgetSet {
 		// The room with no state taken: each reply decoding takes its own

@@ -53,6 +53,26 @@ func analyzeShapes(window, streams int) []AnalyzeShape {
 	return s
 }
 
+// analyzeStreams is the most streams ANALYZE's loads take: those a caller
+// told the server (MEMDOORLLM_PARALLEL), no cap when it told none. The
+// streams of no flag are counted when the model opens, after the loads are
+// chosen: capped by the 1 they start at, memdoorllm analyze run measured
+// one stream only, and a server then planned 64 streams of DeepSeek V4.1
+// Flash from loads that had never decoded two together (4 streams ran 30
+// tok/s each, 2027-01-01).
+func analyzeStreams() int {
+	if _, set := envvar.Lookup("MEMDOORLLM_PARALLEL"); !set {
+		return 0
+	}
+	return parallel
+}
+
+// noSmaller reports whether load s has as many streams and as many tokens
+// as one of rs, or more.
+func noSmaller(rs []AnalyzeShape, s AnalyzeShape) bool {
+	return slices.ContainsFunc(rs, func(r AnalyzeShape) bool { return s.Streams >= r.Streams && s.Tokens >= r.Tokens })
+}
+
 // analyzeReply is the tokens a load's replies decode.
 const analyzeReply = 256
 
@@ -90,7 +110,7 @@ func AnalyzeParams(modelDir string, names []string, log io.Writer) (PlanStats, e
 func analyze(modelDir string, shapes []AnalyzeShape, params []string, log io.Writer) (PlanStats, error) {
 	look := shapes != nil
 	if len(shapes) == 0 {
-		shapes = analyzeShapes(ContextLength(modelDir), parallel)
+		shapes = analyzeShapes(ContextLength(modelDir), analyzeStreams())
 	}
 	most := 0
 	for _, s := range shapes {
@@ -198,10 +218,22 @@ func analyze(modelDir string, shapes []AnalyzeShape, params []string, log io.Wri
 	if log != nil {
 		fmt.Fprintf(log, "analyze: base %.2f GB in use, held %s\n", float64(base)/1e9, heldSaid(e.MemoryMetrics().Held))
 	}
-	var refused []AnalyzeShape
+	// slow: the loads whose one stream decoded under the floor asked
+	// (MEMDOORLLM_STREAM_TOKS). As many streams or more of prompts as long
+	// or longer decode no faster, and are not run: at 16 and 24 streams a
+	// load of DeepSeek V4.1 Flash decoded 8.7 and 7.2 tok/s a stream, and
+	// its loads of 32 were minutes each on a box billed by the hour.
+	var refused, slow []AnalyzeShape
+	floor := streamFloor()
 	for i, s := range shapes {
-		if slices.ContainsFunc(refused, func(r AnalyzeShape) bool { return s.Streams >= r.Streams && s.Tokens >= r.Tokens }) {
+		if noSmaller(refused, s) {
 			continue // no smaller than a load the device had no room for
+		}
+		if noSmaller(slow, s) {
+			if log != nil {
+				fmt.Fprintf(log, "analyze: %d streams of %d tokens not run: a load no larger decoded one stream under %.0f tok/s (MEMDOORLLM_STREAM_TOKS)\n", s.Streams, s.Tokens, floor)
+			}
+			continue
 		}
 		p, cell, said, err := e.analyzeLoad(s, i, base, used)
 		// Every load from the same base: no conversation of one stays on
@@ -234,6 +266,9 @@ func analyze(modelDir string, shapes []AnalyzeShape, params []string, log io.Wri
 			refused = append(refused, s)
 		} else if s.Tokens == 2048 && s.Streams > at.Streams {
 			at = s
+		}
+		if cell.Streams > 0 && floor > 0 && cell.OneStream < floor {
+			slow = append(slow, s)
 		}
 		if cell.Streams > 0 {
 			stats.Cells = append(stats.Cells, cell)
