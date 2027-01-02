@@ -1009,6 +1009,78 @@ func TestDeepSeek41sStepRotatesItsRowsWhereTheyLie(t *testing.T) {
 	}
 }
 
+// ds41Steps loads dir on a backend of its own, reads B conversations'
+// prompts of 3, 4, ... tokens and steps them together n times: every
+// step's logits, one after the other, and the model.
+func ds41Steps(t *testing.T, dir string, B, n int) ([]float32, *Model) {
+	ids := ds41Tokens(t)
+	b := ggml.New()
+	t.Cleanup(b.Close)
+	b.SetScoresF32(true)
+	m := ds41Model(t, b, dir)
+	b.PinAll()
+	batch := make([][]qwen.LayerCache, B)
+	for j := range batch {
+		ses := m.NewSession()
+		ses.Prefill(b, ids[:3+j], nil)
+		batch[j] = ses.Caches
+		for _, c := range batch[j] {
+			b.Pin(c.Tensors()...)
+		}
+	}
+	d := m.NewBatchDecoder()
+	var out []float32
+	for step := 0; step < n; step++ {
+		next, offsets := make([]int32, B), make([]int, B)
+		for j := range next {
+			next[j], offsets[j] = ids[3+j+step], 3+j+step
+		}
+		out = append(out, d.Step(b, next, offsets, batch)...)
+		for j := range batch {
+			for _, c := range batch[j] {
+				b.Pin(c.Tensors()...)
+			}
+		}
+	}
+	return out, m
+}
+
+// A NORM WITH NO WEIGHT IS THE NORM ALONE (MEMDOORLLM_PLAIN_NORM, AGENTS.md
+// rule 22): the Sinkhorn mixers norm the streams before their weights'
+// projection, and the model gives that norm no weight. It was the norm by
+// a weight of ones, a read of the ones and a product by 1 for every value,
+// twice a layer. rows/ and window/ give their references without it,
+// recorded and not, and 6 steps of 4 conversations the same bits as with
+// the ones.
+func TestDeepSeek41sMixerNormsWithoutAWeight(t *testing.T) {
+	for _, replay := range []string{"", "cpu"} {
+		for _, on := range []bool{true, false} {
+			t.Setenv("MEMDOORLLM_GGML_REPLAY", replay)
+			was := SetPlainNorm(on)
+			ds41Run(t, "rows", "rows/logits.f32", 5e-3, 2e-2, 0)
+			ds41Run(t, "window", "window/logits.f32", 5e-3, 2e-2, 0)
+			SetPlainNorm(was)
+		}
+	}
+	steps := func(on bool) []float32 {
+		defer SetPlainNorm(SetPlainNorm(on))
+		out, _ := ds41Steps(t, "rows", 4, 6)
+		return out
+	}
+	plain, ones := steps(true), steps(false)
+	if len(plain) != len(ones) || len(plain) == 0 {
+		t.Fatalf("%d logits with the norm alone, %d by ones", len(plain), len(ones))
+	}
+	worst := 0.0
+	for i := range plain {
+		worst = max(worst, math.Abs(float64(plain[i]-ones[i])))
+	}
+	if worst != 0 && !ds41OnDeviceWas {
+		t.Errorf("6 steps of 4 conversations with the norm alone are %g off the norm by ones: want the same bits on the CPU", worst)
+	}
+	t.Logf("6 steps of 4 conversations: the norm alone %g off the norm by ones", worst)
+}
+
 // A LAYER'S PRODUCTS OF ONE INPUT ARE ONE PRODUCT (MEMDOORLLM_JOIN_INPUTS,
 // playbook 4.112): the queries' rank, the keys, a row's values and scores
 // and the index weights are projections of the layer's input, the queries
@@ -1027,11 +1099,7 @@ func TestDeepSeek41JoinsTheProductsOfOneInput(t *testing.T) {
 	}
 	step := func(on bool) ([]float32, int) {
 		defer qwen.SetJoinInputs(qwen.SetJoinInputs(on))
-		ids := ds41Tokens(t)
-		b := ggml.New()
-		defer b.Close()
-		b.SetScoresF32(true)
-		m := ds41Model(t, b, "rows")
+		out, m := ds41Steps(t, "rows", 4, 6)
 		joined := 0
 		for _, l := range m.Blocks {
 			if a := l.Attn; a != nil && a.Rank != nil {
@@ -1043,31 +1111,6 @@ func TestDeepSeek41JoinsTheProductsOfOneInput(t *testing.T) {
 					if p.Joined() {
 						joined++
 					}
-				}
-			}
-		}
-		b.PinAll()
-		const B = 4
-		batch := make([][]qwen.LayerCache, B)
-		for j := range batch {
-			ses := m.NewSession()
-			ses.Prefill(b, ids[:3+j], nil)
-			batch[j] = ses.Caches
-			for _, c := range batch[j] {
-				b.Pin(c.Tensors()...)
-			}
-		}
-		d := m.NewBatchDecoder()
-		var out []float32
-		for step := 0; step < 6; step++ {
-			next, offsets := make([]int32, B), make([]int, B)
-			for j := range next {
-				next[j], offsets[j] = ids[3+j+step], 3+j+step
-			}
-			out = append(out, d.Step(b, next, offsets, batch)...)
-			for j := range batch {
-				for _, c := range batch[j] {
-					b.Pin(c.Tensors()...)
 				}
 			}
 		}

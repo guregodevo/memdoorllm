@@ -666,11 +666,14 @@ Two RTX PRO 6000 Blackwell Max-Q (96 GB each), 251 GB of host memory, rented and
 **Open, by what it costs against llama.cpp:**
 
 1. Several streams: 84% of llama.cpp at 4 and 87% at 8 (finding 491). The cards are as
-   busy as llama.cpp's, 22.0 ms of a step against 18.7. By exclusive time (finding 494):
-   quantized vector products 5.1 ms against 4.0 (304 against 242; `MEMDOORLLM_JOIN_INPUTS=1`
-   joins those of one input, not run on the cards), the mixer's f32 products 1.7 against
-   0.7, row copies 0.7, rms norms 1.4 against 0.9, the window's keys cast and gathered
-   0.8 against 0.1 (`MEMDOORLLM_STEP_HALF_KEYS=1` gathers them in f16, not run on the cards). When replies end and others begin the cards idle
+   busy as llama.cpp's, 22.3 ms of a step against 18.8. By exclusive time on steps of 4
+   rows (finding 494), ms a step: the mixer's f32 products 1.6 against 0.7, row copies
+   0.7 against 0, the experts 6.9 in 121 kernels against 6.4 in 81, the window's keys
+   cast and gathered 0.9 against 0.1 (`MEMDOORLLM_STEP_HALF_KEYS=1` gathers them in f16,
+   not run on the cards), rms norms 1.3 against 0.9 (the mixer's norm by ones; now the
+   norm alone, not run on the cards), flash attention's fixup 0.2 against 0. The
+   quantized vector products are llama.cpp's; `MEMDOORLLM_JOIN_INPUTS=1` joins those of
+   one input, to measure. When replies end and others begin the cards idle
    (a buffer allocated for each layer's cache): it delays first tokens, not the rate.
    The store of cells does not yet run this model's batched step: on it each
    conversation steps by itself (#603).

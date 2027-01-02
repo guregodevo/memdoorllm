@@ -432,6 +432,14 @@ type SlotGatherer interface {
 	RoPEAtFreqs(x Tensor, dims int, traditional bool, scale float32, pos, freqs Tensor) Tensor
 }
 
+// PlainNorm is a backend with an RMS norm that takes no weight: x over the
+// root of its last axis's mean square. A norm the model gives no weight
+// was RMSNorm by a weight of ones, a read of the ones and a product by 1 a
+// row (AGENTS.md rule 22): the same values.
+type PlainNorm interface {
+	RMSNormPlain(x Tensor, eps float32) Tensor
+}
+
 // HalfSlotGatherer is a SlotGatherer that gives a step's keys as the pools
 // hold them, in f16: slots idx [B, m] of the pool keys x, then, when more
 // is given, slots picks [B, k] of the slots off, off+r, ... of the pool

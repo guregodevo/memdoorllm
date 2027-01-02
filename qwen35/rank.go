@@ -365,11 +365,7 @@ func loadSinkhornHC(b engine.Backend, st *safetensors.File, prefix string, d blo
 func (s *SinkhornHC) weights(b engine.Backend, h engine.Tensor) sinkWeights {
 	lo := b.(engine.LoopOps)
 	S, n := h.Shape()[1], s.HC
-	ones := s.ones
-	if rr, ok := b.(engine.RawReader); ok {
-		ones = b.Cast(ones, rr.DTypeOf(h))
-	}
-	raw := b.Cast(s.Fn.Forward(b, b.RMSNorm(h, ones, s.NormEps)), engine.F32)
+	raw := b.Cast(s.Fn.Forward(b, unitNorm(b, h, s.ones, s.NormEps)), engine.F32)
 	v := b.Add(b.Mul(raw, s.scale), s.base) // [1, S, (2+HC)·HC]
 	w := sinkWeights{
 		pre:  b.ScalarAdd(b.Sigmoid(b.Slice(v, 2, 0, n)), s.Eps),
