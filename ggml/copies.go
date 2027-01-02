@@ -96,8 +96,29 @@ func reportCopies(g *C.struct_ggml_cgraph) {
 		}
 		return keys[i] < keys[j]
 	})
+	// The experts' products as ggml-cuda fuses them (fusion.cu): two
+	// mul_mat_id of one input and one ids, then the gated-linear op that
+	// reads them, one after the other. A product with a node between it
+	// and the op runs by itself.
+	ids, triples := 0, 0
+	for i := 0; i < n; i++ {
+		t := C.ggml_graph_node(g, C.int(i))
+		if t.op != C.GGML_OP_MUL_MAT_ID {
+			continue
+		}
+		ids++
+		if i+2 < n {
+			u, h := C.ggml_graph_node(g, C.int(i+1)), C.ggml_graph_node(g, C.int(i+2))
+			if u.op == C.GGML_OP_MUL_MAT_ID && h.op == C.GGML_OP_GLU && h.src[0] == t && h.src[1] == u && t.src[1] == u.src[1] && t.src[2] == u.src[2] {
+				triples++
+			}
+		}
+	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "ggml copies: a graph of %d nodes copies %d times, %.1f MiB\n", n, all.n, float64(all.bytes)/(1<<20))
+	if ids > 0 {
+		fmt.Fprintf(&sb, "  %d experts' products, %d gate and up pairs with their gated-linear op one after the other (ggml-cuda runs such a pair as one kernel)\n", ids, triples)
+	}
 	for i, k := range keys {
 		if i == 24 && !copiesByCount {
 			break

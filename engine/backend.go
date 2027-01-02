@@ -676,6 +676,17 @@ type GatedGatherer interface {
 	GatherQuantGated(x, gw, gs, gb, uw, us, ub, idx Tensor, groupSize, bits int) Tensor
 }
 
+// NativeGated is a backend that builds an MoE layer's gate and up
+// projections of natively stored weights (NativeWeights) and their gated
+// product as llama.cpp's graph has them: two products of one input by one
+// set of ids, then the gated-linear op, one after the other, which a
+// backend may run as one kernel (ggml-cuda's fusion). clamp > 0 is DeepSeek
+// V4's clamped SwiGLU, 0 silu(gate)·up. The shape of GatherWeightMatmul's
+// result; nil when it does not take the weights or is off.
+type NativeGated interface {
+	GatherWeightGated(x, gate, up, ids Tensor, clamp float32) Tensor
+}
+
 // StreamMixer is a backend with ops for a model's hyper-connection streams
 // (Qwen4's GatedResidual), as llama.cpp's graph of it uses them.
 type StreamMixer interface {

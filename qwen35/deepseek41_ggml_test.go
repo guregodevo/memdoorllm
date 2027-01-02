@@ -1011,8 +1011,9 @@ func TestDeepSeek41sStepRotatesItsRowsWhereTheyLie(t *testing.T) {
 
 // ds41Steps loads dir on a backend of its own, reads B conversations'
 // prompts of 3, 4, ... tokens and steps them together n times: every
-// step's logits, one after the other, and the model.
-func ds41Steps(t *testing.T, dir string, B, n int) ([]float32, *Model) {
+// step's logits, one after the other, the model, and the last step's
+// nodes.
+func ds41Steps(t *testing.T, dir string, B, n int) ([]float32, *Model, int) {
 	ids := ds41Tokens(t)
 	b := ggml.New()
 	t.Cleanup(b.Close)
@@ -1030,19 +1031,22 @@ func ds41Steps(t *testing.T, dir string, B, n int) ([]float32, *Model) {
 	}
 	d := m.NewBatchDecoder()
 	var out []float32
+	nodes := 0
 	for step := 0; step < n; step++ {
 		next, offsets := make([]int32, B), make([]int, B)
 		for j := range next {
 			next[j], offsets[j] = ids[3+j+step], 3+j+step
 		}
+		b.TakeStats()
 		out = append(out, d.Step(b, next, offsets, batch)...)
+		nodes = b.TakeStats().Nodes
 		for j := range batch {
 			for _, c := range batch[j] {
 				b.Pin(c.Tensors()...)
 			}
 		}
 	}
-	return out, m
+	return out, m, nodes
 }
 
 // A NORM WITH NO WEIGHT IS THE NORM ALONE (MEMDOORLLM_PLAIN_NORM, AGENTS.md
@@ -1064,7 +1068,7 @@ func TestDeepSeek41sMixerNormsWithoutAWeight(t *testing.T) {
 	}
 	steps := func(on bool) []float32 {
 		defer SetPlainNorm(SetPlainNorm(on))
-		out, _ := ds41Steps(t, "rows", 4, 6)
+		out, _, _ := ds41Steps(t, "rows", 4, 6)
 		return out
 	}
 	plain, ones := steps(true), steps(false)
@@ -1079,6 +1083,46 @@ func TestDeepSeek41sMixerNormsWithoutAWeight(t *testing.T) {
 		t.Errorf("6 steps of 4 conversations with the norm alone are %g off the norm by ones: want the same bits on the CPU", worst)
 	}
 	t.Logf("6 steps of 4 conversations: the norm alone %g off the norm by ones", worst)
+}
+
+// THE EXPERTS' GATE, UP AND GATED PRODUCT ARE LLAMA.CPP'S NODES
+// (MEMDOORLLM_GGML_GLU_FUSE, AGENTS.md rule 22b): two mul_mat_id of one
+// input node by one ids node, then ggml's gated-linear op, one after the
+// other, which ggml-cuda runs as one kernel. Each product had its own
+// reshape of the input and one after it, and nothing matched. The CPU runs
+// the same three ops: rows/ and window/ give their references, recorded
+// and not, and 6 steps of 4 conversations the same bits as before.
+func TestDeepSeek41sExpertsAreLlamaCppsNodes(t *testing.T) {
+	for _, replay := range []string{"", "cpu"} {
+		t.Setenv("MEMDOORLLM_GGML_REPLAY", replay)
+		was := ggml.SetGLUFuse(true)
+		ds41Run(t, "rows", "rows/logits.f32", 5e-3, 2e-2, 0)
+		ds41Run(t, "window", "window/logits.f32", 5e-3, 2e-2, 0)
+		ds41Run(t, "quant", "quant/logits.f32", 0.5, 0.5, 0) // the build's weight types
+		ggml.SetGLUFuse(was)
+	}
+	steps := func(on bool) ([]float32, int) {
+		defer ggml.SetGLUFuse(ggml.SetGLUFuse(on))
+		out, _, nodes := ds41Steps(t, "rows", 4, 6)
+		return out, nodes
+	}
+	fused, with := steps(true)
+	apart, without := steps(false)
+	t.Logf("a step of 4 conversations of rows/: %d nodes in llama.cpp's order, %d with the products apart", with, without)
+	if with >= without {
+		t.Errorf("a step in llama.cpp's nodes takes %d nodes, %d with the products apart: want fewer (one reshape of the input and of the ids for both products)", with, without)
+	}
+	if len(fused) != len(apart) || len(fused) == 0 {
+		t.Fatalf("%d logits in llama.cpp's nodes, %d before", len(fused), len(apart))
+	}
+	worst := 0.0
+	for i := range fused {
+		worst = max(worst, math.Abs(float64(fused[i]-apart[i])))
+	}
+	if worst != 0 && !ds41OnDeviceWas {
+		t.Errorf("6 steps of 4 conversations in llama.cpp's nodes are %g off the products apart: want the same bits on the CPU", worst)
+	}
+	t.Logf("6 steps of 4 conversations: llama.cpp's nodes %g off the products apart", worst)
 }
 
 // A LAYER'S PRODUCTS OF ONE INPUT ARE ONE PRODUCT (MEMDOORLLM_JOIN_INPUTS,
@@ -1099,7 +1143,7 @@ func TestDeepSeek41JoinsTheProductsOfOneInput(t *testing.T) {
 	}
 	step := func(on bool) ([]float32, int) {
 		defer qwen.SetJoinInputs(qwen.SetJoinInputs(on))
-		out, m := ds41Steps(t, "rows", 4, 6)
+		out, m, _ := ds41Steps(t, "rows", 4, 6)
 		joined := 0
 		for _, l := range m.Blocks {
 			if a := l.Attn; a != nil && a.Rank != nil {
