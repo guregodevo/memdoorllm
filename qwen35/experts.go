@@ -375,6 +375,12 @@ func (e *Experts) ForwardFrom(b engine.Backend, x, stream engine.Tensor) engine.
 	if gg, ok := b.(engine.GatedGatherer); ok && plain {
 		h = gg.GatherQuantGated(xe, e.Gate.W, e.Gate.S, e.Gate.B, e.Up.W, e.Up.S, e.Up.B, idx, gs, bits)
 	}
+	if ng, ok := b.(engine.NativeGated); ok && h == nil && e.Native && !e.Ungated && e.GateBias == nil && e.UpBias == nil &&
+		e.Act != "gelu_tanh" && (e.Clamp > 0 || e.Limit == 0) {
+		// The gate, the up and their gated product as llama.cpp's graph has
+		// them, which a card runs as one kernel.
+		h = ng.GatherWeightGated(xe, e.Gate.W, e.Up.W, idx, e.Clamp)
+	}
 	if e.Ungated {
 		u := e.project(b, xe, idx, e.Up, e.UpBias)
 		if e.Act == "relu2" {

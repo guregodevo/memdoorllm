@@ -13,6 +13,7 @@ import (
 	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
 	"runtime"
+	"slices"
 	"sync"
 
 	"github.com/guregodevo/memdoorllm/engine"
@@ -366,6 +367,53 @@ func (b *Backend) gatherMode(x, w, scales engine.Tensor, expertScale *tensor, rh
 // gatherStack is MUL_MAT_ID over a stack q [E, out, in] of a ggml type: each
 // token's rows of x times the experts its ids name. held is what q was made
 // of, kept while the node is pending (q itself for a weight loaded as it is).
+// gluFuse is MEMDOORLLM_GGML_GLU_FUSE=1: an MoE layer's gate and up
+// products and their gated product are built as llama.cpp builds them
+// (GatherWeightGated). Opt-in until a GPU run: it changes the kernel the
+// experts run on a card.
+var gluFuse = envvar.Getenv("MEMDOORLLM_GGML_GLU_FUSE") == "1"
+
+// SetGLUFuse turns gluFuse on or off, for tests, and returns what it was.
+func SetGLUFuse(on bool) bool { old := gluFuse; gluFuse = on; return old }
+
+// GatherWeightGated is engine.NativeGated: the gate's and the up's
+// mul_mat_id read one input node and one ids node and feed ggml's
+// gated-linear op directly, the three one after the other in the graph.
+// ggml-cuda then runs them as one kernel (fusion.cu, MUL_MAT_ID,
+// MUL_MAT_ID, GLU: mul_mat_vec_q_moe with has_fusion), as it does for
+// llama.cpp: DeepSeek V4.1 Flash's experts were 121 kernels a step of 4
+// rows against llama.cpp's 81, 6.93 ms against 6.42 (finding 494). Each
+// product had a reshape of the input of its own and a reshape after it, so
+// nothing matched. The CPU runs the three ops as before: the same values.
+func (b *Backend) GatherWeightGated(x, gate, up, ids engine.Tensor, clamp float32) engine.Tensor {
+	tx, ti, qg, qu := as(x), as(ids), as(gate), as(up)
+	if !gluFuse || clamp < 0 || qg.t._type != qu.t._type || !slices.Equal(qg.shape, qu.shape) ||
+		bool(C.ggml_needs_scale(qg.t._type)) {
+		return nil
+	}
+	xs, rs := tx.shape, ti.shape
+	in, A := xs[len(xs)-1], xs[len(xs)-3]
+	K := rs[len(rs)-1]
+	nTok := numel(rs) / K
+	shape := append(append([]int(nil), rs...), 1, qg.shape[1])
+	return b.op(engine.F32, shape, []*tensor{tx, ti, qg, qu}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		xb := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tx)), C.int64_t(in), C.int64_t(A), C.int64_t(nTok))
+		id2 := C.ggml_reshape_2d(ctx, contig(ctx, ti.t), C.int64_t(K), C.int64_t(nTok))
+		g := C.ggml_mul_mat_id(ctx, qg.t, xb, id2) // ne (out, K, nTok)
+		u := C.ggml_mul_mat_id(ctx, qu.t, xb, id2)
+		var h *C.struct_ggml_tensor
+		if clamp > 0 {
+			h = C.ggml_swiglu_clamp(ctx, g, u, C.float(clamp))
+		} else {
+			h = C.ggml_swiglu_split(ctx, g, u)
+		}
+		m := ne(shape)
+		return C.ggml_reshape_4d(ctx, h, m[0], m[1], m[2], m[3])
+	})
+}
+
+var _ engine.NativeGated = (*Backend)(nil)
+
 func (b *Backend) gatherStack(x engine.Tensor, q, held, expertScale *tensor, rhsIndices engine.Tensor) engine.Tensor {
 	tx, ti := as(x), as(rhsIndices)
 	xs, rs := tx.shape, ti.shape

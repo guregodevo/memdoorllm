@@ -1,6 +1,7 @@
 package qwen35
 
 import (
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
 
 	"github.com/guregodevo/memdoorllm/blocks"
@@ -40,12 +41,32 @@ func (n *groupNorm) Forward(b engine.Backend, x engine.Tensor) engine.Tensor {
 		y := b.RMSNorm(b.Reshape(x, 1, S, n.hc, n.d), b.Reshape(n.W, n.hc, n.d), n.eps)
 		return b.Reshape(y, 1, S, n.hc*n.d)
 	}
-	ones := n.ones
+	y := unitNorm(b, b.Reshape(x, 1, S, n.hc, n.d), n.ones, n.eps)
+	return b.Mul(b.Reshape(y, 1, S, n.hc*n.d), n.W)
+}
+
+// plainNormOn (MEMDOORLLM_PLAIN_NORM=0 turns it off): a norm the model
+// gives no weight is the backend's norm alone where it has one
+// (engine.PlainNorm), not its norm by a weight of ones. The same values, a
+// product by 1 fewer a row: DeepSeek V4.1 Flash's mixers norm the streams,
+// 20,480 wide, twice a layer, 11.9 us each with the ones against
+// llama.cpp's 6.6 without (finding 494).
+var plainNormOn = envvar.Getenv("MEMDOORLLM_PLAIN_NORM") != "0"
+
+// SetPlainNorm turns plainNormOn on or off, for tests, and returns what it
+// was.
+func SetPlainNorm(on bool) bool { old := plainNormOn; plainNormOn = on; return old }
+
+// unitNorm is x normed by its RMS with no weight: ones is the weight of
+// ones, in x's type, for a backend with no such norm.
+func unitNorm(b engine.Backend, x, ones engine.Tensor, eps float32) engine.Tensor {
+	if pn, ok := b.(engine.PlainNorm); ok && plainNormOn {
+		return pn.RMSNormPlain(x, eps)
+	}
 	if rr, ok := b.(engine.RawReader); ok {
 		ones = b.Cast(ones, rr.DTypeOf(x))
 	}
-	y := b.RMSNorm(b.Reshape(x, 1, S, n.hc, n.d), ones, n.eps)
-	return b.Mul(b.Reshape(y, 1, S, n.hc*n.d), n.W)
+	return b.RMSNorm(x, ones, eps)
 }
 
 // tile is x [1, S, d] repeated n times along its last axis: [1, S, n*d].

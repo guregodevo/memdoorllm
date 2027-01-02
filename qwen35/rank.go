@@ -39,6 +39,9 @@ type Rank struct {
 	// fallback, made of the same rows.
 	OutAll engine.Tensor
 	Dims   blocks.RankDims
+	// prefix names the layer's weights, for the rows' loader to join the
+	// projections of one input (qwen.JoinLinears).
+	prefix string
 	// flip negates the second of each rotated pair, [hd]: RoPE between two
 	// flips turns a head back.
 	flip engine.Tensor
@@ -62,7 +65,7 @@ func loadRank(b engine.Backend, st *safetensors.File, prefix string, cfg qwen.Co
 		gs, bits := cfg.QuantFor(prefix + "." + name)
 		return qwen.LoadQuantLinear(b, st, prefix+"."+name, gs, bits, false)
 	}
-	r := &Rank{Dims: d}
+	r := &Rank{Dims: d, prefix: prefix}
 	var err error
 	if r.QA, err = lin("wq_a"); err != nil {
 		return nil, err
@@ -78,6 +81,13 @@ func loadRank(b engine.Backend, st *safetensors.File, prefix string, cfg qwen.Co
 	}
 	if r.KVNorm, err = qwen.LoadRMSNorm(b, st, prefix+".kv_norm", cfg.RMSEps); err != nil {
 		return nil, err
+	}
+	if l.Ratio == 0 {
+		// The queries' rank and the keys are products of the layer's input:
+		// one product (a layer with compressed rows joins more, loadRows).
+		if _, err := qwen.JoinLinears(b, st, []string{prefix + ".wq_a", prefix + ".wkv"}, []*qwen.QuantLinear{r.QA, r.KV}); err != nil {
+			return nil, err
+		}
 	}
 	// wo_a's rows are the groups' ranks one after another.
 	if _, ok := b.(engine.GroupedLinear); ok {
@@ -355,11 +365,7 @@ func loadSinkhornHC(b engine.Backend, st *safetensors.File, prefix string, d blo
 func (s *SinkhornHC) weights(b engine.Backend, h engine.Tensor) sinkWeights {
 	lo := b.(engine.LoopOps)
 	S, n := h.Shape()[1], s.HC
-	ones := s.ones
-	if rr, ok := b.(engine.RawReader); ok {
-		ones = b.Cast(ones, rr.DTypeOf(h))
-	}
-	raw := b.Cast(s.Fn.Forward(b, b.RMSNorm(h, ones, s.NormEps)), engine.F32)
+	raw := b.Cast(s.Fn.Forward(b, unitNorm(b, h, s.ones, s.NormEps)), engine.F32)
 	v := b.Add(b.Mul(raw, s.scale), s.base) // [1, S, (2+HC)·HC]
 	w := sinkWeights{
 		pre:  b.ScalarAdd(b.Sigmoid(b.Slice(v, 2, 0, n)), s.Eps),

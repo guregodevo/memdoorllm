@@ -432,6 +432,24 @@ type SlotGatherer interface {
 	RoPEAtFreqs(x Tensor, dims int, traditional bool, scale float32, pos, freqs Tensor) Tensor
 }
 
+// PlainNorm is a backend with an RMS norm that takes no weight: x over the
+// root of its last axis's mean square. A norm the model gives no weight
+// was RMSNorm by a weight of ones, a read of the ones and a product by 1 a
+// row (AGENTS.md rule 22): the same values.
+type PlainNorm interface {
+	RMSNormPlain(x Tensor, eps float32) Tensor
+}
+
+// HalfSlotGatherer is a SlotGatherer that gives a step's keys as the pools
+// hold them, in f16: slots idx [B, m] of the pool keys x, then, when more
+// is given, slots picks [B, k] of the slots off, off+r, ... of the pool
+// more, side by side [B, m+k, D]. An attention op that reads f16 keys takes
+// them without a cast there and back (AGENTS.md rule 22). Nil where it
+// cannot.
+type HalfSlotGatherer interface {
+	StepKeysHalf(x, idx, more Tensor, r, off int, picks Tensor) Tensor
+}
+
 // BlockPicker is a backend that picks, of B rows' block scores s [B, nb],
 // row j at positions[j], the k highest of its blocks wholly in its past
 // (done = (positions[j]+1)/r of them): picks [B, k] (ints) and the
@@ -656,6 +674,17 @@ type Step interface {
 // when it does not take the shapes or is off; the caller runs the two.
 type GatedGatherer interface {
 	GatherQuantGated(x, gw, gs, gb, uw, us, ub, idx Tensor, groupSize, bits int) Tensor
+}
+
+// NativeGated is a backend that builds an MoE layer's gate and up
+// projections of natively stored weights (NativeWeights) and their gated
+// product as llama.cpp's graph has them: two products of one input by one
+// set of ids, then the gated-linear op, one after the other, which a
+// backend may run as one kernel (ggml-cuda's fusion). clamp > 0 is DeepSeek
+// V4's clamped SwiGLU, 0 silu(gate)·up. The shape of GatherWeightMatmul's
+// result; nil when it does not take the weights or is off.
+type NativeGated interface {
+	GatherWeightGated(x, gate, up, ids Tensor, clamp float32) Tensor
 }
 
 // StreamMixer is a backend with ops for a model's hyper-connection streams

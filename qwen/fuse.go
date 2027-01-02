@@ -78,3 +78,98 @@ func SplitLast(b engine.Backend, y engine.Tensor, widths []int) []engine.Tensor 
 	}
 	return out
 }
+
+// JoinInputs is MEMDOORLLM_JOIN_INPUTS=1: the linear layers of a block that
+// read one input and are stored in one type are loaded as one weight, their
+// output rows one after the other, and each reads its columns of the one
+// product (JoinLinears). DeepSeek V4.1 Flash's rank attention projects a
+// layer's input five times (the queries' rank, the keys, a row's values
+// and scores, the index weights) and the queries' rank twice: 304
+// quantized products a step of 4 rows against llama.cpp's 242, 16.7 us and
+// a quantization of the input each (finding 494). A row of a product is
+// computed by itself, so the values are the same. Opt-in until a GPU run.
+var JoinInputs = envvar.Getenv("MEMDOORLLM_JOIN_INPUTS") == "1"
+
+// SetJoinInputs turns JoinInputs on or off for the models loaded from now
+// on, for tests.
+func SetJoinInputs(on bool) bool { old := JoinInputs; JoinInputs = on; return old }
+
+// Joined reports whether l reads its columns of a product joined with
+// others (JoinLinears).
+func (l *QuantLinear) Joined() bool { return l != nil && l.of != nil }
+
+// joinedLinear is the one product of the layers joined, kept from the first
+// part's read of an input until the last part has read it.
+type joinedLinear struct {
+	lin     *QuantLinear
+	n, left int
+	in, out engine.Tensor
+}
+
+// part is columns [at, at+width) of the product of x, which the first part
+// to ask computes.
+func (j *joinedLinear) part(b engine.Backend, x engine.Tensor, at, width int) engine.Tensor {
+	if j.in != x {
+		j.in, j.out, j.left = x, j.lin.Forward(b, x), j.n
+	}
+	y := b.Slice(j.out, len(j.out.Shape())-1, at, at+width)
+	if j.left--; j.left <= 0 {
+		j.in, j.out = nil, nil // nothing kept past the forward
+	}
+	return y
+}
+
+// JoinLinears makes the layers named, already loaded as parts, one weight
+// on the device and each part a reader of its columns, when JoinInputs is
+// on and they join: two and more dense or natively stored 2-D weights of
+// one type and one input width, without scales or a bias. It reports
+// whether it did; parts that do not join stay as they were loaded.
+func JoinLinears(b engine.Backend, st *safetensors.File, names []string, parts []*QuantLinear) (bool, error) {
+	if !JoinInputs || len(parts) < 2 || len(names) != len(parts) {
+		return false, nil
+	}
+	var dt string
+	var shape []int
+	var raw []byte
+	for i, l := range parts {
+		if l == nil || l.Scales != nil || l.Bias != nil || l.of != nil {
+			return false, nil
+		}
+		d, s, r, err := readWeight(st, names[i]+".weight")
+		if err != nil {
+			return false, err
+		}
+		if len(s) != 2 || s[0] == 0 || len(r)%s[0] != 0 {
+			return false, nil
+		}
+		if i == 0 {
+			dt, shape = d, slices.Clone(s)
+		} else if d != dt || s[1] != shape[1] {
+			return false, nil
+		} else {
+			shape[0] += s[0]
+		}
+		raw = append(raw, r...)
+	}
+	var w engine.Tensor
+	var err error
+	if _, _, foreign := safetensors.Foreign(dt); foreign { // each row whole blocks of its type, by itself
+		w, err = nativeWeight(b, names[0], dt, raw, shape)
+	} else {
+		var edt engine.DType
+		if edt, err = stDType(dt); err == nil {
+			w = b.FromRaw(edt, raw, shape...)
+		}
+	}
+	if err != nil {
+		return false, nil // a type only the parts' own loader reads
+	}
+	j := &joinedLinear{lin: &QuantLinear{Weight: w}, n: len(parts)}
+	at := 0
+	for _, l := range parts {
+		rows := l.Weight.Shape()[0]
+		l.Weight, l.of, l.at, l.width = nil, j, at, rows
+		at += rows
+	}
+	return true, nil
+}

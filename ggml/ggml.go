@@ -3894,6 +3894,17 @@ func (b *Backend) f32Weight(w *tensor) {
 	b.mu.Unlock()
 }
 
+// RMSNormPlain is RMSNorm with no weight (engine.PlainNorm): ggml's norm
+// alone, not its norm and a product by ones.
+func (b *Backend) RMSNormPlain(x engine.Tensor, eps float32) engine.Tensor {
+	tx := as(x)
+	return b.op(engine.F32, tx.shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		return C.ggml_rms_norm(ctx, f32(ctx, tx), C.float(eps))
+	})
+}
+
+var _ engine.PlainNorm = (*Backend)(nil)
+
 func (b *Backend) RMSNorm(x, weight engine.Tensor, eps float32) engine.Tensor {
 	tx, tw := as(x), as(weight)
 	return b.op(engine.F32, tx.shape, []*tensor{tx, tw}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
