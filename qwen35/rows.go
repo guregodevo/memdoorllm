@@ -153,6 +153,28 @@ func loadRows(b engine.Backend, st *safetensors.File, prefix string, cfg qwen.Co
 			return err
 		}
 	}
+	// The products of the layer's input are one product, and those of the
+	// queries' rank another (qwen.JoinLinears): each part reads its columns.
+	if rk := a.Rank; rk != nil {
+		names, parts := []string{rk.prefix + ".wq_a", rk.prefix + ".wkv"}, []*qwen.QuantLinear{rk.QA, rk.KV}
+		if r.WKV != nil {
+			names, parts = append(names, prefix+l.Compressor.Path+".wkv"), append(parts, r.WKV)
+		}
+		if r.WGate != nil {
+			names, parts = append(names, prefix+l.Compressor.Path+".wgate"), append(parts, r.WGate)
+		}
+		if r.WProj != nil {
+			names, parts = append(names, prefix+l.Indexer.Path+".weights_proj"), append(parts, r.WProj)
+		}
+		if _, err := qwen.JoinLinears(b, st, names, parts); err != nil {
+			return err
+		}
+		if r.WQ != nil {
+			if _, err := qwen.JoinLinears(b, st, []string{rk.prefix + ".wq_b", prefix + l.Indexer.Path + ".wq_b"}, []*qwen.QuantLinear{rk.QB, r.WQ}); err != nil {
+				return err
+			}
+		}
+	}
 	a.rows = r
 	if l.PickFrom == i {
 		_, op := b.(engine.IndexScorer)

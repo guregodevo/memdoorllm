@@ -1009,6 +1009,89 @@ func TestDeepSeek41sStepRotatesItsRowsWhereTheyLie(t *testing.T) {
 	}
 }
 
+// A LAYER'S PRODUCTS OF ONE INPUT ARE ONE PRODUCT (MEMDOORLLM_JOIN_INPUTS,
+// playbook 4.112): the queries' rank, the keys, a row's values and scores
+// and the index weights are projections of the layer's input, the queries
+// and the index queries of the queries' rank. Loaded as one weight, each
+// part reads its columns. A row of a product is computed by itself, so a
+// step of 4 conversations gives the logits it gives with the products
+// apart, bit for bit on the CPU, and rows/, window/ and tiny/ give their
+// references, recorded and not.
+func TestDeepSeek41JoinsTheProductsOfOneInput(t *testing.T) {
+	for _, replay := range []string{"", "cpu"} {
+		t.Setenv("MEMDOORLLM_GGML_REPLAY", replay)
+		was := qwen.SetJoinInputs(true)
+		ds41Run(t, "rows", "rows/logits.f32", 5e-3, 2e-2, 0)
+		ds41Run(t, "window", "window/logits.f32", 5e-3, 2e-2, 0)
+		qwen.SetJoinInputs(was)
+	}
+	step := func(on bool) ([]float32, int) {
+		defer qwen.SetJoinInputs(qwen.SetJoinInputs(on))
+		ids := ds41Tokens(t)
+		b := ggml.New()
+		defer b.Close()
+		b.SetScoresF32(true)
+		m := ds41Model(t, b, "rows")
+		joined := 0
+		for _, l := range m.Blocks {
+			if a := l.Attn; a != nil && a.Rank != nil {
+				parts := []*qwen.QuantLinear{a.Rank.QA, a.Rank.KV, a.Rank.QB}
+				if a.rows != nil {
+					parts = append(parts, a.rows.WKV, a.rows.WGate, a.rows.WProj, a.rows.WQ)
+				}
+				for _, p := range parts {
+					if p.Joined() {
+						joined++
+					}
+				}
+			}
+		}
+		b.PinAll()
+		const B = 4
+		batch := make([][]qwen.LayerCache, B)
+		for j := range batch {
+			ses := m.NewSession()
+			ses.Prefill(b, ids[:3+j], nil)
+			batch[j] = ses.Caches
+			for _, c := range batch[j] {
+				b.Pin(c.Tensors()...)
+			}
+		}
+		d := m.NewBatchDecoder()
+		var out []float32
+		for step := 0; step < 6; step++ {
+			next, offsets := make([]int32, B), make([]int, B)
+			for j := range next {
+				next[j], offsets[j] = ids[3+j+step], 3+j+step
+			}
+			out = append(out, d.Step(b, next, offsets, batch)...)
+			for j := range batch {
+				for _, c := range batch[j] {
+					b.Pin(c.Tensors()...)
+				}
+			}
+		}
+		return out, joined
+	}
+	with, joined := step(true)
+	without, apart := step(false)
+	t.Logf("rows/: %d linear layers read a joined product", joined)
+	if joined == 0 || apart != 0 {
+		t.Fatalf("%d layers joined with the switch on, %d with it off: want some and none", joined, apart)
+	}
+	if len(with) != len(without) || len(with) == 0 {
+		t.Fatalf("%d logits joined, %d apart", len(with), len(without))
+	}
+	worst := 0.0
+	for i := range with {
+		worst = max(worst, math.Abs(float64(with[i]-without[i])))
+	}
+	if worst != 0 && !ds41OnDeviceWas {
+		t.Errorf("6 steps of 4 conversations joined are %g off the products apart: want the same bits on the CPU", worst)
+	}
+	t.Logf("6 steps of 4 conversations: joined %g off the products apart", worst)
+}
+
 // A step's nodes do not grow with its conversations (AGENTS.md rule 3):
 // rows/ steps 2 and 4 conversations at odd and even positions in graphs of
 // the same nodes, to the few a step's routes move them by (window/, with no

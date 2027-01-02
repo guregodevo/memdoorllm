@@ -19,6 +19,10 @@ type QuantLinear struct {
 	Weight, Scales, Biases engine.Tensor
 	Bias                   engine.Tensor // nil when the layer has no bias
 	GroupSize, Bits        int
+	// of is the product this layer is output columns [at, at+width) of
+	// (JoinInputs): Weight is then nil.
+	of        *joinedLinear
+	at, width int
 }
 
 // LoadQuantLinear loads the quantized weight triplet under prefix, and the
@@ -58,6 +62,9 @@ func LoadQuantLinear(b engine.Backend, st *safetensors.File, prefix string, grou
 
 // Forward computes x @ Wᵀ (+ bias) via quantized matmul.
 func (l *QuantLinear) Forward(b engine.Backend, x engine.Tensor) engine.Tensor {
+	if l.of != nil {
+		return l.of.part(b, x, l.at, l.width)
+	}
 	var y engine.Tensor
 	if l.Scales == nil {
 		if d, ok := b.(engine.DenseLinear); ok {
