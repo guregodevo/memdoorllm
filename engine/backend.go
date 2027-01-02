@@ -432,6 +432,16 @@ type SlotGatherer interface {
 	RoPEAtFreqs(x Tensor, dims int, traditional bool, scale float32, pos, freqs Tensor) Tensor
 }
 
+// HalfSlotGatherer is a SlotGatherer that gives a step's keys as the pools
+// hold them, in f16: slots idx [B, m] of the pool keys x, then, when more
+// is given, slots picks [B, k] of the slots off, off+r, ... of the pool
+// more, side by side [B, m+k, D]. An attention op that reads f16 keys takes
+// them without a cast there and back (AGENTS.md rule 22). Nil where it
+// cannot.
+type HalfSlotGatherer interface {
+	StepKeysHalf(x, idx, more Tensor, r, off int, picks Tensor) Tensor
+}
+
 // BlockPicker is a backend that picks, of B rows' block scores s [B, nb],
 // row j at positions[j], the k highest of its blocks wholly in its past
 // (done = (positions[j]+1)/r of them): picks [B, k] (ints) and the

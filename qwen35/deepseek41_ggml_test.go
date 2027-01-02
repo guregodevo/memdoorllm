@@ -1092,6 +1092,23 @@ func TestDeepSeek41JoinsTheProductsOfOneInput(t *testing.T) {
 	t.Logf("6 steps of 4 conversations: joined %g off the products apart", worst)
 }
 
+// A STEP'S KEYS ARE GATHERED AS THE POOLS HOLD THEM (MEMDOORLLM_STEP_HALF_KEYS,
+// AGENTS.md rule 22): the window's keys and the picked rows in f16, side by
+// side, in place of two gathers widened to f32, a concat and a cast back.
+// On the CPU the step has no one op and widens them after: rows/ and
+// window/ give what they give with the f32 gathers, recorded and not.
+func TestDeepSeek41sStepGathersItsKeysInHalf(t *testing.T) {
+	for _, replay := range []string{"", "cpu"} {
+		for _, on := range []bool{true, false} {
+			t.Setenv("MEMDOORLLM_GGML_REPLAY", replay)
+			was := SetStepHalfKeys(on)
+			ds41Run(t, "rows", "rows/logits.f32", 5e-3, 2e-2, 0)
+			ds41Run(t, "window", "window/logits.f32", 5e-3, 2e-2, 0)
+			SetStepHalfKeys(was)
+		}
+	}
+}
+
 // A step's nodes do not grow with its conversations (AGENTS.md rule 3):
 // rows/ steps 2 and 4 conversations at odd and even positions in graphs of
 // the same nodes, to the few a step's routes move them by (window/, with no

@@ -644,6 +644,18 @@ const flashKeys = 256
 // matmul, a relu and a product (Rows.pick).
 var indexOpOn = envvar.Getenv("MEMDOORLLM_INDEX_OP") != "0"
 
+// stepHalfKeys is MEMDOORLLM_STEP_HALF_KEYS=1: a step's rows attention
+// gathers its window's keys and its picked rows in f16, as the pools hold
+// them (engine.HalfSlotGatherer), in place of f32 gathers, a concat and a
+// cast back to f16 for the one op (finding 494). The same values: a half
+// widened and narrowed is itself. Opt-in until the tiny models' tests have
+// run with it on a card, where the step's one op reads them.
+var stepHalfKeys = envvar.Getenv("MEMDOORLLM_STEP_HALF_KEYS") == "1"
+
+// SetStepHalfKeys turns stepHalfKeys on or off, for tests, and returns
+// what it was.
+func SetStepHalfKeys(on bool) bool { old := stepHalfKeys; stepHalfKeys = on; return old }
+
 // stepFlashOn: a decode step's rows attention is one op where the backend
 // has it (engine.StepAttention); MEMDOORLLM_STEP_FLASH=0 for the product,
 // the softmax and the product.
@@ -866,10 +878,27 @@ func (a *Attention) forwardRowsBatch(b engine.Backend, x engine.Tensor, caches, 
 		}
 		return out
 	}, B, W)
-	keys := sg.GatherSlots(pool.Tensors()[0], 1, 0, slots) // [B, W, hd]
+	var keys engine.Tensor
 	mask := live
-	if picks := p.picks[r.pickFrom]; picks != nil {
-		keys = b.Concat(keys, sg.GatherSlots(p.rows[r.from].Tensors()[0], r.Ratio, r.Ratio-1, picks), 1)
+	picks := p.picks[r.pickFrom]
+	if hg, ok := b.(engine.HalfSlotGatherer); ok && stepHalfKeys {
+		// As the pools hold them, f16, which the step's one op reads: no
+		// widening to f32 at the gather and cast back (rule 22).
+		var more engine.Tensor
+		if picks != nil {
+			more = p.rows[r.from].Tensors()[0]
+		}
+		if keys = hg.StepKeysHalf(pool.Tensors()[0], slots, more, r.Ratio, r.Ratio-1, picks); keys != nil && !flash {
+			keys = b.Cast(keys, engine.F32)
+		}
+	}
+	if keys == nil {
+		keys = sg.GatherSlots(pool.Tensors()[0], 1, 0, slots) // [B, W, hd]
+		if picks != nil {
+			keys = b.Concat(keys, sg.GatherSlots(p.rows[r.from].Tensors()[0], r.Ratio, r.Ratio-1, picks), 1)
+		}
+	}
+	if picks != nil {
 		mask = b.Concat(mask, p.mask[r.pickFrom], 1)
 	}
 	N := keys.Shape()[1]

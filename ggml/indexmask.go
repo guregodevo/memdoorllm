@@ -5,6 +5,17 @@ package ggml
 /*
 #include "ggml.h"
 #include "ggml-backend.h"
+
+// memdoorllm_retype names the bytes of the view t in another type of
+// elements: a row's bytes stay where they are, its first axis counts them
+// in the new type.
+static struct ggml_tensor * memdoorllm_retype(struct ggml_tensor * t, enum ggml_type type) {
+	int64_t bytes = t->ne[0] * (int64_t) ggml_type_size(t->type);
+	t->type  = type;
+	t->ne[0] = bytes / (int64_t) ggml_type_size(type);
+	t->nb[0] = ggml_type_size(type);
+	return t;
+}
 */
 import "C"
 
@@ -280,3 +291,49 @@ func (b *Backend) PickedMask(picks, scores engine.Tensor, positions []int, T, r 
 	m.picked = &pickedSrc{picks: tp, scores: ts, own: own, r: r, T: T}
 	return m
 }
+
+// StepKeysHalf is the keys a step's rows attend over, as the pools hold
+// them (engine.HalfSlotGatherer): slots idx [B, m] of the first B rows of
+// the pool keys x [rows, 1, room, D], then, when more is given, slots picks
+// [B, k] of the slots off, off+r, ... of the pool more: [B, m+k, D] in f16.
+// ggml's get_rows gives f32 whatever it reads, so GatherSlots widened the
+// keys and the step's flash attention cast them back, a layer: 0.8 ms of
+// DeepSeek V4.1 Flash's step of 4 rows against llama.cpp's 0.1 (finding
+// 494). A key's halves read as 32-bit words are gathered as they are.
+// Nil for keys of an odd width.
+func (b *Backend) StepKeysHalf(x, idx, more engine.Tensor, r, off int, picks engine.Tensor) engine.Tensor {
+	tx, ti := as(x), as(idx)
+	B, m, D := ti.shape[0], ti.shape[1], tx.shape[3]
+	half := func(t *tensor) bool { return t.grp != nil && t.grp.base != nil && !t.grp.vt && !t.kv8() }
+	if D%2 != 0 || !half(tx) {
+		return nil
+	}
+	srcs, k := []*tensor{tx, ti}, 0
+	var tm, tp *tensor
+	if more != nil {
+		tm, tp = as(more), as(picks)
+		if !half(tm) || tm.shape[3] != D || tp.shape[0] != B {
+			return nil
+		}
+		k = tp.shape[1]
+		srcs = append(srcs, tm, tp)
+	}
+	return b.op(engine.F16, []int{B, m + k, D}, srcs, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		gather := func(t, idx *tensor, r, off, m int) *C.struct_ggml_tensor {
+			base := t.grp.base // ne (D, room, 1, rows), f16
+			n := (t.shape[2] - off + r - 1) / r
+			rows := C.ggml_view_3d(ctx, base, C.int64_t(D), C.int64_t(n), C.int64_t(B), C.size_t(r)*base.nb[1], base.nb[3], C.size_t(off)*base.nb[1])
+			C.memdoorllm_retype(rows, C.GGML_TYPE_I32)
+			C.ggml_backend_view_init(rows)
+			return C.ggml_get_rows(ctx, rows, C.ggml_reshape_2d(ctx, contig(ctx, idx.t), C.int64_t(m), C.int64_t(B))) // i32, ne (D/2, m, B)
+		}
+		g := gather(tx, ti, 1, 0, m)
+		if tm != nil {
+			g = C.ggml_concat(ctx, g, gather(tm, tp, r, off, k), 1)
+		}
+		out := C.ggml_view_3d(ctx, g, g.ne[0], g.ne[1], g.ne[2], g.nb[1], g.nb[2], 0)
+		return C.memdoorllm_retype(out, C.GGML_TYPE_F16) // ne (D, m+k, B)
+	})
+}
+
+var _ engine.HalfSlotGatherer = (*Backend)(nil)
